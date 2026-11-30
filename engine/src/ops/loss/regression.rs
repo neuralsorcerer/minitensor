@@ -381,10 +381,8 @@ pub fn cross_entropy(
 /// once, and the loss the float nearest its rows' rounded terms weighed and
 /// summed, over the weights' total for a mean.
 ///
-/// None where a row's weight times an incoming gradient, or the weights'
-/// total for a mean, may not be exact in float64 -- float64 logits beside
-/// class weights, or a total past 53 bits -- which the caller composes
-/// instead.
+/// None where the weights' total is not the exact sum of a pair of floats,
+/// which the caller composes instead.
 pub fn cross_entropy_rows(
     input: &Tensor,
     target: &Tensor,
@@ -401,17 +399,11 @@ pub fn cross_entropy_rows(
         ));
     }
     check_reduction(reduction, false)?;
-    if weight.is_some() && input.dtype() == DataType::Float64 {
-        return Ok(None);
-    }
     let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
     let classes = pred_2d.shape().dims()[1];
     let Some(rows) = row_weights(&tgt_flat, weight, ignore_index, classes, input.dtype())? else {
         return Ok(None);
     };
-    if reduction == "mean" && rows.total.is_nan() {
-        return Ok(None);
-    }
     let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows))?;
     restored(loss, input, dim, reduction).map(Some)
 }
@@ -419,8 +411,9 @@ pub fn cross_entropy_rows(
 /// Each row's class, weight and their total for [`cross_entropy_rows`]: a
 /// row whose target is `ignore_index` one past the classes and weighed by
 /// nothing, and any other the weight of its class, in the logits' `dtype`;
-/// None where the total may not be exact in float64. An index outside the
-/// classes that is not the one ignored is refused.
+/// None where the total is not the exact sum of a pair of floats, as one of
+/// weights a NaN or an infinity is not. An index outside the classes that is
+/// not the one ignored is refused.
 fn row_weights(
     targets: &Tensor,
     weight: Option<&Tensor>,
@@ -454,8 +447,11 @@ fn row_weights(
             Some(weight.data().as_f64_slice().ok_or_else(missing)?.to_vec())
         }
     };
+    use crate::ops::arithmetic::rounded_once::two_sum;
     let (mut targets, mut weights) = (Vec::new(), Vec::new());
-    let (mut total, mut exact) = (0.0f64, true);
+    // The total as a pair whose sum it is, while each addition's error adds
+    // to the trailing part exactly.
+    let (mut high, mut low, mut exact) = (0.0f64, 0.0f64, true);
     for &index in &indices {
         let (class, w) = if index == ignore_index {
             (classes, 0.0)
@@ -463,16 +459,17 @@ fn row_weights(
             let class = checked_index_from_i64(index, classes)?;
             (class, per_class.as_ref().map_or(1.0, |w| w[class]))
         };
-        let (sum, error) = crate::ops::arithmetic::rounded_once::two_sum(total, w);
-        exact &= error == 0.0;
-        total = sum;
+        let (sum, error) = two_sum(high, w);
+        let (trailing, lost) = two_sum(low, error);
+        exact &= lost == 0.0;
+        (high, low) = (sum, trailing);
         targets.push(class);
         weights.push(w);
     }
-    Ok(exact.then_some(RowWeights {
+    Ok(exact.then(|| RowWeights {
         targets,
         weights,
-        total,
+        total: two_sum(high, low),
     }))
 }
 

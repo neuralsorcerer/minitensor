@@ -69,11 +69,11 @@ impl GradientFunction for RegressionLossBackward {
 /// weights or an ignored index: its class, or one past the classes for a row
 /// whose target is the one ignored, which takes no part at all, whatever its
 /// logits hold; its target's weight, zero for an ignored row; and the
-/// weights' total, exact in float64.
+/// weights' total, the exact sum of a pair.
 pub(crate) struct RowWeights {
     pub targets: Vec<usize>,
     pub weights: Vec<f64>,
-    pub total: f64,
+    pub total: (f64, f64),
 }
 
 /// Gradient function for Cross Entropy loss
@@ -159,9 +159,9 @@ impl GradientFunction for CrossEntropyLossBackward {
 /// for a mean, rounded once (see [`entropy_slopes`]). An index outside the
 /// classes takes no part.
 ///
-/// With `rows`, each row's incoming gradient is times its weight, exactly,
-/// and a mean is over the weights' total, NaN where that is zero; an ignored
-/// row's gradient is `+0 · g`.
+/// With `rows`, each row's incoming gradient is times its weight, and a mean
+/// is over the weights' total, both exactly, NaN where the total is zero; an
+/// ignored row's gradient is `+0 · g`.
 ///
 /// [`entropy_slopes`]: crate::ops::arithmetic::exact_sum::entropy_slopes
 fn index_cross_entropy_slopes(
@@ -209,28 +209,23 @@ fn index_cross_entropy_slopes(
     // them, or one a row for `none`.
     let mean = reduction == "mean";
     let mut count = if mean {
-        shape.first().copied().unwrap_or(1).max(1) as f64
+        (shape.first().copied().unwrap_or(1).max(1) as f64, 0.0)
     } else {
-        1.0
+        (1.0, 0.0)
     };
     let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
     let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
     let flows = if flows.is_empty() { &[0.0][..] } else { flows };
     let incoming = |r: usize| flows[if flows.len() == 1 { 0 } else { r }];
-    // Each row's own incoming gradient times its weight: a float32 times a
-    // float32, or times zero or one, exact in float64.
-    let weighted: Vec<f64>;
-    let flows = match rows {
+    // Each row's weight beside its incoming gradient, a factor of its own.
+    let weights: &[f64] = match rows {
         Some(rows) => {
             if mean {
                 count = rows.total;
             }
-            weighted = (0..targets.len())
-                .map(|r| incoming(r) * rows.weights[r])
-                .collect();
-            &weighted[..]
+            &rows.weights
         }
-        None => flows,
+        None => &[],
     };
     let z = logits.contiguous()?;
     let (dtype, device) = (z.dtype(), z.device());
@@ -238,14 +233,14 @@ fn index_cross_entropy_slopes(
         DataType::Float32 => {
             let z = z.data().as_f32_slice().ok_or_else(missing)?;
             let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(z, classes, &targets, flows, count, shifted);
+            let mut values = entropy_slopes(z, classes, &targets, (flows, weights), count, shifted);
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }
         DataType::Float64 => {
             let z = z.data().as_f64_slice().ok_or_else(missing)?;
             let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(z, classes, &targets, flows, count, shifted);
+            let mut values = entropy_slopes(z, classes, &targets, (flows, weights), count, shifted);
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }
@@ -279,7 +274,7 @@ fn set_aside<T: crate::ops::arithmetic::exact_sum::Output>(
     for (r, slopes) in values.chunks_mut(classes.max(1)).enumerate() {
         let value = if rows.targets[r] >= classes {
             0.0 * incoming(r)
-        } else if mean && rows.total == 0.0 {
+        } else if mean && rows.total.0 == 0.0 {
             f64::NAN
         } else {
             continue;

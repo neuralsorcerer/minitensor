@@ -36,18 +36,20 @@ const FAR: f64 = -600.0;
 const BEYOND: f64 = -2980.0;
 
 /// Each logit's slope in cross entropy against class-index targets, times
-/// `g / count`, `g` one incoming gradient for every row or each row's own: the
-/// value of `T` nearest it, wherever 65 limbs of the row's exponentials settle
-/// which that is, as they have for every input tried, and always where they
-/// are exact. `targets` holds each row's class, or one past the classes where
-/// it has none; a row with a NaN has NaN slopes, and one whose largest logit
-/// is infinite those of the limit `softmax` takes there, rounded once.
+/// `g w / count`, `g` one incoming gradient for every row or each row's own
+/// and `w` each row's weight, one where `weights` is empty, and `count` the
+/// exact sum of a pair: the value of `T` nearest it, wherever 65 limbs of the
+/// row's exponentials settle which that is, as they have for every input
+/// tried, and always where they are exact. `targets` holds each row's class,
+/// or one past the classes where it has none; a row with a NaN has NaN
+/// slopes, and one whose largest logit is infinite those of the limit
+/// `softmax` takes there, rounded once.
 pub(crate) fn entropy_slopes<T: Element + Output>(
     logits: &[T],
     classes: usize,
     targets: &[usize],
-    upstream: &[f64],
-    count: f64,
+    (upstream, weights): (&[f64], &[f64]),
+    count: (f64, f64),
     shifted: Shifted<T>,
 ) -> Vec<T> {
     if classes == 0 {
@@ -62,7 +64,8 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
                 let r = start / classes + k;
                 let z = &logits[r * classes..(r + 1) * classes];
                 let g = upstream[if upstream.len() == 1 { 0 } else { r }];
-                let row = (z, targets[r], g, count, shifted);
+                let w = weights.get(r).copied().unwrap_or(1.0);
+                let row = (z, targets[r], (g, w), count, shifted);
                 if fma && !T::PLAIN {
                     // SAFETY: where `fma` the CPU has avx2 and fma, or the
                     // target a fused multiply-add of its own.
@@ -80,9 +83,9 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
     unsafe { crate::ops::map::build_vec(logits.len(), fill) }
 }
 
-/// A row: its logits, its target, its incoming gradient, the count, and
-/// [`Shifted`].
-type Row<'a, T> = (&'a [T], usize, f64, f64, Shifted<T>);
+/// A row: its logits, its target, its incoming gradient and weight, the
+/// count as a pair, and [`Shifted`].
+type Row<'a, T> = (&'a [T], usize, (f64, f64), (f64, f64), Shifted<T>);
 
 /// `out[i] = exp(z[i] - top)` in float64 for a row `z` and its largest
 /// value `top`, each difference rounded to float64 and the exponential at
@@ -116,7 +119,7 @@ fn row_fma<T: Element + Output>(
 /// One row's slopes: see [`entropy_slopes`].
 #[inline(always)]
 fn slopes<T: Element + Output, const FMA: bool>(
-    (z, target, g, count, shifted): Row<'_, T>,
+    (z, target, (g, w), (count, under), shifted): Row<'_, T>,
     scratch: &mut Scratch,
     out: &mut [MaybeUninit<T>],
 ) {
@@ -130,20 +133,25 @@ fn slopes<T: Element + Output, const FMA: bool>(
         }
     }
     let m = top.wide();
-    if nan || m.is_infinite() || !g.is_finite() {
-        return special(z, t, (m, nan), g, count, out);
+    if nan || m.is_infinite() || !g.is_finite() || !w.is_finite() {
+        return special(z, t, (m, nan), (g, w), (count, under), out);
     }
     // Whether the target's slope is an exact zero: no other logit above
     // `-inf`, so that the others' sum is nothing.
     let lone = (0..k).all(|j| Some(j) == t || z[j].wide() == f64::NEG_INFINITY);
-    if g == 0.0 {
-        // A zero, signed as `g` and the slope sign it.
+    // `+0` times `g w`: a zero slope's, signed as the factors sign it.
+    let zero = 0.0 * g * w;
+    if g == 0.0 || w == 0.0 {
+        // A zero, signed as `g w` and the slope sign it.
         for (c, cell) in out.iter_mut().enumerate() {
             let below = Some(c) == t && !lone;
-            cell.write(T::narrow(if below { -0.0 * g } else { 0.0 * g }));
+            cell.write(T::narrow(if below { -zero } else { zero }));
         }
         return;
     }
+    // `g w` as a pair, exact where neither part has lost bits to the range.
+    let product = g * w;
+    let factor = (product, error_of::<FMA>(g, w, product));
     let inverse = 1.0 / count;
     let Scratch {
         d,
@@ -162,9 +170,10 @@ fn slopes<T: Element + Output, const FMA: bool>(
             two_sum(v, -m)
         }
     }));
-    let zero = |j: usize| d[j].0 == f64::NEG_INFINITY;
+    let absent = |j: usize| d[j].0 == f64::NEG_INFINITY;
     pending.clear();
-    if T::PLAIN {
+    if T::PLAIN && factor.1 == 0.0 && under == 0.0 {
+        let g = factor.0;
         // For float32, plain float64 first: the exponentials of the
         // differences rounded, vectorized and within an ulp or two, each
         // difference's trailing part put back to first order, and the others'
@@ -192,8 +201,8 @@ fn slopes<T: Element + Output, const FMA: bool>(
         let scale = g * inverse / total;
         for (c, cell) in out.iter_mut().enumerate() {
             let target = Some(c) == t;
-            if (target && lone) || (!target && zero(c)) {
-                cell.write(T::narrow(0.0 * g));
+            if (target && lone) || (!target && absent(c)) {
+                cell.write(T::narrow(zero));
                 continue;
             }
             let slope = if target { -rest } else { plain[c] };
@@ -201,7 +210,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
             let bound = value.abs() * 2f64.powi(-46) + excess;
             if !target && d[c].0 < -700.0 {
                 if scale.abs() < 2f64.powi(849) {
-                    cell.write(T::narrow(0.0 * g));
+                    cell.write(T::narrow(zero));
                 } else {
                     pending.push(c);
                 }
@@ -267,8 +276,8 @@ fn slopes<T: Element + Output, const FMA: bool>(
     cold.clear();
     for &c in pending.iter() {
         let target = Some(c) == t;
-        if (target && lone) || (!target && zero(c)) {
-            out[c].write(T::narrow(0.0 * g));
+        if (target && lone) || (!target && absent(c)) {
+            out[c].write(T::narrow(zero));
             continue;
         }
         if !target && !near(d[c]) {
@@ -278,7 +287,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
         let share = if target { rest.neg() } else { e[c] };
         let quotient = share.mul::<FMA>(reciprocal);
         let bound = quotient.0.abs() * (relative + reach) + if target { reach } else { 0.0 };
-        match carried::<T, FMA>(quotient, bound, g, (count, inverse)) {
+        match carried_by::<T, FMA>(quotient, bound, factor, (count, under), inverse) {
             Some(value) => {
                 out[c].write(value);
             }
@@ -286,7 +295,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
         }
     }
     if !cold.is_empty() {
-        exact_row(d, t, g, count, cold, out);
+        exact_row(d, t, (g, w), (count, under), cold, out);
     }
 }
 
@@ -299,14 +308,47 @@ pub(super) fn carried<T: Output, const FMA: bool>(
     g: f64,
     (count, inverse): (f64, f64),
 ) -> Option<T> {
+    carried_by::<T, FMA>(slope, bound, (g, 0.0), (count, 0.0), inverse)
+}
+
+/// [`carried`] with the factor `g` and the count each the exact sum of a
+/// pair, the count's reciprocal of its leading part `inverse`.
+///
+/// The factor's trailing part adds a product carried beside the leading
+/// one's error, and its roundings, and what of the two parts' product is
+/// left out, to the slack; for the count's, `x / (c + l)` is `(x - x l / c)
+/// / c` to within `2^-104` of itself, so `x l / c` is taken from the
+/// numerator.
+#[inline(always)]
+pub(super) fn carried_by<T: Output, const FMA: bool>(
+    slope: Pair,
+    bound: f64,
+    (g, trailing): (f64, f64),
+    (count, under): (f64, f64),
+    inverse: f64,
+) -> Option<T> {
     let product = slope.0 * g;
-    let total = Carried {
+    let mut total = Carried {
         sum: product,
         error: error_of::<FMA>(slope.0, g, product) + slope.1 * g,
         // The bound, and the trailing product's rounding.
         slack: bound * g.abs() + product.abs() * 2f64.powi(-104),
     };
-    let fine = in_range(product) & (g.abs() < 2f64.powi(990)) & (slope.0.abs() < 2f64.powi(990));
+    if trailing != 0.0 {
+        let part = slope.0 * trailing;
+        total.error += part;
+        total.slack += bound * trailing.abs() + product.abs() * 2f64.powi(-103) + f64::from_bits(2);
+    }
+    if under != 0.0 {
+        let ratio = under / count;
+        let part = total.sum * ratio;
+        total.error -= part;
+        total.slack += total.sum.abs() * 2f64.powi(-103) + total.error.abs() * 2f64.powi(-52);
+    }
+    let fine = in_range(product)
+        & (g.abs() < 2f64.powi(990))
+        & (slope.0.abs() < 2f64.powi(990))
+        & (trailing == 0.0 || in_range(g));
     fine.then(|| divided::<FMA>(total, (count, inverse)))
         .flatten()
         .and_then(rounded::<T>)
@@ -323,10 +365,11 @@ fn special<T: Element + Output>(
     z: &[T],
     t: Option<usize>,
     (m, nan): (f64, bool),
-    g: f64,
-    count: f64,
+    (g, w): (f64, f64),
+    (count, under): (f64, f64),
     out: &mut [MaybeUninit<T>],
 ) {
+    let (factor, whole) = (g * w, count + under);
     let infinities = z.iter().filter(|&&v| v.wide() == f64::INFINITY).count();
     for (c, cell) in out.iter_mut().enumerate() {
         let target = f64::from(u8::from(Some(c) == t));
@@ -335,14 +378,14 @@ fn special<T: Element + Output>(
         } else if m.is_finite() {
             // A finite row beside an incoming gradient that is not finite.
             let total: f64 = z.iter().map(|&v| (v.wide() - m).exp()).sum();
-            ((z[c].wide() - m).exp() / total - target) * g / count
-        } else if !g.is_finite() || count.is_infinite() {
+            ((z[c].wide() - m).exp() / total - target) * factor / whole
+        } else if !factor.is_finite() || whole.is_infinite() {
             let share = if z[c].wide() == m && m == f64::INFINITY {
                 1.0 / infinities as f64
             } else {
                 0.0
             };
-            (share - target) * g / count
+            (share - target) * factor / whole
         } else {
             // `(1 - k [c = t]) g / (k n)` for a logit of `+inf`, and
             // `-[c = t] g / n` for the rest, exactly; `+0` times `g` for none.
@@ -353,11 +396,12 @@ fn special<T: Element + Output>(
                 (-target, 1.0)
             };
             if share == 0.0 {
-                cell.write(T::narrow(0.0 * g));
+                cell.write(T::narrow(0.0 * factor));
                 continue;
             }
-            let numerator = Total::of_scaled(&[([share, g, 1.0, 1.0], 0)]);
-            cell.write(numerator.quotient(Total::of_scaled(&[([parts, count, 1.0, 1.0], 0)])));
+            let numerator = Total::of_scaled(&[([share, g, w, 1.0], 0)]);
+            let divisor = [([parts, count, 1.0, 1.0], 0), ([parts, under, 1.0, 1.0], 0)];
+            cell.write(numerator.quotient(Total::of_scaled(&divisor)));
             continue;
         };
         cell.write(T::narrow(value));
@@ -420,8 +464,8 @@ const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 fn exact_row<T: Output>(
     d: &[(f64, f64)],
     t: Option<usize>,
-    g: f64,
-    count: f64,
+    (g, w): (f64, f64),
+    (count, under): (f64, f64),
     pending: &[usize],
     out: &mut [MaybeUninit<T>],
 ) {
@@ -433,17 +477,20 @@ fn exact_row<T: Output>(
         let total = |side: f64| {
             let mut parts = Vec::new();
             for (value, reach) in &terms {
-                let spread = reach.filter(|_| side != 0.0);
-                push(&mut parts, value, spread.map(|reach| (side, reach)), count);
+                let spread = reach.filter(|_| side != 0.0).map(|reach| (side, reach));
+                push(&mut parts, value, spread, [count, 1.0]);
+                if under != 0.0 {
+                    push(&mut parts, value, spread, [under, 1.0]);
+                }
             }
             Total::of_scaled(&parts)
         };
         let (low, high) = (total(-1.0), total(1.0));
         pending.retain(|&c| {
-            let [small, large] = [-1.0, 1.0].map(|side| share(&terms, c, t, side, g));
+            let [small, large] = [-1.0, 1.0].map(|side| share(&terms, c, t, side, (g, w)));
             let ends = [(small, &high), (large, &low)].map(|(numerator, divisor)| {
                 if numerator.positive == numerator.negative {
-                    T::narrow(0.0 * g)
+                    T::narrow(0.0 * g * w)
                 } else {
                     numerator.quotient::<T>(divisor.clone())
                 }
@@ -460,23 +507,32 @@ fn exact_row<T: Output>(
     }
     let mut parts = Vec::new();
     for (value, _) in &terms {
-        push(&mut parts, value, None, count);
+        push(&mut parts, value, None, [count, 1.0]);
+        if under != 0.0 {
+            push(&mut parts, value, None, [under, 1.0]);
+        }
     }
     let total = Total::of_scaled(&parts);
     for c in pending {
-        let numerator = share(&terms, c, t, 0.0, g);
+        let numerator = share(&terms, c, t, 0.0, (g, w));
         out[c].write(if numerator.positive == numerator.negative {
-            T::narrow(0.0 * g)
+            T::narrow(0.0 * g * w)
         } else {
             numerator.quotient(total.clone())
         });
     }
 }
 
-/// A slope's numerator at an end, `side` a whole one or zero: `e_c g`, or
-/// for the target `-R g`, each exponential with what it may lack put on by
+/// A slope's numerator at an end, `side` a whole one or zero: `e_c g w`, or
+/// for the target `-R g w`, each exponential with what it may lack put on by
 /// `side`.
-fn share(terms: &[(Wide, Option<i64>)], c: usize, t: Option<usize>, side: f64, g: f64) -> Total {
+fn share(
+    terms: &[(Wide, Option<i64>)],
+    c: usize,
+    t: Option<usize>,
+    side: f64,
+    (g, w): (f64, f64),
+) -> Total {
     let mut parts = Vec::new();
     let mut add = |j: usize, sign: f64| {
         let (value, reach) = &terms[j];
@@ -485,7 +541,7 @@ fn share(terms: &[(Wide, Option<i64>)], c: usize, t: Option<usize>, side: f64, g
             &mut parts,
             value,
             spread.map(|reach| (side, reach)),
-            sign * g,
+            [sign * g, w],
         );
     };
     if Some(c) == t {
@@ -498,19 +554,24 @@ fn share(terms: &[(Wide, Option<i64>)], c: usize, t: Option<usize>, side: f64, g
     Total::of_scaled(&parts)
 }
 
-/// The parts of `value` times `factor`, and with `spread` what it may lack,
-/// `side 2^reach` of it.
-fn push(parts: &mut Vec<([f64; 4], i32)>, value: &Wide, spread: Option<(f64, i64)>, factor: f64) {
+/// The parts of `value` times both `factors`, and with `spread` what it may
+/// lack, `side 2^reach` of it.
+fn push(
+    parts: &mut Vec<([f64; 4], i32)>,
+    value: &Wide,
+    spread: Option<(f64, i64)>,
+    [factor, other]: [f64; 2],
+) {
     parts.extend(
         value
             .parts(1.0, 0)
-            .map(|(part, power)| ([part, factor, 1.0, 1.0], power)),
+            .map(|(part, power)| ([part, factor, other, 1.0], power)),
     );
     if let Some((side, reach)) = spread {
         parts.extend(
             value
                 .parts(side, reach)
-                .map(|(part, power)| ([part, factor, 1.0, 1.0], power)),
+                .map(|(part, power)| ([part, factor, other, 1.0], power)),
         );
     }
 }

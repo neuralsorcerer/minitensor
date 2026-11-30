@@ -10,9 +10,8 @@ With `weight` or `ignore_index`, the gradient went through `log_softmax`'s
 values and `nll_loss`, rounded at each: a fifth of its entries were not the
 nearest float. Each row's slopes `w (p_c - [c = t]) g`, over the weights' total
 for a mean, are now each the float nearest the exact value, as they are without
-either -- for float32 logits, and for float64 ones without class weights. An
-ignored row takes no part, and the loss is the nearest float to its rows'
-rounded terms weighed and summed.
+either, whatever the weights and their total. An ignored row takes no part, and
+the loss is the nearest float to its rows' rounded terms weighed and summed.
 """
 
 from __future__ import annotations
@@ -107,11 +106,8 @@ def _run(z, t, w, dtype, reduction, rng):
     return loss, x.grad.numpy().astype(np.float64), g
 
 
-@pytest.mark.parametrize(
-    "dtype, weighted",
-    [("float32", False), ("float32", True), ("float64", False)],
-    ids=["float32-ignoring", "float32-weighted", "float64-ignoring"],
-)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["ignoring", "weighted"])
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
 def test_slopes_are_the_nearest_floats(dtype, weighted, reduction):
     rng = np.random.default_rng(801)
@@ -172,8 +168,20 @@ def test_no_weight_kept(dtype):
     assert math.isnan(loss.item()) and (x.grad.numpy() == 0).all()
 
 
-def test_float64_class_weights_still_weigh_the_rows():
-    rng = np.random.default_rng(811)
-    z, t, w = _case(rng, "float64", True)
-    _, got, g = _run(z, t, w, "float64", "mean", rng)
-    np.testing.assert_allclose(got, _slopes(z, t, w, "mean", g, "float64"), rtol=1e-14)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_weights_far_from_one_and_totals_past_one_float(dtype):
+    # Confident rows, weights from 1e-30 to 1e20, and float64 weights whose
+    # total takes two floats to hold.
+    rng = np.random.default_rng(821)
+    for scale in (1e-30, 1e-3, 7.0, 1e20):
+        z, t, w = _case(rng, dtype, True)
+        z[np.arange(len(t)), np.abs(t) % z.shape[1]] += 30
+        w = (w * scale).astype(dtype)
+        for reduction in ("mean", "sum"):
+            _, got, g = _run(z, t, w, dtype, reduction, rng)
+            np.testing.assert_array_equal(got, _slopes(z, t, w, reduction, g, dtype))
+    z = rng.standard_normal((40, 3)).astype(dtype)
+    t = np.arange(40) % 3
+    w = np.array([0.1, 0.2, 0.7], dtype=dtype)
+    _, got, g = _run(z, t, w, dtype, "mean", rng)
+    np.testing.assert_array_equal(got, _slopes(z, t, w, "mean", g, dtype))
