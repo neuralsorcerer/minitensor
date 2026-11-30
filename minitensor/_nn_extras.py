@@ -80,7 +80,10 @@ def nll_loss(
     makes a weighted mean an average and not a scaled sum. `ignore_index`
     removes positions from both the numerator and that denominator, whole:
     nothing an ignored position holds, a NaN or a row masked to -inf, reaches
-    the loss or its gradient.
+    the loss or its gradient. A position whose class `weight` weighs by
+    nothing adds nothing to the loss either, though its log-probability is
+    -inf; its gradient in `weight` there is +inf, the slope of `-w p` at
+    `p = -inf`. A NaN log-probability still makes the loss NaN.
 
     The sum and the mean are each the float nearest the exact value, and so is
     their gradient in `input`.
@@ -123,7 +126,10 @@ def nll_loss(
         chosen = _F.index_select(per_class, 0, safe.reshape(-1).astype("int64"))
         scale = chosen.reshape(list(kept.shape)).astype(scores.dtype) * kept
 
+    floating = str(picked.dtype) in ("float32", "float64")
     if reduction == "none":
+        if weight is not None and floating:
+            return _NllRows.apply(picked, scale)
         # `0 - picked` rather than `-picked`, so that a loss of nothing, an
         # ignored position's or a certain prediction's, is +0.
         return (0.0 - picked) * scale
@@ -135,15 +141,51 @@ def nll_loss(
     # count instead would shrink the loss whenever the weights are small, which
     # is a rescaling of the learning rate dressed as a loss.
     mean = reduction == "mean"
-    if str(picked.dtype) in ("float32", "float64"):
+    if floating:
         return _NllReduced.apply(picked, scale, mean)
     weighted = -picked * scale
     return _F.sum(weighted) / _F.sum(scale) if mean else _F.sum(weighted)
 
 
+def _weighed(values, weights):
+    """`values` where a weight is not zero, and nothing where one is and the
+    value is infinite: a position weighed by nothing adds nothing to the loss,
+    though its log-probability is `-inf`, where `0 * inf` made it NaN. A NaN
+    still makes it NaN."""
+
+    nothing = _F.logical_and(weights == 0, _F.isinf(values))
+    return _F.where(nothing, 0.0, values)
+
+
+class _NllRows(_Function):
+    """`nll_loss`'s losses without a reduction, `-picked * scale` each, `+0`
+    where the scale is zero beside an infinite `picked` ([`_weighed`]).
+
+    The gradient in `picked` is `-scale * g`, and in `scale` `-picked * g`:
+    beside a log-probability of `-inf`, an infinity, as the loss is for any
+    weight but zero.
+    """
+
+    @staticmethod
+    def forward(ctx, picked, scale):
+        ctx.save_for_backward(picked, scale)
+        return (0.0 - _weighed(picked, scale)) * scale
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        picked, scale = ctx.saved_tensors
+        grad_picked = grad_scale = None
+        if ctx.needs_input_grad[0]:
+            grad_picked = (0.0 - scale) * grad_output
+        if ctx.needs_input_grad[1]:
+            grad_scale = (0.0 - picked) * grad_output
+        return grad_picked, grad_scale
+
+
 class _NllReduced(_Function):
     """`nll_loss`'s sum and mean: the exact `sum(-picked * scale)`, over
-    `sum(scale)` for the mean, rounded once.
+    `sum(scale)` for the mean, rounded once, a position weighed by nothing
+    adding nothing ([`_weighed`]).
 
     For `picked` the gradient is `-scale * g`, over `sum(scale)` for the mean,
     each rounded once, a position the scale leaves out a slope of zero; for
@@ -156,6 +198,7 @@ class _NllReduced(_Function):
         ctx.save_for_backward(picked, scale)
         ctx.mean = mean
         values, weights = -picked.reshape([-1]), scale.reshape([-1])
+        values = _weighed(values, weights)
         if mean:
             ctx.loss = _F.weighted_mean(values, weights)
             return ctx.loss
