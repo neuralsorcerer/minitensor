@@ -5,8 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use super::*;
-use crate::autograd::MaskedLogSoftmaxBackward;
-use crate::autograd::SoftmaxBackward;
+use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
 use crate::ops::simd::F32Kernel;
 use crate::ops::util::check_dim;
 use crate::{
@@ -93,9 +92,10 @@ pub fn masked_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Res
         );
 
         if output.requires_grad() {
-            let grad_fn = Arc::new(SoftmaxBackward {
+            let grad_fn = Arc::new(MaskedSoftmaxBackward {
                 input_id: tensor.id(),
-                output: output.detach(),
+                input: tensor.detach(),
+                mask: mask.detach(),
                 dim: 0,
             });
 
@@ -131,9 +131,10 @@ pub fn masked_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Res
     );
 
     if output.requires_grad() {
-        let grad_fn = Arc::new(SoftmaxBackward {
+        let grad_fn = Arc::new(MaskedSoftmaxBackward {
             input_id: tensor.id(),
-            output: output.detach(),
+            input: tensor.detach(),
+            mask: mask.detach(),
             dim,
         });
 

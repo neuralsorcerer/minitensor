@@ -173,12 +173,30 @@ pub(super) fn exp_series(r: &Wide, l: usize) -> Wide {
 /// thousand of them, `k` up to 4300, reach 2^-(64 l - 80).
 pub(super) fn exp_wide((high, low): (f64, f64), l: usize) -> Wide {
     let k = (high * LOG2_E.0).ceil() + 1.0;
-    let log_2 = atanh_twice(&Wide::of(1.0).over(3, l), l);
+    let log_2 = log_2_wide(l);
     let y = Wide::of(high).plus(&Wide::of(low.abs()), low < 0.0, l);
     let r = log_2.times(&Wide::of(k), l).plus(&y, true, l);
     let mut u = exp_series(&r, l);
     u.e -= k as i64;
     u
+}
+
+/// `log 2` to `l` limbs, as `2 atanh(1 / 3)`: taken once for each `l` on a
+/// thread and kept, as a slice's last resort takes the exponentials of all
+/// its entries at once.
+fn log_2_wide(l: usize) -> Wide {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Vec<(usize, Wide)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    KNOWN.with(|known| {
+        if let Some((_, value)) = known.borrow().iter().find(|(limbs, _)| *limbs == l) {
+            return value.clone();
+        }
+        let value = atanh_twice(&Wide::of(1.0).over(3, l), l);
+        known.borrow_mut().push((l, value.clone()));
+        value
+    })
 }
 
 /// `log1p(u)` to `l` limbs, for `u` from zero to one: `2 atanh(u / (2 + u))`,

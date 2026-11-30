@@ -345,7 +345,11 @@ mod tests {
             false,
         );
         let softmax_out = activation::softmax(&input, Some(1)).unwrap();
-        let grad_output = Tensor::ones(
+        let grad_output = Tensor::new(
+            Arc::new(TensorData::from_vec_f32(
+                vec![0.5, -1.0, 2.0, 0.25, 3.0, -0.75],
+                Device::cpu(),
+            )),
             Shape::new(vec![2, 3]),
             DataType::Float32,
             Device::cpu(),
@@ -358,7 +362,7 @@ mod tests {
 
         let grad_fn = SoftmaxBackward {
             input_id: TensorId::new(),
-            output: softmax_out.clone(),
+            input: input.clone(),
             dim: 1,
         };
         let grads = grad_fn.backward(&grad_output).unwrap();
@@ -377,7 +381,11 @@ mod tests {
             false,
         );
         let softmax_out = activation::softmax(&input, Some(0)).unwrap();
-        let grad_output = Tensor::ones(
+        let grad_output = Tensor::new(
+            Arc::new(TensorData::from_vec_f64(
+                vec![0.5, -1.0, 2.0, 0.25, 3.0, -0.75],
+                Device::cpu(),
+            )),
             Shape::new(vec![2, 3]),
             DataType::Float64,
             Device::cpu(),
@@ -390,7 +398,7 @@ mod tests {
 
         let grad_fn = SoftmaxBackward {
             input_id: TensorId::new(),
-            output: softmax_out.clone(),
+            input: input.clone(),
             dim: 0,
         };
         let grads = grad_fn.backward(&grad_output).unwrap();

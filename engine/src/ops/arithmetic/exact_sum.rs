@@ -83,6 +83,10 @@ pub(crate) use self::scatter::{Scatter, add_scattered, add_scattered_rows, multi
 #[path = "exact_wide.rs"]
 mod wide;
 
+#[path = "exact_softmax.rs"]
+mod softmax;
+pub(crate) use self::softmax::softmax_slopes;
+
 #[path = "exact_standard.rs"]
 mod standard;
 pub(crate) use self::standard::{

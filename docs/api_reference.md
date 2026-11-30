@@ -2533,9 +2533,20 @@ assert row_std.shape == (2, 3)
   gradient's `S - g` each the sum of the rest of the slice: as `g - p S` the
   class `nll_loss` puts its gradient on took a probability near one from
   one, and a confident, correct row's gradient there was all rounding.
-  `softmax`'s is `y (g (1 - y) - sum_{k != c} g_k y_k)` the same way, and
   `masked_log_softmax`'s is `log_softmax`'s over each slice's unmasked
-  entries, zero at the masked ones.
+  entries, zero at the masked ones. `softmax`'s gradient, and
+  `masked_softmax`'s over each slice's unmasked entries, is the float nearest
+  its exact value: `p_c (g_c - D)` for `D = sum_j p_j g_j`, taken from the
+  input rather than the rounded output, with `g` less a reference near `D`
+  so that what cancels is exact, as pairs of floats with a bound and, where
+  that does not settle the answer, in whole numbers from the exponentials to
+  as many bits as that takes. From the rounded output, and with `g_c - D`
+  cancelling about the slice's mean gradient, it was up to 12.6 ulps out in
+  float32 and 182 in float64. Where it is an exact zero -- equal gradients
+  over the entries with a share, or an entry with none -- it is `+0`, or
+  `-0` where each product `p_j ([j = c] - p_c) g_j` it sums is a `-0`; an
+  infinite incoming gradient gives the infinity those products agree on,
+  and NaN where they do not or one is an infinity times a zero.
 - `abs`, `sqrt`, `exp`, `log`, `pow`, `matmul`
 - `eq`, `ne`, `lt`, `le`, `gt`, `ge` — free-function forms of the comparison
   methods, returning bool tensors

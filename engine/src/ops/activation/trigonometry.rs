@@ -1195,7 +1195,7 @@ pub fn softmax(tensor: &Tensor, dim: Option<usize>) -> Result<Tensor> {
         if output.requires_grad() {
             let grad_fn = Arc::new(SoftmaxBackward {
                 input_id: tensor.id(),
-                output: output.detach(),
+                input: tensor.detach(),
                 dim: 0,
             });
 
@@ -1237,7 +1237,7 @@ pub fn softmax(tensor: &Tensor, dim: Option<usize>) -> Result<Tensor> {
     if output.requires_grad() {
         let grad_fn = Arc::new(SoftmaxBackward {
             input_id: tensor.id(),
-            output: output.detach(),
+            input: tensor.detach(),
             dim,
         });
 
