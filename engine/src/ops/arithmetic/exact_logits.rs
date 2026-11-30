@@ -27,11 +27,10 @@
 //! until both ends round alike.
 
 use super::regression::{divided, in_range, rounded};
-use super::{
-    Carried, Element, Exact, Output, Total, product_error, product_of, shifted, subtract, two_sum,
-};
+use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
+use super::{Carried, Element, Output, product_error, two_sum};
 use crate::ops::arithmetic::extended::{
-    LOG2_E, Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
+    Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
 };
 use std::mem::MaybeUninit;
 
@@ -458,196 +457,6 @@ fn beyond_target<T: Output>(x: f64, w: f64, g: f64, how: (f64, f64)) -> T {
     exact_target_slope(x, w, g, how.0)
 }
 
-/// A positive number to some `64 l` bits, `m 2^e` with `m` in at most `l`
-/// limbs, each step rounded towards zero: for the slopes' last resort, where
-/// a pair of floats does not say which value is nearest.
-#[derive(Clone)]
-struct Wide {
-    m: Vec<u64>,
-    e: i64,
-}
-
-impl Wide {
-    /// `m 2^e`, its leading `l` limbs kept.
-    fn cut(mut m: Vec<u64>, mut e: i64, l: usize) -> Self {
-        while m.last() == Some(&0) {
-            m.pop();
-        }
-        let extra = m.len().saturating_sub(l);
-        m.drain(..extra);
-        e += 64 * extra as i64;
-        Self { m, e }
-    }
-
-    /// A float that is not negative, exactly.
-    fn of(x: f64) -> Self {
-        let exact = Exact::float(x).expect("finite");
-        Self::cut(vec![exact.magnitude], i64::from(exact.exponent), 1)
-    }
-
-    /// The place just above its leading bit; far below every other for zero.
-    fn top(&self) -> i64 {
-        self.m.last().map_or(i64::MIN / 4, |&last| {
-            self.e + 64 * self.m.len() as i64 - i64::from(last.leading_zeros())
-        })
-    }
-
-    fn times(&self, other: &Self, l: usize) -> Self {
-        Self::cut(product_of(&self.m, &other.m), self.e + other.e, l)
-    }
-
-    /// Over a whole number, to `l` limbs and one more below: the dividend
-    /// carried down that far.
-    fn over(&self, n: u64, l: usize) -> Self {
-        let pad = (l + 1).saturating_sub(self.m.len()).max(1);
-        let mut m: Vec<u64> = std::iter::repeat_n(0, pad)
-            .chain(self.m.iter().copied())
-            .collect();
-        let mut rest = 0u128;
-        for limb in m.iter_mut().rev() {
-            let current = (rest << 64) | u128::from(*limb);
-            *limb = (current / u128::from(n)) as u64;
-            rest = current % u128::from(n);
-        }
-        Self::cut(m, self.e - 64 * pad as i64, l)
-    }
-
-    /// The sum, or with `minus` the difference from the larger `self`; a term
-    /// wholly below the limbs kept is left out.
-    fn plus(&self, other: &Self, minus: bool, l: usize) -> Self {
-        let below = 64 * (l as i64 + 1);
-        if other.top() < self.top() - below {
-            return self.clone();
-        }
-        if self.top() < other.top() - below {
-            return other.clone();
-        }
-        let base = self.e.min(other.e);
-        let mut a = shifted(&self.m, (self.e - base) as usize);
-        let b = shifted(&other.m, (other.e - base) as usize);
-        a.resize(a.len().max(b.len()) + 1, 0);
-        if minus {
-            subtract(&mut a, &b);
-        } else {
-            let mut carry = false;
-            for (index, limb) in a.iter_mut().enumerate() {
-                let (sum, first) = limb.overflowing_add(b.get(index).copied().unwrap_or(0));
-                let (sum, second) = sum.overflowing_add(u64::from(carry));
-                *limb = sum;
-                carry = first || second;
-            }
-        }
-        Self::cut(a, base, l)
-    }
-
-    /// Its value times `sign 2^power` as exact floats and their powers of
-    /// two: each limb's halves.
-    fn parts(&self, sign: f64, power: i64) -> impl Iterator<Item = (f64, i32)> + '_ {
-        self.m.iter().enumerate().flat_map(move |(index, &limb)| {
-            let place = self.e + 64 * index as i64 + power;
-            [
-                (sign * (limb >> 32) as f64, (place + 32) as i32),
-                (sign * (limb & 0xffff_ffff) as f64, place as i32),
-            ]
-        })
-    }
-}
-
-/// `2 atanh(z) = log((1 + z) / (1 - z))`, for `z` at most a third: twice
-/// `z + z^3 / 3 + z^5 / 5 + ...`, to where a term falls below the limbs kept.
-fn atanh_twice(z: &Wide, l: usize) -> Wide {
-    let square = z.times(z, l);
-    let (mut power, mut sum) = (z.clone(), z.clone());
-    for k in (3u64..).step_by(2) {
-        power = power.times(&square, l);
-        let term = power.over(k, l);
-        if term.top() < sum.top() - 64 * l as i64 - 8 {
-            break;
-        }
-        sum = sum.plus(&term, false, l);
-    }
-    sum.e += 1;
-    sum
-}
-
-/// `e^r`, for `r` from zero to `log 4`: `1 + r + r^2 / 2 + ...`, every term
-/// positive, to where a term falls below the limbs kept.
-fn exp_series(r: &Wide, l: usize) -> Wide {
-    let (mut term, mut sum) = (Wide::of(1.0), Wide::of(1.0));
-    for n in 1u64.. {
-        term = term.times(r, l).over(n, l);
-        if term.top() < sum.top() - 64 * l as i64 - 8 {
-            break;
-        }
-        sum = sum.plus(&term, false, l);
-    }
-    sum
-}
-
-/// `u = e^-y` to `l` limbs, within a relative 2^-(64 l - 88) of itself, for
-/// `y` above zero and at most [`BEYOND`]: `2^-k e^r`, `r = k log 2 - y` from
-/// `log 2` to under `log 4` with `k` one past `y / log 2` taken upwards, and
-/// `log 2` as `2 atanh(1 / 3)`. Each step's rounding is below 2^-64(l - 1)
-/// of its result, and some ten thousand of them, `k` up to 4300, reach
-/// 2^-(64 l - 80).
-fn exp_wide(y: f64, l: usize) -> Wide {
-    let k = (y * LOG2_E.0).ceil() + 1.0;
-    let log_2 = atanh_twice(&Wide::of(1.0).over(3, l), l);
-    let r = log_2.times(&Wide::of(k), l).plus(&Wide::of(y), true, l);
-    let mut u = exp_series(&r, l);
-    u.e -= k as i64;
-    u
-}
-
-/// `log1p(u)` to `l` limbs, for `u` from zero to one: `2 atanh(u / (2 + u))`,
-/// the reciprocal of `2 + u` by Newton's iteration from 0.4, which takes it
-/// from within a fifth to the limbs kept, squaring its error at each step.
-fn log1p_wide(u: &Wide, l: usize) -> Wide {
-    let divisor = Wide::of(2.0).plus(u, false, l);
-    let (two, mut inverse) = (Wide::of(2.0), Wide::of(0.4));
-    for _ in 0..(64 * l).ilog2() + 2 {
-        let product = divisor.times(&inverse, l);
-        inverse = inverse.times(&two.plus(&product, true, l), l);
-    }
-    atanh_twice(&u.times(&inverse, l), l)
-}
-
-/// The value nearest the quotient `at` makes of a positive number's parts,
-/// where `wide` gives the number to `l` limbs within a relative
-/// 2^-(64 l - 88) of itself: with that taken off and put on, at more limbs
-/// until both ends round alike. The slopes' quotients move one way with the
-/// number, so that the exact one lies between the ends and rounds as they
-/// do; and none is a halfway point, but where the number drops out. Past 65
-/// limbs, which no input has needed, the value at the number itself.
-fn settled<T: Output>(wide: impl Fn(usize) -> Wide, at: impl Fn(&[(f64, i32)]) -> T) -> T {
-    let mut value = Wide::of(0.0);
-    for l in [3, 5, 9, 17, 33, 65] {
-        value = wide(l);
-        let reach = 88 - 64 * l as i64;
-        let [low, high] = [-1.0, 1.0].map(|side| {
-            let parts: Vec<_> = value
-                .parts(1.0, 0)
-                .chain(value.parts(side, reach))
-                .collect();
-            at(&parts)
-        });
-        if low.widen().to_bits() == high.widen().to_bits() {
-            return low;
-        }
-    }
-    at(&value.parts(1.0, 0).collect::<Vec<_>>())
-}
-
-/// The quotient of two sums of scaled products, rounded once; a numerator
-/// of zero gives `+0` times `g`.
-fn quotient<T: Output>(numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)], g: f64) -> T {
-    let numerator = Total::of_scaled(numerator);
-    if numerator.positive == numerator.negative {
-        return T::narrow(0.0 * g);
-    }
-    numerator.quotient(Total::of_scaled(divisor))
-}
-
 /// [`logit_slope`] in whole numbers: `(1 - t - w t u) g` or
 /// `((1 - t) u - w t) g` over `(1 + u) n`. `u` is exact at a zero or an
 /// infinite logit; past [`BEYOND`] it is below 2^-4299 and `2^-4300` stands
@@ -686,7 +495,7 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: f64, count: f64) -> T
     if size > BEYOND {
         return at(&[(1.0, -4300)]);
     }
-    settled(|l| exp_wide(size, l), at)
+    settled(|l| exp_wide((size, 0.0), l), at)
 }
 
 /// [`target_slope`] in whole numbers: `(-x + (w - 1) log1p(u)) g`, or with
@@ -719,120 +528,10 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: f64, count: f64) -> T {
             let u = if size == 0.0 {
                 Wide::of(1.0)
             } else {
-                exp_wide(size, l + 1)
+                exp_wide((size, 0.0), l + 1)
             };
             log1p_wide(&u, l)
         },
         at,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// How far `wide` lies from `known 2^-power`, three floats within 2^-161
-    /// of what they stand for, relative to it.
-    fn apart(wide: &Wide, known: [f64; 3], power: i32) -> f64 {
-        let reference = known.map(|part| ([part, 1.0, 1.0, 1.0], -power));
-        let mut gap: Vec<_> = wide
-            .parts(1.0, 0)
-            .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
-            .collect();
-        gap.extend(reference.map(|([part, ..], place)| ([-part, 1.0, 1.0, 1.0], place)));
-        let gap = Total::of_scaled(&gap);
-        if gap.positive == gap.negative {
-            return 0.0;
-        }
-        gap.quotient::<f64>(Total::of_scaled(&reference))
-    }
-
-    #[test]
-    fn wide_exponentials_and_logarithms_keep_their_digits() {
-        // `e^-y 2^k` and `log1p(e^-y) 2^k` in three floats each, as mpmath
-        // gives them.
-        let exponentials = [
-            (
-                1.0,
-                0,
-                [
-                    0.367_879_441_171_442_33,
-                    -1.242_875_367_278_836_3e-17,
-                    -5.830_044_851_072_742e-34,
-                ],
-            ),
-            (
-                37.25,
-                53,
-                [
-                    0.598_577_405_216_289_7,
-                    -5.306_847_486_120_429e-18,
-                    1.571_449_451_695_143_3e-34,
-                ],
-            ),
-            (
-                700.0,
-                1010,
-                [
-                    1.081_828_175_944_821,
-                    9.312_926_389_907_246e-18,
-                    -4.703_552_915_519_663e-34,
-                ],
-            ),
-            (
-                2979.0,
-                4298,
-                [
-                    1.157_869_926_264_101,
-                    3.848_817_374_343_011_4e-17,
-                    -8.935_901_624_362_872e-34,
-                ],
-            ),
-        ];
-        let logarithms = [
-            (
-                0.0,
-                0,
-                [
-                    std::f64::consts::LN_2,
-                    2.319_046_813_846_299_6e-17,
-                    5.707_708_438_416_212e-34,
-                ],
-            ),
-            (
-                1.0,
-                0,
-                [
-                    0.313_261_687_518_222_8,
-                    2.515_869_523_777_819e-17,
-                    -8.598_673_220_141_201e-34,
-                ],
-            ),
-            (
-                37.25,
-                53,
-                [
-                    0.598_577_405_216_289_7,
-                    -2.519_621_042_248_911e-17,
-                    -1.479_748_020_418_313_5e-33,
-                ],
-            ),
-        ];
-        for l in [3, 5, 9] {
-            let bound = 2f64.powi(88 - 64 * l as i32).max(2f64.powi(-158));
-            for (y, power, known) in exponentials {
-                let gap = apart(&exp_wide(y, l), known, power);
-                assert!(gap.abs() <= bound, "e^-{y} at {l}: {gap:e}");
-            }
-            for (y, power, known) in logarithms {
-                let u = if y == 0.0 {
-                    Wide::of(1.0)
-                } else {
-                    exp_wide(y, l + 1)
-                };
-                let gap = apart(&log1p_wide(&u, l), known, power);
-                assert!(gap.abs() <= bound, "log1p(e^-{y}) at {l}: {gap:e}");
-            }
-        }
-    }
 }

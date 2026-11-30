@@ -77,68 +77,28 @@ pub struct CrossEntropyLossBackward {
     pub predictions_id: Option<TensorId>,
     pub targets_id: Option<TensorId>,
     pub reduction: String,
-    /// `softmax(logits)`, kept when the logits need a gradient.
+    /// `softmax(logits)`, kept when the logits need a gradient against dense
+    /// targets.
     pub softmax_predictions: Option<Tensor>,
+    /// The logits themselves, kept when they need a gradient against class
+    /// indices: see [`entropy_slopes`].
+    ///
+    /// [`entropy_slopes`]: crate::ops::arithmetic::exact_sum::entropy_slopes
+    pub logits: Option<Tensor>,
     /// `log_softmax(logits)`, kept when dense targets need a gradient: the
     /// loss is linear in the target, with slope `-log_softmax`.
     pub log_predictions: Option<Tensor>,
     /// One-hot (or soft) targets, for the general formula below.
     pub targets: Option<Tensor>,
-    /// Class indices, when that is what the caller passed. The gradient is
-    /// then `(softmax - one_hot) * scale`, which needs no one-hot to exist:
-    /// subtracting 1 at one column per row is a scatter, not a dense subtract.
-    /// Taking it collapses five full-size passes -- a class-axis sum, a
-    /// broadcast multiply, a subtract, a scalar multiply and the grad_output
-    /// multiply -- into one.
+    /// Class indices, when that is what the caller passed: the gradient is
+    /// then `softmax - one_hot` times the incoming gradient, taken from
+    /// `logits` row by row and rounded once, without a one-hot or the five
+    /// full-size passes -- a class-axis sum, a broadcast multiply, a
+    /// subtract, a scalar multiply and the incoming gradient's -- the general
+    /// formula takes.
     pub target_indices: Option<Tensor>,
 }
 
-/// `grad[i, c] = scale_i * (softmax[i, c] - [c == index_i])`, in one pass.
-///
-/// The target's `softmax - 1` is taken, where the target is the likelier half,
-/// as minus the sum of the row's other probabilities: from a rounded
-/// probability near one it was all rounding, and a confident, correct row's
-/// gradient there zero where it is `-(1 - p)` -- 1.7e7 ulps out in float32 and
-/// 9e15 in float64.
-macro_rules! cross_entropy_index_grad {
-    ($name:ident, $ty:ty, $idx:ty) => {
-        fn $name(probs: &[$ty], idx: &[$idx], classes: usize, scale: &[f64], out: &mut [$ty]) {
-            par_out_chunks_gated(out, classes, PAR_THRESHOLD, &|start, o| {
-                let row = start / classes;
-                let p = &probs[start..start + o.len()];
-                {
-                    let s = if scale.len() == 1 {
-                        scale[0]
-                    } else {
-                        scale[row]
-                    };
-                    for (c, slot) in o.iter_mut().enumerate() {
-                        *slot = (p[c] as f64 * s) as $ty;
-                    }
-                    let target = idx[row] as usize;
-                    if target < classes {
-                        let own = p[target] as f64;
-                        let rest = if own >= 0.5 {
-                            -p.iter()
-                                .enumerate()
-                                .filter(|&(c, _)| c != target)
-                                .map(|(_, &v)| v as f64)
-                                .sum::<f64>()
-                        } else {
-                            own - 1.0
-                        };
-                        o[target] = (rest * s) as $ty;
-                    }
-                }
-            });
-        }
-    };
-}
-
-cross_entropy_index_grad!(ce_index_grad_f32_i32, f32, i32);
-cross_entropy_index_grad!(ce_index_grad_f32_i64, f32, i64);
-cross_entropy_index_grad!(ce_index_grad_f64_i32, f64, i32);
-cross_entropy_index_grad!(ce_index_grad_f64_i64, f64, i64);
 impl GradientFunction for CrossEntropyLossBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
@@ -152,107 +112,16 @@ impl GradientFunction for CrossEntropyLossBackward {
         let probabilities = self.softmax_predictions.as_ref().map(|p| p.detach());
 
         if let Some(indices) = &self.target_indices {
-            let (Some(probabilities), Some(predictions_id)) = (probabilities, self.predictions_id)
-            else {
+            let (Some(logits), Some(predictions_id)) = (&self.logits, self.predictions_id) else {
                 return Ok(gradients);
             };
-            let classes = *self.predictions_shape.last().unwrap_or(&1);
-            let rows = indices.numel();
-            // Per-row scaling: grad_output is a scalar for `mean`/`sum` and one
-            // value per sample for `none`; `mean` folds in the 1/batch.
-            let go = grad_output.detach();
-            let mut scale: Vec<f64> = match go.dtype() {
-                DataType::Float32 => go
-                    .data()
-                    .as_f32_slice()
-                    .map(|s| s.iter().map(|&v| v as f64).collect())
-                    .unwrap_or_default(),
-                DataType::Float64 => go
-                    .data()
-                    .as_f64_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_default(),
-                _ => {
-                    return Err(MinitensorError::invalid_operation(
-                        "CrossEntropy backward only supports floating point tensors",
-                    ));
-                }
-            };
-            if self.reduction == "mean" {
-                let batch = self.predictions_shape.first().copied().unwrap_or(1).max(1) as f64;
-                for v in scale.iter_mut() {
-                    *v /= batch;
-                }
-            }
-            if scale.is_empty() {
-                scale.push(0.0);
-            }
-
-            let mut out = TensorData::zeros_on_device(
-                rows * classes,
-                probabilities.dtype(),
-                probabilities.device(),
-            );
-            macro_rules! run {
-                ($pslice:ident, $oslice:ident, $islice:ident, $kernel:ident) => {{
-                    let p = probabilities.data().$pslice().ok_or_else(|| {
-                        MinitensorError::internal_error("cross_entropy backward: bad probabilities")
-                    })?;
-                    let i = indices.data().$islice().ok_or_else(|| {
-                        MinitensorError::internal_error("cross_entropy backward: bad indices")
-                    })?;
-                    let o = out.$oslice().ok_or_else(|| {
-                        MinitensorError::internal_error("cross_entropy backward: bad output")
-                    })?;
-                    $kernel(p, i, classes, &scale, o);
-                }};
-            }
-            match (probabilities.dtype(), indices.dtype()) {
-                (DataType::Float32, DataType::Int32) => {
-                    run!(
-                        as_f32_slice,
-                        as_f32_slice_mut,
-                        as_i32_slice,
-                        ce_index_grad_f32_i32
-                    )
-                }
-                (DataType::Float32, DataType::Int64) => {
-                    run!(
-                        as_f32_slice,
-                        as_f32_slice_mut,
-                        as_i64_slice,
-                        ce_index_grad_f32_i64
-                    )
-                }
-                (DataType::Float64, DataType::Int32) => {
-                    run!(
-                        as_f64_slice,
-                        as_f64_slice_mut,
-                        as_i32_slice,
-                        ce_index_grad_f64_i32
-                    )
-                }
-                (DataType::Float64, DataType::Int64) => {
-                    run!(
-                        as_f64_slice,
-                        as_f64_slice_mut,
-                        as_i64_slice,
-                        ce_index_grad_f64_i64
-                    )
-                }
-                _ => {
-                    return Err(MinitensorError::invalid_operation(
-                        "CrossEntropy backward: unsupported dtype pair",
-                    ));
-                }
-            }
-            let grad = Tensor::new(
-                Arc::new(out),
-                Shape::new(self.predictions_shape.clone()),
-                probabilities.dtype(),
-                probabilities.device(),
-                false,
-            );
+            let grad = index_cross_entropy_slopes(
+                logits,
+                indices,
+                grad_output,
+                &self.predictions_shape,
+                &self.reduction,
+            )?;
             accumulate_grad(&mut gradients, predictions_id, grad)?;
             return Ok(gradients);
         }
@@ -307,6 +176,91 @@ impl GradientFunction for CrossEntropyLossBackward {
         &self.input_ids
     }
 }
+/// Cross entropy's gradient in its logits against class indices: each row's
+/// `softmax(z) - one_hot(index)` times its incoming gradient, over the batch
+/// for a mean, rounded once (see [`entropy_slopes`]). An index outside the
+/// classes takes no part.
+///
+/// [`entropy_slopes`]: crate::ops::arithmetic::exact_sum::entropy_slopes
+fn index_cross_entropy_slopes(
+    logits: &Tensor,
+    indices: &Tensor,
+    grad_output: &Tensor,
+    shape: &[usize],
+    reduction: &str,
+) -> Result<Tensor> {
+    use crate::ops::activation::ShiftedExp;
+    use crate::ops::arithmetic::exact_sum::entropy_slopes;
+    let missing = || MinitensorError::internal_error("cross_entropy backward: bad operands");
+    let classes = *shape.last().unwrap_or(&1);
+    let indices = indices.contiguous()?;
+    let place = |index: i64| {
+        usize::try_from(index)
+            .ok()
+            .filter(|&index| index < classes)
+            .unwrap_or(classes)
+    };
+    let targets: Vec<usize> = match indices.dtype() {
+        DataType::Int32 => indices
+            .data()
+            .as_i32_slice()
+            .ok_or_else(missing)?
+            .iter()
+            .map(|&index| place(i64::from(index)))
+            .collect(),
+        DataType::Int64 => indices
+            .data()
+            .as_i64_slice()
+            .ok_or_else(missing)?
+            .iter()
+            .map(|&index| place(index))
+            .collect(),
+        other => {
+            return Err(MinitensorError::invalid_operation(format!(
+                "cross_entropy backward: class indices of {other:?}"
+            )));
+        }
+    };
+    // `mean` averages over the rows; the incoming gradient is one for all of
+    // them, or one a row for `none`.
+    let count = if reduction == "mean" {
+        shape.first().copied().unwrap_or(1).max(1) as f64
+    } else {
+        1.0
+    };
+    let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
+    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    let flows = if flows.is_empty() { &[0.0][..] } else { flows };
+    let z = logits.contiguous()?;
+    let (dtype, device) = (z.dtype(), z.device());
+    let data = match dtype {
+        DataType::Float32 => {
+            let z = z.data().as_f32_slice().ok_or_else(missing)?;
+            let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+            let values = entropy_slopes(z, classes, &targets, flows, count, shifted);
+            TensorData::from_vec(values, dtype, device)
+        }
+        DataType::Float64 => {
+            let z = z.data().as_f64_slice().ok_or_else(missing)?;
+            let shifted = <f64 as ShiftedExp>::exp_shifted_into;
+            let values = entropy_slopes(z, classes, &targets, flows, count, shifted);
+            TensorData::from_vec(values, dtype, device)
+        }
+        _ => {
+            return Err(MinitensorError::invalid_operation(
+                "CrossEntropy backward only supports floating point tensors",
+            ));
+        }
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        Shape::new(shape.to_vec()),
+        dtype,
+        device,
+        false,
+    ))
+}
+
 /// `p_c T - t_c` for each row of probabilities `p` against targets `t` summing
 /// to `T`: cross-entropy's slope in its logits, before the incoming gradient.
 ///

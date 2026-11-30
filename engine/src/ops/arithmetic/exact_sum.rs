@@ -53,6 +53,10 @@ pub(crate) use self::covariance::{Refusal, Sample, covariances};
 mod divergence;
 pub(crate) use self::divergence::kl_target_slopes;
 
+#[path = "exact_entropy.rs"]
+mod entropy;
+pub(crate) use self::entropy::entropy_slopes;
+
 #[path = "exact_huber.rs"]
 mod huber;
 pub(crate) use self::huber::{Huber, huber_terms, huber_total};
@@ -75,6 +79,9 @@ pub(crate) use self::regression::{Slope, regression_slopes};
 #[path = "exact_scatter.rs"]
 mod scatter;
 pub(crate) use self::scatter::{Scatter, add_scattered, add_scattered_rows, multiply_scattered};
+
+#[path = "exact_wide.rs"]
+mod wide;
 
 #[path = "exact_standard.rs"]
 mod standard;

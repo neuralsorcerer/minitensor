@@ -246,7 +246,9 @@ pub fn cross_entropy_loss(
         // From `softmax` itself rather than as `exp` of `log_softmax`, which
         // turned the latter's rounding into `|log p|` ulps of `p`: some thirty
         // at `p = e^-40`.
-        let softmax_predictions = if predictions_need_grad {
+        // Class indices take their gradient from the logits themselves
+        // (see `entropy_slopes`), and need none.
+        let softmax_predictions = if predictions_need_grad && !index_targets {
             Some(softmax(predictions, None)?)
         } else {
             None
@@ -285,6 +287,7 @@ pub fn cross_entropy_loss(
             targets_id,
             reduction: reduction.to_string(),
             softmax_predictions,
+            logits: (predictions_need_grad && index_targets).then(|| predictions.detach()),
             log_predictions,
             targets: targets_one_hot.map(|t| t.detach()),
             target_indices: index_targets.then(|| targets.detach()),
