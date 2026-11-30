@@ -33,7 +33,7 @@
 
 use super::entropy::Shifted;
 use super::regression::in_range;
-use super::wide::{Wide, exp_wide, scaled_exp};
+use super::wide::{Wide, exp_wide, quotient, scaled_exp};
 use super::{Element, Output, Total, product_of, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu,
@@ -70,6 +70,67 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
     masked: Option<&(dyn Fn(usize) -> bool + Sync)>,
     log: bool,
 ) {
+    each_slice(z, g, out, (n, after), masked, 0.0, &|z, g, out, scratch| {
+        slice_slopes(z, g, out, scratch, shifted, log)
+    });
+}
+
+/// `softmax`, or with `log` `log_softmax`, of `z` into `out`, along an axis
+/// of `n` entries with `after` past it in each block: the value of `T`
+/// nearest each, wherever 65 limbs of a slice's exponentials settle which
+/// that is, as they have for every input tried, and always where they are
+/// exact. A slice with a NaN is NaN throughout; one whose largest entry is
+/// `+inf` shares all of the mass among those; an entry without a share has
+/// none, `-inf` for `log`. With `masked`, which says of a position whether
+/// it is left out, each slice is that of the rest, and a position left out
+/// has none.
+pub(crate) fn softmax_values<T: Element + Output>(
+    z: &[T],
+    out: &mut [T],
+    (n, after): (usize, usize),
+    shifted: Shifted<T>,
+    masked: Option<&(dyn Fn(usize) -> bool + Sync)>,
+    log: bool,
+) {
+    let none = if log { f64::NEG_INFINITY } else { 0.0 };
+    each_slice(
+        z,
+        &[],
+        out,
+        (n, after),
+        masked,
+        none,
+        &|z, _, out, scratch| value_slices(z, out, scratch, shifted, log),
+    );
+}
+
+/// One slice of `softmax` or `log_softmax`, as [`softmax_values`] takes it.
+pub(crate) fn softmax_row_values<T: Element + Output>(
+    z: &[T],
+    out: &mut [T],
+    shifted: Shifted<T>,
+    log: bool,
+) {
+    value_slices(z, out, &mut Scratch::default(), shifted, log);
+}
+
+/// What [`each_slice`] does with a slice, its part of the incoming
+/// gradient, its output and the scratch space.
+type Each<'a, T> = &'a (dyn Fn(&[T], &[T], &mut [T], &mut Scratch) + Sync);
+
+/// `each` of every slice along an axis of `n` entries with `after` past it in
+/// each block, and of its part of `g` where `g` is not empty: in place where
+/// the slice is whole and in one piece, and otherwise of the entries `masked`
+/// leaves in, gathered, a position left out set to `left_out`.
+fn each_slice<T: Element + Output>(
+    z: &[T],
+    g: &[T],
+    out: &mut [T],
+    (n, after): (usize, usize),
+    masked: Option<&(dyn Fn(usize) -> bool + Sync)>,
+    left_out: f64,
+    each: Each<'_, T>,
+) {
     if n == 0 || out.is_empty() {
         return;
     }
@@ -87,7 +148,12 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
                 // SAFETY: slice `s` is its own task's alone, and inside `out`,
                 // which stays borrowed for the whole loop.
                 let out = unsafe { std::slice::from_raw_parts_mut(parts.start().add(s * n), n) };
-                slice_slopes(&z[span.clone()], &g[span], out, &mut scratch, shifted, log);
+                each(
+                    &z[span.clone()],
+                    g.get(span).unwrap_or(&[]),
+                    out,
+                    &mut scratch,
+                );
                 continue;
             }
             kept.clear();
@@ -96,7 +162,7 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
                 if masked.is_some_and(|masked| masked(index)) {
                     // SAFETY: as above, the entries of slice `s` are this
                     // task's.
-                    unsafe { *parts.start().add(index) = T::narrow(0.0) };
+                    unsafe { *parts.start().add(index) = T::narrow(left_out) };
                 } else {
                     kept.push(index);
                 }
@@ -104,10 +170,12 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
             zs.clear();
             zs.extend(kept.iter().map(|&index| z[index]));
             gs.clear();
-            gs.extend(kept.iter().map(|&index| g[index]));
+            if !g.is_empty() {
+                gs.extend(kept.iter().map(|&index| g[index]));
+            }
             os.clear();
             os.resize(kept.len(), T::narrow(0.0));
-            slice_slopes(&zs, &gs, &mut os, &mut scratch, shifted, log);
+            each(&zs, &gs, &mut os, &mut scratch);
             for (&index, &value) in kept.iter().zip(&os) {
                 // SAFETY: as above.
                 unsafe { *parts.start().add(index) = value };
@@ -183,6 +251,239 @@ fn slice_fma<T: Element + Output>(
         log_slice::<T, true>(z, g, out, scratch, shifted);
     } else {
         slice::<T, true>(z, g, out, scratch, shifted);
+    }
+}
+
+/// One slice's values: see [`softmax_values`].
+fn value_slices<T: Element + Output>(
+    z: &[T],
+    out: &mut [T],
+    scratch: &mut Scratch,
+    shifted: Shifted<T>,
+    log: bool,
+) {
+    if z.is_empty() {
+        return;
+    }
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    if fma && !T::PLAIN {
+        // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
+        // multiply-add of its own.
+        #[allow(unused_unsafe)]
+        unsafe {
+            value_fma(z, out, scratch, shifted, log)
+        };
+    } else {
+        value_slice::<T, false>(z, out, scratch, shifted, log);
+    }
+}
+
+/// [`value_slice`] compiled for fused multiply-adds.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn value_fma<T: Element + Output>(
+    z: &[T],
+    out: &mut [T],
+    scratch: &mut Scratch,
+    shifted: Shifted<T>,
+    log: bool,
+) {
+    value_slice::<T, true>(z, out, scratch, shifted, log);
+}
+
+/// One slice's `softmax`, or with `log` its `log_softmax`: `p_c = e_c / S`
+/// and `log p_c = d_c - log1p(R)`, for `d_c = z_c - m`, `e_c = e^d_c`, `S`
+/// their sum and `R` that of all but the first of the largest. The exact
+/// ones first: none for an entry without a share, all of it for one with
+/// all of the share, `1 / k` for `k` equal ones. Float32 then tries plain
+/// float64, `log1p(R)` within 2^-46 of itself and what the floor at `e^-700`
+/// adds, `d_c` exactly beside it, and `p_c` within 2^-46; then pairs, within
+/// 2^-95; and whole numbers for the rest, at either end of what the
+/// exponentials may lack.
+#[inline(always)]
+fn value_slice<T: Element + Output, const FMA: bool>(
+    z: &[T],
+    out: &mut [T],
+    scratch: &mut Scratch,
+    shifted: Shifted<T>,
+    log: bool,
+) {
+    let n = z.len();
+    let Scratch {
+        d,
+        g: zeros,
+        plain,
+        e,
+        kept,
+        pending,
+        ..
+    } = scratch;
+    if z.iter().any(|v| v.wide().is_nan()) {
+        out.fill(T::narrow(f64::NAN));
+        return;
+    }
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, v| top.max(v.wide()));
+    differences(z, m, d);
+    kept.clear();
+    kept.extend((0..n).filter(|&c| d[c].0 != f64::NEG_INFINITY));
+    let shared = kept.len();
+    let none = T::narrow(if log { f64::NEG_INFINITY } else { 0.0 });
+    for (cell, &(high, _)) in out.iter_mut().zip(d.iter()) {
+        if high == f64::NEG_INFINITY {
+            *cell = none;
+        }
+    }
+    if shared < 2 {
+        if let Some(&c) = kept.first() {
+            out[c] = T::narrow(if log { 0.0 } else { 1.0 });
+        }
+        return;
+    }
+    // The first of the largest, whose exponential is one and stays out of `R`.
+    let top = kept.iter().copied().find(|&c| d[c].0 == 0.0);
+    let even = kept.iter().all(|&c| d[c].0 == 0.0);
+    if even && !log {
+        let share = quotient::<T>(
+            &[([1.0, 1.0, 1.0, 1.0], 0)],
+            &[([shared as f64, 1.0, 1.0, 1.0], 0)],
+            1.0,
+        );
+        for &c in kept.iter() {
+            out[c] = share;
+        }
+        return;
+    }
+    pending.clear();
+    pending.extend_from_slice(kept);
+    if T::PLAIN && m.is_finite() {
+        plain.clear();
+        plain.resize(n, 0.0);
+        shifted(z, T::narrow(m), plain);
+        for (value, &(_, low)) in plain.iter_mut().zip(d.iter()) {
+            *value *= 1.0 + low;
+        }
+        let floor = 2f64.powi(-1009);
+        let floored = |c: usize| d[c].0 < -700.0;
+        let excess = kept.iter().filter(|&&c| floored(c)).count() as f64 * floor;
+        if log {
+            let lead = top.map_or(0.0, |c| std::mem::take(&mut plain[c]));
+            let offset = carried(plain).ln_1p();
+            if let Some(c) = top {
+                plain[c] = lead;
+            }
+            pending.retain(|&c| {
+                // `d_c - log1p(R)` as a two-sum's pair, all but `log1p(R)`
+                // exact.
+                let (high, low) = d[c];
+                let (sum, first) = two_sum(high, -offset);
+                let (value, second) = two_sum(sum, low);
+                let bound = 2f64.powi(-46) * offset + excess + 2f64.powi(-104) * value.abs();
+                settle::<T>(value, first + second, bound)
+                    .map(|value| out[c] = value)
+                    .is_none()
+            });
+        } else {
+            let reciprocal = 1.0 / carried(plain);
+            pending.retain(|&c| {
+                // Floored, `p_c` is below `e^-700`: a zero of float32.
+                if floored(c) && T::narrow(floor).widen() == 0.0 {
+                    out[c] = T::narrow(0.0);
+                    return false;
+                }
+                let share = plain[c] * reciprocal;
+                let bound = share * (2f64.powi(-46) + excess) + 2f64.powi(-1070);
+                settle::<T>(share, 0.0, bound)
+                    .map(|value| out[c] = value)
+                    .is_none()
+            });
+        }
+        if pending.is_empty() {
+            return;
+        }
+    }
+    // The exponentials as pairs; one past `FAR` is left out of the sums,
+    // which it moves by less than `2^-864` of a total of at least one.
+    let near = |(high, _): (f64, f64)| high >= FAR;
+    let argument = |pair: (f64, f64)| {
+        if near(pair) {
+            Pair(pair.0, pair.1)
+        } else {
+            Pair(0.0, 0.0)
+        }
+    };
+    let keep = |pair: (f64, f64), value: Pair| if near(pair) { value } else { Pair(0.0, 0.0) };
+    e.clear();
+    e.resize(n, Pair(0.0, 0.0));
+    if even {
+        for &c in kept.iter() {
+            e[c] = Pair(1.0, 0.0);
+        }
+    } else {
+        for (block, cells) in d.chunks(WIDTH).zip(e.chunks_mut(WIDTH)) {
+            if FMA && !T::PLAIN && block.len() == WIDTH {
+                let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
+                for (lane, cell) in cells.iter_mut().enumerate() {
+                    *cell = keep(block[lane], values.lane(lane));
+                }
+            } else {
+                for (cell, &pair) in cells.iter_mut().zip(block) {
+                    *cell = keep(pair, exp_pair::<FMA>(argument(pair)));
+                }
+            }
+        }
+    }
+    let far = kept.iter().filter(|&&c| !near(d[c])).count();
+    let relative = 2f64.powi(-95) + n as f64 * 2f64.powi(-103);
+    let reach = far as f64 * 2f64.powi(-864);
+    if log {
+        // `log1p(R)` within 2^-95 of itself and what the far terms add; a
+        // difference past float64's range in whole numbers.
+        let mut rest = Pair(0.0, 0.0);
+        for (j, &term) in e.iter().enumerate() {
+            if Some(j) != top {
+                rest = rest.add(term);
+            }
+        }
+        let offset = crate::ops::arithmetic::extended::ln_1p_pair::<FMA>(rest);
+        let slack = rest.0 * relative + reach + offset.0 * 2f64.powi(-95);
+        pending.retain(|&c| {
+            let (high, low) = d[c];
+            let s = Pair(high, low).add(offset.neg());
+            let (value, rest) = two_sum(s.0, s.1);
+            let bound = slack + value.abs() * 2f64.powi(-104);
+            high == f64::MIN
+                || settle::<T>(value, rest, bound)
+                    .map(|value| out[c] = value)
+                    .is_none()
+        });
+        if !pending.is_empty() {
+            exact_log_targets(z, d, m, top, kept, pending, (-1.0, 1.0), out);
+        }
+        return;
+    }
+    let reciprocal = Pair(1.0, 0.0).div::<FMA>(pair_sum(e));
+    pending.retain(|&c| {
+        // `e_c` as a pair and a power of two: below `FAR` scaled, and past
+        // `BEYOND` below 2^-4297, a zero of either type.
+        let (share, own) = if near(d[c]) {
+            (e[c], 0)
+        } else if d[c].0 >= BEYOND {
+            let (value, power) = scaled_exp((-d[c].0, -d[c].1));
+            (value, -power)
+        } else {
+            out[c] = T::narrow(0.0);
+            return false;
+        };
+        let p = share.mul::<FMA>(reciprocal);
+        let bound = p.0.abs() * (3.0 * relative + reach);
+        finish::<T>(p, bound, own)
+            .map(|value| out[c] = value)
+            .is_none()
+    });
+    if !pending.is_empty() {
+        zeros.clear();
+        zeros.resize(n, 0.0);
+        let one = Total::of_wide(std::iter::once(1.0)).unwrap_or_else(|_| unreachable!());
+        exact_dense_logits(d, zeros, kept, pending, &one, (1.0, 1.0), out);
     }
 }
 
@@ -541,11 +842,13 @@ fn scaled(mut x: f64, mut power: i32) -> f64 {
 
 /// The value nearest every number within `bound` of `value + rest`, a
 /// two-sum's pair, where that is one value -- of one sign, where it is a
-/// zero.
+/// zero -- and where `value` is itself a halfway point, on `rest`'s side.
 #[inline(always)]
 fn settle<T: Output>(value: f64, rest: f64, bound: f64) -> Option<T> {
     let (narrow, clear) = T::settle_lanes(value, rest, bound);
-    (clear && (narrow.widen() != 0.0 || value.abs() > bound + rest.abs())).then_some(narrow)
+    (clear && (narrow.widen() != 0.0 || value.abs() > bound + rest.abs()))
+        .then_some(narrow)
+        .or_else(|| T::past_halfway(value, rest, bound))
 }
 
 /// `w 2^power`, a gradient within `bound 2^power` of `w`, rounded to `T`

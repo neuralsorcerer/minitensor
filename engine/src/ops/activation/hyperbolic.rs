@@ -135,8 +135,9 @@ pub fn masked_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Res
         TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
 
     match tensor.dtype() {
-        DataType::Float32 => masked_softmax_f32(tensor, mask, &mut output_data, dim)?,
-        DataType::Float64 => masked_softmax_f64(tensor, mask, &mut output_data, dim)?,
+        DataType::Float32 | DataType::Float64 => {
+            softmax_into(tensor, Some(mask), &mut output_data, dim, false)?
+        }
         _ => {
             return Err(MinitensorError::invalid_operation(
                 "masked_softmax only supported for floating point tensors",
@@ -284,8 +285,9 @@ pub fn masked_log_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) ->
         TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
 
     match tensor.dtype() {
-        DataType::Float32 => masked_log_softmax_f32(tensor, mask, &mut output_data, dim)?,
-        DataType::Float64 => masked_log_softmax_f64(tensor, mask, &mut output_data, dim)?,
+        DataType::Float32 | DataType::Float64 => {
+            softmax_into(tensor, Some(mask), &mut output_data, dim, true)?
+        }
         _ => {
             return Err(MinitensorError::invalid_operation(
                 "masked_log_softmax only supported for floating point tensors",

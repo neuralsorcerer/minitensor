@@ -2497,12 +2497,18 @@ assert row_std.shape == (2, 3)
 
 ### Elementwise math & activation
 
-- `softmax`, `log_softmax`. Each term `exp(x - max)` is taken of the exact
-  difference and kept in float64 with its total, which in float64 carries
-  each addition's error, and each result rounds once from them: a float32
-  probability or log-probability is the float32 nearest its exact value,
-  along any axis and under a mask, and a float64 one within three ulps for a
-  probability and one or two for a log-probability. Rounding the difference
+- `softmax`, `log_softmax`. Each probability and log-probability is the
+  float nearest its exact value, float32 or float64, along any axis and
+  under a mask. A float32 one is taken in float64 -- each term
+  `exp(x - max)` of the exact difference, its total with each addition's
+  error carried -- and certified by a bound on what float64 lost; a slice
+  with one that bound does not certify, and every float64 one, is taken with
+  the terms as pairs of floats, and where those do not settle it in whole
+  numbers, as the gradients are. A float64 probability was up to two ulps
+  out, a third of them not the nearest, and a log-probability up to two; a
+  float32 log-probability whose `x - max` lay on a float32 halfway point
+  lost the logarithm below it to float64's rounding, an ulp out for a tenth
+  of the entries of logits spread over hundreds. Rounding the difference
   first put its error into the exponent, `|x - max|` ulps of the answer: a
   float64 probability at a spread of 30 was 24 ulps out, and a float32 one
   down a non-last axis 49; and a float32 term rounded before its quotient

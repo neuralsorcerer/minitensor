@@ -12,8 +12,8 @@ use super::*;
 use crate::{
     error::{MinitensorError, Result},
     ops::activation::{slope_zeros, units::UnitParams},
-    ops::util::{broadcast_mask_index, stable_sigmoid_f64},
-    tensor::{DataType, Strides, Tensor, TensorData},
+    ops::util::stable_sigmoid_f64,
+    tensor::{DataType, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -657,60 +657,31 @@ fn softmax_gradient(
     } else {
         (dims[dim], dims[dim + 1..].iter().product())
     };
-    let mask_data = match mask {
-        Some(mask) => Some(mask.data().as_bool_slice().ok_or_else(missing)?),
-        None => None,
-    };
-    let mask_dims = mask.map(|mask| mask.shape().dims());
-    // A mask of another shape is a broadcast of the input's: each position
-    // mapped onto it once, as the forward does.
-    let strides = match mask {
-        Some(mask) if mask.shape().dims() != dims => Some((
-            Strides::from_shape(input.shape()),
-            Strides::from_shape(mask.shape()),
-        )),
-        _ => None,
-    };
-    let is_masked = |index: usize| {
-        let (Some(data), Some(mask_dims)) = (mask_data, mask_dims) else {
-            return false;
-        };
-        match &strides {
-            Some((out_strides, mask_strides)) => {
-                data[broadcast_mask_index(
-                    index,
-                    dims,
-                    out_strides.as_slice(),
-                    mask_dims,
-                    mask_strides.as_slice(),
-                )]
-            }
-            None => data[index],
-        }
-    };
-    let masked: Option<&(dyn Fn(usize) -> bool + Sync)> = mask.map(|_| &is_masked as _);
     let mut grad_data = TensorData::zeros_on_device(input.numel(), input.dtype(), input.device());
-    match grad_output.dtype() {
-        DataType::Float32 => {
-            let go = grad_output.data().as_f32_slice().ok_or_else(missing)?;
-            let z = input.data().as_f32_slice().ok_or_else(missing)?;
-            let out = grad_data.as_f32_slice_mut().ok_or_else(missing)?;
-            let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            softmax_slopes(z, go, out, (n, after), shifted, masked, log);
+    crate::ops::activation::with_mask(input, mask, |masked| {
+        match grad_output.dtype() {
+            DataType::Float32 => {
+                let go = grad_output.data().as_f32_slice().ok_or_else(missing)?;
+                let z = input.data().as_f32_slice().ok_or_else(missing)?;
+                let out = grad_data.as_f32_slice_mut().ok_or_else(missing)?;
+                let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+                softmax_slopes(z, go, out, (n, after), shifted, masked, log);
+            }
+            DataType::Float64 => {
+                let go = grad_output.data().as_f64_slice().ok_or_else(missing)?;
+                let z = input.data().as_f64_slice().ok_or_else(missing)?;
+                let out = grad_data.as_f64_slice_mut().ok_or_else(missing)?;
+                let shifted = <f64 as ShiftedExp>::exp_shifted_into;
+                softmax_slopes(z, go, out, (n, after), shifted, masked, log);
+            }
+            _ => {
+                return Err(MinitensorError::invalid_operation(
+                    "Softmax backward only supported for floating point tensors",
+                ));
+            }
         }
-        DataType::Float64 => {
-            let go = grad_output.data().as_f64_slice().ok_or_else(missing)?;
-            let z = input.data().as_f64_slice().ok_or_else(missing)?;
-            let out = grad_data.as_f64_slice_mut().ok_or_else(missing)?;
-            let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            softmax_slopes(z, go, out, (n, after), shifted, masked, log);
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "Softmax backward only supported for floating point tensors",
-            ));
-        }
-    }
+        Ok(())
+    })?;
     Ok(Tensor::new(
         Arc::new(grad_data),
         input.shape().clone(),

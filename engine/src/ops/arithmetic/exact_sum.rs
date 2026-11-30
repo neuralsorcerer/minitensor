@@ -85,7 +85,9 @@ mod wide;
 
 #[path = "exact_softmax.rs"]
 mod softmax;
-pub(crate) use self::softmax::{dense_entropy_slopes, softmax_slopes};
+pub(crate) use self::softmax::{
+    dense_entropy_slopes, softmax_row_values, softmax_slopes, softmax_values,
+};
 
 #[path = "exact_standard.rs"]
 mod standard;
@@ -254,6 +256,12 @@ pub(crate) trait Output: Target + Send + Sync + PartialEq {
     /// side: the value and whether the bound settles it, a halfway point
     /// with a zero bound not among them.
     fn settle_lanes(value: f64, rest: f64, bound: f64) -> (Self, bool);
+    /// Where `value` is itself the halfway point between two values and
+    /// every number within `bound` of `value + rest` lies past it on
+    /// `rest`'s side, the value on that side: what [`Output::settle_lanes`],
+    /// which rounds `value` alone, leaves undecided. A float64 is never
+    /// halfway between two float64s.
+    fn past_halfway(value: f64, rest: f64, bound: f64) -> Option<Self>;
     /// Whether `sum + error` with a zero bound is rounded by
     /// [`Output::exact_pair`]: always for float64, and for float32 where
     /// the error is zero.
@@ -314,6 +322,11 @@ impl Output for f64 {
         (value, value.is_finite() & ((bound == 0.0) | clear))
     }
 
+    #[inline(always)]
+    fn past_halfway(_value: f64, _rest: f64, _bound: f64) -> Option<Self> {
+        None
+    }
+
     fn split(
         value: f64,
         rest: f64,
@@ -372,7 +385,11 @@ impl Output for f32 {
         // The same test as the lanes take, without a branch on the sign that
         // data of both signs mispredicts.
         let (narrow, clear) = Self::settle_lanes(value, rest, bound);
-        clear.then_some(narrow)
+        if clear {
+            Some(narrow)
+        } else {
+            Self::past_halfway(value, rest, bound)
+        }
     }
 
     #[inline(always)]
@@ -414,6 +431,24 @@ impl Output for f32 {
             (toward + bound < room(up - magnitude)) & (bound - toward < room(magnitude - down));
         let signed = f32::from_bits(narrow.to_bits() | (sign >> 32) as u32);
         (signed, (narrow < f32::MAX) & clear)
+    }
+
+    fn past_halfway(value: f64, rest: f64, bound: f64) -> Option<Self> {
+        // `value` rounded, ties to even, and the float32 across `value` from
+        // that one, `2 value - near`, exactly where `value` is their halfway
+        // point; past it toward `rest` by more than the bound, and by far
+        // less than half their gap.
+        let near = value as f32;
+        let back = f64::from(near);
+        let far = (2.0 * value - back) as f32;
+        let gap = f64::from(far) - back;
+        let halfway = value.is_finite() && back != value && back + gap * 0.5 == value;
+        let past = if (rest > 0.0) == (gap > 0.0) {
+            far
+        } else {
+            near
+        };
+        (halfway && rest.abs() > bound && rest.abs() + bound < gap.abs() * 0.25).then_some(past)
     }
 
     fn split(

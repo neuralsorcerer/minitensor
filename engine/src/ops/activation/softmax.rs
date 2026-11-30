@@ -7,10 +7,7 @@
 use super::*;
 use crate::error::MinitensorError;
 use crate::error::Result;
-use crate::ops::map::{
-    EXPENSIVE_PAR_THRESHOLD, PAR_THRESHOLD, par_map_indexed, par_out_chunks, par_out_chunks_gated,
-    par_out_chunks_mapped,
-};
+use crate::ops::map::{EXPENSIVE_PAR_THRESHOLD, par_out_chunks_gated};
 use crate::ops::util::{
     accurate_indexed_sum, broadcast_mask_index, pairwise_fold_vectors, stable_sigmoid_f64,
 };
@@ -20,6 +17,7 @@ use crate::tensor::Strides;
 use crate::tensor::Tensor;
 use crate::tensor::TensorData;
 
+use crate::ops::arithmetic::exact_sum::{Output, softmax_row_values, softmax_values};
 use crate::ops::arithmetic::rounded_once::two_sum;
 
 use num_traits::Float;
@@ -52,32 +50,17 @@ pub(crate) trait ShiftedExp: Float {
     /// maximum. All three are the same length.
     fn exp_diff_into(input: &[Self], shift: &[Self], out: &mut [f64]);
 
-    /// The slice itself as float64 where this type is float64, and so holds
-    /// a softmax's terms exactly until they are divided. A float32 softmax
-    /// down a non-last axis forms its terms again for the division instead:
-    /// a float64 copy of a block is twice the block.
-    fn exact_terms(slice: &mut [Self]) -> Option<&mut [f64]>;
-
     /// The value in float64, where a softmax's total is carried.
     fn wide(self) -> f64;
 
     /// A float64 result rounded to this type, once.
     fn narrow(value: f64) -> Self;
 
-    /// A term's share of its total, `term / total`, rounded to this type;
-    /// `recip` is `1 / total`.
-    fn share(term: f64, total: f64, recip: f64) -> Self;
-
     /// Whether a total of this type's terms carries each addition's error: a
     /// float64 softmax's total is every probability's denominator, and its
     /// error is theirs, where a float32 one's is 29 bits below the rounding
     /// that follows.
     const CARRIES: bool;
-
-    /// The log-probability `(v - top) - offset`, rounded once to this type:
-    /// see [`less_offset`]. A float32 `v` less a float32 `top` is exact in
-    /// float64, and the rest rounds there, 29 bits below the narrowing.
-    fn log_probability(v: Self, top: f64, offset: f64) -> Self;
 
     /// The total of a slice's terms; see [`Self::CARRIES`].
     #[inline(always)]
@@ -144,10 +127,6 @@ impl ShiftedExp for f32 {
         crate::ops::simd::F32Kernel::select().exp_diff_wide(input, shift, out);
     }
 
-    fn exact_terms(_: &mut [f32]) -> Option<&mut [f64]> {
-        None
-    }
-
     #[inline(always)]
     fn wide(self) -> f64 {
         f64::from(self)
@@ -158,19 +137,7 @@ impl ShiftedExp for f32 {
         value as f32
     }
 
-    /// Through the reciprocal, at the cost of a multiply: its rounding and
-    /// the product's are float64 ones, 29 bits below the one that follows.
-    #[inline(always)]
-    fn share(term: f64, _total: f64, recip: f64) -> f32 {
-        (term * recip) as f32
-    }
-
     const CARRIES: bool = false;
-
-    #[inline(always)]
-    fn log_probability(v: f32, top: f64, offset: f64) -> f32 {
-        ((f64::from(v) - top) - offset) as f32
-    }
 }
 
 impl ShiftedExp for f64 {
@@ -188,10 +155,6 @@ impl ShiftedExp for f64 {
         }
     }
 
-    fn exact_terms(slice: &mut [f64]) -> Option<&mut [f64]> {
-        Some(slice)
-    }
-
     #[inline(always)]
     fn wide(self) -> f64 {
         self
@@ -202,18 +165,7 @@ impl ShiftedExp for f64 {
         value
     }
 
-    /// Divided: through the reciprocal it rounds twice.
-    #[inline(always)]
-    fn share(term: f64, total: f64, _recip: f64) -> f64 {
-        term / total
-    }
-
     const CARRIES: bool = true;
-
-    #[inline(always)]
-    fn log_probability(v: f64, top: f64, offset: f64) -> f64 {
-        less_offset(v, top, offset)
-    }
 }
 
 /// `exp(v - m)` of the exact difference: the difference as a two-sum's pair
@@ -536,128 +488,6 @@ pub(crate) fn leaky_relu_f64(
     ))
 }
 
-/// Geometry shared by the softmax-family forward kernels: the size of the
-/// reduced dimension, the number of trailing elements per slice (`after`), and
-/// the size of one contiguous block spanning the reduced dimension.
-///
-/// `None` means the reduced dimension is empty and there is nothing to write.
-fn softmax_geometry(dims: &[usize], dim: usize) -> Option<(usize, usize, usize)> {
-    let dim_size = dims[dim];
-    if dim_size == 0 {
-        return None;
-    }
-    let after: usize = if dim + 1 >= dims.len() {
-        1
-    } else {
-        dims[dim + 1..].iter().product()
-    };
-    // An empty axis *after* the reduced one makes the group size zero, and the
-    // four callers all feed that straight to `par_chunks`, which panics on a
-    // chunk size of zero rather than returning an error. It was reachable from
-    // Python -- `softmax((3, 0), dim=0)` -- so the panic crossed the binding,
-    // where it carries no useful message. The tensor is empty whenever this
-    // holds, exactly as when `dim_size` is zero, so there is nothing to compute
-    // either way. A zero *before* the reduced axis is already harmless: it
-    // makes the input slice empty, and `par_chunks` yields no chunks.
-    if after == 0 {
-        return None;
-    }
-    Some((dim_size, after, dim_size * after))
-}
-
-/// The output/mask stride pair needed to map output positions onto a broadcast
-/// mask, or `None` when the shapes already agree and the index is direct.
-fn mask_strides_for(tensor_shape: &Shape, mask_shape: &Shape) -> Option<(Strides, Strides)> {
-    if mask_shape.dims() == tensor_shape.dims() {
-        None
-    } else {
-        Some((
-            Strides::from_shape(tensor_shape),
-            Strides::from_shape(mask_shape),
-        ))
-    }
-}
-
-/// Where one softmax slice's mask entries live, and how far apart they are.
-///
-/// The lookup used to be a full linear-index decomposition per element --
-/// `ndim` divisions to recover the coordinates, once in the max pass and again
-/// in the exponential pass. A slice's mask entries are not scattered, though:
-/// stepping one position along the softmax axis moves the mask index by a
-/// constant, and that constant is *zero* whenever the mask is broadcast along
-/// that axis, which is the usual case. A causal mask is `[l, s]` against
-/// `[batch, heads, l, s]` scores.
-///
-/// So the decomposition happens once per slice rather than twice per element.
-/// On eight by eight heads of 256 by 256 scores with a shared `[256, 256]`
-/// mask, `masked_softmax` went from 23.4ms to 8.0 -- the same cost as the mask
-/// already having the scores' own shape, which is what it should be.
-struct MaskWalk<'a> {
-    data: &'a [bool],
-    dims: &'a [usize],
-    mask_dims: &'a [usize],
-    strides: Option<(Strides, Strides)>,
-    step: usize,
-}
-
-impl<'a> MaskWalk<'a> {
-    fn new(
-        data: &'a [bool],
-        tensor_shape: &'a Shape,
-        mask_shape: &'a Shape,
-        dim: usize,
-        after: usize,
-    ) -> Self {
-        let dims = tensor_shape.dims();
-        let mask_dims = mask_shape.dims();
-        let strides = mask_strides_for(tensor_shape, mask_shape);
-        let step = match &strides {
-            // The mask has the tensor's own shape, so its index *is* the
-            // tensor's and the axis stride is the tensor's.
-            None => after,
-            Some((_, mask_strides)) => {
-                // A shorter mask lines up with the tensor from the right.
-                let offset = dims.len() - mask_dims.len();
-                match dim.checked_sub(offset) {
-                    Some(axis) if mask_dims[axis] > 1 => mask_strides.as_slice()[axis],
-                    // Broadcast along the softmax axis, or not covered by the
-                    // mask at all: one entry serves the whole slice.
-                    _ => 0,
-                }
-            }
-        };
-        Self {
-            data,
-            dims,
-            mask_dims,
-            strides,
-            step,
-        }
-    }
-
-    /// The mask index of position zero of the slice beginning at `linear`.
-    #[inline]
-    fn row(&self, linear: usize) -> usize {
-        match &self.strides {
-            Some((out_strides, mask_strides)) => broadcast_mask_index(
-                linear,
-                self.dims,
-                out_strides.as_slice(),
-                self.mask_dims,
-                mask_strides.as_slice(),
-            ),
-            None => linear,
-        }
-    }
-
-    /// Whether position `k` of the slice that starts at mask index `row` is
-    /// masked out.
-    #[inline(always)]
-    fn masked(&self, row: usize, k: usize) -> bool {
-        self.data[row + k * self.step]
-    }
-}
-
 /// The softmax, or with `log` the log-softmax, of a slice of one value, as
 /// a 0-d tensor's is taken: NaN for NaN, none of the mass for `-inf`, as a
 /// slice of `-inf` has none, and all of it otherwise.
@@ -691,67 +521,6 @@ pub(crate) fn infinite_slice_parts<T: Float>(values: impl Iterator<Item = T>) ->
         }
     }
     (infinities, nan)
-}
-
-/// One entry of the softmax (or, with `LOG`, the `log_softmax`) of a slice
-/// whose maximum is infinite, from [`infinite_slice_parts`].
-///
-/// As `+inf` entries grow without bound they take all of the mass, and every
-/// other entry none: `softmax([inf, 1, 2])` is `[1, 0, 0]`. Several equal
-/// infinities share it evenly, as entries that compare equal do everywhere
-/// else, so each of `k` gets `1/k` -- `-log k` in the log form. A slice of
-/// `-inf` has no mass anywhere, zeros or `-inf`. A NaN in the slice still
-/// makes all of it NaN: the maximum passes over a NaN, and beside nothing
-/// but `-inf` one was taken for a slice of them, its softmax zeros.
-#[inline]
-fn infinite_slice_value<T: Float, const LOG: bool>(v: T, infinities: usize, nan: bool) -> T {
-    if nan {
-        return T::nan();
-    }
-    if v == T::infinity() {
-        let share = T::from(infinities).unwrap_or_else(T::nan);
-        // `0 - log k` rather than `-log k`, which is `-0.0` for one infinity.
-        if LOG {
-            T::zero() - share.ln()
-        } else {
-            share.recip()
-        }
-    } else if LOG {
-        T::neg_infinity()
-    } else {
-        T::zero()
-    }
-}
-
-/// Rewrite every column of a `[rows, after]` block whose maximum is `+inf`,
-/// or `-inf` beside a NaN, with its limit; see [`infinite_slice_value`]. A
-/// column of `-inf` alone already holds its limit. Nothing to do, and one
-/// pass over `col_max` to find that out, when no column has an infinite
-/// maximum.
-fn settle_infinite_columns<T: Float, const LOG: bool>(
-    in_block: &[T],
-    out_block: &mut [T],
-    col_max: &[T],
-    after: usize,
-) {
-    for (a, &max) in col_max.iter().enumerate() {
-        if max.is_finite() {
-            continue;
-        }
-        let (infinities, nan) =
-            infinite_slice_parts(in_block.iter().skip(a).step_by(after).copied());
-        if max == T::neg_infinity() && !nan {
-            continue;
-        }
-        for (o, &v) in out_block
-            .iter_mut()
-            .skip(a)
-            .step_by(after)
-            .zip(in_block.iter().skip(a).step_by(after))
-        {
-            *o = infinite_slice_value::<T, LOG>(v, infinities, nan);
-        }
-    }
 }
 
 /// The total of a slice's `exp(x - max)`, split for its logarithm: how many
@@ -839,25 +608,6 @@ impl<T: Float> std::ops::Add for ExpTotal<T> {
             rest: self.rest + other.rest,
         }
     }
-}
-
-/// Column maxima of a `[dim_size, after]` row-major block.
-///
-/// Reading it a contiguous row at a time with `after`-sized accumulators makes
-/// every access sequential, where the naive per-column loop strides by `after`
-/// on every element. The result is the strided version's exactly: a maximum
-/// does not care what order it sees its values in, NaNs included -- they fail
-/// every comparison either way and so take no part.
-fn block_col_max<T: Float>(in_block: &[T], after: usize) -> Vec<T> {
-    let mut col_max = vec![T::neg_infinity(); after];
-    for row in in_block.chunks_exact(after) {
-        for (m, &v) in col_max.iter_mut().zip(row) {
-            if v > *m {
-                *m = v;
-            }
-        }
-    }
-    col_max
 }
 
 /// Rows are batched until one call of the exponential kernel covers at least
@@ -1036,91 +786,6 @@ fn carried_columns(lanes: &[f64], carries: &[f64], cols: usize) -> Vec<f64> {
     sums.iter().zip(&errors).map(|(s, e)| s + e).collect()
 }
 
-/// Column-wise softmax of a `[dim_size, after]` row-major block (`after > 1`).
-///
-/// The softmax dimension is the outer (row) index, so the block is read down
-/// its rows: maxima, then exponentials and their sums, then the division.
-fn softmax_block_columnwise<T: ShiftedExp>(in_block: &[T], out_block: &mut [T], after: usize) {
-    let col_max = block_col_max(in_block, after);
-    let totals = ColumnTotals::new(exp_columns_into::<T, false>(
-        in_block,
-        T::exact_terms(out_block),
-        &col_max,
-        after,
-    ));
-    share_columns(in_block, out_block, &col_max, &totals, after);
-    settle_infinite_columns::<T, false>(in_block, out_block, &col_max, after);
-}
-
-/// Every term of a `[rows, after]` block over its column's total, rounded
-/// once: from the terms [`exp_columns_into`] left in the output where it
-/// holds them exactly, and formed again from the input, a group of rows at a
-/// time, where it does not -- the other way to keep them is a float64 copy
-/// of the block.
-///
-/// A zero total means the column had nothing to normalize -- it was empty or
-/// all `-inf` -- and its outputs are zeros. Every other total divides, a NaN
-/// one included: a column holding a NaN or a `+inf` has no answer, and leaving
-/// it undivided returns the raw exponentials instead, which look like an answer
-/// and are not. `softmax([[1, 1], [nan, 2]], dim=0)` used to come back with
-/// 1.0 in the poisoned column -- a column summing to 1 that means nothing.
-fn share_columns<T: ShiftedExp>(
-    in_block: &[T],
-    out_block: &mut [T],
-    col_max: &[T],
-    totals: &ColumnTotals,
-    after: usize,
-) {
-    // A group of whole rows at a time against the totals tiled to match, so
-    // the loop is one run whatever the width: row by row, a single column
-    // was a loop of one element per row.
-    let group = EXP_GROUP.div_ceil(after) * after;
-    let (sums, recips) = (tiled(&totals.sums, group), tiled(&totals.recips, group));
-    let share = |t: f64, s: f64, r: f64| {
-        if s == 0.0 {
-            T::zero()
-        } else {
-            T::share(t, s, r)
-        }
-    };
-    if let Some(terms) = T::exact_terms(out_block) {
-        for part in terms.chunks_mut(group) {
-            for ((t, &s), &r) in part.iter_mut().zip(&*sums).zip(&*recips) {
-                *t = share(*t, s, r).wide();
-            }
-        }
-        return;
-    }
-    let shift = tiled(col_max, group);
-    let mut terms = vec![0.0f64; group];
-    for (part, out_part) in in_block.chunks(group).zip(out_block.chunks_mut(group)) {
-        let terms = &mut terms[..part.len()];
-        if after == 1 {
-            T::exp_shifted_into(part, col_max[0], terms);
-        } else {
-            T::exp_diff_into(part, &shift[..part.len()], terms);
-        }
-        for (((o, &t), &s), &r) in out_part.iter_mut().zip(&*terms).zip(&*sums).zip(&*recips) {
-            *o = share(t, s, r);
-        }
-    }
-}
-
-/// A softmax's column totals and their reciprocals, formed once for every
-/// band that divides by them.
-struct ColumnTotals {
-    sums: Vec<f64>,
-    recips: Vec<f64>,
-}
-
-impl ColumnTotals {
-    fn new(totals: Vec<ExpTotal<f64>>) -> Self {
-        let sums: Vec<f64> = totals.into_iter().map(ExpTotal::sum).collect();
-        let recips = sums.iter().map(|s| s.recip()).collect();
-        Self { sums, recips }
-    }
-}
-
 /// `values` repeated to `len`, a whole number of times; borrowed where it is
 /// that long already.
 pub(crate) fn tiled<U: Copy>(values: &[U], len: usize) -> std::borrow::Cow<'_, [U]> {
@@ -1129,119 +794,6 @@ pub(crate) fn tiled<U: Copy>(values: &[U], len: usize) -> std::borrow::Cow<'_, [
     } else {
         std::borrow::Cow::Owned(values.iter().copied().cycle().take(len).collect())
     }
-}
-
-/// Each column's `log(total)`, to come off `x - max`; a column whose max is
-/// `-inf` has no total and its outputs are all `-inf`.
-fn log_offsets<T: Float>(col_max: &[T], totals: &[ExpTotal<f64>]) -> Vec<f64> {
-    col_max
-        .iter()
-        .zip(totals)
-        .map(|(&m, &t)| {
-            if m == T::neg_infinity() {
-                f64::NEG_INFINITY
-            } else {
-                t.ln()
-            }
-        })
-        .collect()
-}
-
-/// Every row of a `[dim_size, after]` block, as `(x - max) - log(total)`; see
-/// [`ExpTotal`].
-fn subtract_columns<T: ShiftedExp>(
-    in_block: &[T],
-    out_block: &mut [T],
-    col_max: &[T],
-    offsets: &[f64],
-    after: usize,
-) {
-    let neg_inf = T::neg_infinity();
-    for (in_row, out_row) in in_block
-        .chunks_exact(after)
-        .zip(out_block.chunks_exact_mut(after))
-    {
-        for (((o, &v), &m), &l) in out_row.iter_mut().zip(in_row).zip(col_max).zip(offsets) {
-            *o = if m == neg_inf {
-                neg_inf
-            } else {
-                T::log_probability(v, m.wide(), l)
-            };
-        }
-    }
-}
-
-/// How many row bands to cut a softmax block into when the block is the whole
-/// tensor.
-///
-/// The blocks of a softmax are its slices along the reduced axis, and one
-/// per task is the natural decomposition -- until the reduced axis is the
-/// first one, where there is exactly one block however large the tensor is and
-/// the whole thing lands on one core. Its rows split cleanly instead: each band
-/// reads its own rows and keeps its own column accumulators, and the bands
-/// merge at the end.
-///
-/// The boundaries come from the block's shape alone -- never from the thread
-/// count -- because here the partition decides how the column sums are grouped,
-/// and a sum whose grouping follows the pool answers differently on different
-/// machines. `SOFTMAX_PARTIAL_BUDGET` bounds what the accumulators cost: a band
-/// holds `after` of them, so a wide block gets fewer bands rather than a
-/// buffer the size of the tensor.
-fn softmax_bands(dim_size: usize, after: usize) -> usize {
-    /// Bands to aim for, so the pool stays fed on any machine.
-    const TARGET_BANDS: usize = 64;
-    /// Fewer than this is not worth the merge.
-    const MIN_BANDS: usize = 4;
-    /// Elements the per-band accumulators may take, all bands together.
-    const PARTIAL_BUDGET: usize = 1 << 20;
-
-    let numel = dim_size.saturating_mul(after);
-    if numel < PAR_THRESHOLD {
-        return 1;
-    }
-    let affordable = (PARTIAL_BUDGET / after.max(1)).max(MIN_BANDS);
-    TARGET_BANDS.min(affordable).min(dim_size).max(1)
-}
-
-/// The column maxima of a block whose rows have been split into bands.
-fn banded_col_max<T: Float + Send + Sync>(
-    in_block: &[T],
-    after: usize,
-    band_rows: usize,
-) -> Vec<T> {
-    let stride = band_rows * after;
-    let partials = par_map_indexed(in_block.len().div_ceil(stride), &|index| {
-        let start = index * stride;
-        let end = (start + stride).min(in_block.len());
-        block_col_max(&in_block[start..end], after)
-    });
-    pairwise_fold_vectors(partials, |a, b| if b > a { b } else { a })
-}
-
-/// `softmax` and `log_softmax` share everything up to the last pass: the column
-/// maxima and the column sums of `exp(x - max)`, with a float64 `softmax`'s
-/// exponentials left in the output.
-fn banded_columns<T: ShiftedExp + Send + Sync, const SPLIT: bool>(
-    in_block: &[T],
-    out_block: &mut [T],
-    after: usize,
-    band_rows: usize,
-) -> (Vec<T>, Vec<ExpTotal<f64>>) {
-    let col_max = banded_col_max(in_block, after, band_rows);
-    let stride = band_rows * after;
-    let partials = par_out_chunks_mapped(out_block, stride, &|start, out_band| {
-        let in_band = &in_block[start..start + out_band.len()];
-        // The terms stay in the output only for `softmax` to divide, and
-        // only where it holds them exactly.
-        let terms = if SPLIT {
-            None
-        } else {
-            T::exact_terms(out_band)
-        };
-        exp_columns_into::<T, SPLIT>(in_band, terms, &col_max, after)
-    });
-    let col_sum = pairwise_fold_vectors(partials, |a, b| a + b);
-    (col_max, col_sum)
 }
 
 /// The largest value in `values` that is not NaN, or `-inf` if there is none.
@@ -1271,540 +823,314 @@ pub(crate) fn slice_max<T: Float>(values: &[T]) -> T {
     max_val
 }
 
-/// `softmax` along `dim`, shifted by the per-slice max for numerical stability.
-fn softmax_core<T: ShiftedExp + Send + Sync>(
-    input_data: &[T],
-    output_slice: &mut [T],
-    dims: &[usize],
-    dim: usize,
-) -> Result<()> {
-    let Some((dim_size, after, group)) = softmax_geometry(dims, dim) else {
-        return Ok(());
-    };
-
-    // One block is one task, and a softmax along the first axis has exactly one
-    // block however large the tensor is -- so it would run on one core with the
-    // rest of the pool watching. Cut that block's rows up instead. Only that
-    // case: with blocks to go around the split already has work for everyone,
-    // and the bands cost a set of column accumulators each.
-    let band_rows = dim_size.div_ceil(softmax_bands(dim_size, after));
-    if output_slice.len() == group && band_rows < dim_size {
-        let (col_max, totals) =
-            banded_columns::<T, false>(input_data, output_slice, after, band_rows);
-        let totals = ColumnTotals::new(totals);
-        par_out_chunks(output_slice, band_rows * after, &|start, out_band| {
-            let in_band = &input_data[start..start + out_band.len()];
-            share_columns(in_band, out_band, &col_max, &totals, after);
-        });
-        settle_infinite_columns::<T, false>(input_data, output_slice, &col_max, after);
-        return Ok(());
-    }
-
-    if after == 1 {
-        // Softmax over the last (contiguous) dimension: each row is a single
-        // slice laid out contiguously.
-        par_out_chunks_gated(
-            output_slice,
-            rows_per_task(dim_size) * dim_size,
-            T::SPLIT_THRESHOLD,
-            &|offset, out_rows| {
-                let in_rows = &input_data[offset..offset + out_rows.len()];
-                last_axis_rows::<T, false>(in_rows, out_rows, dim_size);
-            },
-        );
-        return Ok(());
-    }
-
-    par_out_chunks_gated(
-        output_slice,
-        group,
-        T::SPLIT_THRESHOLD,
-        &|block_offset, out_block| {
-            let in_block = &input_data[block_offset..block_offset + out_block.len()];
-            // Softmax over a non-last dimension: the block is a
-            // `[dim_size, after]` row-major matrix and the reduction runs down
-            // the rows. Column accumulators keep every pass contiguous instead
-            // of striding by `after` per element.
-            softmax_block_columnwise(in_block, out_block, after);
-        },
-    );
-
-    Ok(())
-}
-
 /// Rows of `len` one task of a last-axis softmax takes: enough that a task is
 /// at least [`EXP_GROUP`] elements, so a short row is not a call of its own.
 fn rows_per_task(len: usize) -> usize {
     EXP_GROUP.div_ceil(len.max(1))
 }
 
-/// `softmax` (or, with `LOG`, `log_softmax`) of each `len`-long row of `input`
-/// into the same row of `out`.
-///
-/// A row's passes -- its maximum, the shifted exponentials, their sum and the
-/// division -- are each a few instructions an element, so over the rows of 64
-/// an attention layer has, what they cost was mostly getting to them: a call
-/// per row, and three of the four loops compiled for the baseline, where only
-/// the exponential has a vectorized kernel. A run of rows in one call, built
-/// with AVX2 where the CPU has it, and the maximum taken across lanes (see
-/// [`slice_max`]) took a `[8192, 64]` softmax from 0.60-0.70ms to 0.42-0.45
-/// on four threads, and rows of 8192 from 0.57-0.68 to 0.35-0.58. What is
-/// left is the exponential and the division, which is at the rate the
-/// hardware divides. Every row is computed exactly as it was one at a time,
-/// to the bit.
-fn last_axis_rows<T: ShiftedExp, const LOG: bool>(input: &[T], out: &mut [T], len: usize) {
-    #[inline(always)]
-    fn body<T: ShiftedExp, const LOG: bool>(input: &[T], out: &mut [T], len: usize) {
-        let mut terms = vec![0.0f64; len];
-        for (in_row, out_row) in input.chunks_exact(len).zip(out.chunks_exact_mut(len)) {
-            let max_val = slice_max(in_row);
-            if max_val.is_infinite() {
-                let (infinities, nan) = infinite_slice_parts(in_row.iter().copied());
-                for (o, &v) in out_row.iter_mut().zip(in_row) {
-                    *o = infinite_slice_value::<T, LOG>(v, infinities, nan);
+/// Runs `run` with what says of each position of `input` whether `mask`
+/// leaves it out of its slice -- nothing, without a mask -- a mask of another
+/// shape mapped onto `input` as a broadcast of it.
+pub(crate) fn with_mask<R>(
+    input: &Tensor,
+    mask: Option<&Tensor>,
+    run: impl FnOnce(Option<&(dyn Fn(usize) -> bool + Sync)>) -> Result<R>,
+) -> Result<R> {
+    let Some(mask) = mask else {
+        return run(None);
+    };
+    let data = mask.data().as_bool_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get bool slice from mask tensor")
+    })?;
+    let (dims, mask_dims) = (input.shape().dims(), mask.shape().dims());
+    let strides = (mask_dims != dims).then(|| {
+        (
+            Strides::from_shape(input.shape()),
+            Strides::from_shape(mask.shape()),
+        )
+    });
+    let is_masked = |index: usize| match &strides {
+        Some((out_strides, mask_strides)) => {
+            data[broadcast_mask_index(
+                index,
+                dims,
+                out_strides.as_slice(),
+                mask_dims,
+                mask_strides.as_slice(),
+            )]
+        }
+        None => data[index],
+    };
+    run(Some(&is_masked))
+}
+
+/// `softmax`, or with `log` `log_softmax`, of `tensor` along `dim` into
+/// `output`, each slice of what `mask` leaves in where there is one: every
+/// value the float nearest its exact value (see [`softmax_values`]). A
+/// float32 slice along the last axis, with no mask, is taken first in
+/// float64 alone (see [`last_axis_rows`]).
+pub(crate) fn softmax_into(
+    tensor: &Tensor,
+    mask: Option<&Tensor>,
+    output: &mut TensorData,
+    dim: usize,
+    log: bool,
+) -> Result<()> {
+    if tensor.numel() == 0 {
+        return Ok(());
+    }
+    let missing = || MinitensorError::internal_error("softmax: no data of the tensor's dtype");
+    let dims = tensor.shape().dims();
+    let (n, after) = (dims[dim], dims[dim + 1..].iter().product::<usize>());
+    with_mask(tensor, mask, |masked| {
+        match tensor.dtype() {
+            DataType::Float32 => {
+                let z = tensor.data().as_f32_slice().ok_or_else(missing)?;
+                let out = output.as_f32_slice_mut().ok_or_else(missing)?;
+                if after == 1 {
+                    let rows = mask
+                        .map(|mask| MaskRows::new(tensor, mask, dim))
+                        .transpose()?;
+                    let threshold = <f32 as ShiftedExp>::SPLIT_THRESHOLD;
+                    par_out_chunks_gated(out, rows_per_task(n) * n, threshold, &|at, values| {
+                        let span = &z[at..at + values.len()];
+                        last_axis_rows(span, values, n, log, rows.as_ref().map(|rows| (rows, at)));
+                    });
+                } else {
+                    let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+                    softmax_values(z, out, (n, after), shifted, masked, log);
                 }
-                continue;
             }
-            // The exponentials are formed in float64 into a row of their own
-            // and summed from there, and the row's results round once, from
-            // them: rounded to float32 on the way, a quarter of a float32
-            // softmax's probabilities were an ulp out.
-            T::exp_shifted_into(in_row, max_val, &mut terms);
-            // Blocked: a running total over a long axis loses the small terms,
-            // and every term here but the largest *is* small. Over a 250k-class
-            // vocabulary the probabilities came back summing to 1.0004 rather
-            // than 1, a relative error of 4.2e-4; blocked, it is 1.0e-7.
-            if LOG {
-                // The maximum's own term is `exp(0) = 1` exactly; taken out
-                // of the sum, the rest is what `log1p` wants, and the max
-                // comes off each value before the logarithm does. See
-                // `ExpTotal`. One position of the maximum is enough: any
-                // other term that is one stays in the rest, where `log1p`
-                // loses nothing over it.
-                let top = first_position(in_row, max_val);
-                if let Some(top) = top {
-                    terms[top] = 0.0;
+            DataType::Float64 => {
+                let z = tensor.data().as_f64_slice().ok_or_else(missing)?;
+                let out = output.as_f64_slice_mut().ok_or_else(missing)?;
+                let shifted = <f64 as ShiftedExp>::exp_shifted_into;
+                softmax_values(z, out, (n, after), shifted, masked, log);
+            }
+            _ => {
+                return Err(MinitensorError::invalid_operation(
+                    "softmax and log_softmax take floating point tensors",
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `softmax`, or with `log` `log_softmax`, of each float32 row of `len` in
+/// `input` into the same row of `out`: in float64, each row's exponentials
+/// from the exact differences and carried into their sum, a run of rows in
+/// one call built with AVX2 where the CPU has it. Each value is certified to
+/// be the float32 nearest its exact value by a bound on what float64 lost,
+/// 2^-46 of it and what the floor at `e^-700` adds; a row with one that is
+/// not -- a halfway point within reach, a NaN, an infinite largest entry --
+/// is taken again by [`softmax_row_values`]. Rounded in float64 and then
+/// narrowed, a log-probability whose `v - max` was a float32 halfway point
+/// lost the logarithm below it to the first rounding: a tenth of the
+/// log-probabilities of logits spread over hundreds were an ulp out.
+///
+/// Under a mask, each row's entries left out are taken as `-inf`, which has
+/// no share either, and set to theirs once the row is done: none, `-inf` for
+/// `log`, whatever the rest are, NaN among them.
+fn last_axis_rows(
+    input: &[f32],
+    out: &mut [f32],
+    len: usize,
+    log: bool,
+    mask: Option<(&MaskRows<'_>, usize)>,
+) {
+    type Rows<'a, 'b> = Option<(&'a MaskRows<'b>, usize)>;
+    #[inline(always)]
+    fn body(input: &[f32], out: &mut [f32], len: usize, log: bool, mask: Rows<'_, '_>) {
+        let mut terms = vec![0.0f64; len];
+        let mut kept = if mask.is_some() {
+            vec![0.0f32; len]
+        } else {
+            Vec::new()
+        };
+        let none = if log { f32::NEG_INFINITY } else { 0.0 };
+        for (r, (row, values)) in input
+            .chunks_exact(len)
+            .zip(out.chunks_exact_mut(len))
+            .enumerate()
+        {
+            let left_out = mask.map(|(rows, at)| rows.row(at + r * len));
+            let row = match left_out {
+                Some((data, base, step)) => {
+                    for (k, (cell, &v)) in kept.iter_mut().zip(row).enumerate() {
+                        *cell = if data[base + k * step] {
+                            f32::NEG_INFINITY
+                        } else {
+                            v
+                        };
+                    }
+                    &kept[..]
                 }
-                let rest = T::total(&terms);
-                let offset = log1p_of_rest(rest);
-                let top = max_val.wide();
-                for (o, &v) in out_row.iter_mut().zip(in_row) {
-                    *o = T::log_probability(v, top, offset);
-                }
-            } else {
-                let total = T::total(&terms);
-                let recip = total.recip();
-                for (o, &t) in out_row.iter_mut().zip(&terms) {
-                    *o = T::share(t, total, recip);
+                None => row,
+            };
+            let top = slice_max(row);
+            if !(top.is_finite() && certified_row(row, values, top, &mut terms, log)) {
+                let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+                softmax_row_values(row, values, shifted, log);
+            }
+            if let Some((data, base, step)) = left_out {
+                for (k, cell) in values.iter_mut().enumerate() {
+                    if data[base + k * step] {
+                        *cell = none;
+                    }
                 }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    fn body_avx2<T: ShiftedExp, const LOG: bool>(input: &[T], out: &mut [T], len: usize) {
-        body::<T, LOG>(input, out, len)
+    fn body_avx2(input: &[f32], out: &mut [f32], len: usize, log: bool, mask: Rows<'_, '_>) {
+        body(input, out, len, log, mask)
     }
     #[cfg(target_arch = "x86_64")]
     if crate::ops::simd::simd_capabilities().avx2_fma {
         // SAFETY: avx2 and fma were detected on this CPU.
-        return unsafe { body_avx2::<T, LOG>(input, out, len) };
+        return unsafe { body_avx2(input, out, len, log, mask) };
     }
-    body::<T, LOG>(input, out, len)
+    body(input, out, len, log, mask)
 }
 
-/// `softmax` restricted to the unmasked positions.
-///
-/// Masked entries take no part in the max or the sum and come out as 0. A slice
-/// with no unmasked entry -- or whose unmasked entries are all `-inf` -- is all
-/// zeros rather than NaN, and one with an unmasked NaN is NaN at every unmasked
-/// entry.
-fn masked_softmax_core<T: ShiftedExp + Send + Sync>(
-    input_data: &[T],
-    output_slice: &mut [T],
-    mask_data: &[bool],
-    tensor_shape: &Shape,
-    mask_shape: &Shape,
-    dim: usize,
-) -> Result<()> {
-    let dims = tensor_shape.dims();
-    let Some((dim_size, after, group)) = softmax_geometry(dims, dim) else {
-        return Ok(());
-    };
-    let neg_inf = T::neg_infinity();
+/// A mask's entries for the rows of a softmax along an axis past which every
+/// axis is of one entry: each row's first, found once a row, and the step
+/// from one to the next, zero where the mask is broadcast along that axis. Found for each entry, a
+/// broadcast mask's index took a division a dimension: on eight by eight
+/// heads of 256 by 256 scores under one `[256, 256]` mask, that was most of
+/// the time.
+pub(crate) struct MaskRows<'a> {
+    data: &'a [bool],
+    dims: &'a [usize],
+    mask_dims: &'a [usize],
+    strides: Option<(Strides, Strides)>,
+    step: usize,
+}
 
-    // Resolving a mask position through one walker is what lets the passes
-    // below read the same whether or not the mask is broadcast; spelling the
-    // lookup out inline needed six copies of it.
-    let walk = MaskWalk::new(mask_data, tensor_shape, mask_shape, dim, after);
+impl<'a> MaskRows<'a> {
+    /// For rows along `dim`, past which every axis is of one entry.
+    fn new(input: &'a Tensor, mask: &'a Tensor, dim: usize) -> Result<Self> {
+        let data = mask.data().as_bool_slice().ok_or_else(|| {
+            MinitensorError::internal_error("Failed to get bool slice from mask tensor")
+        })?;
+        let (dims, mask_dims) = (input.shape().dims(), mask.shape().dims());
+        let strides = (mask_dims != dims).then(|| {
+            (
+                Strides::from_shape(input.shape()),
+                Strides::from_shape(mask.shape()),
+            )
+        });
+        // A shorter mask lines up with the input from the right; one of a
+        // single entry along `dim`, or none, serves the whole row.
+        let step = match &strides {
+            None => 1,
+            Some((_, mask_strides)) => match dim.checked_sub(dims.len() - mask_dims.len()) {
+                Some(axis) if mask_dims[axis] > 1 => mask_strides.as_slice()[axis],
+                _ => 0,
+            },
+        };
+        Ok(Self {
+            data,
+            dims,
+            mask_dims,
+            strides,
+            step,
+        })
+    }
 
-    par_out_chunks_gated(
-        output_slice,
-        group,
-        EXPENSIVE_PAR_THRESHOLD,
-        &|block_offset, out_block| {
-            let in_block = &input_data[block_offset..block_offset + out_block.len()];
-            // A slice's terms in float64, to the one rounding of each result.
-            let mut terms = vec![0.0f64; dim_size];
-            for base in 0..after {
-                let row = walk.row(block_offset + base);
-                let mut max_val = neg_inf;
-                let mut has_unmasked = false;
-                for k in 0..dim_size {
-                    if !walk.masked(row, k) {
-                        has_unmasked = true;
-                        let v = in_block[base + k * after];
-                        if v > max_val {
-                            max_val = v;
-                        }
-                    }
-                }
-                if !has_unmasked {
-                    for k in 0..dim_size {
-                        out_block[base + k * after] = T::zero();
-                    }
-                    continue;
-                }
-                if max_val.is_infinite() {
-                    let (infinities, nan) = infinite_slice_parts(
-                        (0..dim_size)
-                            .filter(|&k| !walk.masked(row, k))
-                            .map(|k| in_block[base + k * after]),
-                    );
-                    for k in 0..dim_size {
-                        let idx = base + k * after;
-                        out_block[idx] = if walk.masked(row, k) {
-                            T::zero()
-                        } else {
-                            infinite_slice_value::<T, false>(in_block[idx], infinities, nan)
-                        };
-                    }
-                    continue;
-                }
-                masked_terms(in_block, base, after, max_val, &mut terms, |k| {
-                    walk.masked(row, k)
-                });
-                // Totalled and divided in float64, rounded once.
-                let sum = T::total(&terms);
-                if sum.is_nan() {
-                    // An unmasked NaN: the masked entries still take no part,
-                    // and are zero as they are on every other path, where
-                    // divided by the NaN total they came out NaN themselves.
-                    for k in 0..dim_size {
-                        out_block[base + k * after] = if walk.masked(row, k) {
-                            T::zero()
-                        } else {
-                            T::nan()
-                        };
-                    }
-                    continue;
-                }
-                let recip = sum.recip();
-                for (k, &term) in terms.iter().enumerate() {
-                    out_block[base + k * after] = if sum != 0.0 {
-                        T::share(term, sum, recip)
-                    } else {
-                        T::narrow(term)
-                    };
-                }
+    /// The mask, the index of the entry of the row that starts at `start`,
+    /// and the step along it.
+    #[inline]
+    fn row(&self, start: usize) -> (&'a [bool], usize, usize) {
+        let base = match &self.strides {
+            Some((out_strides, mask_strides)) => broadcast_mask_index(
+                start,
+                self.dims,
+                out_strides.as_slice(),
+                self.mask_dims,
+                mask_strides.as_slice(),
+            ),
+            None => start,
+        };
+        (self.data, base, self.step)
+    }
+}
+
+/// One row of [`last_axis_rows`] whose largest entry `top` is finite: true
+/// where every value is certified, and false where the row is to be taken
+/// again.
+#[inline(always)]
+fn certified_row(row: &[f32], out: &mut [f32], top: f32, terms: &mut [f64], log: bool) -> bool {
+    let m = f64::from(top);
+    <f32 as ShiftedExp>::exp_shifted_into(row, top, terms);
+    // Each difference's trailing part put back to first order; below
+    // `e^-700` an exponential is floored there, at most that much too large.
+    let floor = 2f64.powi(-1009);
+    let mut floored = 0usize;
+    for (term, &v) in terms.iter_mut().zip(row) {
+        let (high, low) = two_sum(f64::from(v), -m);
+        if high >= -700.0 {
+            *term *= 1.0 + low;
+        } else if high != f64::NEG_INFINITY {
+            floored += 1;
+        }
+    }
+    let excess = floored as f64 * floor;
+    if log {
+        // `(v - m) - log1p(R)`, `R` the others' sum, as a two-sum's pair:
+        // all but `log1p(R)` exact.
+        let at = first_position(row, top);
+        let lead = at.map_or(0.0, |c| std::mem::take(&mut terms[c]));
+        let offset = carried_sum(terms).ln_1p();
+        if let Some(c) = at {
+            terms[c] = lead;
+        }
+        for (cell, &v) in out.iter_mut().zip(row) {
+            let (high, low) = two_sum(f64::from(v), -m);
+            if high == f64::NEG_INFINITY {
+                *cell = f32::NEG_INFINITY;
+                continue;
             }
-        },
-    );
-
-    Ok(())
-}
-
-/// The float64 terms `exp(x - max)` of one slice of a masked softmax, the
-/// slice at `base` in steps of `after`; a masked position's term is zero. A
-/// contiguous slice goes through the vectorized kernel and has its masked
-/// terms zeroed after, where a strided one takes them one at a time.
-#[inline]
-fn masked_terms<T: ShiftedExp>(
-    in_block: &[T],
-    base: usize,
-    after: usize,
-    max_val: T,
-    terms: &mut [f64],
-    masked: impl Fn(usize) -> bool,
-) {
-    if after == 1 {
-        T::exp_shifted_into(in_block, max_val, terms);
-        for (k, term) in terms.iter_mut().enumerate() {
-            if masked(k) {
-                *term = 0.0;
+            let (sum, first) = two_sum(high, -offset);
+            let (value, second) = two_sum(sum, low);
+            let bound = 2f64.powi(-46) * offset + excess + 2f64.powi(-104) * value.abs();
+            match certified(value, first + second, bound) {
+                Some(narrow) => *cell = narrow,
+                None => return false,
             }
         }
     } else {
-        let top = max_val.wide();
-        for (k, term) in terms.iter_mut().enumerate() {
-            *term = if masked(k) {
-                0.0
-            } else {
-                exp_difference(in_block[base + k * after].wide(), top)
-            };
-        }
-    }
-}
-
-macro_rules! softmax_entry {
-    ($name:ident, $core:ident, $as_input:ident, $as_output:ident) => {
-        pub(crate) fn $name(
-            tensor: &Tensor,
-            output_data: &mut TensorData,
-            dim: usize,
-        ) -> Result<()> {
-            let input_data = tensor.data().$as_input().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get input slice from tensor")
-            })?;
-            let output_slice = output_data.$as_output().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get mutable output slice from data")
-            })?;
-            $core(input_data, output_slice, tensor.shape().dims(), dim)
-        }
-    };
-}
-
-macro_rules! masked_softmax_entry {
-    ($name:ident, $core:ident, $as_input:ident, $as_output:ident) => {
-        pub(crate) fn $name(
-            tensor: &Tensor,
-            mask: &Tensor,
-            output_data: &mut TensorData,
-            dim: usize,
-        ) -> Result<()> {
-            let input_data = tensor.data().$as_input().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get input slice from tensor")
-            })?;
-            let mask_data = mask.data().as_bool_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get bool slice from mask tensor")
-            })?;
-            let output_slice = output_data.$as_output().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get mutable output slice from data")
-            })?;
-            $core(
-                input_data,
-                output_slice,
-                mask_data,
-                tensor.shape(),
-                mask.shape(),
-                dim,
-            )
-        }
-    };
-}
-
-softmax_entry!(softmax_f32, softmax_core, as_f32_slice, as_f32_slice_mut);
-softmax_entry!(softmax_f64, softmax_core, as_f64_slice, as_f64_slice_mut);
-masked_softmax_entry!(
-    masked_softmax_f32,
-    masked_softmax_core,
-    as_f32_slice,
-    as_f32_slice_mut
-);
-masked_softmax_entry!(
-    masked_softmax_f64,
-    masked_softmax_core,
-    as_f64_slice,
-    as_f64_slice_mut
-);
-
-/// `log_softmax` along `dim`, via the shifted log-sum-exp so the exponentials
-/// cannot overflow.
-fn log_softmax_core<T: ShiftedExp + Send + Sync>(
-    input_data: &[T],
-    output_slice: &mut [T],
-    dims: &[usize],
-    dim: usize,
-) -> Result<()> {
-    let Some((dim_size, after, group)) = softmax_geometry(dims, dim) else {
-        return Ok(());
-    };
-    let neg_inf = T::neg_infinity();
-
-    // The same one-block case `softmax_core` bands, for the same reason: along
-    // the first axis the block split has nothing to hand out.
-    let band_rows = dim_size.div_ceil(softmax_bands(dim_size, after));
-    if output_slice.len() == group && band_rows < dim_size {
-        // The exponentials land in the output on the way to their sums; the
-        // final pass overwrites them from the input, so lending the buffer out
-        // costs nothing.
-        let (col_max, totals) =
-            banded_columns::<T, true>(input_data, output_slice, after, band_rows);
-        let offsets = log_offsets(&col_max, &totals);
-        par_out_chunks(output_slice, band_rows * after, &|start, out_band| {
-            let in_band = &input_data[start..start + out_band.len()];
-            subtract_columns(in_band, out_band, &col_max, &offsets, after);
-        });
-        settle_infinite_columns::<T, true>(input_data, output_slice, &col_max, after);
-        return Ok(());
-    }
-
-    if after == 1 {
-        // Log-softmax over the last (contiguous) dimension.
-        par_out_chunks_gated(
-            output_slice,
-            rows_per_task(dim_size) * dim_size,
-            T::SPLIT_THRESHOLD,
-            &|offset, out_rows| {
-                let in_rows = &input_data[offset..offset + out_rows.len()];
-                last_axis_rows::<T, true>(in_rows, out_rows, dim_size);
-            },
-        );
-        return Ok(());
-    }
-
-    par_out_chunks_gated(
-        output_slice,
-        group,
-        T::SPLIT_THRESHOLD,
-        &|block_offset, out_block| {
-            let in_block = &input_data[block_offset..block_offset + out_block.len()];
-            // Non-last dimension: process the `[dim_size, after]` block
-            // column-wise with `after`-sized accumulators so every pass is
-            // contiguous instead of striding by `after`.
-            let mut col_logsum = vec![neg_inf; after];
-            for k in 0..dim_size {
-                let row = &in_block[k * after..k * after + after];
-                for (m, &v) in col_logsum.iter_mut().zip(row) {
-                    if v > *m {
-                        *m = v;
-                    }
-                }
+        let reciprocal = 1.0 / carried_sum(terms);
+        for ((cell, &term), &v) in out.iter_mut().zip(terms.iter()).zip(row) {
+            // Below `e^-700` a share is a zero of float32.
+            if f64::from(v) - m < -700.0 {
+                *cell = 0.0;
+                continue;
             }
-            let col_max = col_logsum;
-            let totals = exp_columns_into::<T, true>(in_block, None, &col_max, after);
-            // A `-inf` column stays `-inf`, so all its outputs are `-inf`.
-            let offsets = log_offsets(&col_max, &totals);
-            subtract_columns(in_block, out_block, &col_max, &offsets, after);
-            settle_infinite_columns::<T, true>(in_block, out_block, &col_max, after);
-        },
-    );
-
-    Ok(())
-}
-
-/// `log_softmax` restricted to the unmasked positions.
-///
-/// Masked entries take no part in the max or the log-sum and come out as
-/// `-inf`, as does every entry of a slice with no unmasked value (or whose
-/// unmasked values are all `-inf`). An unmasked NaN makes every unmasked entry
-/// of its slice NaN.
-fn masked_log_softmax_core<T: ShiftedExp + Send + Sync>(
-    input_data: &[T],
-    output_slice: &mut [T],
-    mask_data: &[bool],
-    tensor_shape: &Shape,
-    mask_shape: &Shape,
-    dim: usize,
-) -> Result<()> {
-    let dims = tensor_shape.dims();
-    let Some((dim_size, after, group)) = softmax_geometry(dims, dim) else {
-        return Ok(());
-    };
-    let neg_inf = T::neg_infinity();
-
-    // One walker for the mask lookup, so the three passes below read the same
-    // whether or not the mask is broadcast. Writing the branch at the top level
-    // instead meant two copies of the whole kernel, each with three inlined
-    // copies of this lookup.
-    let walk = MaskWalk::new(mask_data, tensor_shape, mask_shape, dim, after);
-
-    par_out_chunks_gated(
-        output_slice,
-        group,
-        EXPENSIVE_PAR_THRESHOLD,
-        &|block_offset, out_block| {
-            let in_block = &input_data[block_offset..block_offset + out_block.len()];
-            let mut terms = vec![0.0f64; dim_size];
-            for base in 0..after {
-                let row = walk.row(block_offset + base);
-                let mut max_val = neg_inf;
-                let mut has_unmasked = false;
-                for k in 0..dim_size {
-                    if !walk.masked(row, k) {
-                        has_unmasked = true;
-                        let v = in_block[base + k * after];
-                        if v > max_val {
-                            max_val = v;
-                        }
-                    }
-                }
-                if !has_unmasked {
-                    for k in 0..dim_size {
-                        out_block[base + k * after] = neg_inf;
-                    }
-                    continue;
-                }
-                if max_val.is_infinite() {
-                    let (infinities, nan) = infinite_slice_parts(
-                        (0..dim_size)
-                            .filter(|&k| !walk.masked(row, k))
-                            .map(|k| in_block[base + k * after]),
-                    );
-                    for k in 0..dim_size {
-                        let idx = base + k * after;
-                        out_block[idx] = if walk.masked(row, k) {
-                            neg_inf
-                        } else {
-                            infinite_slice_value::<T, true>(in_block[idx], infinities, nan)
-                        };
-                    }
-                    continue;
-                }
-                masked_terms(in_block, base, after, max_val, &mut terms, |k| {
-                    walk.masked(row, k)
-                });
-                // A term of one, the maximum's, is counted apart; see
-                // `ExpTotal`.
-                let mut ones = 0.0;
-                for term in terms.iter_mut() {
-                    if *term == 1.0 {
-                        ones += 1.0;
-                        *term = 0.0;
-                    }
-                }
-                let offset = ExpTotal {
-                    ones,
-                    rest: T::total(&terms),
-                }
-                .ln();
-                let top = max_val.wide();
-                for k in 0..dim_size {
-                    let idx = base + k * after;
-                    out_block[idx] = if walk.masked(row, k) {
-                        neg_inf
-                    } else {
-                        T::log_probability(in_block[idx], top, offset)
-                    };
-                }
+            let share = term * reciprocal;
+            let bound = share * (2f64.powi(-46) + excess) + 2f64.powi(-1070);
+            match certified(share, 0.0, bound) {
+                Some(narrow) => *cell = narrow,
+                None => return false,
             }
-        },
-    );
-
-    Ok(())
+        }
+    }
+    true
 }
 
-softmax_entry!(
-    log_softmax_f32,
-    log_softmax_core,
-    as_f32_slice,
-    as_f32_slice_mut
-);
-softmax_entry!(
-    log_softmax_f64,
-    log_softmax_core,
-    as_f64_slice,
-    as_f64_slice_mut
-);
-masked_softmax_entry!(
-    masked_log_softmax_f32,
-    masked_log_softmax_core,
-    as_f32_slice,
-    as_f32_slice_mut
-);
-masked_softmax_entry!(
-    masked_log_softmax_f64,
-    masked_log_softmax_core,
-    as_f64_slice,
-    as_f64_slice_mut
-);
+/// The float32 nearest every number within `bound` of `value + rest`, a
+/// two-sum's pair, where that is one value: the lanes' test first, which
+/// nearly always settles it, and a halfway point `value` past which `rest`
+/// lies.
+#[inline(always)]
+fn certified(value: f64, rest: f64, bound: f64) -> Option<f32> {
+    let (narrow, clear) = <f32 as Output>::settle_lanes(value, rest, bound);
+    if clear {
+        Some(narrow)
+    } else {
+        <f32 as Output>::past_halfway(value, rest, bound)
+    }
+}
