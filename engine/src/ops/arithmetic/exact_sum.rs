@@ -1022,6 +1022,21 @@ pub(crate) fn mean_to<I: Element, T: Output>(values: &[I]) -> T {
     Reduction::Mean.of_values(values, true)
 }
 
+/// The value nearest the exact sum of `values` over `count`, a mean over a
+/// count of the caller's: the batch a `batchmean` divides by rather than the
+/// values. Over a count of zero, what the sum over zero is.
+pub(crate) fn sum_over_to<I: Element, T: Output>(values: &[I], count: usize) -> T {
+    if count == values.len() {
+        return mean_to(values);
+    }
+    if count == 0 {
+        return T::narrow(sum_to::<I, f64>(values) / 0.0);
+    }
+    carried_with(values, true)
+        .divided(count)
+        .unwrap_or_else(|| sum_over(values, count as u64))
+}
+
 /// [`sum_to`] for float64.
 pub(crate) fn sum_f64(values: &[f64]) -> f64 {
     sum_to(values)

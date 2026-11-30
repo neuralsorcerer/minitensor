@@ -1501,15 +1501,12 @@ pub(crate) fn reduce_detached(
     mean_denominator: f64,
     batchmean_denominator: Option<f64>,
 ) -> Result<Tensor> {
-    let divide_sum = |denominator: f64| -> Result<Tensor> {
-        divide_by_scalar(&sum_all_elements(&values)?, denominator)
-    };
-
     match reduction {
-        "mean" => divide_sum(mean_denominator),
-        "batchmean" if batchmean_denominator.is_some() => {
-            divide_sum(batchmean_denominator.expect("checked by the guard"))
-        }
+        "mean" => mean_over(&values, mean_denominator),
+        "batchmean" if batchmean_denominator.is_some() => mean_over(
+            &values,
+            batchmean_denominator.expect("checked by the guard"),
+        ),
         "sum" => sum_all_elements(&values),
         "none" => Ok(values),
         _ => Err(invalid_reduction(

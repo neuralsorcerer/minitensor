@@ -58,40 +58,34 @@ pub(crate) fn sum_all_elements(tensor: &Tensor) -> Result<Tensor> {
     ))
 }
 
-/// Divide tensor by a scalar value
-pub(crate) fn divide_by_scalar(tensor: &Tensor, scalar: f64) -> Result<Tensor> {
-    let output_data = match tensor.dtype() {
+/// The sum of a tensor's values over `count`, as a 0-d tensor: the exact
+/// sum over the count rounded once to the tensor's dtype, the count itself
+/// exact however large. A loss's mean and `batchmean`.
+pub(crate) fn mean_over(tensor: &Tensor, count: f64) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::sum_over_to;
+    let values = tensor.contiguous()?;
+    let count = count as usize;
+    let missing = || MinitensorError::internal_error("Failed to get a float slice");
+    let output_data = match values.dtype() {
         DataType::Float32 => {
-            let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f32 slice from tensor")
-            })?;
-            let scalar_f32 = scalar as f32;
-            TensorData::from_vec::<f32>(
-                unary_map(input_data, |v: f32| v / scalar_f32),
-                DataType::Float32,
-                tensor.device(),
-            )
+            let data = values.data().as_f32_slice().ok_or_else(missing)?;
+            let mean = sum_over_to::<f32, f32>(data, count);
+            TensorData::from_vec::<f32>(vec![mean], DataType::Float32, values.device())
         }
         DataType::Float64 => {
-            let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f64 slice from tensor")
-            })?;
-            TensorData::from_vec::<f64>(
-                unary_map(input_data, |v: f64| v / scalar),
-                DataType::Float64,
-                tensor.device(),
-            )
+            let data = values.data().as_f64_slice().ok_or_else(missing)?;
+            let mean = sum_over_to::<f64, f64>(data, count);
+            TensorData::from_vec::<f64>(vec![mean], DataType::Float64, values.device())
         }
         _ => {
             return Err(MinitensorError::invalid_operation(
-                "Division only supported for floating point tensors",
+                "A mean is only taken of floating point tensors",
             ));
         }
     };
-
     Ok(Tensor::new(
         Arc::new(output_data),
-        tensor.shape().clone(),
+        Shape::scalar(),
         tensor.dtype(),
         tensor.device(),
         tensor.requires_grad(),

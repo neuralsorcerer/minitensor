@@ -3645,6 +3645,13 @@ past 2^24 for float32 predictions, or 2^53 for float64 ones. `log_cosh_loss`
 took the difference rounded to the predictions' dtype, 2^-24 of it for
 float32. A Python int, or a list of them, is read the same way.
 
+A loss's `reduction="mean"`, and `kl_div`'s `"batchmean"`, is the float nearest
+the exact sum of its terms over their count -- or over the batch for
+`"batchmean"` -- for `cross_entropy`, `focal_loss`, both binary cross entropies,
+`kl_div` and `log_cosh_loss`. Their sum was rounded and then divided, a fifth
+to two-fifths of the means not the nearest, and a float32 count was rounded to
+float32 itself, so that a mean over 2^24 + 1 terms divided by 2^24.
+
 ```python
 import minitensor as mt
 from minitensor import functional as F
