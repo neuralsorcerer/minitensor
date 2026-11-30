@@ -789,6 +789,38 @@ fn cross_entropy(
     Ok(PyTensor::from_tensor(result))
 }
 
+/// Cross entropy against class indices with `weight` per class and the positions holding `ignore_index` left out whole, each slope rounded once; None where a row's weight times an incoming gradient, or the weights' total, may not be exact, for the caller to compose.
+#[pyfunction]
+#[pyo3(name = "_cross_entropy_rows", signature = (input, target, reduction, dim, weight, ignore_index))]
+fn cross_entropy_rows(
+    input: &Bound<PyAny>,
+    target: &Bound<PyAny>,
+    reduction: &str,
+    dim: isize,
+    weight: Option<&Bound<PyAny>>,
+    ignore_index: i64,
+) -> PyResult<Option<PyTensor>> {
+    let input_tensor = class_operand(input)?;
+    let target_tensor = class_operand(target)?;
+    let weight_tensor = weight.map(class_operand).transpose()?;
+    let axis = engine::ops::normalize_dim_named(
+        dim,
+        input_tensor.ndim(),
+        "cross_entropy: dim (the class axis)",
+    )
+    .map_err(_convert_error)?;
+    let result = engine::ops::loss::cross_entropy_rows(
+        &input_tensor,
+        &target_tensor,
+        reduction,
+        axis,
+        weight_tensor.as_ref(),
+        ignore_index,
+    )
+    .map_err(_convert_error)?;
+    Ok(result.map(PyTensor::from_tensor))
+}
+
 /// Zero each element independently with probability `p` and rescale the rest by `1/(1-p)`, so the mean is unchanged. A no-op when `training` is false.
 #[pyfunction(name = "dropout")]
 #[pyo3(signature = (input, p=0.5, training=true))]

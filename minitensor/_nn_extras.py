@@ -52,6 +52,7 @@ Tensor = _C.Tensor
 _F = _C.functional
 # The engine's kernels, taken before the functions below replace them in `nn`.
 _cross_entropy_kernel = _C.nn.cross_entropy
+_cross_entropy_rows = _C.nn._cross_entropy_rows
 _avg_pool3d_kernel = _C.nn.avg_pool3d
 _max_pool3d_kernel = _C.nn.max_pool3d
 _conv3d_kernel = _C.nn.conv3d
@@ -227,6 +228,16 @@ def cross_entropy(
         return _cross_entropy_kernel(scores, labels, reduction, dim)
     if not smoothing and weight is None and not bool(_F.any(labels == ignore_index)):
         return _cross_entropy_kernel(scores, labels, reduction, dim)
+    per_class = None if weight is None else _atleast_tensor(weight)
+    if not smoothing and (per_class is None or not per_class.requires_grad):
+        # The kernel's own slopes, each row's weighed by its class and an
+        # ignored row's left out; none where a weight times the incoming
+        # gradient might not be exact, which the composition below takes.
+        loss = _cross_entropy_rows(
+            scores, labels, reduction, dim, per_class, ignore_index
+        )
+        if loss is not None:
+            return loss
 
     axis = dim + scores.ndim() if dim < 0 else dim
     if not 0 <= axis < scores.ndim():

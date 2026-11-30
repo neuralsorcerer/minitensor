@@ -13,7 +13,7 @@ use crate::ops::map::par_out_chunks_gated;
 use crate::{
     autograd::{
         BCELossBackward, BCEWithLogitsLossBackward, CrossEntropyLossBackward, FocalLossBackward,
-        KLDivLossBackward, NoGradGuard, RegressionLossBackward,
+        KLDivLossBackward, NoGradGuard, RegressionLossBackward, RowWeights,
     },
     error::{MinitensorError, Result},
     ops::{
@@ -197,6 +197,18 @@ pub fn cross_entropy_loss(
     targets: &Tensor,
     reduction: &str,
 ) -> Result<Tensor> {
+    cross_entropy_loss_with(predictions, targets, reduction, None)
+}
+
+/// [`cross_entropy_loss`] with each row weighed by `rows`, where its targets
+/// are class indices.
+#[inline(never)]
+fn cross_entropy_loss_with(
+    predictions: &Tensor,
+    targets: &Tensor,
+    reduction: &str,
+    rows: Option<RowWeights>,
+) -> Result<Tensor> {
     // Validate inputs
     validate_classification_inputs(predictions, targets, false)?;
 
@@ -242,20 +254,24 @@ pub fn cross_entropy_loss(
         // Both gradients are taken from the logits themselves (see
         // `entropy_slopes` and `dense_entropy_slopes`), which the backward
         // keeps in place of the probabilities.
-        let per_sample = if index_targets {
-            nll_from_indices(&log_predictions, targets)?
+        if let Some(rows) = &rows {
+            weighted_entropy(&log_predictions, rows, reduction)?
         } else {
-            let one_hot = targets_one_hot
-                .as_ref()
-                .expect("dense targets prepared above");
-            let nll = negative_log_likelihood(&log_predictions, one_hot)?;
-            sum(&nll, Some(vec![1]), false)?
-        };
+            let per_sample = if index_targets {
+                nll_from_indices(&log_predictions, targets)?
+            } else {
+                let one_hot = targets_one_hot
+                    .as_ref()
+                    .expect("dense targets prepared above");
+                let nll = negative_log_likelihood(&log_predictions, one_hot)?;
+                sum(&nll, Some(vec![1]), false)?
+            };
 
-        // Averaged over samples, not elements: only the true-class term per
-        // sample is non-zero.
-        let batch = per_sample.shape().dims().first().copied().unwrap_or(1) as f64;
-        reduce_detached(per_sample, reduction, batch, None)?
+            // Averaged over samples, not elements: only the true-class term per
+            // sample is non-zero.
+            let batch = per_sample.shape().dims().first().copied().unwrap_or(1) as f64;
+            reduce_detached(per_sample, reduction, batch, None)?
+        }
     };
 
     // Set up gradient function if needed
@@ -276,6 +292,7 @@ pub fn cross_entropy_loss(
             logits: Some(predictions.detach()),
             targets: targets_one_hot.map(|t| t.detach()),
             target_indices: index_targets.then(|| targets.detach()),
+            rows,
         });
 
         let mut loss_with_grad = loss.requires_grad_(true);
@@ -353,6 +370,173 @@ pub fn cross_entropy(
     reduction: &str,
     dim: usize,
 ) -> Result<Tensor> {
+    let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
+    let loss = cross_entropy_loss(&pred_2d, &tgt_flat, reduction)?;
+    restored(loss, input, dim, reduction)
+}
+
+/// Cross entropy against class indices with `weight` per class and the
+/// positions whose target is `ignore_index` left out whole, as
+/// [`cross_entropy`] takes it without them: each slope in the logits rounded
+/// once, and the loss the float nearest its rows' rounded terms weighed and
+/// summed, over the weights' total for a mean.
+///
+/// None where a row's weight times an incoming gradient, or the weights'
+/// total for a mean, may not be exact in float64 -- float64 logits beside
+/// class weights, or a total past 53 bits -- which the caller composes
+/// instead.
+pub fn cross_entropy_rows(
+    input: &Tensor,
+    target: &Tensor,
+    reduction: &str,
+    dim: usize,
+    weight: Option<&Tensor>,
+    ignore_index: i64,
+) -> Result<Option<Tensor>> {
+    if !matches!(target.dtype(), DataType::Int32 | DataType::Int64)
+        || target.ndim() + 1 != input.ndim()
+    {
+        return Err(MinitensorError::invalid_operation(
+            "cross_entropy weighs rows against class indices only",
+        ));
+    }
+    check_reduction(reduction, false)?;
+    if weight.is_some() && input.dtype() == DataType::Float64 {
+        return Ok(None);
+    }
+    let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
+    let classes = pred_2d.shape().dims()[1];
+    let Some(rows) = row_weights(&tgt_flat, weight, ignore_index, classes, input.dtype())? else {
+        return Ok(None);
+    };
+    if reduction == "mean" && rows.total.is_nan() {
+        return Ok(None);
+    }
+    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows))?;
+    restored(loss, input, dim, reduction).map(Some)
+}
+
+/// Each row's class, weight and their total for [`cross_entropy_rows`]: a
+/// row whose target is `ignore_index` one past the classes and weighed by
+/// nothing, and any other the weight of its class, in the logits' `dtype`;
+/// None where the total may not be exact in float64. An index outside the
+/// classes that is not the one ignored is refused.
+fn row_weights(
+    targets: &Tensor,
+    weight: Option<&Tensor>,
+    ignore_index: i64,
+    classes: usize,
+    dtype: DataType,
+) -> Result<Option<RowWeights>> {
+    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
+    let targets = targets.contiguous()?;
+    let indices: Vec<i64> = match targets.dtype() {
+        DataType::Int32 => (targets.data().as_i32_slice().ok_or_else(missing)?)
+            .iter()
+            .map(|&index| i64::from(index))
+            .collect(),
+        _ => targets.data().as_i64_slice().ok_or_else(missing)?.to_vec(),
+    };
+    let per_class = match weight {
+        None => None,
+        Some(weight) => {
+            if weight.ndim() != 1 || weight.numel() != classes {
+                return Err(MinitensorError::invalid_argument(format!(
+                    "cross_entropy expects one weight per class ({classes}), got {:?}",
+                    weight.shape().dims()
+                )));
+            }
+            // In the logits' dtype, as the loss weighs by them.
+            let weight = weight
+                .astype(dtype)?
+                .astype(DataType::Float64)?
+                .contiguous()?;
+            Some(weight.data().as_f64_slice().ok_or_else(missing)?.to_vec())
+        }
+    };
+    let (mut targets, mut weights) = (Vec::new(), Vec::new());
+    let (mut total, mut exact) = (0.0f64, true);
+    for &index in &indices {
+        let (class, w) = if index == ignore_index {
+            (classes, 0.0)
+        } else {
+            let class = checked_index_from_i64(index, classes)?;
+            (class, per_class.as_ref().map_or(1.0, |w| w[class]))
+        };
+        let (sum, error) = crate::ops::arithmetic::rounded_once::two_sum(total, w);
+        exact &= error == 0.0;
+        total = sum;
+        targets.push(class);
+        weights.push(w);
+    }
+    Ok(exact.then_some(RowWeights {
+        targets,
+        weights,
+        total,
+    }))
+}
+
+/// A weighted or ignoring cross entropy's loss from its rows'
+/// log-probabilities: each kept row's term `-log p_t`, as rounded, times its
+/// weight, rounded once for `none`; their weighted sum, or that over the
+/// weights' total for a mean, the float nearest it. An ignored row's term is
+/// `+0`, whatever its log-probabilities hold, and takes no part.
+fn weighted_entropy(
+    log_predictions: &Tensor,
+    rows: &RowWeights,
+    reduction: &str,
+) -> Result<Tensor> {
+    fn picked<T: Copy + Default + std::ops::Sub<Output = T>>(
+        log_p: &[T],
+        classes: usize,
+        targets: &[usize],
+    ) -> Vec<T> {
+        let zero = T::default();
+        let term = |(r, &t): (usize, &usize)| {
+            if t < classes {
+                zero - log_p[r * classes + t]
+            } else {
+                zero
+            }
+        };
+        targets.iter().enumerate().map(term).collect()
+    }
+    let missing = || MinitensorError::internal_error("cross_entropy: bad log-probabilities");
+    let classes = log_predictions.size(log_predictions.ndim() - 1)?;
+    let (dtype, device) = (log_predictions.dtype(), log_predictions.device());
+    let log_p = log_predictions.contiguous()?;
+    let (terms, weights) = if dtype == DataType::Float32 {
+        let p = log_p.data().as_f32_slice().ok_or_else(missing)?;
+        // Each weight a float32 already, in the logits' dtype.
+        let weights = rows.weights.iter().map(|&w| w as f32).collect::<Vec<_>>();
+        let terms = picked(p, classes, &rows.targets);
+        (
+            TensorData::from_vec(terms, dtype, device),
+            TensorData::from_vec(weights, dtype, device),
+        )
+    } else {
+        let p = log_p.data().as_f64_slice().ok_or_else(missing)?;
+        let terms = picked(p, classes, &rows.targets);
+        let weights = rows.weights.clone();
+        (
+            TensorData::from_vec(terms, dtype, device),
+            TensorData::from_vec(weights, dtype, device),
+        )
+    };
+    let shape = Shape::new(vec![rows.targets.len()]);
+    let terms = Tensor::new(Arc::new(terms), shape.clone(), dtype, device, false);
+    let weights = Tensor::new(Arc::new(weights), shape, dtype, device, false);
+    match reduction {
+        "none" => crate::ops::arithmetic::mul(&terms, &weights),
+        "sum" => crate::ops::linalg::vecdot(&terms, &weights, 0),
+        _ => crate::ops::reduction::weighted_mean(&terms, &weights, None, false, dtype),
+    }
+}
+
+/// `input` with its class axis `dim` moved last and the rest flattened into
+/// rows, and `target` flattened to match.
+#[inline(never)]
+fn class_rows(input: &Tensor, target: &Tensor, dim: usize) -> Result<(Tensor, Tensor)> {
     let ndim = input.ndim();
     if dim >= ndim {
         return Err(MinitensorError::dim_out_of_range_with_context(
@@ -384,9 +568,12 @@ pub fn cross_entropy(
     } else {
         tgt.reshape(Shape::new(vec![flat_size]))?
     };
+    Ok((pred_2d, tgt_flat))
+}
 
-    let loss = cross_entropy_loss(&pred_2d, &tgt_flat, reduction)?;
-
+/// A loss over [`class_rows`]' rows in `input`'s shape without its class
+/// axis, where it is one a row.
+fn restored(loss: Tensor, input: &Tensor, dim: usize, reduction: &str) -> Result<Tensor> {
     if reduction == "none" {
         // Restore the original shape without the class dimension
         let out_shape: Vec<usize> = input
