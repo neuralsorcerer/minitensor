@@ -791,7 +791,10 @@ fn cross_entropy(
 
 /// Cross entropy against class indices with `weight` per class and the positions holding `ignore_index` left out whole, each slope rounded once; None where a row's weight times an incoming gradient, or the weights' total, may not be exact, for the caller to compose.
 #[pyfunction]
-#[pyo3(name = "_cross_entropy_rows", signature = (input, target, reduction, dim, weight, ignore_index))]
+#[pyo3(
+    name = "_cross_entropy_rows",
+    signature = (input, target, reduction, dim, weight, ignore_index, label_smoothing = 0.0)
+)]
 fn cross_entropy_rows(
     input: &Bound<PyAny>,
     target: &Bound<PyAny>,
@@ -799,6 +802,7 @@ fn cross_entropy_rows(
     dim: isize,
     weight: Option<&Bound<PyAny>>,
     ignore_index: i64,
+    label_smoothing: f64,
 ) -> PyResult<Option<PyTensor>> {
     let input_tensor = class_operand(input)?;
     let target_tensor = class_operand(target)?;
@@ -816,6 +820,7 @@ fn cross_entropy_rows(
         axis,
         weight_tensor.as_ref(),
         ignore_index,
+        label_smoothing,
     )
     .map_err(_convert_error)?;
     Ok(result.map(PyTensor::from_tensor))

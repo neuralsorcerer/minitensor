@@ -74,6 +74,8 @@ pub(crate) struct RowWeights {
     pub targets: Vec<usize>,
     pub weights: Vec<f64>,
     pub total: (f64, f64),
+    /// Label smoothing's targets, where it spreads some of each row's.
+    pub smoothing: Option<crate::ops::arithmetic::exact_sum::Smoothing>,
 }
 
 /// Gradient function for Cross Entropy loss
@@ -217,13 +219,19 @@ fn index_cross_entropy_slopes(
     let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
     let flows = if flows.is_empty() { &[0.0][..] } else { flows };
     let incoming = |r: usize| flows[if flows.len() == 1 { 0 } else { r }];
-    // Each row's weight beside its incoming gradient, a factor of its own.
+    // Each row's weight beside its incoming gradient, a factor of its own,
+    // or under label smoothing within its targets.
+    let smoothing = rows.and_then(|rows| rows.smoothing.as_ref());
     let weights: &[f64] = match rows {
         Some(rows) => {
             if mean {
                 count = rows.total;
             }
-            &rows.weights
+            if smoothing.is_some() {
+                &[]
+            } else {
+                &rows.weights
+            }
         }
         None => &[],
     };
@@ -233,14 +241,30 @@ fn index_cross_entropy_slopes(
         DataType::Float32 => {
             let z = z.data().as_f32_slice().ok_or_else(missing)?;
             let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(z, classes, &targets, (flows, weights), count, shifted);
+            let mut values = entropy_slopes(
+                z,
+                classes,
+                &targets,
+                (flows, weights),
+                count,
+                shifted,
+                smoothing,
+            );
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }
         DataType::Float64 => {
             let z = z.data().as_f64_slice().ok_or_else(missing)?;
             let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(z, classes, &targets, (flows, weights), count, shifted);
+            let mut values = entropy_slopes(
+                z,
+                classes,
+                &targets,
+                (flows, weights),
+                count,
+                shifted,
+                smoothing,
+            );
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }

@@ -55,7 +55,9 @@ pub(crate) use self::divergence::kl_target_slopes;
 
 #[path = "exact_entropy.rs"]
 mod entropy;
-pub(crate) use self::entropy::entropy_slopes;
+pub(crate) use self::entropy::{
+    Reduce, Rounding, Smoothing, Wides, entropy_slopes, smoothed_losses,
+};
 
 #[path = "exact_huber.rs"]
 mod huber;
@@ -7419,11 +7421,18 @@ impl Total {
     #[cold]
     #[inline(never)]
     fn of_terms(terms: &[(f64, f64, f64)]) -> Self {
+        Self::of_term_iter(terms.iter().copied())
+    }
+
+    /// [`Total::of_terms`] for terms as they come.
+    #[cold]
+    #[inline(never)]
+    fn of_term_iter(terms: impl Iterator<Item = (f64, f64, f64)>) -> Self {
         // Every product of three finite float64s is a whole multiple of
         // `2^-3222` below `2^3072`, bit 6294 here; the carries take a limb.
         let least = 3 * LEAST;
         let mut total = Self::empty(least, (6294 + 64) / 64 + 2);
-        for &(x, y, z) in terms {
+        for (x, y, z) in terms {
             let exact = |value: f64| Exact::float(value).expect("finite");
             let (x, y, z) = (exact(x), exact(y), exact(z));
             let pair = u128::from(x.magnitude) * u128::from(y.magnitude);

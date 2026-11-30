@@ -193,8 +193,8 @@ def cross_entropy(
     For class-index targets, `weight` scales each class's contribution and
     `ignore_index` drops the positions holding it, logits and all, both as
     `nll_loss` does -- with `reduction="mean"` the loss is divided by the total
-    weight of the positions kept. Without either, the fused kernel computes it
-    in one pass.
+    weight of the positions kept. The fused kernel computes it, with either and
+    with smoothing, each slope the float nearest its exact value.
 
     `label_smoothing` in `[0, 1]` trains against `(1 - label_smoothing)` on the
     target and `label_smoothing / classes` spread over every class, rather than
@@ -229,12 +229,12 @@ def cross_entropy(
     if not smoothing and weight is None and not bool(_F.any(labels == ignore_index)):
         return _cross_entropy_kernel(scores, labels, reduction, dim)
     per_class = None if weight is None else _atleast_tensor(weight)
-    if not smoothing and (per_class is None or not per_class.requires_grad):
-        # The kernel's own slopes, each row's weighed by its class and an
-        # ignored row's left out; none where a weight times the incoming
-        # gradient might not be exact, which the composition below takes.
+    if per_class is None or not per_class.requires_grad:
+        # The kernel's own slopes, each row's weighed by its class, smoothed,
+        # and an ignored row's left out; none where the weights' total is not
+        # exact, which the composition below takes.
         loss = _cross_entropy_rows(
-            scores, labels, reduction, dim, per_class, ignore_index
+            scores, labels, reduction, dim, per_class, ignore_index, smoothing
         )
         if loss is not None:
             return loss

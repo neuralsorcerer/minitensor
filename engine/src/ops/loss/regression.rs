@@ -375,8 +375,9 @@ pub fn cross_entropy(
     restored(loss, input, dim, reduction)
 }
 
-/// Cross entropy against class indices with `weight` per class and the
-/// positions whose target is `ignore_index` left out whole, as
+/// Cross entropy against class indices with `weight` per class, the
+/// positions whose target is `ignore_index` left out whole, and
+/// `label_smoothing` of each target spread evenly over the classes, as
 /// [`cross_entropy`] takes it without them: each slope in the logits rounded
 /// once, and the loss the float nearest its rows' rounded terms weighed and
 /// summed, over the weights' total for a mean.
@@ -390,6 +391,7 @@ pub fn cross_entropy_rows(
     dim: usize,
     weight: Option<&Tensor>,
     ignore_index: i64,
+    label_smoothing: f64,
 ) -> Result<Option<Tensor>> {
     if !matches!(target.dtype(), DataType::Int32 | DataType::Int64)
         || target.ndim() + 1 != input.ndim()
@@ -401,9 +403,16 @@ pub fn cross_entropy_rows(
     check_reduction(reduction, false)?;
     let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
     let classes = pred_2d.shape().dims()[1];
-    let Some(rows) = row_weights(&tgt_flat, weight, ignore_index, classes, input.dtype())? else {
+    let Some(mut rows) = row_weights(&tgt_flat, weight, ignore_index, classes, input.dtype())?
+    else {
         return Ok(None);
     };
+    if label_smoothing != 0.0 {
+        let Some(smoothing) = smoothing_of(weight, label_smoothing, classes, input.dtype())? else {
+            return Ok(None);
+        };
+        rows.smoothing = Some(smoothing);
+    }
     let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows))?;
     restored(loss, input, dim, reduction).map(Some)
 }
@@ -470,6 +479,49 @@ fn row_weights(
         targets,
         weights,
         total: two_sum(high, low),
+        smoothing: None,
+    }))
+}
+
+/// Label smoothing's targets over `classes` classes, `epsilon` of each spread
+/// evenly, weighed by `weight` in the logits' `dtype`; None where the
+/// weights' total is not the exact sum of a pair.
+fn smoothing_of(
+    weight: Option<&Tensor>,
+    epsilon: f64,
+    classes: usize,
+    dtype: DataType,
+) -> Result<Option<crate::ops::arithmetic::exact_sum::Smoothing>> {
+    use crate::ops::arithmetic::rounded_once::two_sum;
+    let weights = match weight {
+        None => None,
+        Some(weight) => {
+            let weight = weight
+                .astype(dtype)?
+                .astype(DataType::Float64)?
+                .contiguous()?;
+            let values = weight
+                .data()
+                .as_f64_slice()
+                .ok_or_else(|| MinitensorError::internal_error("cross_entropy: bad weights"))?;
+            Some(values.to_vec())
+        }
+    };
+    let (mut high, mut low, mut exact) = (0.0f64, 0.0f64, true);
+    for c in 0..classes {
+        let w = weights.as_ref().map_or(1.0, |w| w[c]);
+        let (sum, error) = two_sum(high, w);
+        let (trailing, lost) = two_sum(low, error);
+        exact &= lost == 0.0;
+        (high, low) = (sum, trailing);
+    }
+    Ok(exact.then(|| {
+        crate::ops::arithmetic::exact_sum::Smoothing::new(
+            epsilon,
+            classes,
+            weights,
+            two_sum(high, low),
+        )
     }))
 }
 
@@ -483,6 +535,9 @@ fn weighted_entropy(
     rows: &RowWeights,
     reduction: &str,
 ) -> Result<Tensor> {
+    if let Some(smoothing) = &rows.smoothing {
+        return smoothed_entropy(log_predictions, rows, smoothing, reduction);
+    }
     fn picked<T: Copy + Default + std::ops::Sub<Output = T>>(
         log_p: &[T],
         classes: usize,
@@ -528,6 +583,57 @@ fn weighted_entropy(
         "sum" => crate::ops::linalg::vecdot(&terms, &weights, 0),
         _ => crate::ops::reduction::weighted_mean(&terms, &weights, None, false, dtype),
     }
+}
+
+/// [`weighted_entropy`] under label smoothing: each kept row's `Σ_c τ_c
+/// l_c` from its rounded terms `l_c = -log p_c`, summed, over the weights'
+/// total for a mean, each the float nearest it (see
+/// [`smoothed_losses`](crate::ops::arithmetic::exact_sum::smoothed_losses)).
+fn smoothed_entropy(
+    log_predictions: &Tensor,
+    rows: &RowWeights,
+    smoothing: &crate::ops::arithmetic::exact_sum::Smoothing,
+    reduction: &str,
+) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{Reduce, Rounding, Wides, smoothed_losses};
+    let classes = log_predictions.size(log_predictions.ndim() - 1)?;
+    let (dtype, device) = (log_predictions.dtype(), log_predictions.device());
+    let log_p = log_predictions.contiguous()?;
+    let reduce = || match reduction {
+        "none" => Reduce::None,
+        "sum" => Reduce::Sum,
+        _ => Reduce::Mean(rows.total),
+    };
+    let missing = || MinitensorError::internal_error("cross_entropy: bad log-probabilities");
+    let targets = &rows.targets;
+    // Each value already the dtype's, so narrowing it is exact.
+    let data = if dtype == DataType::Float32 {
+        let p = Wides::Single(log_p.data().as_f32_slice().ok_or_else(missing)?);
+        let rounding = Rounding::of::<f32>();
+        let values = smoothed_losses(p, classes, targets, smoothing, reduce(), &rounding);
+        TensorData::from_vec(
+            values.into_iter().map(|v| v as f32).collect(),
+            dtype,
+            device,
+        )
+    } else {
+        let p = Wides::Double(log_p.data().as_f64_slice().ok_or_else(missing)?);
+        let rounding = Rounding::of::<f64>();
+        let values = smoothed_losses(p, classes, targets, smoothing, reduce(), &rounding);
+        TensorData::from_vec(values, dtype, device)
+    };
+    let shape = if reduction == "none" {
+        vec![targets.len()]
+    } else {
+        Vec::new()
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        Shape::new(shape),
+        dtype,
+        device,
+        false,
+    ))
 }
 
 /// `input` with its class axis `dim` moved last and the rest flattened into
