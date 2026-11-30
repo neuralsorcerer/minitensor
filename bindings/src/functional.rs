@@ -605,6 +605,26 @@ pub fn weighted_mean(
         .map_err(_convert_error)
 }
 
+/// A weighted mean's gradient for its values over `dim` -- every axis for
+/// `None` -- `grad` one value per mean: each `weights · grad / Σ weights`,
+/// or `weights · grad` where not `divide`, negated where `negate`, each
+/// rounded once.
+#[pyfunction]
+#[pyo3(name = "_weighted_shares", signature = (weights, grad, dim, divide, negate))]
+pub fn weighted_shares(
+    weights: &Bound<PyAny>,
+    grad: &Bound<PyAny>,
+    dim: Option<Vec<isize>>,
+    divide: bool,
+    negate: bool,
+) -> PyResult<PyTensor> {
+    let weights = borrow_tensor(weights)?;
+    let grad = borrow_tensor(grad)?;
+    engine::ops::reduction::weighted_shares(weights.tensor(), grad.tensor(), dim, divide, negate)
+        .map(PyTensor::from_tensor)
+        .map_err(_convert_error)
+}
+
 /// `input + weight · (end - input)`, broadcast together, each element the
 /// float nearest the exact value. Behind `lerp`, which types Python values
 /// and keeps integer results to the formula.
@@ -2601,6 +2621,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(split, parent)?)?;
     parent.add_function(wrap_pyfunction!(vecdot, parent)?)?;
     parent.add_function(wrap_pyfunction!(weighted_mean, parent)?)?;
+    parent.add_function(wrap_pyfunction!(weighted_shares, parent)?)?;
     parent.add_function(wrap_pyfunction!(lerp_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(addcmul_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(add_scaled_rounded, parent)?)?;

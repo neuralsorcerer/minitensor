@@ -2459,6 +2459,60 @@ pub(crate) fn weighted_mean_row<I: Element, T: Output>(values: &[I], weights: &[
     settled.unwrap_or_else(|| exact_quotient(pairs(), weights.iter().map(|weight| weight.wide())))
 }
 
+/// Each `sign · weights[i] · g`, over `Σ weights` where `divide`, into
+/// `out`, the value nearest it: a weighted sum's and a weighted mean's
+/// gradient for its values. A product is rounded once; a share is settled
+/// against the total, carried once, with a bound, and taken exactly where
+/// the bound cannot say.
+///
+/// A zero weight's slope is exactly zero, `+0 · g`, and a nonzero one's
+/// times a zero `g` is the zero its signs make; over a total of zero or NaN
+/// either is NaN, as is a share whose product or total is not finite where
+/// float64 would make it so.
+pub(crate) fn weighted_shares<T: Element + Output>(
+    weights: &[T],
+    g: f64,
+    sign: f64,
+    divide: bool,
+    out: &mut [T],
+) {
+    if !divide {
+        for (cell, &weight) in out.iter_mut().zip(weights) {
+            let w = sign * weight.wide();
+            *cell = T::narrow(if w == 0.0 { 0.0 * g } else { w * g });
+        }
+        return;
+    }
+    let total = carried_with(weights, true);
+    let mut whole = None;
+    for (cell, &weight) in out.iter_mut().zip(weights) {
+        let w = sign * weight.wide();
+        if w == 0.0 || g == 0.0 {
+            // The total rounded keeps its sign, and whether it is zero, NaN
+            // or past the largest float, which is all these quotients need.
+            let whole = *whole.get_or_insert_with(|| sum_to::<T, T>(weights).widen());
+            *cell = T::narrow(if w == 0.0 {
+                0.0 * g / whole.abs()
+            } else {
+                w * g / whole
+            });
+            continue;
+        }
+        let product = w * g;
+        let numerator = Carried {
+            sum: product,
+            error: product_error(w, g, product),
+            slack: 0.0,
+        };
+        *cell = quotient_settled(numerator, total).unwrap_or_else(|| {
+            exact_quotient(
+                std::iter::once((w, g)),
+                weights.iter().map(|weight| weight.wide()),
+            )
+        });
+    }
+}
+
 /// The value nearest `Σ values[i] · weights[i] / Σ weights[i]` for int64
 /// operands: each product exact in 128 bits, the totals in 128 bits while
 /// they fit and in whole limbs past that, and their quotient rounded once.

@@ -1042,7 +1042,8 @@ def _held_in_float64(*tensors: Tensor) -> bool:
 
 class _WeightedMean(_Function):
     """The weighted mean rounded once, with the gradient of
-    `sum(values * weights) / sum(weights)`."""
+    `sum(values * weights) / sum(weights)`: for the values each
+    `weights * g / sum(weights)` rounded once, a zero weight's slope zero."""
 
     @staticmethod
     def forward(ctx, values, weights, axes, keepdim, dtype):
@@ -1057,9 +1058,16 @@ class _WeightedMean(_Function):
         axes = list(range(values.ndim())) if ctx.axes is None else list(ctx.axes)
         kept = [1 if axis in axes else size for axis, size in enumerate(values.shape)]
         grad = grad_output.reshape(kept)
-        total = _F.sum(weights, axes, True)
-        mean = ctx.result.reshape(kept)
-        return grad * weights / total, grad * (values - mean) / total
+        grad_values = grad_weights = None
+        if ctx.needs_input_grad[0]:
+            # The operands' dtype holds the mean's, widened exactly.
+            slope = grad.astype(str(weights.dtype))
+            grad_values = _F._weighted_shares(weights, slope, axes, True, False)
+        if ctx.needs_input_grad[1]:
+            total = _F.sum(weights, axes, True)
+            mean = ctx.result.reshape(kept)
+            grad_weights = grad * (values - mean) / total
+        return grad_values, grad_weights
 
 
 def percentile(

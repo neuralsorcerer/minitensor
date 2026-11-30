@@ -78,6 +78,9 @@ def nll_loss(
     denominator becomes the total weight rather than the count -- which is what
     makes a weighted mean an average and not a scaled sum. `ignore_index`
     removes positions from both the numerator and that denominator.
+
+    The sum and the mean are each the float nearest the exact value, and so is
+    their gradient in `input`.
     """
 
     scores = _atleast_tensor(input)
@@ -112,19 +115,54 @@ def nll_loss(
         chosen = _F.index_select(per_class, 0, safe.reshape(-1).astype("int64"))
         scale = chosen.reshape(list(kept.shape)).astype(scores.dtype) * kept
 
-    weighted = -picked * scale
     if reduction == "none":
-        return weighted
-    if reduction == "sum":
-        return _F.sum(weighted)
-    if reduction == "mean":
-        # The mean of a weighted loss divides by the total weight. Dividing by
-        # the count instead would shrink the loss whenever the weights are
-        # small, which is a rescaling of the learning rate dressed as a loss.
-        return _F.sum(weighted) / _F.sum(scale)
-    raise ValueError(
-        f"nll_loss reduction must be 'none', 'mean' or 'sum', got {reduction!r}"
-    )
+        return -picked * scale
+    if reduction not in ("sum", "mean"):
+        raise ValueError(
+            f"nll_loss reduction must be 'none', 'mean' or 'sum', got {reduction!r}"
+        )
+    # The mean of a weighted loss divides by the total weight. Dividing by the
+    # count instead would shrink the loss whenever the weights are small, which
+    # is a rescaling of the learning rate dressed as a loss.
+    mean = reduction == "mean"
+    if str(picked.dtype) in ("float32", "float64"):
+        return _NllReduced.apply(picked, scale, mean)
+    weighted = -picked * scale
+    return _F.sum(weighted) / _F.sum(scale) if mean else _F.sum(weighted)
+
+
+class _NllReduced(_Function):
+    """`nll_loss`'s sum and mean: the exact `sum(-picked * scale)`, over
+    `sum(scale)` for the mean, rounded once.
+
+    For `picked` the gradient is `-scale * g`, over `sum(scale)` for the mean,
+    each rounded once, a position the scale leaves out a slope of zero; for
+    `scale`, `-picked * g` rounded once for the sum, and for the mean
+    `(-picked - loss) * g / sum(scale)`.
+    """
+
+    @staticmethod
+    def forward(ctx, picked, scale, mean):
+        ctx.save_for_backward(picked, scale)
+        ctx.mean = mean
+        values, weights = -picked.reshape([-1]), scale.reshape([-1])
+        if mean:
+            ctx.loss = _F.weighted_mean(values, weights)
+            return ctx.loss
+        return _F.vecdot(values, weights, 0)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        picked, scale = ctx.saved_tensors
+        grad_picked = grad_scale = None
+        if ctx.needs_input_grad[0]:
+            grad_picked = _F._weighted_shares(scale, grad_output, None, ctx.mean, True)
+        if ctx.needs_input_grad[1]:
+            if ctx.mean:
+                grad_scale = grad_output * (-picked - ctx.loss) / _F.sum(scale)
+            else:
+                grad_scale = _F._weighted_shares(picked, grad_output, None, False, True)
+        return grad_picked, grad_scale, None
 
 
 def cross_entropy(

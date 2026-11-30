@@ -6,6 +6,7 @@
 
 use crate::ops::arithmetic::exact_sum::{
     Element, Output, Reduction, reduce_axis_exactly, weighted_mean_i64, weighted_mean_row,
+    weighted_shares as shares_row,
 };
 use crate::ops::map::{
     FOLD_PAR_BYTES, PAR_CHUNK, outputs_per_task, par_all_chunk, par_any_chunk, par_fold_chunks,
@@ -575,35 +576,193 @@ pub fn weighted_mean(
             weights.shape().dims().to_vec(),
         ));
     }
-    let ndim = values.ndim();
-    let mut axes = Vec::new();
-    for dim in dims.unwrap_or_else(|| (0..ndim as isize).collect()) {
-        let axis = if dim < 0 { dim + ndim as isize } else { dim };
-        if axis < 0 || axis as usize >= ndim {
-            return Err(MinitensorError::dim_out_of_range(dim, ndim));
+    let mean = match (values.dtype(), weights.dtype(), dtype) {
+        (DataType::Float32, DataType::Float32, DataType::Float32) => means::<f32, f32>,
+        (DataType::Float64, DataType::Float64, DataType::Float64) => means::<f64, f64>,
+        (DataType::Float64, DataType::Float64, DataType::Float32) => means::<f64, f32>,
+        (DataType::Int64, DataType::Int64, DataType::Float64) => means::<i64, f64>,
+        (left, right, out) => {
+            return Err(MinitensorError::invalid_operation(format!(
+                "weighted_mean reads two float32s into float32, two float64s into either float, or two int64s into float64; got {left:?} and {right:?} into {out:?}"
+            )));
         }
-        if !axes.contains(&(axis as usize)) {
-            axes.push(axis as usize);
+    };
+    let rows = Rows::of(weights, dims)?;
+    let values_moved = rows.moved(values)?;
+    let weights_moved = rows.moved(weights)?;
+    let mut data = TensorData::zeros_on_device(rows.count, dtype, values.device());
+    mean(
+        values_moved.data(),
+        weights_moved.data(),
+        &mut data,
+        rows.len,
+    )?;
+    let shape = values.shape().dims();
+    let result_shape: Vec<usize> = if keepdim {
+        (0..values.ndim())
+            .map(|d| if rows.axes.contains(&d) { 1 } else { shape[d] })
+            .collect()
+    } else {
+        rows.kept.iter().map(|&d| shape[d]).collect()
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        Shape::new(result_shape),
+        dtype,
+        values.device(),
+        false,
+    ))
+}
+
+/// The runs a reduction over some axes reads: the axes kept and those
+/// reduced, each in order, how many runs and how long each is.
+struct Rows {
+    kept: Vec<usize>,
+    axes: Vec<usize>,
+    count: usize,
+    len: usize,
+}
+
+impl Rows {
+    /// The runs of a reduction of `tensor` over `dims` -- every axis for
+    /// `None`.
+    fn of(tensor: &Tensor, dims: Option<Vec<isize>>) -> Result<Self> {
+        let ndim = tensor.ndim();
+        let mut axes = Vec::new();
+        for dim in dims.unwrap_or_else(|| (0..ndim as isize).collect()) {
+            let axis = if dim < 0 { dim + ndim as isize } else { dim };
+            if axis < 0 || axis as usize >= ndim {
+                return Err(MinitensorError::dim_out_of_range(dim, ndim));
+            }
+            if !axes.contains(&(axis as usize)) {
+                axes.push(axis as usize);
+            }
+        }
+        axes.sort_unstable();
+        let shape = tensor.shape().dims();
+        let kept: Vec<usize> = (0..ndim).filter(|d| !axes.contains(d)).collect();
+        let count = kept.iter().map(|&d| shape[d]).product();
+        let len = axes.iter().map(|&d| shape[d]).product();
+        Ok(Self {
+            kept,
+            axes,
+            count,
+            len,
+        })
+    }
+
+    /// The kept axes and then the reduced ones, as a permutation.
+    fn order(&self) -> Vec<isize> {
+        self.kept
+            .iter()
+            .chain(&self.axes)
+            .map(|&d| d as isize)
+            .collect()
+    }
+
+    /// Whether the reduced axes are already the last.
+    fn in_place(&self) -> bool {
+        self.order()
+            .iter()
+            .enumerate()
+            .all(|(i, &d)| i as isize == d)
+    }
+
+    /// `tensor` with the reduced axes last, contiguous, so that each run
+    /// is one slice.
+    fn moved(&self, tensor: &Tensor) -> Result<Tensor> {
+        if self.in_place() {
+            tensor.detach().contiguous()
+        } else {
+            tensor.detach().permute(self.order())?.contiguous()
         }
     }
-    axes.sort_unstable();
-    match (values.dtype(), weights.dtype(), dtype) {
-        (DataType::Float32, DataType::Float32, DataType::Float32) => {
-            weighted_mean_of::<f32, f32>(values, weights, &axes, keepdim)
+
+    /// `data`, laid out as [`Rows::moved`] lays out `like`, as a tensor of
+    /// `like`'s shape.
+    fn restored(&self, data: TensorData, like: &Tensor) -> Result<Tensor> {
+        let shape = like.shape().dims();
+        let order = self.order();
+        let moved_shape = order.iter().map(|&d| shape[d as usize]).collect();
+        let tensor = Tensor::new(
+            Arc::new(data),
+            Shape::new(moved_shape),
+            like.dtype(),
+            like.device(),
+            false,
+        );
+        if self.in_place() {
+            return Ok(tensor);
         }
-        (DataType::Float64, DataType::Float64, DataType::Float64) => {
-            weighted_mean_of::<f64, f64>(values, weights, &axes, keepdim)
+        let mut back = vec![0isize; order.len()];
+        for (position, &d) in order.iter().enumerate() {
+            back[d as usize] = position as isize;
         }
-        (DataType::Float64, DataType::Float64, DataType::Float32) => {
-            weighted_mean_of::<f64, f32>(values, weights, &axes, keepdim)
-        }
-        (DataType::Int64, DataType::Int64, DataType::Float64) => {
-            weighted_mean_of::<i64, f64>(values, weights, &axes, keepdim)
-        }
-        (left, right, out) => Err(MinitensorError::invalid_operation(format!(
-            "weighted_mean reads two float32s into float32, two float64s into either float, or two int64s into float64; got {left:?} and {right:?} into {out:?}"
-        ))),
+        tensor.permute(back)?.contiguous()
     }
+}
+
+/// The gradient of a weighted mean over `dims` -- every axis for `None` --
+/// for its values: each `weights · g / Σ weights`, `g` the gradient of that
+/// mean, one per mean in order; or `weights · g` where not `divide`, a
+/// weighted sum's. Negated where `negate`. Each is the float nearest its
+/// exact value, the total of a mean's weights taken whole; a zero weight
+/// has a slope of zero, `+0 · g`.
+pub fn weighted_shares(
+    weights: &Tensor,
+    grad: &Tensor,
+    dims: Option<Vec<isize>>,
+    divide: bool,
+    negate: bool,
+) -> Result<Tensor> {
+    let rows = Rows::of(weights, dims)?;
+    let float = matches!(weights.dtype(), DataType::Float32 | DataType::Float64);
+    if !float || grad.dtype() != weights.dtype() || grad.numel() != rows.count {
+        return Err(MinitensorError::invalid_operation(format!(
+            "weighted_shares needs float weights and one gradient of theirs per mean, {}; got {:?} weights and {} of {:?}",
+            rows.count,
+            weights.dtype(),
+            grad.numel(),
+            grad.dtype()
+        )));
+    }
+    let moved = rows.moved(weights)?;
+    let grad = grad.detach().contiguous()?;
+    let mut data = TensorData::zeros_on_device(moved.numel(), weights.dtype(), weights.device());
+    let sign = if negate { -1.0 } else { 1.0 };
+    let (input, slopes) = (moved.data(), grad.data());
+    if weights.dtype() == DataType::Float32 {
+        shares::<f32>(input, slopes, &mut data, rows.len, sign, divide)?;
+    } else {
+        shares::<f64>(input, slopes, &mut data, rows.len, sign, divide)?;
+    }
+    rows.restored(data, weights)
+}
+
+/// [`weighted_shares`] in `T` over runs of `len`, one slope a run.
+fn shares<T: ExactFloat>(
+    weights: &TensorData,
+    slopes: &TensorData,
+    out: &mut TensorData,
+    len: usize,
+    sign: f64,
+    divide: bool,
+) -> Result<()> {
+    let missing = || MinitensorError::internal_error("Failed to get a float slice");
+    let weights = T::values(weights).ok_or_else(missing)?;
+    let slopes = T::values(slopes).ok_or_else(missing)?;
+    let out = T::values_mut(out).ok_or_else(missing)?;
+    // No run has anything in it where `len` is zero, and nor has `out`.
+    if let Some(rows_per_task) = 65_536usize.checked_div(len) {
+        par_out_chunks(out, rows_per_task.max(1) * len, &|start, block| {
+            for (offset, run) in block.chunks_mut(len).enumerate() {
+                let row = start / len + offset;
+                let g = slopes[row].wide();
+                shares_row(&weights[row * len..(row + 1) * len], g, sign, divide, run);
+            }
+        });
+    }
+    Ok(())
 }
 
 /// An operand dtype [`weighted_mean`] reads, with its buffer's accessor and
@@ -631,25 +790,17 @@ impl WeightedOperand<f64> for i64 {
     }
 }
 
-/// [`weighted_mean`] of `I` operands into `T`.
-fn weighted_mean_of<I: WeightedOperand<T>, T: ExactFloat>(
-    values: &Tensor,
-    weights: &Tensor,
-    axes: &[usize],
-    keepdim: bool,
-) -> Result<Tensor> {
-    let shape = values.shape().dims();
-    let kept: Vec<usize> = (0..values.ndim()).filter(|d| !axes.contains(d)).collect();
-    let order: Vec<isize> = kept.iter().chain(axes).map(|&d| d as isize).collect();
-    let moved = |tensor: &Tensor| tensor.detach().permute(order.clone())?.contiguous();
-    let (values_moved, weights_moved) = (moved(values)?, moved(weights)?);
-    let len: usize = axes.iter().map(|&d| shape[d]).product();
-    let outputs: usize = kept.iter().map(|&d| shape[d]).product();
-    let mut data = TensorData::zeros_on_device(outputs, T::DTYPE, values.device());
+/// [`weighted_mean`] of `I` operands into `T`, over runs of `len`.
+fn means<I: WeightedOperand<T>, T: ExactFloat>(
+    values: &TensorData,
+    weights: &TensorData,
+    out: &mut TensorData,
+    len: usize,
+) -> Result<()> {
     let missing = || MinitensorError::internal_error("Failed to get an input slice");
-    let input = I::values(values_moved.data()).ok_or_else(missing)?;
-    let weight = I::values(weights_moved.data()).ok_or_else(missing)?;
-    let out = T::values_mut(&mut data)
+    let input = I::values(values).ok_or_else(missing)?;
+    let weight = I::values(weights).ok_or_else(missing)?;
+    let out = T::values_mut(out)
         .ok_or_else(|| MinitensorError::internal_error("Failed to get the output slice"))?;
     // A task takes rows enough for a block's work; a long row spreads its
     // own blocks across the pool instead.
@@ -660,20 +811,7 @@ fn weighted_mean_of<I: WeightedOperand<T>, T: ExactFloat>(
             *slot = I::mean(&input[row.clone()], &weight[row]);
         }
     });
-    let result_shape: Vec<usize> = if keepdim {
-        (0..values.ndim())
-            .map(|d| if axes.contains(&d) { 1 } else { shape[d] })
-            .collect()
-    } else {
-        kept.iter().map(|&d| shape[d]).collect()
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(result_shape),
-        T::DTYPE,
-        values.device(),
-        false,
-    ))
+    Ok(())
 }
 
 sum_along_dim_kernel!(
