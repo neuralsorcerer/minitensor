@@ -2525,28 +2525,28 @@ assert row_std.shape == (2, 3)
   value over one axis or several, with a gradient wanted or not -- composed
   from `sub`, `exp` and `sum` in the input's dtype, the tracked one was
   1e16 ulps out on normalised log-probabilities -- and its gradient is the
-  softmax over the reduced axes. Both gradients are taken in float64 and
-  rounded once. `log_softmax`'s forms its probabilities again from the input
-  -- `exp` of the rounded output turned its rounding into `|log p|` ulps of
-  `p`, some thirty at `p = e^-40` -- and is `g (1 - p) - p (S - g)` for `S`
-  the slice's sum of `g`, with the likeliest class's `1 - p` and the largest
-  gradient's `S - g` each the sum of the rest of the slice: as `g - p S` the
-  class `nll_loss` puts its gradient on took a probability near one from
-  one, and a confident, correct row's gradient there was all rounding.
-  `masked_log_softmax`'s is `log_softmax`'s over each slice's unmasked
-  entries, zero at the masked ones. `softmax`'s gradient, and
+  softmax over the reduced axes, taken in float64 and rounded once.
+  `log_softmax`'s gradient, `g_c - p_c G` for `G` the slice's sum of `g`,
+  and `masked_log_softmax`'s over each slice's unmasked entries, zero at the
+  masked ones, is the float nearest its exact value, from the input: `exp`
+  of the rounded output turned its rounding into `|log p|` ulps of `p`, some
+  thirty at `p = e^-40`; as `g - p S` the class `nll_loss` puts its gradient
+  on took a probability near one from one, and a confident, correct row's
+  gradient there was all rounding; and formed in float64 and rounded it was
+  still up to 31 ulps out in float64. `softmax`'s gradient, and
   `masked_softmax`'s over each slice's unmasked entries, is the float nearest
-  its exact value: `p_c (g_c - D)` for `D = sum_j p_j g_j`, taken from the
-  input rather than the rounded output, with `g` less a reference near `D`
-  so that what cancels is exact, as pairs of floats with a bound and, where
-  that does not settle the answer, in whole numbers from the exponentials to
-  as many bits as that takes. From the rounded output, and with `g_c - D`
-  cancelling about the slice's mean gradient, it was up to 12.6 ulps out in
-  float32 and 182 in float64. Where it is an exact zero -- equal gradients
-  over the entries with a share, or an entry with none -- it is `+0`, or
-  `-0` where each product `p_j ([j = c] - p_c) g_j` it sums is a `-0`; an
-  infinite incoming gradient gives the infinity those products agree on,
-  and NaN where they do not or one is an infinity times a zero.
+  its exact value too: `p_c (g_c - D)` for `D = sum_j p_j g_j`, taken from
+  the input rather than the rounded output, with `g` less a reference near
+  `D` so that what cancels is exact. Both are formed as pairs of floats with
+  a bound and, where that does not settle the answer, in whole numbers from
+  the exponentials to as many bits as that takes. From the rounded output,
+  and with `g_c - D` cancelling about the slice's mean gradient, softmax's
+  was up to 12.6 ulps out in float32 and 182 in float64. Where a gradient is
+  an exact zero it is `+0`, or `-0` where each product `J_jc g_j` it sums is
+  a `-0` -- `J_jc = p_j ([j = c] - p_c)` for `softmax` and `[j = c] - p_c`
+  for `log_softmax`; an infinite incoming gradient gives the infinity those
+  products agree on, and NaN where they do not or one is an infinity times a
+  zero.
 - `abs`, `sqrt`, `exp`, `log`, `pow`, `matmul`
 - `eq`, `ne`, `lt`, `le`, `gt`, `ge` — free-function forms of the comparison
   methods, returning bool tensors

@@ -23,6 +23,13 @@
 //! at either end of what the exponentials may lack, every `N_c` from the
 //! slice's totals: first as pairs, then in limbs of 64 bits, as many as that
 //! takes.
+//!
+//! `log_softmax`'s gradient, `g_c - p_c G` for `G` the sum of `g`, is
+//! `(g_c S - e_c G) / S`, and cancels where `g_c` is near `p_c G`. Formed in
+//! float64 and rounded it was up to 31 ulps out in float64. It is taken the
+//! same way, `G` as a pair carried in four chains, exactly where that may be
+//! zero; and in whole numbers at the corners of what `e_c` and the others'
+//! sum may lack, between which it lies.
 
 use super::entropy::Shifted;
 use super::regression::in_range;
@@ -61,6 +68,7 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
     (n, after): (usize, usize),
     shifted: Shifted<T>,
     masked: Option<&(dyn Fn(usize) -> bool + Sync)>,
+    log: bool,
 ) {
     if n == 0 || out.is_empty() {
         return;
@@ -79,7 +87,7 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
                 // SAFETY: slice `s` is its own task's alone, and inside `out`,
                 // which stays borrowed for the whole loop.
                 let out = unsafe { std::slice::from_raw_parts_mut(parts.start().add(s * n), n) };
-                slice_slopes(&z[span.clone()], &g[span], out, &mut scratch, shifted);
+                slice_slopes(&z[span.clone()], &g[span], out, &mut scratch, shifted, log);
                 continue;
             }
             kept.clear();
@@ -99,7 +107,7 @@ pub(crate) fn softmax_slopes<T: Element + Output>(
             gs.extend(kept.iter().map(|&index| g[index]));
             os.clear();
             os.resize(kept.len(), T::narrow(0.0));
-            slice_slopes(&zs, &gs, &mut os, &mut scratch, shifted);
+            slice_slopes(&zs, &gs, &mut os, &mut scratch, shifted, log);
             for (&index, &value) in kept.iter().zip(&os) {
                 // SAFETY: as above.
                 unsafe { *parts.start().add(index) = value };
@@ -126,7 +134,9 @@ struct Scratch {
     /// float32's first pass each term times its gradient less the reference.
     less: Vec<(f64, f64)>,
     terms: Vec<f64>,
-    /// The entries not yet settled, and those left to the whole numbers.
+    /// The entries with a share, those not yet settled, and those left to
+    /// the whole numbers.
+    kept: Vec<usize>,
     pending: Vec<usize>,
     cold: Vec<usize>,
 }
@@ -139,6 +149,7 @@ fn slice_slopes<T: Element + Output>(
     out: &mut [T],
     scratch: &mut Scratch,
     shifted: Shifted<T>,
+    log: bool,
 ) {
     if z.is_empty() {
         return;
@@ -149,14 +160,16 @@ fn slice_slopes<T: Element + Output>(
         // multiply-add of its own.
         #[allow(unused_unsafe)]
         unsafe {
-            slice_fma(z, g, out, scratch, shifted)
+            slice_fma(z, g, out, scratch, shifted, log)
         };
+    } else if log {
+        log_slice::<T, false>(z, g, out, scratch, shifted);
     } else {
         slice::<T, false>(z, g, out, scratch, shifted);
     }
 }
 
-/// [`slice`] compiled for fused multiply-adds.
+/// [`slice`] or [`log_slice`] compiled for fused multiply-adds.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 fn slice_fma<T: Element + Output>(
     z: &[T],
@@ -164,8 +177,13 @@ fn slice_fma<T: Element + Output>(
     out: &mut [T],
     scratch: &mut Scratch,
     shifted: Shifted<T>,
+    log: bool,
 ) {
-    slice::<T, true>(z, g, out, scratch, shifted);
+    if log {
+        log_slice::<T, true>(z, g, out, scratch, shifted);
+    } else {
+        slice::<T, true>(z, g, out, scratch, shifted);
+    }
 }
 
 /// One slice's gradient: see [`softmax_slopes`].
@@ -188,6 +206,7 @@ fn slice<T: Element + Output, const FMA: bool>(
         terms,
         pending,
         cold,
+        ..
     } = scratch;
     g.clear();
     g.extend(incoming.iter().map(|w| w.wide()));
@@ -205,31 +224,7 @@ fn slice<T: Element + Output, const FMA: bool>(
     if g.iter().fold(false, |any, w| any | w.is_infinite()) {
         return limits(g, z, m, out);
     }
-    // Each difference `z - m` exactly, as a pair: as `softmax` takes them,
-    // the `+inf`s alone have a share where the largest is one, and none in a
-    // slice of `-inf`.
-    d.clear();
-    if m == f64::INFINITY {
-        d.extend(z.iter().map(|v| {
-            if v.wide() == m {
-                (0.0, 0.0)
-            } else {
-                (f64::NEG_INFINITY, 0.0)
-            }
-        }));
-    } else {
-        d.extend(z.iter().map(|v| {
-            let x = v.wide();
-            let (high, low) = two_sum(x, -m);
-            if x == f64::NEG_INFINITY {
-                (x, 0.0)
-            } else if high.is_finite() {
-                (high, low)
-            } else {
-                (f64::MIN, 0.0)
-            }
-        }));
-    }
+    differences(z, m, d);
     let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
     let shared = d
         .iter()
@@ -488,6 +483,14 @@ fn slice<T: Element + Output, const FMA: bool>(
 /// do not wait on one another.
 #[inline(always)]
 fn carried(terms: &[f64]) -> f64 {
+    let (sum, error) = carried_pair(terms);
+    sum + error
+}
+
+/// [`carried`] as a two-sum's pair: within `n 2^-105` times the sum of the
+/// terms' magnitudes of their exact sum.
+#[inline(always)]
+fn carried_pair(terms: &[f64]) -> (f64, f64) {
     let (mut sums, mut errors) = ([0.0; 4], [0.0; 4]);
     let (blocks, rest) = terms.as_chunks::<4>();
     for block in blocks {
@@ -505,7 +508,7 @@ fn carried(terms: &[f64]) -> f64 {
         let (sum, rounding) = two_sum(total, value);
         (total, error) = (sum, error + rounding);
     }
-    total + error
+    two_sum(total, error)
 }
 
 /// The sum of the pairs `terms`, in four chains.
@@ -603,6 +606,421 @@ fn limits<T: Element + Output>(g: &[f64], z: &[T], m: f64, out: &mut [T]) {
             }
         };
         *cell = T::narrow(value);
+    }
+}
+
+/// Each difference `z - m` exactly, as a pair, into `d`: as `softmax` takes
+/// them, the `+inf`s alone have a share where the largest is one, and none
+/// in a slice of `-inf`, whose differences are `-inf`; a finite entry's past
+/// float64's range lies below every other.
+#[inline(always)]
+fn differences<T: Element>(z: &[T], m: f64, d: &mut Vec<(f64, f64)>) {
+    d.clear();
+    if m == f64::INFINITY {
+        d.extend(z.iter().map(|v| {
+            if v.wide() == m {
+                (0.0, 0.0)
+            } else {
+                (f64::NEG_INFINITY, 0.0)
+            }
+        }));
+    } else {
+        d.extend(z.iter().map(|v| {
+            let x = v.wide();
+            let (high, low) = two_sum(x, -m);
+            if x == f64::NEG_INFINITY {
+                (x, 0.0)
+            } else if high.is_finite() {
+                (high, low)
+            } else {
+                (f64::MIN, 0.0)
+            }
+        }));
+    }
+}
+
+/// One slice's gradient of `log_softmax`, `g_c - p_c G` for `G` the sum of
+/// `g`: see [`softmax_slopes`]. It is `(g_c S - e_c G) / S`, which moves one
+/// way with each exponential -- with `G`'s sign in the others', and against
+/// it in `e_c` -- and cancels where `g_c` is near `p_c G`.
+#[inline(always)]
+fn log_slice<T: Element + Output, const FMA: bool>(
+    z: &[T],
+    incoming: &[T],
+    out: &mut [T],
+    scratch: &mut Scratch,
+    shifted: Shifted<T>,
+) {
+    let n = z.len();
+    let Scratch {
+        d,
+        g,
+        plain,
+        e,
+        terms,
+        kept,
+        pending,
+        cold,
+        ..
+    } = scratch;
+    g.clear();
+    g.extend(incoming.iter().map(|w| w.wide()));
+    let nan = z.iter().fold(false, |any, v| any | v.wide().is_nan())
+        | g.iter().fold(false, |any, w| any | w.is_nan());
+    if nan {
+        out.fill(T::narrow(f64::NAN));
+        return;
+    }
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, v| {
+        let x = v.wide();
+        if x > top { x } else { top }
+    });
+    if g.iter().fold(false, |any, w| any | w.is_infinite()) {
+        return log_limits(g, z, m, out);
+    }
+    differences(z, m, d);
+    let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
+    let shared = d
+        .iter()
+        .filter(|&&(high, _)| high != f64::NEG_INFINITY)
+        .count();
+    // Where every product `J_jc g_j` is a zero, `-0` where each of them is:
+    // `J_cc = 1 - p_c` is never below zero and `J_jc = -p_c` never above.
+    let negative = g.iter().filter(|w| w.is_sign_negative()).count();
+    let zero = |c: usize| {
+        T::narrow(if g[c].is_sign_negative() && negative == 1 {
+            -0.0
+        } else {
+            0.0
+        })
+    };
+    let lively = g.iter().any(|&w| w != 0.0);
+    // `G` scaled so that the largest gradient is near one, carried in four
+    // chains as a pair within `slack` of it; and in whole numbers where it
+    // may be zero, and wherever the rest of the slice needs it exactly.
+    let largest = g.iter().fold(0.0f64, |largest, &w| largest.max(w.abs()));
+    let power = if lively {
+        largest.log2().floor() as i32
+    } else {
+        0
+    };
+    let step = (-power).clamp(-1000, 1000);
+    let [first, second] = [step, -power - step].map(|p| f64::from_bits(((p + 1023) as u64) << 52));
+    terms.clear();
+    terms.extend(g.iter().map(|&w| w * first * second));
+    let (high, low) = carried_pair(terms);
+    let slack = n as f64
+        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + 2f64.powi(-1070));
+    let exactly = || Total::of_wide(g.iter().copied()).unwrap_or_else(|_| unreachable!());
+    let known = (high.abs() <= 2.0 * slack).then(exactly);
+    let whole = match &known {
+        Some(total) => sign(total),
+        None => Some(high < 0.0),
+    };
+    // Where `p_c` is zero, or `G` is, the gradient is `g_c` itself; a zero
+    // there is `+0` where another entry's product with `-p_c` is not one.
+    for c in 0..n {
+        if !shares(c) || whole.is_none() {
+            out[c] = if g[c] != 0.0 {
+                T::narrow(g[c])
+            } else if shares(c) && lively {
+                T::narrow(0.0)
+            } else {
+                zero(c)
+            };
+        }
+    }
+    if whole.is_none() || shared == 0 {
+        return;
+    }
+    let below = whole == Some(true);
+    kept.clear();
+    kept.extend((0..n).filter(|&c| shares(c)));
+    if kept.iter().all(|&c| d[c].0 == 0.0) {
+        // Every share alike, `1 / k`: the gradient `(k g_c - G) / k` in whole
+        // numbers -- the others' sum negated, for one.
+        let k = shared as f64;
+        let negated: Vec<_> = halves(known.unwrap_or_else(exactly))
+            .into_iter()
+            .map(|(part, place)| ([-part, 1.0, 1.0, 1.0], place))
+            .collect();
+        for &c in kept.iter() {
+            let mut terms = negated.clone();
+            terms.push(([g[c], k, 1.0, 1.0], 0));
+            let numerator = Total::of_scaled(&terms);
+            out[c] = match sign(&numerator) {
+                None if lively
+                    && (shared > 1 || g.iter().enumerate().any(|(j, &w)| j != c && w != 0.0)) =>
+                {
+                    T::narrow(0.0)
+                }
+                None => zero(c),
+                Some(_) => numerator.quotient(Total::of_scaled(&[([k, 1.0, 1.0, 1.0], 0)])),
+            };
+        }
+        return;
+    }
+    // An exponential below 2^-4297 moves a gradient by less than 2^-3271:
+    // `g_c` itself, or where that is a zero, one signed against `G`.
+    let past = |c: usize| d[c].0 < BEYOND;
+    let settled_past = |c: usize| {
+        if g[c] != 0.0 {
+            T::narrow(g[c])
+        } else {
+            T::narrow(if below { 0.0 } else { -0.0 })
+        }
+    };
+    pending.clear();
+    if T::PLAIN {
+        // For float32, plain float64 first, as `softmax`'s gradient takes it:
+        // `p_c G` within 2^-46 of itself, and the difference rounded once in
+        // float64. A floored entry's `p_c G` is below `e^-700 |G|`, far below
+        // half an ulp of a float32 `g_c`.
+        plain.clear();
+        plain.resize(n, 0.0);
+        if m.is_finite() {
+            shifted(z, T::narrow(m), plain);
+            for (value, &(_, low)) in plain.iter_mut().zip(d.iter()) {
+                *value *= 1.0 + low;
+            }
+        }
+        let floored = d
+            .iter()
+            .filter(|&&(high, _)| high < -700.0 && high != f64::NEG_INFINITY)
+            .count();
+        let excess = floored as f64 * 2f64.powi(-1009);
+        let inverse = 1.0 / carried(plain);
+        let (sum, off) = (scaled(high + low, power), scaled(slack, power));
+        for &c in kept.iter() {
+            if d[c].0 < -700.0 {
+                out[c] = settled_past(c);
+                continue;
+            }
+            let share = plain[c] * inverse;
+            let q = share * sum;
+            let value = g[c] - q;
+            let bound =
+                2f64.powi(-46) * (q.abs() + value.abs()) + excess * q.abs() + 1.01 * share * off;
+            let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
+            if clear && (narrow.widen() != 0.0 || value.abs() > bound) {
+                out[c] = narrow;
+            } else {
+                pending.push(c);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+    } else {
+        pending.extend_from_slice(kept);
+    }
+    // The exponentials as pairs, as `softmax`'s gradient takes them, and `G`
+    // scaled so that the largest gradient is near one, as a pair rounded from
+    // its whole value.
+    let near = |(high, _): (f64, f64)| high >= FAR;
+    let argument = |pair: (f64, f64)| {
+        if near(pair) {
+            Pair(pair.0, pair.1)
+        } else {
+            Pair(0.0, 0.0)
+        }
+    };
+    let keep = |pair: (f64, f64), value: Pair| if near(pair) { value } else { Pair(0.0, 0.0) };
+    e.clear();
+    e.resize(n, Pair(0.0, 0.0));
+    for (block, cells) in d.chunks(WIDTH).zip(e.chunks_mut(WIDTH)) {
+        if FMA && !T::PLAIN && block.len() == WIDTH {
+            let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
+            for (lane, cell) in cells.iter_mut().enumerate() {
+                *cell = keep(block[lane], values.lane(lane));
+            }
+        } else {
+            for (cell, &pair) in cells.iter_mut().zip(block) {
+                *cell = keep(pair, exp_pair::<FMA>(argument(pair)));
+            }
+        }
+    }
+    let far = d
+        .iter()
+        .filter(|&&(high, _)| high < FAR && high != f64::NEG_INFINITY)
+        .count();
+    let sum = Pair(high, low);
+    let reciprocal = Pair(1.0, 0.0).div::<FMA>(pair_sum(e));
+    let relative = 2f64.powi(-95) + n as f64 * 2f64.powi(-103);
+    let reach = far as f64 * 2f64.powi(-864);
+    let least = if T::PLAIN { -151.0 } else { -1076.0 };
+    cold.clear();
+    for &c in pending.iter() {
+        if past(c) {
+            out[c] = settled_past(c);
+            continue;
+        }
+        let (share, own) = if near(d[c]) {
+            (e[c], 0)
+        } else {
+            let (value, power) = scaled_exp((-d[c].0, -d[c].1));
+            (value, -power)
+        };
+        let p = share.mul::<FMA>(reciprocal);
+        let q = p.mul::<FMA>(sum);
+        let q = Pair(scaled(q.0, own), scaled(q.1, own));
+        let mine = terms[c];
+        let w = Pair(mine, 0.0).add(q.neg());
+        let bound = q.0.abs() * (3.0 * relative + reach)
+            + 2f64.powi(-104) * (mine.abs() + q.0.abs())
+            + 1.01 * scaled(p.0.abs() * slack, own)
+            + 2f64.powi(-1070);
+        if let Some(value) = finish::<T>(w, bound, power) {
+            out[c] = value;
+            continue;
+        }
+        // A gradient below half the least float of `T`, signed as `w` where
+        // the bound says which sign that is.
+        let reach_w = (w.0.abs() + w.1.abs() + bound).log2();
+        if w.0.abs() > 1.01 * bound + w.1.abs() && reach_w + f64::from(power) < least {
+            out[c] = T::narrow(0.0 * w.0);
+            continue;
+        }
+        cold.push(c);
+    }
+    if !cold.is_empty() {
+        exact_log_slice(d, g, kept, cold, &known.unwrap_or_else(exactly), out);
+    }
+}
+
+/// A slice with an infinite incoming gradient and no NaN, its largest entry
+/// `m`, for `log_softmax`: the limit of `J^T g`, as [`limits`] takes
+/// softmax's. `J_cc = 1 - p_c`, zero where `p_c` is one, and `J_jc = -p_c`,
+/// zero where `p_c` is.
+#[cold]
+#[inline(never)]
+fn log_limits<T: Element + Output>(g: &[f64], z: &[T], m: f64, out: &mut [T]) {
+    let shares = |j: usize| {
+        let x = z[j].wide();
+        if m == f64::INFINITY {
+            x == m
+        } else {
+            x > f64::NEG_INFINITY
+        }
+    };
+    let kept = (0..g.len()).filter(|&j| shares(j)).count();
+    let up = g.iter().filter(|&&w| w == f64::INFINITY).count();
+    let down = g.iter().filter(|&&w| w == f64::NEG_INFINITY).count();
+    for (c, cell) in out.iter_mut().enumerate() {
+        let (none, all) = (!shares(c), shares(c) && kept == 1);
+        let (mine_up, mine_down) = (g[c] == f64::INFINITY, g[c] == f64::NEG_INFINITY);
+        let (others_up, others_down) = (up - usize::from(mine_up), down - usize::from(mine_down));
+        let nan = (none && others_up + others_down > 0) || (all && (mine_up || mine_down));
+        // `J_cc g_c` is `g_c`'s own sign, and `J_jc g_j` against `g_j`'s.
+        let above = usize::from(mine_up && !all) + if none { 0 } else { others_down };
+        let below = usize::from(mine_down && !all) + if none { 0 } else { others_up };
+        let value = match (nan, above > 0, below > 0) {
+            (false, true, false) => f64::INFINITY,
+            (false, false, true) => f64::NEG_INFINITY,
+            _ => f64::NAN,
+        };
+        *cell = T::narrow(value);
+    }
+}
+
+/// The `log_softmax` gradients `pending` of a slice in whole numbers, as
+/// [`exact_slice`] takes softmax's: at each level the exponentials with
+/// what each may lack, `S` at either end of that, and then the quotient
+/// `(g_c S - e_c G) / S` at the two corners of `R = S - e_c` and `e_c` that
+/// bound it, `G` the sum of `g` exactly. It grows with `R` and falls with
+/// `e_c` where `G` is above zero, and the other way where it is below.
+#[cold]
+#[inline(never)]
+fn exact_log_slice<T: Element + Output>(
+    d: &[(f64, f64)],
+    g: &[f64],
+    kept: &[usize],
+    pending: &[usize],
+    total: &Total,
+    out: &mut [T],
+) {
+    let mut pending = pending.to_vec();
+    for level in 0..=LIMBS.len() {
+        let floor = if level == 0 {
+            -200
+        } else {
+            -(64 * LIMBS[level - 1] as i64 + 40)
+        };
+        let terms: Vec<_> = kept.iter().map(|&j| term(d[j], level, floor)).collect();
+        let mut parts: [Vec<([f64; 4], i32)>; 3] = Default::default();
+        for (value, reach) in &terms {
+            let [center, low, high] = &mut parts;
+            push(center, value, 1.0, 0);
+            if let Some(reach) = *reach {
+                push(low, value, -1.0, reach);
+                push(high, value, 1.0, reach);
+            }
+        }
+        let [center, mut low, mut high] = parts;
+        low.extend_from_slice(&center);
+        high.extend_from_slice(&center);
+        let [center, low, high] = [center, low, high].map(|terms| halves(Total::of_scaled(&terms)));
+        let last = level == LIMBS.len();
+        pending.retain(|&c| {
+            let (own, reach) = match kept.binary_search(&c) {
+                Ok(index) if d[c].0 >= floor as f64 * LN_2.0 - 2.0 => terms[index].clone(),
+                _ => term(d[c], level, -4296),
+            };
+            let [e_low, e_high, e_mid] =
+                [Some(-1.0), Some(1.0), None].map(|side| halves(widened(&own, side.zip(reach))));
+            // `(g_c S - e G) / S` at `S = R + e`, from `S`'s end and the
+            // `e_c` that went into it, and the `e` of the corner.
+            let corner = |s: &[(f64, i32)], taken: &[(f64, i32)], e: &[(f64, i32)]| {
+                let mut terms: Vec<_> = s
+                    .iter()
+                    .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                    .collect();
+                terms.extend(
+                    taken
+                        .iter()
+                        .map(|&(part, place)| ([-part, 1.0, 1.0, 1.0], place)),
+                );
+                terms.extend(
+                    e.iter()
+                        .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place)),
+                );
+                let divisor = Total::of_scaled(&terms);
+                let e_total = Total::of_scaled(
+                    &e.iter()
+                        .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                        .collect::<Vec<_>>(),
+                );
+                let mut numerator: Vec<_> = halves(divisor.clone())
+                    .into_iter()
+                    .map(|(part, place)| ([part, g[c], 1.0, 1.0], place))
+                    .collect();
+                numerator.extend(
+                    halves(times(e_total, total.clone()))
+                        .into_iter()
+                        .map(|(part, place)| ([-part, 1.0, 1.0, 1.0], place)),
+                );
+                let value: T = Total::of_scaled(&numerator).quotient(divisor);
+                value
+            };
+            // The corners `(R_lo, e_hi)` and `(R_hi, e_lo)`, between which
+            // it lies whichever sign `G` has.
+            let ends = [
+                corner(&low, &e_low, &e_high),
+                corner(&high, &e_high, &e_low),
+            ];
+            if ends[0].widen().to_bits() == ends[1].widen().to_bits() {
+                out[c] = ends[0];
+                return false;
+            }
+            if last {
+                out[c] = corner(&center, &e_mid, &e_mid);
+                return false;
+            }
+            true
+        });
+        if pending.is_empty() {
+            return;
+        }
     }
 }
 

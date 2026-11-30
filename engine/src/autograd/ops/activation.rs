@@ -11,12 +11,10 @@ use super::shape::{mask_select_into, zip_mask_into};
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
-    ops::activation::{infinite_slice_parts, slope_zeros, units::UnitParams},
-    ops::map::par_out_chunks_gated,
+    ops::activation::{slope_zeros, units::UnitParams},
     ops::util::{broadcast_mask_index, stable_sigmoid_f64},
     tensor::{DataType, Strides, Tensor, TensorData},
 };
-use num_traits::Float;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -609,7 +607,7 @@ pub struct SoftmaxBackward {
 }
 impl GradientFunction for SoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let grad = softmax_gradient(&self.input, grad_output, self.dim, None)?;
+        let grad = softmax_gradient(&self.input, grad_output, self.dim, None, false)?;
         Ok(single(self.input_id, grad))
     }
 
@@ -629,7 +627,7 @@ pub struct MaskedSoftmaxBackward {
 }
 impl GradientFunction for MaskedSoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let grad = softmax_gradient(&self.input, grad_output, self.dim, Some(&self.mask))?;
+        let grad = softmax_gradient(&self.input, grad_output, self.dim, Some(&self.mask), false)?;
         Ok(single(self.input_id, grad))
     }
 
@@ -637,10 +635,10 @@ impl GradientFunction for MaskedSoftmaxBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
-/// `softmax`'s gradient in `input` along `dim`, against `grad_output`, and
-/// with `mask` that of the softmax of the unmasked entries: each the float
-/// nearest its exact value; see [`softmax_slopes`]. A 0-d input is a slice
-/// of one.
+/// `softmax`'s gradient in `input` along `dim`, or with `log` that of
+/// `log_softmax`, against `grad_output`, and with `mask` that of the softmax
+/// of the unmasked entries: each the float nearest its exact value; see
+/// [`softmax_slopes`]. A 0-d input is a slice of one.
 ///
 /// [`softmax_slopes`]: crate::ops::arithmetic::exact_sum::softmax_slopes
 fn softmax_gradient(
@@ -648,6 +646,7 @@ fn softmax_gradient(
     grad_output: &Tensor,
     dim: usize,
     mask: Option<&Tensor>,
+    log: bool,
 ) -> Result<Tensor> {
     use crate::ops::activation::ShiftedExp;
     use crate::ops::arithmetic::exact_sum::softmax_slopes;
@@ -697,14 +696,14 @@ fn softmax_gradient(
             let z = input.data().as_f32_slice().ok_or_else(missing)?;
             let out = grad_data.as_f32_slice_mut().ok_or_else(missing)?;
             let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            softmax_slopes(z, go, out, (n, after), shifted, masked);
+            softmax_slopes(z, go, out, (n, after), shifted, masked, log);
         }
         DataType::Float64 => {
             let go = grad_output.data().as_f64_slice().ok_or_else(missing)?;
             let z = input.data().as_f64_slice().ok_or_else(missing)?;
             let out = grad_data.as_f64_slice_mut().ok_or_else(missing)?;
             let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            softmax_slopes(z, go, out, (n, after), shifted, masked);
+            softmax_slopes(z, go, out, (n, after), shifted, masked, log);
         }
         _ => {
             return Err(MinitensorError::invalid_operation(
@@ -721,8 +720,8 @@ fn softmax_gradient(
     ))
 }
 /// Gradient function for log-softmax. It keeps the input rather than the
-/// output: the probabilities its gradient needs are formed again from the
-/// input, which `exp` of the rounded output could not give to the last bits.
+/// output: each gradient is formed again from the input, as the float
+/// nearest its exact value, which `exp` of the rounded output could not give.
 pub struct LogSoftmaxBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -730,66 +729,8 @@ pub struct LogSoftmaxBackward {
 }
 impl GradientFunction for LogSoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let mut grad_data = TensorData::zeros_on_device(
-            self.input.numel(),
-            self.input.dtype(),
-            self.input.device(),
-        );
-
-        match grad_output.dtype() {
-            DataType::Float32 => {
-                let go = grad_output.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from grad_output")
-                })?;
-                let input = self.input.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get f32 slice from log_softmax input",
-                    )
-                })?;
-                let grad_slice = grad_data.as_f32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f32 slice from grad_data",
-                    )
-                })?;
-                log_softmax_backward(go, input, grad_slice, self.input.shape().dims(), self.dim);
-            }
-            DataType::Float64 => {
-                let go = grad_output.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from grad_output")
-                })?;
-                let input = self.input.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get f64 slice from log_softmax input",
-                    )
-                })?;
-                let grad_slice = grad_data.as_f64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f64 slice from grad_data",
-                    )
-                })?;
-                log_softmax_backward(go, input, grad_slice, self.input.shape().dims(), self.dim);
-            }
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "LogSoftmax backward only supported for floating point tensors",
-                ));
-            }
-        }
-
-        let grad_input = Tensor::new(
-            Arc::new(grad_data),
-            self.input.shape().clone(),
-            self.input.dtype(),
-            self.input.device(),
-            grad_output.requires_grad(),
-        );
-
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
+        let grad = softmax_gradient(&self.input, grad_output, self.dim, None, true)?;
+        Ok(single(self.input_id, grad))
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -858,411 +799,18 @@ impl GradientFunction for SigmoidBackward {
 }
 impl GradientFunction for MaskedLogSoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let mut grad_data = TensorData::zeros_on_device(
-            self.input.numel(),
-            self.input.dtype(),
-            self.input.device(),
-        );
-
-        let output_dims = self.input.shape().dims();
-        let mask_dims = self.mask.shape().dims();
-        let same_shape = output_dims == mask_dims;
-        let output_strides = if same_shape {
-            None
-        } else {
-            Some(Strides::from_shape(self.input.shape()))
-        };
-        let mask_strides = if same_shape {
-            None
-        } else {
-            Some(Strides::from_shape(self.mask.shape()))
-        };
-
-        match grad_output.dtype() {
-            DataType::Float32 => {
-                let go = grad_output.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from grad_output")
-                })?;
-                let input = self.input.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get f32 slice from masked log_softmax input",
-                    )
-                })?;
-                let mask_data = self.mask.data().as_bool_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get bool slice from mask tensor")
-                })?;
-                let grad_slice = grad_data.as_f32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f32 slice from grad_data",
-                    )
-                })?;
-                masked_log_softmax_backward(
-                    go,
-                    input,
-                    mask_data,
-                    grad_slice,
-                    output_dims,
-                    self.dim,
-                    mask_dims,
-                    output_strides.as_ref().map(Strides::as_slice),
-                    mask_strides.as_ref().map(Strides::as_slice),
-                );
-            }
-            DataType::Float64 => {
-                let go = grad_output.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from grad_output")
-                })?;
-                let input = self.input.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get f64 slice from masked log_softmax input",
-                    )
-                })?;
-                let mask_data = self.mask.data().as_bool_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get bool slice from mask tensor")
-                })?;
-                let grad_slice = grad_data.as_f64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f64 slice from grad_data",
-                    )
-                })?;
-                masked_log_softmax_backward(
-                    go,
-                    input,
-                    mask_data,
-                    grad_slice,
-                    output_dims,
-                    self.dim,
-                    mask_dims,
-                    output_strides.as_ref().map(Strides::as_slice),
-                    mask_strides.as_ref().map(Strides::as_slice),
-                );
-            }
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "Masked log_softmax backward only supported for floating point tensors",
-                ));
-            }
-        }
-
-        let grad_input = Tensor::new(
-            Arc::new(grad_data),
-            self.input.shape().clone(),
-            self.input.dtype(),
-            self.input.device(),
-            grad_output.requires_grad(),
-        );
-
-        accumulate_grad(&mut gradients, self.input_id, grad_input)?;
-
-        Ok(gradients)
+        let grad = softmax_gradient(&self.input, grad_output, self.dim, Some(&self.mask), true)?;
+        Ok(single(self.input_id, grad))
     }
 
     fn input_ids(&self) -> &[TensorId] {
         std::slice::from_ref(&self.input_id)
     }
 }
-/// Run `block` over aligned `group`-sized blocks of the three slices,
-/// sequentially below [`PAR_THRESHOLD`] and in parallel above it.
-///
-/// Every softmax-family backward kernel has this shape, and each one used to
-/// spell both branches out with the block body copied verbatim into each --
-/// twice per kernel, times two dtypes.
-fn zip_blocks_maybe_par<T, F>(
-    grad_output: &[T],
-    saved: &[T],
-    grad_input: &mut [T],
-    group: usize,
-    block: F,
-) where
-    T: Send + Sync,
-    F: Fn(usize, &[T], &[T], &mut [T]) + Send + Sync,
-{
-    // `group` is the reduced axis times everything after it, so it is zero
-    // exactly when one of those axes is empty -- and then the tensor has no
-    // elements and all three slices are empty. `chunks` and `par_chunks` both
-    // panic on a chunk size of zero rather than yielding nothing, and the
-    // panic crossed the binding: `softmax((3, 0), dim=0).sum().backward()`
-    // reached it from Python. There is no block to run either way.
-    if group == 0 {
-        return;
-    }
-
-    par_out_chunks_gated(grad_input, group, PAR_THRESHOLD, &|start, out| {
-        let span = start..start + out.len();
-        block(start / group, &grad_output[span.clone()], &saved[span], out);
-    });
-}
-/// Geometry shared by the softmax-family backward kernels: the reduced
-/// dimension's size, the number of trailing elements per slice (`after`), and
-/// the size of one contiguous block spanning the reduced dimension.
-///
-/// `None` means there is nothing left to compute: a 0-d tensor (whose single
-/// gradient element is zeroed here, the reduction being a constant) or an empty
-/// reduced dimension (no output elements to write).
-fn softmax_geometry<T: Float>(
-    grad_input: &mut [T],
-    dims: &[usize],
-    dim: usize,
-) -> Option<(usize, usize, usize)> {
-    if dims.is_empty() {
-        if let Some(first) = grad_input.first_mut() {
-            *first = T::zero();
-        }
-        return None;
-    }
-
-    let dim_size = dims[dim];
-    if dim_size == 0 {
-        return None;
-    }
-
-    let after: usize = if dim + 1 >= dims.len() {
-        1
-    } else {
-        dims[dim + 1..].iter().product()
-    };
-    Some((dim_size, after, dim_size * after))
-}
-/// `g_c - p_c S` along `dim` for `p = softmax(z)` and `S` its slice's sum of
-/// `g`: `log_softmax`'s backward, from its input.
-///
-/// The probabilities are formed again from the input, `exp(z - top)` with the
-/// difference taken exactly over their total, where `exp` of the rounded
-/// output turned its rounding into `|log p|` ulps of `p`: thirty at
-/// `p = e^-40`. And the gradient is `g_c (1 - p_c) - p_c (S - g_c)`, with the
-/// likeliest class's `1 - p` and the largest gradient's `S - g` each the sum
-/// of the rest of the slice: as `g_c - p_c S` the class `nll_loss` puts its
-/// gradient on took a probability near one from one, and a confident,
-/// correct row's gradient there was all rounding -- 1.7e7 ulps out in
-/// float32 and 9e15 in float64. In float64 for either dtype, each rounded
-/// once.
-pub(crate) fn log_softmax_backward<T: crate::ops::activation::ShiftedExp + Send + Sync>(
-    grad_output: &[T],
-    input: &[T],
-    grad_input: &mut [T],
-    dims: &[usize],
-    dim: usize,
-) {
-    let Some((dim_size, after, group)) = softmax_geometry(grad_input, dims, dim) else {
-        return;
-    };
-    zip_blocks_maybe_par(
-        grad_output,
-        input,
-        grad_input,
-        group,
-        |_, go_block, z_block, out_block| {
-            let mut stack = [0.0f64; 3 * SLICE_ON_STACK];
-            let mut heap = Vec::new();
-            let (terms, g, out) = slice_scratch(dim_size, &mut stack, &mut heap);
-            let mut gathered: Vec<T> = Vec::new();
-            for base in 0..after {
-                let at = |k: usize| base + k * after;
-                let z: &[T] = if after == 1 {
-                    z_block
-                } else {
-                    gathered.clear();
-                    gathered.extend((0..dim_size).map(|k| z_block[at(k)]));
-                    &gathered
-                };
-                for (k, g) in g.iter_mut().enumerate() {
-                    *g = go_block[at(k)].wide();
-                }
-                log_softmax_slice(z, g, terms, out);
-                for (k, &v) in out.iter().enumerate() {
-                    out_block[at(k)] = T::narrow(v);
-                }
-            }
-        },
-    );
-}
-
-/// Slices of up to this many entries take their scratch from the stack.
-const SLICE_ON_STACK: usize = 64;
-
-/// Three float64 buffers of `len` for one slice of a softmax-family
-/// backward, from `stack` where they fit and `heap` where they do not.
-fn slice_scratch<'a>(
-    len: usize,
-    stack: &'a mut [f64; 3 * SLICE_ON_STACK],
-    heap: &'a mut Vec<f64>,
-) -> (&'a mut [f64], &'a mut [f64], &'a mut [f64]) {
-    let room: &mut [f64] = if len <= SLICE_ON_STACK {
-        &mut stack[..3 * len]
-    } else {
-        heap.resize(3 * len, 0.0);
-        heap
-    };
-    let (first, rest) = room.split_at_mut(len);
-    let (second, third) = rest.split_at_mut(len);
-    (first, second, third)
-}
-
-/// One slice of `log_softmax`'s backward, from its input `z` and incoming
-/// gradient `g`: `g_c (1 - p_c) - p_c (S - g_c)` into `out`, in float64; see
-/// [`log_softmax_backward`]. `terms` holds the slice's exponentials; all four
-/// are the slice's length. A slice whose maximum is infinite takes the
-/// forward's limits there: the `+inf`s share all of the mass evenly, a slice
-/// of `-inf` has none, and a NaN makes the whole slice NaN.
-fn log_softmax_slice<T: crate::ops::activation::ShiftedExp>(
-    z: &[T],
-    g: &[f64],
-    terms: &mut [f64],
-    out: &mut [f64],
-) {
-    let n = z.len();
-    // The likeliest entry and the largest gradient, in one pass.
-    let (mut top, mut big) = (0, 0);
-    for k in 1..n {
-        if z[k] > z[top] {
-            top = k;
-        }
-        if g[k].abs() > g[big].abs() {
-            big = k;
-        }
-    }
-    if z[top].is_infinite() {
-        let sum = T::total(g);
-        let (infinities, nan) = infinite_slice_parts(z.iter().copied());
-        let share = if nan {
-            f64::NAN
-        } else {
-            (infinities as f64).recip()
-        };
-        for ((o, &v), &g) in out.iter_mut().zip(z).zip(g) {
-            let p = if nan || v == T::infinity() {
-                share
-            } else {
-                0.0
-            };
-            *o = g - p * sum;
-        }
-        return;
-    }
-    T::exp_shifted_into(z, z[top], terms);
-    // The slice's sums, in one pass, each carrying its additions' errors: of
-    // `g`, of `g` but the largest, and of the terms but the likeliest's,
-    // which is one.
-    // As the forward sums its terms, each sum but one entry the sums of the
-    // two sides of it.
-    let sum = T::total(g);
-    let rest_g = sum_but::<T>(g, big);
-    let rest_terms = sum_but::<T>(terms, top);
-    let total = 1.0 + rest_terms;
-    // `g (1 - p) - p (S - g)` is `g - p S`, and only at the likeliest entry,
-    // where `1 - p` can be all but cancelled, and the largest gradient, where
-    // `S - g` can, does the sum of the rest decide it; elsewhere it is one
-    // product of the term with the slice's `S / total`.
-    let share = sum / total;
-    for ((o, &g), &term) in out.iter_mut().zip(g).zip(terms.iter()) {
-        *o = g - term * share;
-    }
-    for k in [top, big] {
-        let p = terms[k] / total;
-        let not_p = if k == top {
-            rest_terms / total
-        } else {
-            1.0 - p
-        };
-        let not_g = if k == big { rest_g } else { sum - g[k] };
-        out[k] = g[k] * not_p - p * not_g;
-    }
-}
-
-/// The sum of `values` but the one at `skip`, as `T` sums a softmax's terms.
-fn sum_but<T: crate::ops::activation::ShiftedExp>(values: &[f64], skip: usize) -> f64 {
-    T::total(&values[..skip]) + T::total(&values[skip + 1..])
-}
-
-/// `log_softmax` backward restricted to the unmasked positions, from the
-/// input: each slice's unmasked entries as [`log_softmax_backward`] takes a
-/// whole slice, and zero at the masked ones.
-///
-/// It took its probabilities as `exp` of the rounded output and formed
-/// `g - p S` in the tensor's dtype, and a confident, correct slice's gradient
-/// at its likeliest entry was all rounding, as `log_softmax`'s was.
-///
-/// `mask` may be a broadcast of the input shape, in which case
-/// `output_strides`/`mask_strides` describe how to map a position onto it;
-/// when the shapes already agree both are `None` and the index is used
-/// directly.
-fn masked_log_softmax_backward<T: crate::ops::activation::ShiftedExp + Send + Sync>(
-    grad_output: &[T],
-    input: &[T],
-    mask: &[bool],
-    grad_input: &mut [T],
-    dims: &[usize],
-    dim: usize,
-    mask_dims: &[usize],
-    output_strides: Option<&[usize]>,
-    mask_strides: Option<&[usize]>,
-) {
-    let Some((dim_size, after, group)) = softmax_geometry(grad_input, dims, dim) else {
-        return;
-    };
-
-    // Resolving a mask position once, here, is what lets the pass below read
-    // the same whether or not the mask is broadcast.
-    let is_masked = |linear_idx: usize| match (output_strides, mask_strides) {
-        (Some(out_strides), Some(m_strides)) => {
-            mask[broadcast_mask_index(linear_idx, dims, out_strides, mask_dims, m_strides)]
-        }
-        _ => mask[linear_idx],
-    };
-
-    zip_blocks_maybe_par(
-        grad_output,
-        input,
-        grad_input,
-        group,
-        |block_idx, go_block, z_block, out_block| {
-            let block_offset = block_idx * group;
-            // A slice's float64 scratch and its unmasked positions and
-            // logits, on the stack for a slice of up to 64, as most are.
-            let mut stack = [0.0f64; 3 * SLICE_ON_STACK];
-            let mut heap = Vec::new();
-            let (terms, g, out) = slice_scratch(dim_size, &mut stack, &mut heap);
-            let (mut stack_kept, mut stack_z) =
-                ([0usize; SLICE_ON_STACK], [T::zero(); SLICE_ON_STACK]);
-            let (mut heap_kept, mut heap_z) = (Vec::new(), Vec::new());
-            let (kept, z): (&mut [usize], &mut [T]) = if dim_size <= SLICE_ON_STACK {
-                (&mut stack_kept[..dim_size], &mut stack_z[..dim_size])
-            } else {
-                heap_kept.resize(dim_size, 0);
-                heap_z.resize(dim_size, T::zero());
-                (&mut heap_kept, &mut heap_z)
-            };
-            for base in 0..after {
-                let mut n = 0;
-                for k in 0..dim_size {
-                    let idx = base + k * after;
-                    out_block[idx] = T::zero();
-                    if !is_masked(block_offset + idx) {
-                        kept[n] = idx;
-                        z[n] = z_block[idx];
-                        n += 1;
-                    }
-                }
-                if n == 0 {
-                    continue;
-                }
-                let kept = &kept[..n];
-                for (g, &idx) in g.iter_mut().zip(kept) {
-                    *g = go_block[idx].wide();
-                }
-                log_softmax_slice(&z[..n], &g[..n], &mut terms[..n], &mut out[..n]);
-                for (&idx, &v) in kept.iter().zip(out.iter()) {
-                    out_block[idx] = T::narrow(v);
-                }
-            }
-        },
-    );
-}
 /// Gradient function for masked log-softmax. It keeps the input rather than
-/// the output, as [`LogSoftmaxBackward`] does.
+/// the output, as [`LogSoftmaxBackward`] does, and the mask: a slice's
+/// gradient is that of the log-softmax of its unmasked entries, and `+0` at
+/// a masked one.
 pub struct MaskedLogSoftmaxBackward {
     pub input_id: TensorId,
     pub input: Tensor,
