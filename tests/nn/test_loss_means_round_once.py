@@ -6,12 +6,14 @@
 
 """A loss's mean is its terms' exact sum over their count, rounded once.
 
-`cross_entropy`, `focal_loss`, both binary cross entropies, `kl_div` and
-`log_cosh_loss` took the sum of their terms, rounded, and divided it, rounding
-again: a fifth to two-fifths of the means were not the nearest float. A float32
-count was itself rounded to float32, so a mean over 2^24 + 1 terms divided by
-2^24. Each mean, and `kl_div`'s `batchmean`, is now the float nearest the
-exact sum of the terms `reduction="none"` gives over the count.
+`focal_loss`, both binary cross entropies, `kl_div` and `log_cosh_loss` took
+the sum of their terms, rounded, and divided it, rounding again: a fifth to
+two-fifths of the means were not the nearest float. A float32 count was itself
+rounded to float32, so a mean over 2^24 + 1 terms divided by 2^24. Each mean,
+and `kl_div`'s `batchmean`, is now the float nearest the exact sum of the terms
+`reduction="none"` gives over the count. `cross_entropy`'s mean is the float
+nearest the exact mean of its rows' losses from the logits themselves, which
+`test_cross_entropy_loss_rounds_once` checks.
 """
 
 from __future__ import annotations
@@ -80,7 +82,6 @@ def _distributions(rng, dtype):
 
 
 LOSSES = {
-    "cross_entropy": (F.cross_entropy, _logits),
     "focal_loss": (F.focal_loss, _logits),
     "binary_cross_entropy": (F.binary_cross_entropy, _probabilities),
     "binary_cross_entropy_with_logits": (F.binary_cross_entropy_with_logits, _pairs),

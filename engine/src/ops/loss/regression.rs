@@ -124,57 +124,98 @@ pub fn mae_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Resu
     }
     regression_backward(loss, (predictions, targets), Slope::Absolute, reduction)
 }
-/// The per-sample loss `-log_predictions[i, targets[i]]`, one gather per row.
+/// Cross entropy's loss against the class indices `targets` from the logits
+/// themselves, each row's `-log p_t` weighed by `rows` where there are any,
+/// and smoothed: each loss for `none`, and otherwise their sum, over the
+/// weights' total for a mean -- the row count without weights -- the float
+/// nearest its exact value (see [`entropy_losses`]). An index outside the
+/// classes is refused.
 ///
-/// The dense path forms the same value as a class-axis reduction of
-/// `one_hot * log_p`, which for class-index targets is a 4-million-element
-/// multiply and reduction to read out 4096 numbers. It also needs four more
-/// full-size passes first (a zeros, an `eq`, a `masked_fill` and a `negate`),
-/// purely so that multiplying a zero target by an infinite log-probability
-/// cannot produce NaN where there is no target mass. None of that arises here:
-/// only the target class is ever touched.
-fn nll_from_indices(log_predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
-    let rows = targets.numel();
-    let classes = log_predictions.size(log_predictions.ndim() - 1)?;
-    let device = log_predictions.device();
-
-    macro_rules! gather {
-        ($pred_slice:ident, $ty:ty, $variant:ident, $idx_slice:ident, $idx_ty:ty) => {{
-            let preds = log_predictions.data().$pred_slice().ok_or_else(|| {
-                MinitensorError::internal_error("cross_entropy: bad prediction slice")
-            })?;
-            let idx = targets.data().$idx_slice().ok_or_else(|| {
-                MinitensorError::internal_error("cross_entropy: bad target slice")
-            })?;
-            let mut out = Vec::with_capacity(rows);
-            for (row, &raw) in idx.iter().enumerate().take(rows) {
-                let class = checked_index_from_i64(raw as i64, classes)?;
-                out.push(-preds[row * classes + class]);
-            }
-            TensorData::from_vec::<$ty>(out, DataType::$variant, device)
-        }};
-    }
-
-    let data = match (log_predictions.dtype(), targets.dtype()) {
-        (DataType::Float32, DataType::Int32) => {
-            gather!(as_f32_slice, f32, Float32, as_i32_slice, i32)
+/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
+fn index_entropy(
+    predictions: &Tensor,
+    targets: &Tensor,
+    rows: Option<&RowWeights>,
+    reduction: &str,
+) -> Result<Tensor> {
+    use crate::ops::activation::ShiftedExp;
+    use crate::ops::arithmetic::exact_sum::{Mass, Reduce, Rounding, Wides, entropy_losses};
+    check_reduction(reduction, false)?;
+    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
+    let classes = predictions.size(predictions.ndim() - 1)?;
+    let owned: Vec<usize>;
+    let (indices, weights, total, smoothing) = match rows {
+        Some(rows) => (
+            &rows.targets[..],
+            &rows.weights[..],
+            rows.total,
+            rows.smoothing.as_ref(),
+        ),
+        None => {
+            let targets = targets.contiguous()?;
+            let raw: Vec<i64> = match targets.dtype() {
+                DataType::Int32 => (targets.data().as_i32_slice().ok_or_else(missing)?)
+                    .iter()
+                    .map(|&index| i64::from(index))
+                    .collect(),
+                _ => targets.data().as_i64_slice().ok_or_else(missing)?.to_vec(),
+            };
+            owned = raw
+                .into_iter()
+                .map(|index| checked_index_from_i64(index, classes))
+                .collect::<Result<_>>()?;
+            (&owned[..], &[][..], (owned.len() as f64, 0.0), None)
         }
-        (DataType::Float32, DataType::Int64) => {
-            gather!(as_f32_slice, f32, Float32, as_i64_slice, i64)
-        }
-        (DataType::Float64, DataType::Int32) => {
-            gather!(as_f64_slice, f64, Float64, as_i32_slice, i32)
-        }
-        (DataType::Float64, DataType::Int64) => {
-            gather!(as_f64_slice, f64, Float64, as_i64_slice, i64)
-        }
-        _ => unreachable!("nll_from_indices is only reached for integer targets"),
     };
-
+    let mass = match smoothing {
+        Some(smoothing) => Mass::Smoothed(indices, smoothing),
+        None => Mass::Index(indices, weights),
+    };
+    let reduce = match reduction {
+        "none" => Reduce::None,
+        "sum" => Reduce::Sum,
+        _ => Reduce::Mean(total),
+    };
+    let z = predictions.contiguous()?;
+    let (dtype, device) = (z.dtype(), z.device());
+    let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+    let data = if dtype == DataType::Float32 {
+        let logits = Wides::Single(z.data().as_f32_slice().ok_or_else(missing)?);
+        let values = entropy_losses(
+            logits,
+            classes,
+            &mass,
+            reduce,
+            &Rounding::of::<f32>(),
+            shifted,
+        );
+        // Each value already a float32, so narrowing it is exact.
+        TensorData::from_vec(
+            values.into_iter().map(|v| v as f32).collect(),
+            dtype,
+            device,
+        )
+    } else {
+        let logits = Wides::Double(z.data().as_f64_slice().ok_or_else(missing)?);
+        let values = entropy_losses(
+            logits,
+            classes,
+            &mass,
+            reduce,
+            &Rounding::of::<f64>(),
+            shifted,
+        );
+        TensorData::from_vec(values, dtype, device)
+    };
+    let shape = if reduction == "none" {
+        vec![indices.len()]
+    } else {
+        Vec::new()
+    };
     Ok(Tensor::new(
         Arc::new(data),
-        Shape::new(vec![rows]),
-        log_predictions.dtype(),
+        Shape::new(shape),
+        dtype,
         device,
         false,
     ))
@@ -250,25 +291,20 @@ fn cross_entropy_loss_with(
     // `requires_grad`, so the custom node below remains correctly enabled.
     let loss = {
         let _guard = NoGradGuard::new();
-        let log_predictions = log_softmax(predictions, None)?;
         // Both gradients are taken from the logits themselves (see
         // `entropy_slopes` and `dense_entropy_slopes`), which the backward
-        // keeps in place of the probabilities.
-        if let Some(rows) = &rows {
-            weighted_entropy(&log_predictions, rows, reduction)?
+        // keeps in place of the probabilities; so is the loss against class
+        // indices (see `entropy_losses`).
+        if index_targets {
+            index_entropy(predictions, targets, rows.as_ref(), reduction)?
         } else {
-            let per_sample = if index_targets {
-                nll_from_indices(&log_predictions, targets)?
-            } else {
-                let one_hot = targets_one_hot
-                    .as_ref()
-                    .expect("dense targets prepared above");
-                let nll = negative_log_likelihood(&log_predictions, one_hot)?;
-                sum(&nll, Some(vec![1]), false)?
-            };
-
-            // Averaged over samples, not elements: only the true-class term per
-            // sample is non-zero.
+            let log_predictions = log_softmax(predictions, None)?;
+            let one_hot = targets_one_hot
+                .as_ref()
+                .expect("dense targets prepared above");
+            let nll = negative_log_likelihood(&log_predictions, one_hot)?;
+            let per_sample = sum(&nll, Some(vec![1]), false)?;
+            // Averaged over samples, not elements.
             let batch = per_sample.shape().dims().first().copied().unwrap_or(1) as f64;
             reduce_detached(per_sample, reduction, batch, None)?
         }
@@ -379,8 +415,8 @@ pub fn cross_entropy(
 /// positions whose target is `ignore_index` left out whole, and
 /// `label_smoothing` of each target spread evenly over the classes, as
 /// [`cross_entropy`] takes it without them: each slope in the logits rounded
-/// once, and the loss the float nearest its rows' rounded terms weighed and
-/// summed, over the weights' total for a mean.
+/// once, and the loss the float nearest its exact value from the logits,
+/// over the weights' total for a mean.
 ///
 /// None where the weights' total is not the exact sum of a pair of floats,
 /// which the caller composes instead.
@@ -523,117 +559,6 @@ fn smoothing_of(
             two_sum(high, low),
         )
     }))
-}
-
-/// A weighted or ignoring cross entropy's loss from its rows'
-/// log-probabilities: each kept row's term `-log p_t`, as rounded, times its
-/// weight, rounded once for `none`; their weighted sum, or that over the
-/// weights' total for a mean, the float nearest it. An ignored row's term is
-/// `+0`, whatever its log-probabilities hold, and takes no part.
-fn weighted_entropy(
-    log_predictions: &Tensor,
-    rows: &RowWeights,
-    reduction: &str,
-) -> Result<Tensor> {
-    if let Some(smoothing) = &rows.smoothing {
-        return smoothed_entropy(log_predictions, rows, smoothing, reduction);
-    }
-    fn picked<T: Copy + Default + std::ops::Sub<Output = T>>(
-        log_p: &[T],
-        classes: usize,
-        targets: &[usize],
-    ) -> Vec<T> {
-        let zero = T::default();
-        let term = |(r, &t): (usize, &usize)| {
-            if t < classes {
-                zero - log_p[r * classes + t]
-            } else {
-                zero
-            }
-        };
-        targets.iter().enumerate().map(term).collect()
-    }
-    let missing = || MinitensorError::internal_error("cross_entropy: bad log-probabilities");
-    let classes = log_predictions.size(log_predictions.ndim() - 1)?;
-    let (dtype, device) = (log_predictions.dtype(), log_predictions.device());
-    let log_p = log_predictions.contiguous()?;
-    let (terms, weights) = if dtype == DataType::Float32 {
-        let p = log_p.data().as_f32_slice().ok_or_else(missing)?;
-        // Each weight a float32 already, in the logits' dtype.
-        let weights = rows.weights.iter().map(|&w| w as f32).collect::<Vec<_>>();
-        let terms = picked(p, classes, &rows.targets);
-        (
-            TensorData::from_vec(terms, dtype, device),
-            TensorData::from_vec(weights, dtype, device),
-        )
-    } else {
-        let p = log_p.data().as_f64_slice().ok_or_else(missing)?;
-        let terms = picked(p, classes, &rows.targets);
-        let weights = rows.weights.clone();
-        (
-            TensorData::from_vec(terms, dtype, device),
-            TensorData::from_vec(weights, dtype, device),
-        )
-    };
-    let shape = Shape::new(vec![rows.targets.len()]);
-    let terms = Tensor::new(Arc::new(terms), shape.clone(), dtype, device, false);
-    let weights = Tensor::new(Arc::new(weights), shape, dtype, device, false);
-    match reduction {
-        "none" => crate::ops::arithmetic::mul(&terms, &weights),
-        "sum" => crate::ops::linalg::vecdot(&terms, &weights, 0),
-        _ => crate::ops::reduction::weighted_mean(&terms, &weights, None, false, dtype),
-    }
-}
-
-/// [`weighted_entropy`] under label smoothing: each kept row's `Σ_c τ_c
-/// l_c` from its rounded terms `l_c = -log p_c`, summed, over the weights'
-/// total for a mean, each the float nearest it (see
-/// [`smoothed_losses`](crate::ops::arithmetic::exact_sum::smoothed_losses)).
-fn smoothed_entropy(
-    log_predictions: &Tensor,
-    rows: &RowWeights,
-    smoothing: &crate::ops::arithmetic::exact_sum::Smoothing,
-    reduction: &str,
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::{Reduce, Rounding, Wides, smoothed_losses};
-    let classes = log_predictions.size(log_predictions.ndim() - 1)?;
-    let (dtype, device) = (log_predictions.dtype(), log_predictions.device());
-    let log_p = log_predictions.contiguous()?;
-    let reduce = || match reduction {
-        "none" => Reduce::None,
-        "sum" => Reduce::Sum,
-        _ => Reduce::Mean(rows.total),
-    };
-    let missing = || MinitensorError::internal_error("cross_entropy: bad log-probabilities");
-    let targets = &rows.targets;
-    // Each value already the dtype's, so narrowing it is exact.
-    let data = if dtype == DataType::Float32 {
-        let p = Wides::Single(log_p.data().as_f32_slice().ok_or_else(missing)?);
-        let rounding = Rounding::of::<f32>();
-        let values = smoothed_losses(p, classes, targets, smoothing, reduce(), &rounding);
-        TensorData::from_vec(
-            values.into_iter().map(|v| v as f32).collect(),
-            dtype,
-            device,
-        )
-    } else {
-        let p = Wides::Double(log_p.data().as_f64_slice().ok_or_else(missing)?);
-        let rounding = Rounding::of::<f64>();
-        let values = smoothed_losses(p, classes, targets, smoothing, reduce(), &rounding);
-        TensorData::from_vec(values, dtype, device)
-    };
-    let shape = if reduction == "none" {
-        vec![targets.len()]
-    } else {
-        Vec::new()
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(shape),
-        dtype,
-        device,
-        false,
-    ))
 }
 
 /// `input` with its class axis `dim` moved last and the rest flattened into

@@ -20,11 +20,18 @@
 //! bound. Where that does not settle the answer, the row's quotients are
 //! taken in whole numbers at either end of what its exponentials may lack:
 //! first as pairs, then in limbs of 64 bits, as many as that takes.
+//!
+//! The loss is taken from the logits the same way ([`entropy_losses`]):
+//! each row's `log1p(R) - d_t`, and its weighed and smoothed forms, summed
+//! with a bound, where it was `log_softmax`'s values, each rounded, weighed
+//! and summed.
 
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_wide, scaled_exp};
 use super::{Carried, Element, Output, Total, two_sum};
-use crate::ops::arithmetic::extended::{Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair};
+use crate::ops::arithmetic::extended::{
+    Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_pair,
+};
 use std::mem::MaybeUninit;
 
 /// Below this difference from a row's largest logit, its exponential is below
@@ -416,13 +423,13 @@ fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
 }
 
 /// How a value is rounded to the output's dtype `T`, each the value of `T`
-/// widened: a carried slope's settling, a quotient of carried totals and
-/// one of whole numbers, a float64 narrowed, and for float32 a plain value
-/// within a bound; so that what forms the values need not be built for
-/// each dtype.
+/// widened: a carried slope's settling, a quotient of carried totals, the
+/// numerator `2^-power` times what it carries, and one of whole numbers, a
+/// float64 narrowed, and for float32 a plain value within a bound; so that
+/// what forms the values need not be built for each dtype.
 pub(crate) struct Rounding {
     carried: Settle,
-    settled: fn(Carried, Carried) -> Option<f64>,
+    settled: fn(Carried, Carried, i32) -> Option<f64>,
     quotient: fn(Total, Total) -> f64,
     narrow: fn(f64) -> f64,
     plain: Option<fn(f64, f64) -> Option<f64>>,
@@ -437,8 +444,8 @@ impl Rounding {
             carried: |slope, bound, g, count, inverse| {
                 carried_by::<T, false>(slope, bound, g, count, inverse).map(T::widen)
             },
-            settled: |numerator, divisor| {
-                super::quotient_settled::<T>(numerator, divisor).map(T::widen)
+            settled: |numerator, divisor, power| {
+                super::quotient_at::<T>(numerator, divisor, power).map(T::widen)
             },
             quotient: |numerator, divisor| numerator.quotient::<T>(divisor).widen(),
             narrow: |value| T::narrow(value).widen(),
@@ -461,9 +468,18 @@ impl Wides<'_> {
             Self::Double(values) => values[i],
         }
     }
+
+    /// Row `r` of rows `classes` long.
+    fn row(self, r: usize, classes: usize) -> Self {
+        let span = r * classes..(r + 1) * classes;
+        match self {
+            Self::Single(values) => Self::Single(&values[span]),
+            Self::Double(values) => Self::Double(&values[span]),
+        }
+    }
 }
 
-/// How [`smoothed_losses`] reduces its rows: not at all, to their sum, or
+/// How [`entropy_losses`] reduces its rows: not at all, to their sum, or
 /// to their sum over the weights' total, the exact sum of a pair.
 pub(crate) enum Reduce {
     None,
@@ -471,171 +487,788 @@ pub(crate) enum Reduce {
     Mean((f64, f64)),
 }
 
-/// Each row's loss under label smoothing from its log-probabilities' rounded
-/// terms `l_c = -log p_c`, `Σ_c τ_c l_c`; for a sum or a mean the rows'
-/// sum, over the weights' total for a mean: the value `rounding` rounds it
-/// to, nearest it.
-///
-/// Times `C`, a row's loss is `C (1 - ε) w_t l_t + ε Σ_c w_c l_c`: the
-/// target's product and the row's dot, each carried, scaled and added with
-/// a bound; and in whole numbers where that cannot say. Beside a term that
-/// is not finite, what float64 makes of them. A class the smoothing puts no
-/// mass on adds nothing, though its probability is zero, and a row with no
-/// target, an ignored one, nothing at all.
-pub(crate) fn smoothed_losses(
-    log_p: Wides<'_>,
-    classes: usize,
-    targets: &[usize],
-    smoothing: &Smoothing,
-    reduce: Reduce,
-    rounding: &Rounding,
-) -> Vec<f64> {
-    // The class weights in the log-probabilities' dtype, which holds them.
-    let carried: Vec<Option<Carried>> = match log_p {
-        Wides::Single(p) => {
-            let weights = smoothing.weights.as_ref();
-            let narrow: Option<Vec<f32>> = weights.map(|w| w.iter().map(|&v| v as f32).collect());
-            row_totals(p, narrow.as_deref(), classes, targets, smoothing)
+/// Each row's mass in cross entropy's loss against class indices: on its
+/// target its weight, and under label smoothing on each class its target
+/// `τ_c`.
+pub(crate) enum Mass<'a> {
+    /// Each row's class, one past the classes where it has none, and its
+    /// weight; one each where there are none.
+    Index(&'a [usize], &'a [f64]),
+    /// Each row's class, its target smoothed.
+    Smoothed(&'a [usize], &'a Smoothing),
+}
+
+impl Mass<'_> {
+    fn targets(&self) -> &[usize] {
+        match self {
+            Self::Index(targets, _) | Self::Smoothed(targets, _) => targets,
         }
-        Wides::Double(p) => {
-            row_totals(p, smoothing.weights.as_deref(), classes, targets, smoothing)
+    }
+
+    /// What each row's loss is taken times, so that its masses are sums of
+    /// products of two floats: the classes under label smoothing.
+    fn scale(&self) -> f64 {
+        match self {
+            Self::Index(..) => 1.0,
+            Self::Smoothed(_, smoothing) => smoothing.classes,
         }
-    };
-    let terms = |rows: std::ops::Range<usize>| {
-        rows.filter(|&r| targets[r] < classes).flat_map(move |r| {
-            (0..classes).flat_map(move |c| {
-                let l = -log_p.at(r * classes + c);
-                let target = smoothing.target(targets[r], c);
-                target
-                    .into_iter()
-                    .filter(|&(a, b)| a != 0.0 && b != 0.0)
-                    .map(move |(a, b)| (a, b, l))
-            })
-        })
-    };
-    let classes_f = smoothing.classes;
-    let rounded = |rows: std::ops::Range<usize>, (high, low): (f64, f64)| -> f64 {
-        let divisor = Carried {
-            sum: classes_f * high,
-            error: error_of::<false>(classes_f, high, classes_f * high) + classes_f * low,
-            slack: (classes_f * low).abs() * 2f64.powi(-52),
-        };
-        let numerator = rows
-            .clone()
-            .filter(|&r| targets[r] < classes)
-            .try_fold(Carried::default(), |sum, r| {
-                carried[r].map(|row| sum.merge(row))
-            });
-        numerator
-            .and_then(|numerator| (rounding.settled)(numerator, divisor))
-            .unwrap_or_else(|| {
-                if terms(rows.clone()).any(|(_, _, l)| !l.is_finite()) {
-                    // Each class's coefficient `C τ_c` first, in float64,
-                    // which keeps its sign and whether it is zero, then times
-                    // its term: split, an infinite term made `inf - inf`.
-                    let total: f64 = rows
-                        .clone()
-                        .filter(|&r| targets[r] < classes)
-                        .flat_map(|r| (0..classes).map(move |c| (r, c)))
-                        .map(|(r, c)| {
-                            let target = smoothing.target(targets[r], c);
-                            let coefficient: f64 = target.iter().map(|&(a, b)| a * b).sum();
-                            if coefficient == 0.0 {
-                                0.0
-                            } else {
-                                coefficient * -log_p.at(r * classes + c)
-                            }
-                        })
-                        .sum();
-                    return (rounding.narrow)(total / (classes_f * (high + low)));
-                }
-                let numerator = Total::of_term_iter(terms(rows.clone()));
-                let parts = [(classes_f, high, 1.0), (classes_f, low, 1.0)];
-                (rounding.quotient)(numerator, Total::of_terms(&parts))
-            })
-    };
-    let rows = targets.len();
-    match reduce {
-        Reduce::None => (0..rows)
-            .map(|r| {
-                if targets[r] < classes {
-                    rounded(r..r + 1, (1.0, 0.0))
+    }
+
+    /// Row `r`'s mass on class `c`, times the scale, as products.
+    fn on(&self, r: usize, c: usize) -> [(f64, f64); 4] {
+        match self {
+            Self::Index(targets, weights) => {
+                let w = if c == targets[r] {
+                    weights.get(r).copied().unwrap_or(1.0)
                 } else {
                     0.0
-                }
-            })
-            .collect(),
-        Reduce::Sum => vec![rounded(0..rows, (1.0, 0.0))],
-        Reduce::Mean(total) => vec![rounded(0..rows, total)],
+                };
+                [(w, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+            }
+            Self::Smoothed(targets, smoothing) => smoothing.target(targets[r], c),
+        }
+    }
+
+    /// Row `r`'s whole mass `K`, times the scale, as products.
+    fn whole(&self, r: usize) -> [(f64, f64); 5] {
+        match self {
+            Self::Index(_, weights) => {
+                let w = weights.get(r).copied().unwrap_or(1.0);
+                [(w, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+            }
+            Self::Smoothed(targets, smoothing) => smoothing.whole(targets[r]),
+        }
+    }
+
+    /// The sign of row `r`'s mass on class `c`, zero where it has none: its
+    /// weight's, on the target and under label smoothing on every class.
+    fn sign(&self, r: usize, c: usize) -> f64 {
+        let t = self.targets()[r];
+        let w = match self {
+            Self::Index(_, weights) if c == t => weights.get(r).copied().unwrap_or(1.0),
+            Self::Smoothed(_, smoothing) if c == t || smoothing.epsilon != 0.0 => {
+                smoothing.weight(c)
+            }
+            _ => 0.0,
+        };
+        if w > 0.0 {
+            1.0
+        } else if w < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
     }
 }
 
-/// Each kept row's `C L_i = (C - C ε) w_t l_t + ε Σ_c w_c l_c` carried,
-/// `l = -log p`: the dot carried as sums and dots are, the target's product
-/// split exactly, each scaled with its rounding in the slack. None where a
-/// part is not finite or so near the subnormals that a split may not be
-/// exact, which the whole numbers settle.
-fn row_totals<T: Element>(
-    log_p: &[T],
-    weights: Option<&[T]>,
+/// Cross entropy's loss against class indices from the logits themselves:
+/// each row's `Σ_c κ_c (log S - d_c)`, `κ` its mass, `d_c = z_c - m` exactly
+/// for `m` its largest logit and `S` the sum of the `e^d_c`; for a sum or a
+/// mean the rows' sum, over the weights' total for a mean. Each is the value
+/// `rounding` rounds it to, nearest it, wherever 65 limbs settle which that
+/// is.
+///
+/// `log S` is `log1p(R)`, `R` the sum of all but the first of the largest
+/// exponentials, and no `-d_c` is below zero, so that for masses of one sign
+/// a row's loss is a sum of terms of one sign. Float32 tries plain float64
+/// first, `log1p(R)` within 2^-46 of itself and what the floor at `e^-700`
+/// adds; then pairs of floats, within 2^-95; and whole numbers, as
+/// [`exact_losses`] takes them, where those do not settle the answer. A row
+/// whose target is ignored adds nothing, and so does one without mass, though
+/// its target has no probability; one with a NaN logit makes the loss NaN,
+/// and a class with mass but no probability an infinity of its mass's sign.
+pub(crate) fn entropy_losses(
+    logits: Wides<'_>,
     classes: usize,
-    targets: &[usize],
-    smoothing: &Smoothing,
-) -> Vec<Option<Carried>> {
-    targets
-        .iter()
-        .enumerate()
-        .map(|(r, &t)| {
-            if t >= classes {
-                return Some(Carried::default());
+    mass: &Mass<'_>,
+    reduce: Reduce,
+    rounding: &Rounding,
+    shifted: Shifted<f32>,
+) -> Vec<f64> {
+    let rows = mass.targets().len();
+    let scale = mass.scale();
+    let (whole, none) = match reduce {
+        Reduce::None => ((1.0, 0.0), true),
+        Reduce::Sum => ((1.0, 0.0), false),
+        Reduce::Mean(total) => (total, false),
+    };
+    let product = scale * whole.0;
+    let divisor = Carried {
+        sum: product,
+        error: error_of::<false>(scale, whole.0, product) + scale * whole.1,
+        slack: (scale * whole.1).abs() * 2f64.powi(-52),
+    };
+    let exact = |rows: std::ops::Range<usize>| {
+        let divisor = [
+            ([scale, whole.0, 1.0, 1.0], 0),
+            ([scale, whole.1, 1.0, 1.0], 0),
+        ];
+        exact_losses(
+            logits,
+            classes,
+            mass,
+            rows,
+            &Total::of_scaled(&divisor),
+            rounding,
+        )
+    };
+    let tiers: &[bool] = if matches!(logits, Wides::Single(_)) {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    let per_task = (4096 / classes.max(1)).max(1);
+    let term = |r: usize, plain: bool, scratch: &mut Scratch| {
+        row_term(logits, classes, mass, r, plain, shifted, scratch)
+    };
+    if none {
+        let mut out = vec![0.0; rows];
+        crate::ops::map::par_out_chunks(&mut out, per_task, &|start, part| {
+            let mut scratch = Scratch::default();
+            for (k, cell) in part.iter_mut().enumerate() {
+                let r = start + k;
+                let mut value = None;
+                for &plain in tiers {
+                    match term(r, plain, &mut scratch) {
+                        Term::Outright(outright) => value = Some((rounding.narrow)(outright)),
+                        Term::Carried(total, power) => {
+                            value = (rounding.settled)(total, divisor, power);
+                        }
+                        Term::Exact => break,
+                    }
+                    if value.is_some() {
+                        break;
+                    }
+                }
+                *cell = value.unwrap_or_else(|| exact(r..r + 1));
             }
-            let row = &log_p[r * classes..(r + 1) * classes];
-            let dot = match weights {
-                Some(w) => T::carried_dot(row, w).allowing(classes),
-                None => super::carried_with(row, false),
-            };
-            let w = smoothing.weight(t);
-            let own = row[t].wide();
-            let product = w * own;
-            let mine = Carried {
-                sum: product,
-                error: error_of::<false>(w, own, product),
-                slack: 0.0,
-            };
-            let (count, spread) = (smoothing.classes, smoothing.spread);
-            let parts = [
-                (mine, count),
-                (mine, -spread.0),
-                (mine, -spread.1),
-                (dot, smoothing.epsilon),
-            ];
-            let mut total = Carried::default();
-            for (part, factor) in parts {
-                total = total.merge(scaled(part, factor)?);
+        });
+        return out;
+    }
+    // The rows' total at each power, what they are outright, and whether one
+    // is left to the whole numbers.
+    type Part = ([Carried; 2], f64, bool);
+    let gather = |plain: bool| {
+        let mut parts: Vec<Part> = vec![Default::default(); rows.div_ceil(per_task)];
+        crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
+            let mut scratch = Scratch::default();
+            let (mut totals, mut outright, mut exact) = ([Carried::default(); 2], 0.0, false);
+            for r in chunk * per_task..((chunk + 1) * per_task).min(rows) {
+                match term(r, plain, &mut scratch) {
+                    Term::Carried(part, power) => {
+                        let total = &mut totals[usize::from(power != 0)];
+                        *total = total.merge(part);
+                    }
+                    Term::Outright(value) => outright += value,
+                    Term::Exact => exact = true,
+                }
             }
-            // The log-probabilities' negations.
-            Some(Carried {
-                sum: -total.sum,
-                error: -total.error,
-                slack: total.slack,
+            cell[0] = (totals, outright, exact);
+        });
+        parts
+            .into_iter()
+            .fold(Part::default(), |(totals, outright, exact), part| {
+                let ([normal, scaled], value, whole) = part;
+                (
+                    [totals[0].merge(normal), totals[1].merge(scaled)],
+                    outright + value,
+                    exact | whole,
+                )
             })
-        })
-        .collect()
+    };
+    for &plain in tiers {
+        let ([normal, scaled], outright, exact) = gather(plain);
+        if outright != 0.0 {
+            // An infinity or NaN, over the divisor as float64 divides them.
+            return vec![(rounding.narrow)(outright / (scale * (whole.0 + whole.1)))];
+        }
+        if exact {
+            break;
+        }
+        // The two totals together, at the scale of the larger.
+        let none = |total: &Carried| (total.sum, total.error, total.slack) == (0.0, 0.0, 0.0);
+        let (total, power) = if none(&scaled) {
+            (Some(normal), 0)
+        } else if none(&normal) {
+            (Some(scaled), SCALE)
+        } else if normal.sum.abs().max(scaled.sum.abs() * 2f64.powi(-SCALE)) >= 2f64.powi(-800) {
+            (
+                times(scaled, 2f64.powi(-SCALE)).map(|part| normal.merge(part)),
+                0,
+            )
+        } else {
+            (
+                times(normal, 2f64.powi(SCALE)).map(|part| part.merge(scaled)),
+                SCALE,
+            )
+        };
+        if let Some(value) = total.and_then(|total| (rounding.settled)(total, divisor, power)) {
+            return vec![value];
+        }
+    }
+    vec![exact(0..rows)]
 }
 
-/// `total` times `factor`, the product split exactly and the error's
-/// rounding in the slack; none where a part is not finite or so near the
-/// subnormals that the split may not be exact.
-fn scaled(total: Carried, factor: f64) -> Option<Carried> {
+/// A row's term of the loss, times the scale.
+#[derive(Clone, Copy)]
+enum Term {
+    /// Carried with its bound, `2^power` times itself.
+    Carried(Carried, i32),
+    /// Outright: nothing for a row with no target or no mass, NaN, or an
+    /// infinity.
+    Outright(f64),
+    /// Left to the whole numbers, a part lying past what a split takes.
+    Exact,
+}
+
+/// Row `r`'s term `K log S - Σ_c κ_c d_c`, `K` the sum of its masses `κ`,
+/// times the scale: `log S` for float32 in plain float64 where `plain`, and
+/// otherwise from pairs of floats.
+fn row_term(
+    logits: Wides<'_>,
+    classes: usize,
+    mass: &Mass<'_>,
+    r: usize,
+    plain: bool,
+    shifted: Shifted<f32>,
+    scratch: &mut Scratch,
+) -> Term {
+    let t = mass.targets()[r];
+    if t >= classes {
+        return Term::Outright(0.0);
+    }
+    let Scratch {
+        d,
+        plain: terms,
+        e,
+        values,
+        ..
+    } = scratch;
+    let row = logits.row(r, classes);
+    let (m, nan, top) = match row {
+        Wides::Single(z) => scan(z, d),
+        Wides::Double(z) => scan(z, d),
+    };
+    if nan {
+        return Term::Outright(f64::NAN);
+    }
+    // The classes with mass: none, one with no probability, or one whose
+    // difference lies past float64's range.
+    let span = match mass {
+        Mass::Index(..) => t..t + 1,
+        Mass::Smoothed(..) => 0..classes,
+    };
+    let (mut any, mut up, mut down, mut far) = (false, false, false, false);
+    for c in span {
+        let sign = mass.sign(r, c);
+        if sign != 0.0 {
+            let high = d[c].0;
+            any = true;
+            up |= high == f64::NEG_INFINITY && sign > 0.0;
+            down |= high == f64::NEG_INFINITY && sign < 0.0;
+            far |= high == f64::MIN;
+        }
+    }
+    if !any {
+        return Term::Outright(0.0);
+    }
+    if up || down {
+        return Term::Outright(match (up, down) {
+            (true, true) => f64::NAN,
+            (true, false) => f64::INFINITY,
+            _ => f64::NEG_INFINITY,
+        });
+    }
+    if far {
+        return Term::Exact;
+    }
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let (log, bound, power) = match row {
+        Wides::Single(z) if plain && m.is_finite() => {
+            let (log, bound) = plain_log(z, m, d, top, terms, shifted);
+            (Pair(log, 0.0), bound, 0)
+        }
+        // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
+        // multiply-add of its own.
+        Wides::Double(_) if fma => unsafe { pair_log_fma(d, top, e) },
+        _ => pair_log::<false>(d, top, e),
+    };
+    let log = Carried {
+        sum: log.0,
+        error: log.1,
+        slack: bound,
+    };
+    let unweighted = |weights: &[f64]| weights.get(r).copied().unwrap_or(1.0);
+    if let (Mass::Index(_, weights), true) = (mass, power != 0 && top == Some(t)) {
+        // The target alone has a share worth a float: its loss, `w log S`,
+        // at the scale `log S` is kept at.
+        return times(log, unweighted(weights))
+            .map_or(Term::Exact, |total| Term::Carried(total, power));
+    }
+    // Elsewhere `log S` that small is nothing beside the rest, at its own
+    // scale.
+    let Some(log) = times(log, 2f64.powi(-power)) else {
+        return Term::Exact;
+    };
+    let total = match mass {
+        Mass::Index(_, weights) => {
+            let (high, low) = d[t];
+            let difference = Carried {
+                sum: -high,
+                error: -low,
+                slack: 0.0,
+            };
+            times(log.merge(difference), unweighted(weights))
+        }
+        Mass::Smoothed(_, smoothing) => smoothed_term(smoothing, t, d, log, values),
+    };
+    total.map_or(Term::Exact, |total| Term::Carried(total, 0))
+}
+
+/// A row's largest logit, whether it holds a NaN, and the first place of the
+/// largest; and each difference from it exactly, as a pair, into `d`: as
+/// `softmax` takes them, only the `+inf`s with a share where the largest is
+/// one, none in a row of `-inf`, and a difference past float64's range below
+/// every other, as `f64::MIN`.
+fn scan<T: Element>(z: &[T], d: &mut Vec<(f64, f64)>) -> (f64, bool, Option<usize>) {
+    let (mut m, mut nan) = (f64::NEG_INFINITY, false);
+    for v in z {
+        let x = v.wide();
+        nan |= x.is_nan();
+        m = if x > m { x } else { m };
+    }
+    d.clear();
+    d.extend(z.iter().map(|v| {
+        let x = v.wide();
+        if x == f64::NEG_INFINITY || (m == f64::INFINITY && x != m) {
+            (f64::NEG_INFINITY, 0.0)
+        } else if m == f64::INFINITY {
+            (0.0, 0.0)
+        } else {
+            let (high, low) = two_sum(x, -m);
+            if high.is_finite() {
+                (high, low)
+            } else {
+                (f64::MIN, 0.0)
+            }
+        }
+    }));
+    let top = d.iter().position(|&(high, _)| high == 0.0);
+    (m, nan, top)
+}
+
+/// `log S` for a float32 row in plain float64, and how far from it the
+/// exact one may lie: the exponentials vectorized and each difference's
+/// trailing part put back to first order, within 2^-46 of `log S` with
+/// `log1p`'s rounding, as `log_softmax` takes them, and the others' sum's
+/// own rounding; one below `e^-700` floored there, at most that much too
+/// large.
+fn plain_log(
+    z: &[f32],
+    m: f64,
+    d: &[(f64, f64)],
+    top: Option<usize>,
+    terms: &mut Vec<f64>,
+    shifted: Shifted<f32>,
+) -> (f64, f64) {
+    terms.clear();
+    terms.resize(z.len(), 0.0);
+    shifted(z, m as f32, terms);
+    let mut floored = 0usize;
+    for (value, &(high, low)) in terms.iter_mut().zip(d) {
+        if high >= -700.0 {
+            *value *= 1.0 + low;
+        } else if high != f64::NEG_INFINITY {
+            floored += 1;
+        }
+    }
+    if let Some(top) = top {
+        terms[top] = 0.0;
+    }
+    let (rest, relative) = chained(terms);
+    let log = rest.ln_1p();
+    (
+        log,
+        (2f64.powi(-46) + relative) * log + floored as f64 * 2f64.powi(-1009),
+    )
+}
+
+/// The sum of `terms`, none below zero, in eight chains merged pairwise, and
+/// a bound on its rounding relative to it: `γ_k` for the `k` additions along
+/// the longest of its paths. Without the carried errors that a carried sum
+/// keeps, it does no arithmetic on subnormals for terms of `e^-700` and up.
+fn chained(terms: &[f64]) -> (f64, f64) {
+    let mut chains = [0.0f64; 8];
+    let (blocks, rest) = terms.as_chunks::<8>();
+    for block in blocks {
+        for (chain, &term) in chains.iter_mut().zip(block) {
+            *chain += term;
+        }
+    }
+    for (chain, &term) in chains.iter_mut().zip(rest) {
+        *chain += term;
+    }
+    let [a, b, c, d, e, f, g, h] = chains;
+    let sum = ((a + b) + (c + d)) + ((e + f) + (g + h));
+    let k = (blocks.len() + 4) as f64 * 2f64.powi(-53);
+    (sum, k / (1.0 - k) * (1.0 + 2f64.powi(-50)))
+}
+
+/// `log S` for a row from pairs of floats, how far from it the exact one
+/// may lie, and the power of two it is kept at: each exponential within
+/// 2^-98 of itself, one past `FAR` left out, which moves the sum by less than
+/// `2^-864` of a total of at least one, and `log1p` of the others' sum
+/// within 2^-95 of itself, as `log_softmax` takes it; and for a sum near the
+/// subnormals, the least places they may lose. Where the far terms may
+/// outweigh the others, `log S` at `2^1000` times itself, [`SCALE`].
+#[inline(always)]
+fn pair_log<const FMA: bool>(
+    d: &[(f64, f64)],
+    top: Option<usize>,
+    e: &mut Vec<Pair>,
+) -> (Pair, f64, i32) {
+    let (rest, far) = pair_rest::<FMA>(d, top, e, Pair(0.0, 0.0));
+    if far > 0 && rest.0 < 2f64.powi(-700) {
+        // The far terms may outweigh the rest, and `log1p(R)` is `R` to
+        // within `R / 2` of itself: each term at `2^1000` times itself, from
+        // its difference with `1000 log 2` added, within 2^-96 of it.
+        let shift = Pair(693.1471805599454, -4.5199270178446646e-14);
+        let (rest, far) = pair_rest::<FMA>(d, top, e, shift);
+        let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
+        return (
+            rest,
+            rest.0 * relative + far as f64 * 2f64.powi(-864),
+            SCALE,
+        );
+    }
+    let log = ln_1p_pair::<FMA>(rest);
+    let relative = 2f64.powi(-95) + d.len() as f64 * 2f64.powi(-103);
+    let tiny = if rest.0 != 0.0 && rest.0 < 2f64.powi(-900) {
+        f64::from_bits(16)
+    } else {
+        0.0
+    };
+    let slack = rest.0 * relative + far as f64 * 2f64.powi(-864) + log.0 * 2f64.powi(-95) + tiny;
+    (log, slack, 0)
+}
+
+/// The power of two a row's `log S` is kept at where it is that small.
+const SCALE: i32 = 1000;
+
+/// The sum of a row's exponentials but the first of the largest, each from
+/// its difference with `shift` added, as pairs; one past `FAR` left out, and
+/// how many were.
+#[inline(always)]
+fn pair_rest<const FMA: bool>(
+    d: &[(f64, f64)],
+    top: Option<usize>,
+    e: &mut Vec<Pair>,
+    shift: Pair,
+) -> (Pair, usize) {
+    let moved = |(high, low): (f64, f64)| {
+        if high <= f64::MIN {
+            Pair(f64::NEG_INFINITY, 0.0)
+        } else if shift.0 == 0.0 {
+            Pair(high, low)
+        } else {
+            Pair(high, low).add(shift)
+        }
+    };
+    let near = |high: f64| high >= FAR;
+    let argument = |pair: (f64, f64)| {
+        let moved = moved(pair);
+        if near(moved.0) { moved } else { Pair(0.0, 0.0) }
+    };
+    e.clear();
+    if FMA {
+        for block in d.chunks(WIDTH) {
+            if block.len() == WIDTH {
+                let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
+                e.extend((0..WIDTH).map(|lane| values.lane(lane)));
+            } else {
+                e.extend(block.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
+            }
+        }
+    } else {
+        e.extend(d.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
+    }
+    let mut far = 0usize;
+    for (j, (cell, &pair)) in e.iter_mut().zip(d).enumerate() {
+        if !near(moved(pair).0) {
+            far += usize::from(pair.0 != f64::NEG_INFINITY);
+            *cell = Pair(0.0, 0.0);
+        } else if Some(j) == top {
+            *cell = Pair(0.0, 0.0);
+        }
+    }
+    (super::softmax::pair_sum(e), far)
+}
+
+/// [`pair_log`] compiled for fused multiply-adds.
+///
+/// # Safety
+///
+/// The CPU has avx2 and fma, or the target a fused multiply-add of its own.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn pair_log_fma(
+    d: &[(f64, f64)],
+    top: Option<usize>,
+    e: &mut Vec<Pair>,
+) -> (Pair, f64, i32) {
+    pair_log::<true>(d, top, e)
+}
+
+/// A smoothed row's term times the classes, `C A log S - (C - C ε) w_t d_t -
+/// ε Σ_c w_c d_c`, `C A` the sum of products [`Smoothing::whole`] gives,
+/// each product split and carried.
+fn smoothed_term(
+    smoothing: &Smoothing,
+    t: usize,
+    d: &[(f64, f64)],
+    log: Carried,
+    parts: &mut Vec<f64>,
+) -> Option<Carried> {
+    let mut whole = Carried::default();
+    for (a, b) in smoothing.whole(t) {
+        let factor = Carried {
+            sum: a,
+            error: 0.0,
+            slack: 0.0,
+        };
+        whole = whole.merge(times(factor, b)?);
+    }
+    let (high, low) = d[t];
+    let own = Carried {
+        sum: high,
+        error: low,
+        slack: 0.0,
+    };
+    let mine = times(own, smoothing.weight(t))?;
+    let dot = dotted(d, smoothing.weights.as_deref(), parts);
+    let (count, spread) = (smoothing.classes, smoothing.spread);
+    let mut total = product(whole, log)?;
+    let rest = [
+        (mine, -count),
+        (mine, spread.0),
+        (mine, spread.1),
+        (dot, -smoothing.epsilon),
+    ];
+    for (part, factor) in rest {
+        total = total.merge(times(part, factor)?);
+    }
+    Some(total)
+}
+
+/// `Σ_c w_c d_c` over a row's exact differences, `w` ones where there are
+/// none, carried; a class with no probability or past float64's range has
+/// no mass here, and adds nothing.
+fn dotted(d: &[(f64, f64)], weights: Option<&[f64]>, parts: &mut Vec<f64>) -> Carried {
+    let kept = |value: f64| {
+        if value == f64::NEG_INFINITY || value == f64::MIN {
+            0.0
+        } else {
+            value
+        }
+    };
+    let mut total = Carried::default();
+    for trailing in [false, true] {
+        parts.clear();
+        parts.extend(
+            d.iter()
+                .map(|&(high, low)| if trailing { low } else { kept(high) }),
+        );
+        if trailing && parts.iter().all(|&part| part == 0.0) {
+            break;
+        }
+        total = total.merge(match weights {
+            Some(weights) => <f64 as Element>::carried_dot(parts, weights).allowing(d.len()),
+            None => super::carried_with(parts, false),
+        });
+    }
+    total
+}
+
+/// `total` times `factor`, the product split exactly, but for what the
+/// subnormals take, which the slack allows; None where a part is not finite
+/// or so large that a split may overflow.
+fn times(total: Carried, factor: f64) -> Option<Carried> {
+    if factor == 1.0 {
+        return Some(total);
+    }
     let sum = total.sum * factor;
     let error = total.error * factor;
-    let fine =
-        |value: f64| value == 0.0 || (2f64.powi(-900)..=2f64.powi(900)).contains(&value.abs());
-    (fine(sum) && fine(error) && total.slack.is_finite()).then(|| Carried {
+    let large = 2f64.powi(990);
+    let fine = total.sum.abs() < large
+        && factor.abs() < large
+        && sum.abs() < large
+        && error.abs() < large
+        && total.slack.is_finite();
+    // A product near the subnormals, or lost below them, may lose its least
+    // places, and its split's error too.
+    let low =
+        |before: f64, after: f64| before != 0.0 && factor != 0.0 && after.abs() < 2f64.powi(-960);
+    let allowance = if low(total.sum, sum) || low(total.error, error) {
+        2f64.powi(-1069)
+    } else {
+        0.0
+    };
+    fine.then(|| Carried {
         sum,
         error: error_of::<false>(total.sum, factor, sum) + error,
-        slack: total.slack * factor.abs() + error.abs() * 2f64.powi(-52),
+        slack: total.slack * factor.abs() * (1.0 + 2f64.powi(-50))
+            + error.abs() * 2f64.powi(-51)
+            + sum.abs() * 2f64.powi(-103)
+            + allowance,
     })
+}
+
+/// `k x` for two carried totals, each product split.
+fn product(k: Carried, x: Carried) -> Option<Carried> {
+    let (high, low) = two_sum(k.sum, k.error);
+    let mut total = times(x, high)?.merge(times(x, low)?);
+    total.slack += k.slack * (x.sum.abs() + x.error.abs() + x.slack) * (1.0 + 2f64.powi(-50));
+    Some(total)
+}
+
+/// The loss of `rows` over the divisor in whole numbers: at each level, each
+/// row's `log S` at the end of what its exponentials and its logarithm may
+/// lack that its whole mass's sign points to, and the rows' sum over the
+/// divisor at both ends, settled where they round alike; past the last
+/// level, which no input has needed, the value at the exponentials
+/// themselves. A row's loss moves one way with `log S`, as its whole mass is
+/// signed, so that the exact one lies between the ends and rounds as they
+/// do. A row with no target or no mass adds nothing.
+#[cold]
+#[inline(never)]
+fn exact_losses(
+    logits: Wides<'_>,
+    classes: usize,
+    mass: &Mass<'_>,
+    rows: std::ops::Range<usize>,
+    divisor: &Total,
+    rounding: &Rounding,
+) -> f64 {
+    const FOLD: usize = 1 << 16;
+    let targets = mass.targets();
+    let (mut z, mut d) = (Vec::new(), Vec::new());
+    let read = |r: usize, z: &mut Vec<f64>, d: &mut Vec<(f64, f64)>| {
+        z.clear();
+        z.extend((0..classes).map(|c| logits.at(r * classes + c)));
+        let (m, _, top) = scan(z, d);
+        (m, top)
+    };
+    // What does not move with the level, `-Σ_c κ_c d_c`, and each row kept,
+    // with its whole mass's sign.
+    let (mut fixed, mut kept) = (Vec::new(), Vec::new());
+    for r in rows {
+        if targets[r] >= classes || (0..classes).all(|c| mass.sign(r, c) == 0.0) {
+            continue;
+        }
+        let (m, _) = read(r, &mut z, &mut d);
+        for (c, &(high, low)) in d.iter().enumerate() {
+            if high == f64::NEG_INFINITY {
+                continue;
+            }
+            // Past float64's range, `z_c - m` from the values themselves.
+            let parts = if high == f64::MIN {
+                [-z[c], m]
+            } else {
+                [-high, -low]
+            };
+            for (a, b) in mass.on(r, c) {
+                if a != 0.0 && b != 0.0 {
+                    fixed.extend(parts.map(|part| ([a, b, part, 1.0], 0)));
+                }
+            }
+        }
+        fold(&mut fixed, FOLD);
+        let whole = mass.whole(r).map(|(a, b)| ([a, b, 1.0, 1.0], 0));
+        let sign = match super::softmax::sign(&Total::of_scaled(&whole)) {
+            None => 0.0,
+            Some(true) => -1.0,
+            Some(false) => 1.0,
+        };
+        kept.push((r, sign));
+    }
+    let mut sums: [Vec<([f64; 4], i32)>; 3] = Default::default();
+    for level in 0..=LIMBS.len() {
+        let l = if level == 0 { 3 } else { LIMBS[level - 1] };
+        let reach = 96 - 64 * l as i64;
+        let last = level == LIMBS.len();
+        for sum in &mut sums {
+            sum.clone_from(&fixed);
+        }
+        for &(r, sign) in kept.iter().filter(|&&(_, sign)| sign != 0.0) {
+            let (_, top) = read(r, &mut z, &mut d);
+            let logs = logs_at(&d, top, level, l, last);
+            let ends = if last { 3 } else { 2 };
+            for (sum, side) in sums.iter_mut().zip([-1.0, 1.0, 0.0]).take(ends) {
+                let pick = side * sign;
+                let log = &logs[if pick < 0.0 {
+                    0
+                } else if pick > 0.0 {
+                    1
+                } else {
+                    2
+                }];
+                for (a, b) in mass.whole(r) {
+                    if a != 0.0 && b != 0.0 {
+                        let parts = log
+                            .parts(1.0, 0)
+                            .chain(log.parts(pick, reach).filter(|_| pick != 0.0));
+                        sum.extend(parts.map(|(part, place)| ([a, b, part, 1.0], place)));
+                    }
+                }
+                fold(sum, FOLD);
+            }
+        }
+        let [low, high] =
+            [0, 1].map(|end| (rounding.quotient)(Total::of_scaled(&sums[end]), divisor.clone()));
+        if low.to_bits() == high.to_bits() {
+            return low;
+        }
+        if last {
+            return (rounding.quotient)(Total::of_scaled(&sums[2]), divisor.clone());
+        }
+    }
+    unreachable!("the last level returns")
+}
+
+/// A row's `log S` at a level of [`exact_losses`], to `l` limbs: from `S - 1`
+/// at the low and the high end of what its exponentials may lack, and at the
+/// last level at the exponentials themselves.
+fn logs_at(d: &[(f64, f64)], top: Option<usize>, level: usize, l: usize, last: bool) -> [Wide; 3] {
+    let mut sides: [Vec<([f64; 4], i32)>; 3] = Default::default();
+    for (j, &pair) in d.iter().enumerate() {
+        if Some(j) == top || pair.0 == f64::NEG_INFINITY {
+            continue;
+        }
+        let (value, reach) = term(pair, level);
+        for (terms, side) in sides.iter_mut().zip([-1.0, 1.0, 0.0]) {
+            let spread = reach.filter(|_| side != 0.0).map(|reach| (side, reach));
+            push(terms, &value, spread, [1.0; 3]);
+        }
+    }
+    let log = |terms: &[([f64; 4], i32)]| {
+        let (_, limbs, least) = Total::of_scaled(terms).difference();
+        super::softmax::log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
+    };
+    let [low, high, middle] = &sides;
+    [
+        log(low),
+        log(high),
+        if last { log(middle) } else { Wide::of(0.0) },
+    ]
+}
+
+/// `terms` folded, once they pass `limit`, into the halves of their total.
+fn fold(terms: &mut Vec<([f64; 4], i32)>, limit: usize) {
+    if terms.len() > limit {
+        let total = Total::of_scaled(terms);
+        terms.clear();
+        let halves = super::softmax::halves(total).into_iter();
+        terms.extend(halves.map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)));
+    }
 }
 
 /// One row's slopes under label smoothing, `(A p_c - τ_c) g / count`: as

@@ -814,7 +814,7 @@ fn carried_pair(terms: &[f64]) -> (f64, f64) {
 
 /// The sum of the pairs `terms`, in four chains.
 #[inline(always)]
-fn pair_sum(terms: &[Pair]) -> Pair {
+pub(super) fn pair_sum(terms: &[Pair]) -> Pair {
     let mut chains = [Pair(0.0, 0.0); 4];
     let (blocks, rest) = terms.as_chunks::<4>();
     for block in blocks {
@@ -1787,7 +1787,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
 /// `log(1 + rest)` to `l` limbs for a `rest` that is not negative: `log1p`
 /// of it up to one, and past that of `(1 + rest) 2^-k - 1` with `k log 2`
 /// added, `k` the power of two below `1 + rest`.
-fn log1p_wide_any(rest: &Wide, l: usize) -> Wide {
+pub(super) fn log1p_wide_any(rest: &Wide, l: usize) -> Wide {
     if rest.top() <= 0 {
         return super::wide::log1p_wide(rest, l);
     }
@@ -2044,7 +2044,7 @@ fn push(terms: &mut Vec<([f64; 4], i32)>, value: &Wide, factor: f64, reach: i64)
 
 /// A total's value as exact floats and their powers of two: each limb's
 /// halves.
-fn halves(total: Total) -> Vec<(f64, i32)> {
+pub(super) fn halves(total: Total) -> Vec<(f64, i32)> {
     let (negative, limbs, least) = total.difference();
     let sign = if negative { -1.0 } else { 1.0 };
     let mut parts = Vec::new();
@@ -2057,7 +2057,7 @@ fn halves(total: Total) -> Vec<(f64, i32)> {
 }
 
 /// Whether a total is below zero, or None where it is an exact zero.
-fn sign(total: &Total) -> Option<bool> {
+pub(super) fn sign(total: &Total) -> Option<bool> {
     match total.negative.iter().rev().cmp(total.positive.iter().rev()) {
         std::cmp::Ordering::Equal => None,
         order => Some(order == std::cmp::Ordering::Greater),

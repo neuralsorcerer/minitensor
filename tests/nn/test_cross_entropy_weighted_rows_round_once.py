@@ -10,8 +10,9 @@ With `weight` or `ignore_index`, the gradient went through `log_softmax`'s
 values and `nll_loss`, rounded at each: a fifth of its entries were not the
 nearest float. Each row's slopes `w (p_c - [c = t]) g`, over the weights' total
 for a mean, are now each the float nearest the exact value, as they are without
-either, whatever the weights and their total. An ignored row takes no part, and
-the loss is the nearest float to its rows' rounded terms weighed and summed.
+either, whatever the weights and their total. An ignored row takes no part.
+The loss, from the logits themselves, is checked against its exact value in
+`test_cross_entropy_loss_rounds_once`.
 """
 
 from __future__ import annotations
@@ -116,38 +117,6 @@ def test_slopes_are_the_nearest_floats(dtype, weighted, reduction):
         _, got, g = _run(z, t, w, dtype, reduction, rng)
         np.testing.assert_array_equal(got, _slopes(z, t, w, reduction, g, dtype))
         assert not np.signbit(got[t == IGNORE]).any() or reduction == "none"
-
-
-@pytest.mark.parametrize("dtype", ["float32", "float64"])
-@pytest.mark.parametrize("weighted", [False, True], ids=["ignoring", "weighted"])
-@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
-def test_the_loss_weighs_the_rows_rounded_terms(dtype, weighted, reduction):
-    rng = np.random.default_rng(809)
-    for _ in range(10):
-        z, t, w = _case(rng, dtype, weighted)
-        loss, _, _ = _run(z, t, w, dtype, reduction, rng)
-        kept = t != IGNORE
-        # Each row's term `-log p_t`, rounded, from the unweighted loss.
-        safe = np.where(kept, t, 0)
-        terms = F.cross_entropy(
-            mt.Tensor(z, dtype=dtype), mt.Tensor(safe, dtype="int64"), reduction="none"
-        ).numpy()
-        weight = [float(w[k]) if weighted else 1.0 for k in safe]
-        if reduction == "none":
-            want = [
-                _nearest(Fraction(float(v)) * Fraction(wk), dtype) if keep else 0.0
-                for v, wk, keep in zip(terms, weight, kept)
-            ]
-            np.testing.assert_array_equal(loss.numpy(), want)
-            continue
-        total = sum(Fraction(wk) for wk, keep in zip(weight, kept) if keep)
-        exact = sum(
-            Fraction(float(v)) * Fraction(wk)
-            for v, wk, keep in zip(terms, weight, kept)
-            if keep
-        )
-        want = _nearest(exact / total if reduction == "mean" else exact, dtype)
-        assert loss.item() == want
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

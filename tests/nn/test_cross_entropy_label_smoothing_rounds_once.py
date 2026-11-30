@@ -11,9 +11,9 @@ Smoothing `ε` of each target over the `C` classes trains row `i` against
 slopes are `A p_c - τ_c` for `A` their sum. Through `log_softmax`'s values and
 `nll_loss`, rounded at each step, half the gradient's entries were not the
 nearest float. Each slope, times the incoming gradient and over the weights'
-total for a mean, is now the float nearest its exact value; and the loss the
-float nearest `Σ_c τ_c l_c`, `l_c = -log p_c` as rounded, summed and over the
-total for a mean. A class the smoothing puts no mass on adds nothing.
+total for a mean, is now the float nearest its exact value. The loss, from the
+logits themselves, is checked against its exact value in
+`test_cross_entropy_loss_rounds_once`.
 """
 
 from __future__ import annotations
@@ -88,30 +88,6 @@ def _slopes(z, t, w, eps, reduction, g, dtype):
     return out
 
 
-def _losses(log_p, t, w, eps, reduction, dtype):
-    rows, kept = _targets(t, w, eps, log_p.shape[1])
-    each = []
-    for i in range(len(t)):
-        if i not in rows:
-            each.append(Fraction(0))
-            continue
-        total = Fraction(0)
-        for c, tau in enumerate(rows[i][0]):
-            if tau == 0:
-                continue
-            if math.isinf(float(log_p[i, c])):
-                total = math.inf
-                break
-            total += tau * -Fraction(float(log_p[i, c]))
-        each.append(total)
-    if reduction == "none":
-        return [_nearest(v, dtype) for v in each]
-    if math.inf in each:
-        return math.inf
-    total = sum(each)
-    return _nearest(total / kept if reduction == "mean" else total, dtype)
-
-
 def _case(rng, dtype, weighted, ignoring):
     n, c = int(rng.integers(3, 12)), int(rng.integers(2, 9))
     z = rng.standard_normal((n, c)) * float(rng.choice([1.0, 3.0, 20.0]))
@@ -147,17 +123,14 @@ def _run(z, t, w, eps, dtype, reduction, rng):
 @pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
 @pytest.mark.parametrize("ignoring", [False, True], ids=["all", "ignoring"])
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
-def test_slopes_and_losses_are_the_nearest_floats(dtype, weighted, ignoring, reduction):
+def test_slopes_are_the_nearest_floats(dtype, weighted, ignoring, reduction):
     rng = np.random.default_rng(901)
     for eps in (0.001, 0.1, 0.3, 1.0):
         z, t, w = _case(rng, dtype, weighted, ignoring)
         if not (t != IGNORE).any():
             continue
-        loss, got, g = _run(z, t, w, eps, dtype, reduction, rng)
+        _, got, g = _run(z, t, w, eps, dtype, reduction, rng)
         np.testing.assert_array_equal(got, _slopes(z, t, w, eps, reduction, g, dtype))
-        log_p = F.log_softmax(mt.Tensor(z, dtype=dtype), dim=1).numpy()
-        want = _losses(log_p, t, w, eps, reduction, dtype)
-        np.testing.assert_array_equal(np.asarray(loss, np.float64), np.asarray(want))
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -173,6 +146,5 @@ def test_a_masked_class(dtype):
     # A weight of zero on that class puts no mass there.
     w = np.array([1.0, 0.0, 2.0], dtype=dtype)
     loss, got, g = _run(z, t, w, 0.1, dtype, "mean", rng)
-    log_p = F.log_softmax(mt.Tensor(z, dtype=dtype), dim=1).numpy()
-    assert float(loss) == _losses(log_p, t, w, 0.1, "mean", dtype)
+    assert math.isfinite(float(loss))
     np.testing.assert_array_equal(got, _slopes(z, t, w, 0.1, "mean", g, dtype))

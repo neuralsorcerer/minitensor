@@ -56,7 +56,7 @@ pub(crate) use self::divergence::kl_target_slopes;
 #[path = "exact_entropy.rs"]
 mod entropy;
 pub(crate) use self::entropy::{
-    Reduce, Rounding, Smoothing, Wides, entropy_slopes, smoothed_losses,
+    Mass, Reduce, Rounding, Smoothing, Wides, entropy_losses, entropy_slopes,
 };
 
 #[path = "exact_huber.rs"]
@@ -2621,6 +2621,78 @@ fn quotient_settled<T: Output>(numerator: Carried, denominator: Carried) -> Opti
         * (1.0 + 2f64.powi(-40));
     let (value, rest) = two_sum(quotient, correction);
     T::settle(value, rest, bound)
+}
+
+/// The value of `T` nearest `N 2^-power / D` for the totals `numerator` and
+/// `divisor` carry, where the bound says which it is: at `power` zero
+/// [`quotient_settled`], or over one the total rounded as it stands, and a
+/// numerator below the splits' range scaled up by `2^1000` into it. At a
+/// power, a zero of `T` where the quotient lies below half its least value
+/// throughout; for float32, whose values all lie among float64's normals,
+/// the quotient at its own scale; and for float64 the scaled quotient
+/// rounded, scaled back where that is a normal, and below them `2^1074`
+/// times the quotient with `2^52` added, whose float64 nearest lies that far
+/// past the subnormal nearest the quotient, the grid there being whole
+/// numbers.
+fn quotient_at<T: Output>(numerator: Carried, divisor: Carried, power: i32) -> Option<T> {
+    let (n1, n2) = two_sum(numerator.sum, numerator.error);
+    if power == 0 {
+        let one = (divisor.sum, divisor.error, divisor.slack) == (1.0, 0.0, 0.0);
+        let value = one.then(|| numerator.rounded()).flatten();
+        if let Some(value) = value.or_else(|| quotient_settled::<T>(numerator, divisor)) {
+            return Some(value);
+        }
+        if n1 == 0.0 || n1.abs() >= 2f64.powi(-900) {
+            return None;
+        }
+        return quotient_at(scaled_by(numerator, 1000), divisor, 1000);
+    }
+    let (d1, d2) = two_sum(divisor.sum, divisor.error);
+    let known = d2.abs() + divisor.slack <= d1.abs() * 2f64.powi(-30);
+    if !(known && (2f64.powi(-900)..=2f64.powi(900)).contains(&d1.abs())) {
+        return None;
+    }
+    // Half the least value of `T` at the power, which float64 holds there.
+    let largest = (n1.abs() + n2.abs() + numerator.slack) / (d1.abs() * (1.0 - 2f64.powi(-29)));
+    let half = 2f64.powi(power - if T::PLAIN { 150 } else { 1075 });
+    if largest < half {
+        return Some(T::narrow(0.0 * (n1 / d1)));
+    }
+    if T::PLAIN {
+        return quotient_settled::<T>(scaled_by(numerator, -power), divisor);
+    }
+    let value = quotient_settled::<T>(numerator, divisor)?.widen() * 2f64.powi(-power);
+    if value.is_finite() && value.abs() >= f64::MIN_POSITIVE {
+        return Some(T::narrow(value));
+    }
+    // In magnitudes, the sign put back after.
+    let [up, across] = [n1, d1].map(|part| if part < 0.0 { -1.0 } else { 1.0 });
+    let lifted = scaled_by(
+        Carried {
+            sum: up * numerator.sum,
+            error: up * numerator.error,
+            slack: numerator.slack,
+        },
+        1074 - power,
+    );
+    let magnitude = Carried {
+        sum: across * divisor.sum,
+        error: across * divisor.error,
+        slack: divisor.slack,
+    };
+    let shifted = lifted.merge(scaled_by(magnitude, 52));
+    let whole = quotient_settled::<f64>(shifted, magnitude)? - 2f64.powi(52);
+    Some(T::narrow(up * across * whole * 2f64.powi(-1074)))
+}
+
+/// `total` times `2^power`, exactly where its parts stay normal.
+fn scaled_by(total: Carried, power: i32) -> Carried {
+    let factor = 2f64.powi(power);
+    Carried {
+        sum: total.sum * factor,
+        error: total.error * factor,
+        slack: total.slack * factor,
+    }
 }
 
 /// What a quotient's product with a divisor's low part `low` may have lost
