@@ -1097,7 +1097,16 @@ fn certified_row(row: &[f32], out: &mut [f32], top: f32, terms: &mut [f64], log:
             let (sum, first) = two_sum(high, -offset);
             let (value, second) = two_sum(sum, low);
             let bound = 2f64.powi(-46) * offset + excess + 2f64.powi(-104) * value.abs();
-            match certified(value, first + second, bound) {
+            // Where `v - m` is itself halfway between two float32s, the
+            // logarithm of more than one, which another entry makes it, just
+            // past it.
+            let reach = offset * (1.0 + 2f64.powi(-46)) + excess;
+            let beside = || {
+                (offset + excess > 0.0)
+                    .then(|| <f32 as Output>::beside_halfway(high, low, reach, false))
+                    .flatten()
+            };
+            match certified(value, first + second, bound).or_else(beside) {
                 Some(narrow) => *cell = narrow,
                 None => return false,
             }

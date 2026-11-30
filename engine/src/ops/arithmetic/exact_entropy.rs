@@ -27,6 +27,7 @@
 //! and summed.
 
 use super::regression::{divided, in_range, rounded};
+use super::softmax::SCALE;
 use super::wide::{Wide, exp_wide, scaled_exp};
 use super::{Carried, Element, Output, Total, two_sum};
 use crate::ops::arithmetic::extended::{
@@ -932,8 +933,7 @@ fn pair_log<const FMA: bool>(
         // The far terms may outweigh the rest, and `log1p(R)` is `R` to
         // within `R / 2` of itself: each term at `2^1000` times itself, from
         // its difference with `1000 log 2` added, within 2^-96 of it.
-        let shift = Pair(693.1471805599454, -4.5199270178446646e-14);
-        let (rest, far) = pair_rest::<FMA>(d, top, e, shift);
+        let (rest, far) = pair_rest::<FMA>(d, top, e, super::softmax::SHIFT);
         let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
         return (
             rest,
@@ -951,9 +951,6 @@ fn pair_log<const FMA: bool>(
     let slack = rest.0 * relative + far as f64 * 2f64.powi(-864) + log.0 * 2f64.powi(-95) + tiny;
     (log, slack, 0)
 }
-
-/// The power of two a row's `log S` is kept at where it is that small.
-const SCALE: i32 = 1000;
 
 /// The sum of a row's exponentials but the first of the largest, each from
 /// its difference with `shift` added, as pairs; one past `FAR` left out, and

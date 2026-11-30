@@ -50,6 +50,38 @@ const BEYOND: f64 = -2979.0;
 /// The limbs of each level of [`exact_slice`] past the first.
 const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
+/// The power of two a value is kept at where it lies below float64's
+/// ordinary range: `2^1000` times itself.
+pub(super) const SCALE: i32 = 1000;
+
+/// `1000 log 2` as a pair of floats, within 2^-104 of itself: an exponent's
+/// difference with it added has the exponential at `2^SCALE` times itself.
+pub(super) const SHIFT: Pair = Pair(693.1471805599454, -4.5199270178446646e-14);
+
+/// `2^SCALE R` for a slice's others' sum `R`, all of them but the first of
+/// the largest, where the terms a pair leaves out may outweigh the rest:
+/// each from its difference with [`SHIFT`] added, within 2^-94 of itself;
+/// one still past `FAR`, below `2^-864` of it, left out. The sum, and how far
+/// from it the exact one may lie.
+#[cold]
+#[inline(never)]
+pub(super) fn scaled_rest(d: &[(f64, f64)], top: Option<usize>) -> (Pair, f64) {
+    let (mut rest, mut far) = (Pair(0.0, 0.0), 0usize);
+    for (j, &(high, low)) in d.iter().enumerate() {
+        if Some(j) == top || high == f64::NEG_INFINITY {
+            continue;
+        }
+        let moved = Pair(high, low).add(SHIFT);
+        if high <= f64::MIN || moved.0 < FAR {
+            far += 1;
+            continue;
+        }
+        rest = rest.add(exp_pair_any_cpu(moved));
+    }
+    let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
+    (rest, rest.0 * relative + far as f64 * 2f64.powi(-864))
+}
+
 /// `softmax`'s gradient in its input `z`, against the incoming gradient `g`,
 /// into `out`, along an axis of `n` entries with `after` past it in each
 /// block: the value of `T` nearest each, wherever 65 limbs of a slice's
@@ -372,12 +404,15 @@ fn value_slice<T: Element + Output, const FMA: bool>(
             }
             pending.retain(|&c| {
                 // `d_c - log1p(R)` as a two-sum's pair, all but `log1p(R)`
-                // exact.
+                // exact; and where `d_c` is itself a halfway point, the
+                // logarithm of more than one just past it.
                 let (high, low) = d[c];
                 let (sum, first) = two_sum(high, -offset);
                 let (value, second) = two_sum(sum, low);
                 let bound = 2f64.powi(-46) * offset + excess + 2f64.powi(-104) * value.abs();
+                let reach = offset * (1.0 + 2f64.powi(-46)) + excess;
                 settle::<T>(value, first + second, bound)
+                    .or_else(|| T::beside_halfway(high, low, reach, false))
                     .map(|value| out[c] = value)
                     .is_none()
             });
@@ -443,6 +478,25 @@ fn value_slice<T: Element + Output, const FMA: bool>(
                 rest = rest.add(term);
             }
         }
+        if let Some(t) = top.filter(|_| far > 0 && rest.0 < 2f64.powi(-700)) {
+            // The largest entry's `-log1p(R)` is `-R` to within `R^2`, at
+            // `2^SCALE` times itself with every term.
+            let (scaled, slack) = scaled_rest(d, top);
+            let total = super::Carried {
+                sum: -scaled.0,
+                error: -scaled.1,
+                slack: slack + scaled.0 * 2f64.powi(-699),
+            };
+            let one = super::Carried {
+                sum: 1.0,
+                error: 0.0,
+                slack: 0.0,
+            };
+            if let Some(value) = super::quotient_at::<T>(total, one, SCALE) {
+                out[t] = value;
+                pending.retain(|&c| c != t);
+            }
+        }
         let offset = crate::ops::arithmetic::extended::ln_1p_pair::<FMA>(rest);
         let slack = rest.0 * relative + reach + offset.0 * 2f64.powi(-95);
         pending.retain(|&c| {
@@ -450,8 +504,10 @@ fn value_slice<T: Element + Output, const FMA: bool>(
             let s = Pair(high, low).add(offset.neg());
             let (value, rest) = two_sum(s.0, s.1);
             let bound = slack + value.abs() * 2f64.powi(-104);
+            let reach = offset.0 + offset.1.abs() + slack;
             high == f64::MIN
                 || settle::<T>(value, rest, bound)
+                    .or_else(|| T::beside_halfway(high, low, reach, false))
                     .map(|value| out[c] = value)
                     .is_none()
         });
@@ -856,18 +912,45 @@ fn settle<T: Output>(value: f64, rest: f64, bound: f64) -> Option<T> {
 /// range, where the scaling is exact but for the trailing part's last bits.
 #[inline(always)]
 fn finish<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
-    let (value, rest, bound) = if (-1022..=1023).contains(&power) {
+    let (value, rest, reach) = if (-1022..=1023).contains(&power) {
         let factor = f64::from_bits(((power + 1023) as u64) << 52);
         (w.0 * factor, w.1 * factor, bound * factor)
     } else {
         (scaled(w.0, power), scaled(w.1, power), scaled(bound, power))
     };
     if !in_range(value) {
+        return beneath::<T>(w, bound, power);
+    }
+    let reach = reach * (1.0 + 2f64.powi(-50)) + 2f64.powi(-1073);
+    let (value, rest) = two_sum(value, rest);
+    settle::<T>(value, rest, reach)
+}
+
+/// [`finish`] for a value below float64's ordinary range, signed as the
+/// bound says: at `2^SCALE` times itself, where that brings it into range,
+/// and a zero of its sign below `2^-2000` of it.
+#[cold]
+#[inline(never)]
+fn beneath<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
+    let shift = power + SCALE;
+    let signed = w.0.abs() > 1.01 * bound + w.1.abs();
+    if !signed || w.0.abs() > 2f64.powi(900) || shift > 900 {
         return None;
     }
-    let bound = bound * (1.0 + 2f64.powi(-50)) + 2f64.powi(-1073);
-    let (value, rest) = two_sum(value, rest);
-    settle::<T>(value, rest, bound)
+    if shift < -1000 {
+        return Some(T::narrow(0.0 * w.0));
+    }
+    let total = super::Carried {
+        sum: scaled(w.0, shift),
+        error: scaled(w.1, shift),
+        slack: scaled(bound, shift) * (1.0 + 2f64.powi(-50)) + 2f64.powi(-1070),
+    };
+    let one = super::Carried {
+        sum: 1.0,
+        error: 0.0,
+        slack: 0.0,
+    };
+    super::quotient_at::<T>(total, one, SCALE)
 }
 
 /// A slice with an infinite incoming gradient and no NaN, its largest entry

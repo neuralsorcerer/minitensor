@@ -2504,7 +2504,14 @@ assert row_std.shape == (2, 3)
   error carried -- and certified by a bound on what float64 lost; a slice
   with one that bound does not certify, and every float64 one, is taken with
   the terms as pairs of floats, and where those do not settle it in whole
-  numbers, as the gradients are. A float64 probability was up to two ulps
+  numbers, as the gradients are. Where the largest entry stands 600 or more
+  above the rest, its log-probability `-log1p(R)` and the others'
+  probabilities lie below float64's ordinary range, and are taken at `2^1000`
+  times themselves, the nearest float down to the subnormals; and an
+  `x - max` on a halfway point, beside a logarithm too small for a bound to
+  tell from zero but never zero, rounds to the side the logarithm moves it.
+  Each took the whole numbers, element by element: a confident float32
+  batch of `[4096, 1000]` took 64 s. A float64 probability was up to two ulps
   out, a third of them not the nearest, and a log-probability up to two; a
   float32 log-probability whose `x - max` lay on a float32 halfway point
   lost the logarithm below it to float64's rounding, an ulp out for a tenth

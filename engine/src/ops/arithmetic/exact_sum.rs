@@ -264,6 +264,13 @@ pub(crate) trait Output: Target + Send + Sync + PartialEq {
     /// which rounds `value` alone, leaves undecided. A float64 is never
     /// halfway between two float64s.
     fn past_halfway(value: f64, rest: f64, bound: f64) -> Option<Self>;
+    /// Where the exact pair `high + low` is the halfway point between two
+    /// values, and the total lies past it -- above it where `above`, below
+    /// it otherwise -- by more than nothing and by at most `reach`: the value
+    /// on that side, `reach` short of a quarter of their gap. A logarithm
+    /// that is never zero, but that a bound cannot tell from it, moves a
+    /// halfway point so.
+    fn beside_halfway(high: f64, low: f64, reach: f64, above: bool) -> Option<Self>;
     /// Whether `sum + error` with a zero bound is rounded by
     /// [`Output::exact_pair`]: always for float64, and for float32 where
     /// the error is zero.
@@ -327,6 +334,27 @@ impl Output for f64 {
     #[inline(always)]
     fn past_halfway(_value: f64, _rest: f64, _bound: f64) -> Option<Self> {
         None
+    }
+
+    fn beside_halfway(high: f64, low: f64, reach: f64, above: bool) -> Option<Self> {
+        // A float64 halfway point is `high` and half the gap to the float64
+        // `low` points to.
+        if low == 0.0 || !high.is_finite() {
+            return None;
+        }
+        let next = if low > 0.0 {
+            high.next_up()
+        } else {
+            high.next_down()
+        };
+        let gap = next - high;
+        let halfway = next.is_finite() && gap == 2.0 * low;
+        let (lower, upper) = if gap > 0.0 {
+            (high, next)
+        } else {
+            (next, high)
+        };
+        (halfway && reach < gap.abs() * 0.25).then_some(if above { upper } else { lower })
     }
 
     fn split(
@@ -451,6 +479,20 @@ impl Output for f32 {
             near
         };
         (halfway && rest.abs() > bound && rest.abs() + bound < gap.abs() * 0.25).then_some(past)
+    }
+
+    fn beside_halfway(high: f64, low: f64, reach: f64, above: bool) -> Option<Self> {
+        // A float32 halfway point is a float64, `high` itself.
+        if low != 0.0 || !high.is_finite() {
+            return None;
+        }
+        let near = high as f32;
+        let back = f64::from(near);
+        let far = (2.0 * high - back) as f32;
+        let gap = f64::from(far) - back;
+        let halfway = back != high && back + gap * 0.5 == high && far.is_finite();
+        let (lower, upper) = if gap > 0.0 { (near, far) } else { (far, near) };
+        (halfway && reach < gap.abs() * 0.25).then_some(if above { upper } else { lower })
     }
 
     fn split(
