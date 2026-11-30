@@ -191,10 +191,11 @@ fn slopes<T: Element + Output, const FMA: bool>(
         // For float32, plain float64 first: the exponentials of the
         // differences rounded, vectorized and within an ulp or two, each
         // difference's trailing part put back to first order, and the others'
-        // sum carried, with a bound of 2^-46. The exponentials are floored at
-        // `e^-700`, whose excess, at most `e^-700` a term, is in the bound, and
-        // a floored logit's own slope is below `e^-700 g / (n S)`. A value
-        // below 2^-160 is a zero of float32, signed as it is.
+        // sum in plain chains, with a bound of 2^-46 and twice the chains'
+        // rounding. The exponentials are floored at `e^-700`, whose excess, at
+        // most `e^-700` a term, is in the bound, and a floored logit's own
+        // slope is below `e^-700 g / (n S)`. A value below 2^-160 is a zero of
+        // float32, signed as it is.
         plain.clear();
         plain.resize(k, 0.0);
         shifted(z, top, plain);
@@ -203,25 +204,22 @@ fn slopes<T: Element + Output, const FMA: bool>(
         }
         let floored = d.iter().filter(|&&(high, _)| high < -700.0).count();
         let excess = floored as f64 * 2f64.powi(-1009) * (g * inverse).abs();
-        let mut rest = (0.0, 0.0);
-        for (j, &v) in plain.iter().enumerate() {
-            if Some(j) != t {
-                let (sum, error) = two_sum(rest.0, v);
-                rest = (sum, rest.1 + error);
-            }
+        // The others' sum in plain chains, its own rounding in the bound:
+        // carried errors of terms near `e^-700` would be subnormals.
+        let own = t.map(|t| std::mem::take(&mut plain[t]));
+        let (rest, relative) = chained(plain);
+        if let (Some(t), Some(own)) = (t, own) {
+            plain[t] = own;
         }
-        let rest = rest.0 + rest.1;
         let total = rest + t.map_or(0.0, |t| plain[t]);
         let scale = g * inverse / total;
+        let relative = 2f64.powi(-46) + 2.0 * relative;
         for (c, cell) in out.iter_mut().enumerate() {
             let target = Some(c) == t;
             if (target && lone) || (!target && absent(c)) {
                 cell.write(T::narrow(zero));
                 continue;
             }
-            let slope = if target { -rest } else { plain[c] };
-            let value = slope * scale;
-            let bound = value.abs() * 2f64.powi(-46) + excess;
             if !target && d[c].0 < -700.0 {
                 if scale.abs() < 2f64.powi(849) {
                     cell.write(T::narrow(zero));
@@ -230,6 +228,15 @@ fn slopes<T: Element + Output, const FMA: bool>(
                 }
                 continue;
             }
+            let slope = if target { -rest } else { plain[c] };
+            let value = slope * scale;
+            if value.abs() < 2f64.powi(-200) && excess < 2f64.powi(-200) {
+                // Far below float32's least value whatever the bound, without
+                // the subnormals the bound would take.
+                cell.write(T::narrow(value));
+                continue;
+            }
+            let bound = value.abs() * relative + excess;
             let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
             if clear & (in_range(value) | (value.abs() + bound < 2f64.powi(-160))) {
                 cell.write(narrow);
@@ -288,20 +295,36 @@ fn slopes<T: Element + Output, const FMA: bool>(
     let relative = 2f64.powi(-95) + k as f64 * 2f64.powi(-104);
     let reach = far as f64 * 2f64.powi(-864);
     cold.clear();
+    let shares = (reciprocal, relative + reach);
     for &c in pending.iter() {
         let target = Some(c) == t;
         if (target && lone) || (!target && absent(c)) {
             out[c].write(T::narrow(zero));
             continue;
         }
+        let row = (factor, (count, under), inverse);
         if !target && !near(d[c]) {
-            cold.push(c);
+            match far_slope::<T>(d[c], shares, row) {
+                Some(value) => {
+                    out[c].write(value);
+                }
+                None => cold.push(c),
+            }
             continue;
         }
         let share = if target { rest.neg() } else { e[c] };
         let quotient = share.mul::<FMA>(reciprocal);
         let bound = quotient.0.abs() * (relative + reach) + if target { reach } else { 0.0 };
-        match carried_by::<T, FMA>(quotient, bound, factor, (count, under), inverse) {
+        let value =
+            carried_by::<T, FMA>(quotient, bound, factor, (count, under), inverse).or_else(|| {
+                // The far terms may outweigh the others' share: with them, at
+                // `2^SCALE` times itself.
+                let alone = target && far > 0 && rest.0 < 2f64.powi(-700);
+                alone
+                    .then(|| scaled_target::<T>(d, t, shares, row))
+                    .flatten()
+            });
+        match value {
             Some(value) => {
                 out[c].write(value);
             }
@@ -694,14 +717,13 @@ pub(crate) fn entropy_losses(
             (Some(scaled), SCALE)
         } else if normal.sum.abs().max(scaled.sum.abs() * 2f64.powi(-SCALE)) >= 2f64.powi(-800) {
             (
-                times(scaled, 2f64.powi(-SCALE)).map(|part| normal.merge(part)),
+                scaled
+                    .times(2f64.powi(-SCALE))
+                    .map(|part| normal.merge(part)),
                 0,
             )
         } else {
-            (
-                times(normal, 2f64.powi(SCALE)).map(|part| part.merge(scaled)),
-                SCALE,
-            )
+            (Some(super::scaled_by(normal, SCALE).merge(scaled)), SCALE)
         };
         if let Some(value) = total.and_then(|total| (rounding.settled)(total, divisor, power)) {
             return vec![value];
@@ -803,12 +825,13 @@ fn row_term(
     if let (Mass::Index(_, weights), true) = (mass, power != 0 && top == Some(t)) {
         // The target alone has a share worth a float: its loss, `w log S`,
         // at the scale `log S` is kept at.
-        return times(log, unweighted(weights))
+        return log
+            .times(unweighted(weights))
             .map_or(Term::Exact, |total| Term::Carried(total, power));
     }
     // Elsewhere `log S` that small is nothing beside the rest, at its own
     // scale.
-    let Some(log) = times(log, 2f64.powi(-power)) else {
+    let Some(log) = log.times(2f64.powi(-power)) else {
         return Term::Exact;
     };
     let total = match mass {
@@ -819,7 +842,7 @@ fn row_term(
                 error: -low,
                 slack: 0.0,
             };
-            times(log.merge(difference), unweighted(weights))
+            log.merge(difference).times(unweighted(weights))
         }
         Mass::Smoothed(_, smoothing) => smoothed_term(smoothing, t, d, log, values),
     };
@@ -928,19 +951,24 @@ fn pair_log<const FMA: bool>(
     top: Option<usize>,
     e: &mut Vec<Pair>,
 ) -> (Pair, f64, i32) {
-    let (rest, far) = pair_rest::<FMA>(d, top, e, Pair(0.0, 0.0));
-    if far > 0 && rest.0 < 2f64.powi(-700) {
-        // The far terms may outweigh the rest, and `log1p(R)` is `R` to
-        // within `R / 2` of itself: each term at `2^1000` times itself, from
-        // its difference with `1000 log 2` added, within 2^-96 of it.
-        let (rest, far) = pair_rest::<FMA>(d, top, e, super::softmax::SHIFT);
-        let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
-        return (
-            rest,
-            rest.0 * relative + far as f64 * 2f64.powi(-864),
-            SCALE,
-        );
-    }
+    let mut shift = Pair(0.0, 0.0);
+    let (rest, far) = loop {
+        let (rest, far) = pair_rest::<FMA>(d, top, e, shift);
+        if shift.0 != 0.0 {
+            // `log1p(R)` is `R` to within `R / 2` of itself, and each term
+            // within 2^-96 of itself, from its difference with `1000 log 2`
+            // added.
+            let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
+            let slack = rest.0 * (relative + 2f64.powi(-699)) + far as f64 * 2f64.powi(-864);
+            return (rest, slack, SCALE);
+        }
+        if far == 0 || rest.0 >= 2f64.powi(-700) {
+            break (rest, far);
+        }
+        // The far terms may outweigh the rest: each at `2^1000` times itself,
+        // through the same lanes.
+        shift = super::softmax::SHIFT;
+    };
     let log = ln_1p_pair::<FMA>(rest);
     let relative = 2f64.powi(-95) + d.len() as f64 * 2f64.powi(-103);
     let tiny = if rest.0 != 0.0 && rest.0 < 2f64.powi(-900) {
@@ -1032,7 +1060,7 @@ fn smoothed_term(
             error: 0.0,
             slack: 0.0,
         };
-        whole = whole.merge(times(factor, b)?);
+        whole = whole.merge(factor.times(b)?);
     }
     let (high, low) = d[t];
     let own = Carried {
@@ -1040,10 +1068,10 @@ fn smoothed_term(
         error: low,
         slack: 0.0,
     };
-    let mine = times(own, smoothing.weight(t))?;
+    let mine = own.times(smoothing.weight(t))?;
     let dot = dotted(d, smoothing.weights.as_deref(), parts);
     let (count, spread) = (smoothing.classes, smoothing.spread);
-    let mut total = product(whole, log)?;
+    let mut total = whole.product(log)?;
     let rest = [
         (mine, -count),
         (mine, spread.0),
@@ -1051,7 +1079,7 @@ fn smoothed_term(
         (dot, -smoothing.epsilon),
     ];
     for (part, factor) in rest {
-        total = total.merge(times(part, factor)?);
+        total = total.merge(part.times(factor)?);
     }
     Some(total)
 }
@@ -1083,48 +1111,6 @@ fn dotted(d: &[(f64, f64)], weights: Option<&[f64]>, parts: &mut Vec<f64>) -> Ca
         });
     }
     total
-}
-
-/// `total` times `factor`, the product split exactly, but for what the
-/// subnormals take, which the slack allows; None where a part is not finite
-/// or so large that a split may overflow.
-fn times(total: Carried, factor: f64) -> Option<Carried> {
-    if factor == 1.0 {
-        return Some(total);
-    }
-    let sum = total.sum * factor;
-    let error = total.error * factor;
-    let large = 2f64.powi(990);
-    let fine = total.sum.abs() < large
-        && factor.abs() < large
-        && sum.abs() < large
-        && error.abs() < large
-        && total.slack.is_finite();
-    // A product near the subnormals, or lost below them, may lose its least
-    // places, and its split's error too.
-    let low =
-        |before: f64, after: f64| before != 0.0 && factor != 0.0 && after.abs() < 2f64.powi(-960);
-    let allowance = if low(total.sum, sum) || low(total.error, error) {
-        2f64.powi(-1069)
-    } else {
-        0.0
-    };
-    fine.then(|| Carried {
-        sum,
-        error: error_of::<false>(total.sum, factor, sum) + error,
-        slack: total.slack * factor.abs() * (1.0 + 2f64.powi(-50))
-            + error.abs() * 2f64.powi(-51)
-            + sum.abs() * 2f64.powi(-103)
-            + allowance,
-    })
-}
-
-/// `k x` for two carried totals, each product split.
-fn product(k: Carried, x: Carried) -> Option<Carried> {
-    let (high, low) = two_sum(k.sum, k.error);
-    let mut total = times(x, high)?.merge(times(x, low)?);
-    total.slack += k.slack * (x.sum.abs() + x.error.abs() + x.slack) * (1.0 + 2f64.powi(-50));
-    Some(total)
 }
 
 /// The loss of `rows` over the divisor in whole numbers: at each level, each
@@ -1639,10 +1625,22 @@ pub(super) fn carried<T: Output, const FMA: bool>(
 pub(super) fn carried_by<T: Output, const FMA: bool>(
     slope: Pair,
     bound: f64,
+    factor: (f64, f64),
+    count: (f64, f64),
+    inverse: f64,
+) -> Option<T> {
+    carried_total::<FMA>(slope, bound, factor, count, inverse).and_then(rounded::<T>)
+}
+
+/// [`carried_by`]'s total before its rounding.
+#[inline(always)]
+fn carried_total<const FMA: bool>(
+    slope: Pair,
+    bound: f64,
     (g, trailing): (f64, f64),
     (count, under): (f64, f64),
     inverse: f64,
-) -> Option<T> {
+) -> Option<Carried> {
     let product = slope.0 * g;
     let mut total = Carried {
         sum: product,
@@ -1667,7 +1665,119 @@ pub(super) fn carried_by<T: Output, const FMA: bool>(
         & (trailing == 0.0 || in_range(g));
     fine.then(|| divided::<FMA>(total, (count, inverse)))
         .flatten()
-        .and_then(rounded::<T>)
+}
+
+/// A row's shares of its total: its reciprocal as a pair, and the bound on
+/// it relative to itself.
+type Shares = (Pair, f64);
+
+/// A row's factor of its slopes, `g w` as a pair, its count as a pair, and
+/// the reciprocal of the count's leading part.
+type Factors = ((f64, f64), (f64, f64), f64);
+
+/// A class's slope, `e_c g w / (S count)`, whose difference `d` lies past
+/// `FAR`: its exponential scaled ([`scaled_exp`]), within the pairs' bound,
+/// and the slope settled at its power; below `BEYOND`, a zero signed as `g w`
+/// where nothing it is times can lift it into range.
+#[cold]
+#[inline(never)]
+fn far_slope<T: Output>(
+    (high, low): (f64, f64),
+    (reciprocal, relative): Shares,
+    (factor, count, inverse): Factors,
+) -> Option<T> {
+    if high < BEYOND {
+        let lifted = factor.0.abs() * inverse.abs() < 2f64.powi(3000);
+        return lifted.then(|| T::narrow(0.0 * factor.0 * inverse));
+    }
+    let (share, power) = scaled_exp((-high, -low));
+    let quotient = share.mul::<false>(reciprocal);
+    let bound = quotient.0.abs() * 3.0 * relative;
+    let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
+    super::softmax::beneath_total::<T>(total, -power)
+}
+
+/// The target's slope, `-R g w / (S count)`, where the target is the largest
+/// and the others' sum `R` may lie wholly past `FAR`: `R` at `2^SCALE` times
+/// itself with every term ([`scaled_rest`](super::softmax::scaled_rest)),
+/// and the slope settled at that power; where every term is past the
+/// scaling too, a zero signed against `g w`, `R` being more than nothing.
+#[cold]
+#[inline(never)]
+pub(super) fn scaled_target<T: Output>(
+    d: &[(f64, f64)],
+    t: Option<usize>,
+    (reciprocal, relative): Shares,
+    (factor, count, inverse): Factors,
+) -> Option<T> {
+    let (rest, slack) = super::softmax::scaled_rest(d, t);
+    if rest.0 == 0.0 {
+        // `R` below `2^-SCALE slack`, beside a factor that leaves it below
+        // half the least subnormal.
+        let lifted = factor.0.abs() * inverse.abs() * slack < 2f64.powi(-80);
+        return lifted.then(|| T::narrow(-(0.0 * factor.0 * inverse)));
+    }
+    let quotient = rest.neg().mul::<false>(reciprocal);
+    let bound = quotient.0.abs() * relative + slack * reciprocal.0.abs() * 1.01;
+    let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
+    super::softmax::beneath_total::<T>(total, -SCALE)
+}
+
+/// [`carried`] for a slope kept at `2^-power` times itself: the value of `T`
+/// nearest `slope g 2^power / count`, settled at that power, down to the
+/// subnormals.
+#[cold]
+#[inline(never)]
+pub(super) fn carried_at<T: Output>(
+    slope: Pair,
+    bound: f64,
+    g: f64,
+    (count, inverse): (f64, f64),
+    power: i32,
+) -> Option<T> {
+    let total = carried_total::<false>(slope, bound, (g, 0.0), (count, 0.0), inverse)?;
+    super::softmax::beneath_total::<T>(total, power)
+}
+
+/// The value of `T` nearest `(x + λ) g / count` for an exact pair `x` and a
+/// `λ` above zero and at most `most`, where a bound on it reaches the
+/// halfway point between two values: which side of the point `h` the value
+/// lies on is the sign of `x g - h count + λ g`, of `g` where `x g - h count`
+/// is an exact zero and otherwise of `x g - h count` where adding `most g`
+/// keeps it, each sum of products exact in whole numbers.
+#[cold]
+#[inline(never)]
+pub(super) fn beside_point<T: Output>(
+    x: Pair,
+    most: f64,
+    g: f64,
+    (count, inverse): (f64, f64),
+) -> Option<T> {
+    let middle = most * 0.5;
+    let s = x.add(Pair(middle, 0.0));
+    let bound = middle * (1.0 + 2f64.powi(-50)) + s.0.abs() * 2f64.powi(-104);
+    let total = carried_total::<false>(s, bound, (g, 0.0), (count, 0.0), inverse)?;
+    let (value, rest) = two_sum(total.sum, total.error);
+    T::split(value, rest, total.slack, |high, low| {
+        let mut terms = vec![
+            ([x.0, g, 1.0, 1.0], 0),
+            ([x.1, g, 1.0, 1.0], 0),
+            ([-high, count, 1.0, 1.0], 0),
+            ([-low, count, 1.0, 1.0], 0),
+        ];
+        let below = match super::softmax::sign(&Total::of_scaled(&terms)) {
+            None => g < 0.0,
+            Some(below) => {
+                terms.push(([most, g, 1.0, 1.0], 0));
+                (super::softmax::sign(&Total::of_scaled(&terms)) == Some(below)).then_some(below)?
+            }
+        };
+        Some(if below {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        })
+    })
 }
 
 /// A row with a NaN, an infinite largest logit, or an incoming gradient that

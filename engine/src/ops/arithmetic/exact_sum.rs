@@ -644,6 +644,52 @@ impl Carried {
         let (value, rest) = two_sum(self.sum, self.error);
         T::settle(value, rest, self.slack)
     }
+
+    /// The total times `factor`, the product split exactly, but for what the
+    /// subnormals take, which the slack allows; None where a part is not
+    /// finite or so large that a split may overflow.
+    fn times(self, factor: f64) -> Option<Carried> {
+        let total = self;
+        if factor == 1.0 {
+            return Some(total);
+        }
+        let sum = total.sum * factor;
+        let error = total.error * factor;
+        let large = 2f64.powi(990);
+        let fine = total.sum.abs() < large
+            && factor.abs() < large
+            && sum.abs() < large
+            && error.abs() < large
+            && total.slack.is_finite();
+        // A product near the subnormals, or lost below them, may lose its least
+        // places, and its split's error too.
+        let low = |before: f64, after: f64| {
+            before != 0.0 && factor != 0.0 && after.abs() < 2f64.powi(-960)
+        };
+        let allowance = if low(total.sum, sum) || low(total.error, error) {
+            2f64.powi(-1069)
+        } else {
+            0.0
+        };
+        fine.then(|| Carried {
+            sum,
+            error: crate::ops::arithmetic::extended::error_of::<false>(total.sum, factor, sum)
+                + error,
+            slack: total.slack * factor.abs() * (1.0 + 2f64.powi(-50))
+                + error.abs() * 2f64.powi(-51)
+                + sum.abs() * 2f64.powi(-103)
+                + allowance,
+        })
+    }
+
+    /// `k x` for this total `k` and another, each product split.
+    fn product(self, x: Carried) -> Option<Carried> {
+        let k = self;
+        let (high, low) = two_sum(k.sum, k.error);
+        let mut total = x.times(high)?.merge(x.times(low)?);
+        total.slack += k.slack * (x.sum.abs() + x.error.abs() + x.slack) * (1.0 + 2f64.powi(-50));
+        Some(total)
+    }
 }
 
 /// One block's values, added in [`LANES`] lanes with each addition's exact
