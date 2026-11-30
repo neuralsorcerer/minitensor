@@ -4,11 +4,9 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use crate::ops::arithmetic::mul;
-use crate::ops::map::{VECTOR_F32_PAR_THRESHOLD, outputs_per_task, par_out_chunks, unary_map};
+use crate::ops::map::{VECTOR_F32_PAR_THRESHOLD, outputs_per_task, par_out_chunks};
 use crate::{
     error::{MinitensorError, Result},
-    ops::{comparison, selection::masked_fill_scalar},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -200,66 +198,6 @@ fn bce_logit_term(x: f64, t: f64, w: f64) -> f64 {
     let c = (1.0 - t) + w * t;
     let linear = if k == 0.0 { 0.0 } else { k * magnitude };
     linear + if c == 0.0 { 0.0 } else { c * tail }
-}
-
-/// Negate tensor elements
-fn negate(tensor: &Tensor) -> Result<Tensor> {
-    let output_data = match tensor.dtype() {
-        DataType::Float32 => {
-            let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f32 slice from tensor")
-            })?;
-            TensorData::from_vec::<f32>(
-                unary_map(input_data, |value: f32| -value),
-                DataType::Float32,
-                tensor.device(),
-            )
-        }
-        DataType::Float64 => {
-            let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f64 slice from tensor")
-            })?;
-            TensorData::from_vec::<f64>(
-                unary_map(input_data, |value: f64| -value),
-                DataType::Float64,
-                tensor.device(),
-            )
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "Negation only supported for floating point tensors",
-            ));
-        }
-    };
-
-    Ok(Tensor::new(
-        Arc::new(output_data),
-        tensor.shape().clone(),
-        tensor.dtype(),
-        tensor.device(),
-        tensor.requires_grad(),
-    ))
-}
-
-pub(crate) fn negative_log_likelihood(
-    log_predictions: &Tensor,
-    targets: &Tensor,
-) -> Result<Tensor> {
-    // Multiplying a zero target by a non-finite log-probability would produce
-    // NaN (`0 * -inf`). Zero those positions before multiplication so only
-    // classes with target mass contribute. This preserves +inf when the
-    // target class itself has log-probability -inf and also supports soft
-    // targets, where more than one class may carry non-zero mass.
-    let zeros = Tensor::zeros(
-        targets.shape().clone(),
-        targets.dtype(),
-        targets.device(),
-        false,
-    );
-    let zero_targets = comparison::eq(targets, &zeros)?;
-    let contributing_log_predictions = masked_fill_scalar(log_predictions, &zero_targets, 0.0)?;
-    let likelihood = mul(&contributing_log_predictions, targets)?;
-    negate(&likelihood)
 }
 
 #[cfg(test)]

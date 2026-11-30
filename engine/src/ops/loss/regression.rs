@@ -19,7 +19,7 @@ use crate::{
     ops::{
         activation::{
             CarriedSum, ShiftedExp, abs as activation_abs, infinite_slice_parts, less_offset,
-            log_softmax, log1p_of_rest,
+            log1p_of_rest,
         },
         arithmetic::sub,
         reduction::{mean, sum},
@@ -138,8 +138,7 @@ fn index_entropy(
     rows: Option<&RowWeights>,
     reduction: &str,
 ) -> Result<Tensor> {
-    use crate::ops::activation::ShiftedExp;
-    use crate::ops::arithmetic::exact_sum::{Mass, Reduce, Rounding, Wides, entropy_losses};
+    use crate::ops::arithmetic::exact_sum::Mass;
     check_reduction(reduction, false)?;
     let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
     let classes = predictions.size(predictions.ndim() - 1)?;
@@ -171,6 +170,71 @@ fn index_entropy(
         Some(smoothing) => Mass::Smoothed(indices, smoothing),
         None => Mass::Index(indices, weights),
     };
+    entropy_tensor(predictions, classes, &mass, reduction, total)
+}
+
+/// Cross entropy's loss against a score per class `targets`, in the logits'
+/// dtype, from the logits themselves: each row's `Σ_c t_c (log S - d_c)`,
+/// over the rows for a mean (see [`entropy_losses`]).
+///
+/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
+fn dense_entropy(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::Mass;
+    check_reduction(reduction, false)?;
+    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
+    let classes = predictions.size(predictions.ndim() - 1)?;
+    let rows = predictions.numel().checked_div(classes).unwrap_or(0);
+    if classes == 0 || rows == 0 {
+        // Each row's loss a sum of nothing, and the mean of no rows NaN.
+        let value = if reduction == "mean" && rows == 0 {
+            f64::NAN
+        } else {
+            0.0
+        };
+        let count = if reduction == "none" { rows } else { 1 };
+        let shape = if reduction == "none" {
+            vec![rows]
+        } else {
+            Vec::new()
+        };
+        let data =
+            TensorData::from_vec(vec![value; count], DataType::Float64, predictions.device());
+        let loss = Tensor::new(
+            Arc::new(data),
+            Shape::new(shape),
+            DataType::Float64,
+            predictions.device(),
+            false,
+        );
+        return loss.astype(predictions.dtype());
+    }
+    let t = targets.contiguous()?;
+    let scores: Vec<f64> = match t.dtype() {
+        DataType::Float32 => (t.data().as_f32_slice().ok_or_else(missing)?)
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect(),
+        _ => t.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
+    };
+    let mass = Mass::Dense(&scores, classes);
+    entropy_tensor(predictions, classes, &mass, reduction, (rows as f64, 0.0))
+}
+
+/// The loss [`entropy_losses`] takes of `predictions` against `mass`, as a
+/// tensor of the logits' dtype: a row's each for `"none"`, and otherwise
+/// their sum, over `total` for a mean.
+///
+/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
+fn entropy_tensor(
+    predictions: &Tensor,
+    classes: usize,
+    mass: &crate::ops::arithmetic::exact_sum::Mass<'_>,
+    reduction: &str,
+    total: (f64, f64),
+) -> Result<Tensor> {
+    use crate::ops::activation::ShiftedExp;
+    use crate::ops::arithmetic::exact_sum::{Reduce, Rounding, Wides, entropy_losses};
+    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
     let reduce = match reduction {
         "none" => Reduce::None,
         "sum" => Reduce::Sum,
@@ -184,7 +248,7 @@ fn index_entropy(
         let values = entropy_losses(
             logits,
             classes,
-            &mass,
+            mass,
             reduce,
             &Rounding::of::<f32>(),
             shifted,
@@ -200,7 +264,7 @@ fn index_entropy(
         let values = entropy_losses(
             logits,
             classes,
-            &mass,
+            mass,
             reduce,
             &Rounding::of::<f64>(),
             shifted,
@@ -208,7 +272,7 @@ fn index_entropy(
         TensorData::from_vec(values, dtype, device)
     };
     let shape = if reduction == "none" {
-        vec![indices.len()]
+        vec![data.len()]
     } else {
         Vec::new()
     };
@@ -293,20 +357,15 @@ fn cross_entropy_loss_with(
         let _guard = NoGradGuard::new();
         // Both gradients are taken from the logits themselves (see
         // `entropy_slopes` and `dense_entropy_slopes`), which the backward
-        // keeps in place of the probabilities; so is the loss against class
-        // indices (see `entropy_losses`).
+        // keeps in place of the probabilities; so is the loss, against class
+        // indices and against a score per class (see `entropy_losses`).
         if index_targets {
             index_entropy(predictions, targets, rows.as_ref(), reduction)?
         } else {
-            let log_predictions = log_softmax(predictions, None)?;
             let one_hot = targets_one_hot
                 .as_ref()
                 .expect("dense targets prepared above");
-            let nll = negative_log_likelihood(&log_predictions, one_hot)?;
-            let per_sample = sum(&nll, Some(vec![1]), false)?;
-            // Averaged over samples, not elements.
-            let batch = per_sample.shape().dims().first().copied().unwrap_or(1) as f64;
-            reduce_detached(per_sample, reduction, batch, None)?
+            dense_entropy(predictions, one_hot, reduction)?
         }
     };
 

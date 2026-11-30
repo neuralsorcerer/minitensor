@@ -511,21 +511,34 @@ pub(crate) enum Reduce {
     Mean((f64, f64)),
 }
 
-/// Each row's mass in cross entropy's loss against class indices: on its
+/// Each row's mass in cross entropy's loss: against class indices on its
 /// target its weight, and under label smoothing on each class its target
-/// `τ_c`.
+/// `τ_c`; against a score per class, the scores.
 pub(crate) enum Mass<'a> {
     /// Each row's class, one past the classes where it has none, and its
     /// weight; one each where there are none.
     Index(&'a [usize], &'a [f64]),
     /// Each row's class, its target smoothed.
     Smoothed(&'a [usize], &'a Smoothing),
+    /// Each row's score on each class, and how many classes a row has.
+    Dense(&'a [f64], usize),
 }
 
 impl Mass<'_> {
-    fn targets(&self) -> &[usize] {
+    /// How many rows there are.
+    fn rows(&self) -> usize {
         match self {
-            Self::Index(targets, _) | Self::Smoothed(targets, _) => targets,
+            Self::Index(targets, _) | Self::Smoothed(targets, _) => targets.len(),
+            Self::Dense(scores, classes) => scores.len() / (*classes).max(1),
+        }
+    }
+
+    /// Row `r`'s class, one past the classes where it has none; none for a
+    /// row of scores, which has its mass on every class.
+    fn target(&self, r: usize) -> Option<usize> {
+        match self {
+            Self::Index(targets, _) | Self::Smoothed(targets, _) => Some(targets[r]),
+            Self::Dense(..) => None,
         }
     }
 
@@ -533,7 +546,7 @@ impl Mass<'_> {
     /// products of two floats: the classes under label smoothing.
     fn scale(&self) -> f64 {
         match self {
-            Self::Index(..) => 1.0,
+            Self::Index(..) | Self::Dense(..) => 1.0,
             Self::Smoothed(_, smoothing) => smoothing.classes,
         }
     }
@@ -550,31 +563,52 @@ impl Mass<'_> {
                 [(w, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
             }
             Self::Smoothed(targets, smoothing) => smoothing.target(targets[r], c),
-        }
-    }
-
-    /// Row `r`'s whole mass `K`, times the scale, as products.
-    fn whole(&self, r: usize) -> [(f64, f64); 5] {
-        match self {
-            Self::Index(_, weights) => {
-                let w = weights.get(r).copied().unwrap_or(1.0);
-                [(w, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+            Self::Dense(scores, classes) => {
+                let score = scores[r * classes + c];
+                [(score, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
             }
-            Self::Smoothed(targets, smoothing) => smoothing.whole(targets[r]),
         }
     }
 
-    /// The sign of row `r`'s mass on class `c`, zero where it has none: its
-    /// weight's, on the target and under label smoothing on every class.
-    fn sign(&self, r: usize, c: usize) -> f64 {
-        let t = self.targets()[r];
-        let w = match self {
-            Self::Index(_, weights) if c == t => weights.get(r).copied().unwrap_or(1.0),
-            Self::Smoothed(_, smoothing) if c == t || smoothing.epsilon != 0.0 => {
+    /// Row `r`'s whole mass `K`, times the scale, as products `a b 2^place`:
+    /// a row of scores' as the halves of their exact sum.
+    fn whole(&self, r: usize) -> Vec<(f64, f64, i32)> {
+        match self {
+            Self::Index(_, weights) => vec![(weights.get(r).copied().unwrap_or(1.0), 1.0, 0)],
+            Self::Smoothed(targets, smoothing) => {
+                let whole = smoothing.whole(targets[r]);
+                whole.into_iter().map(|(a, b)| (a, b, 0)).collect()
+            }
+            Self::Dense(scores, classes) => {
+                let row = &scores[r * classes..(r + 1) * classes];
+                let terms: Vec<_> = row.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
+                let halves = super::softmax::halves(Total::of_scaled(&terms));
+                halves
+                    .into_iter()
+                    .map(|(part, place)| (part, 1.0, place))
+                    .collect()
+            }
+        }
+    }
+
+    /// Row `r`'s mass on class `c`, zero where it has none: its weight, on
+    /// the target and under label smoothing on every class, or its score.
+    fn value(&self, r: usize, c: usize) -> f64 {
+        match self {
+            Self::Index(targets, weights) if c == targets[r] => {
+                weights.get(r).copied().unwrap_or(1.0)
+            }
+            Self::Smoothed(targets, smoothing) if c == targets[r] || smoothing.epsilon != 0.0 => {
                 smoothing.weight(c)
             }
+            Self::Dense(scores, classes) => scores[r * classes + c],
             _ => 0.0,
-        };
+        }
+    }
+
+    /// The sign of row `r`'s mass on class `c`, zero where it has none.
+    fn sign(&self, r: usize, c: usize) -> f64 {
+        let w = self.value(r, c);
         if w > 0.0 {
             1.0
         } else if w < 0.0 {
@@ -585,12 +619,12 @@ impl Mass<'_> {
     }
 }
 
-/// Cross entropy's loss against class indices from the logits themselves:
-/// each row's `Σ_c κ_c (log S - d_c)`, `κ` its mass, `d_c = z_c - m` exactly
-/// for `m` its largest logit and `S` the sum of the `e^d_c`; for a sum or a
-/// mean the rows' sum, over the weights' total for a mean. Each is the value
-/// `rounding` rounds it to, nearest it, wherever 65 limbs settle which that
-/// is.
+/// Cross entropy's loss against class indices, or a score per class, from
+/// the logits themselves: each row's `Σ_c κ_c (log S - d_c)`, `κ` its mass,
+/// `d_c = z_c - m` exactly for `m` its largest logit and `S` the sum of the
+/// `e^d_c`; for a sum or a mean the rows' sum, over the weights' total, or
+/// the rows, for a mean. Each is the value `rounding` rounds it to, nearest
+/// it, wherever 65 limbs settle which that is.
 ///
 /// `log S` is `log1p(R)`, `R` the sum of all but the first of the largest
 /// exponentials, and no `-d_c` is below zero, so that for masses of one sign
@@ -599,8 +633,10 @@ impl Mass<'_> {
 /// adds; then pairs of floats, within 2^-95; and whole numbers, as
 /// [`exact_losses`] takes them, where those do not settle the answer. A row
 /// whose target is ignored adds nothing, and so does one without mass, though
-/// its target has no probability; one with a NaN logit makes the loss NaN,
-/// and a class with mass but no probability an infinity of its mass's sign.
+/// its target has no probability; one with a NaN logit or score makes the
+/// loss NaN, and a class with mass but no probability, or an infinite score,
+/// an infinity of its mass's sign, but `inf * 0`, NaN, on the one class with
+/// any probability.
 pub(crate) fn entropy_losses(
     logits: Wides<'_>,
     classes: usize,
@@ -609,7 +645,7 @@ pub(crate) fn entropy_losses(
     rounding: &Rounding,
     shifted: Shifted<f32>,
 ) -> Vec<f64> {
-    let rows = mass.targets().len();
+    let rows = mass.rows();
     let scale = mass.scale();
     let (whole, none) = match reduce {
         Reduce::None => ((1.0, 0.0), true),
@@ -756,10 +792,11 @@ fn row_term(
     shifted: Shifted<f32>,
     scratch: &mut Scratch,
 ) -> Term {
-    let t = mass.targets()[r];
-    if t >= classes {
+    let target = mass.target(r);
+    if target.is_some_and(|t| t >= classes) {
         return Term::Outright(0.0);
     }
+    let t = target.unwrap_or_default();
     let Scratch {
         d,
         plain: terms,
@@ -775,25 +812,37 @@ fn row_term(
     if nan {
         return Term::Outright(f64::NAN);
     }
-    // The classes with mass: none, one with no probability, or one whose
-    // difference lies past float64's range.
+    // The classes with mass: none, one with no probability or an infinite
+    // score, or one whose difference lies past float64's range.
     let span = match mass {
         Mass::Index(..) => t..t + 1,
-        Mass::Smoothed(..) => 0..classes,
+        Mass::Smoothed(..) | Mass::Dense(..) => 0..classes,
     };
-    let (mut any, mut up, mut down, mut far) = (false, false, false, false);
+    let (mut any, mut up, mut down, mut far, mut void) = (false, false, false, false, false);
     for c in span {
-        let sign = mass.sign(r, c);
-        if sign != 0.0 {
+        let w = mass.value(r, c);
+        if w != 0.0 {
+            if w.is_nan() {
+                return Term::Outright(f64::NAN);
+            }
             let high = d[c].0;
             any = true;
-            up |= high == f64::NEG_INFINITY && sign > 0.0;
-            down |= high == f64::NEG_INFINITY && sign < 0.0;
+            let endless = high == f64::NEG_INFINITY || w.is_infinite();
+            up |= endless && w > 0.0;
+            down |= endless && w < 0.0;
             far |= high == f64::MIN;
+            // An infinite score on the one class with any probability, whose
+            // `log S - d_c` is zero: `inf * 0`.
+            void |= w.is_infinite()
+                && high == 0.0
+                && d.iter().filter(|&&(h, _)| h != f64::NEG_INFINITY).count() == 1;
         }
     }
     if !any {
         return Term::Outright(0.0);
+    }
+    if void {
+        return Term::Outright(f64::NAN);
     }
     if up || down {
         return Term::Outright(match (up, down) {
@@ -821,6 +870,15 @@ fn row_term(
         error: log.1,
         slack: bound,
     };
+    if let Mass::Dense(scores, _) = mass {
+        return dense_term(
+            &scores[r * classes..(r + 1) * classes],
+            d,
+            log,
+            power,
+            values,
+        );
+    }
     let unweighted = |weights: &[f64]| weights.get(r).copied().unwrap_or(1.0);
     if let (Mass::Index(_, weights), true) = (mass, power != 0 && top == Some(t)) {
         // The target alone has a share worth a float: its loss, `w log S`,
@@ -845,7 +903,44 @@ fn row_term(
             log.merge(difference).times(unweighted(weights))
         }
         Mass::Smoothed(_, smoothing) => smoothed_term(smoothing, t, d, log, values),
+        Mass::Dense(..) => None,
     };
+    total.map_or(Term::Exact, |total| Term::Carried(total, 0))
+}
+
+/// A row of scores' term `T log S - Σ_c t_c d_c`, `T` their sum and `log` at
+/// `2^power` times itself: at that power where only the largest has a
+/// score, the term being `T log S` alone, and otherwise at its own, `log S`
+/// that small nothing beside the rest.
+fn dense_term(
+    row: &[f64],
+    d: &[(f64, f64)],
+    log: Carried,
+    power: i32,
+    parts: &mut Vec<f64>,
+) -> Term {
+    let whole = super::carried_with(row, false);
+    if power != 0
+        && row
+            .iter()
+            .zip(d)
+            .all(|(&t, &pair)| t == 0.0 || pair == (0.0, 0.0))
+    {
+        return whole
+            .product(log)
+            .map_or(Term::Exact, |total| Term::Carried(total, power));
+    }
+    let dot = dotted(d, Some(row), parts);
+    let total = log
+        .times(2f64.powi(-power))
+        .and_then(|log| whole.product(log))
+        .map(|total| {
+            total.merge(Carried {
+                sum: -dot.sum,
+                error: -dot.error,
+                slack: dot.slack,
+            })
+        });
     total.map_or(Term::Exact, |total| Term::Carried(total, 0))
 }
 
@@ -1132,7 +1227,6 @@ fn exact_losses(
     rounding: &Rounding,
 ) -> f64 {
     const FOLD: usize = 1 << 16;
-    let targets = mass.targets();
     let (mut z, mut d) = (Vec::new(), Vec::new());
     let read = |r: usize, z: &mut Vec<f64>, d: &mut Vec<(f64, f64)>| {
         z.clear();
@@ -1144,7 +1238,8 @@ fn exact_losses(
     // with its whole mass's sign.
     let (mut fixed, mut kept) = (Vec::new(), Vec::new());
     for r in rows {
-        if targets[r] >= classes || (0..classes).all(|c| mass.sign(r, c) == 0.0) {
+        let none = mass.target(r).is_some_and(|t| t >= classes);
+        if none || (0..classes).all(|c| mass.sign(r, c) == 0.0) {
             continue;
         }
         let (m, _) = read(r, &mut z, &mut d);
@@ -1165,7 +1260,9 @@ fn exact_losses(
             }
         }
         fold(&mut fixed, FOLD);
-        let whole = mass.whole(r).map(|(a, b)| ([a, b, 1.0, 1.0], 0));
+        let whole: Vec<_> = (mass.whole(r).into_iter())
+            .map(|(a, b, place)| ([a, b, 1.0, 1.0], place))
+            .collect();
         let sign = match super::softmax::sign(&Total::of_scaled(&whole)) {
             None => 0.0,
             Some(true) => -1.0,
@@ -1194,12 +1291,12 @@ fn exact_losses(
                 } else {
                     2
                 }];
-                for (a, b) in mass.whole(r) {
+                for (a, b, at) in mass.whole(r) {
                     if a != 0.0 && b != 0.0 {
                         let parts = log
                             .parts(1.0, 0)
                             .chain(log.parts(pick, reach).filter(|_| pick != 0.0));
-                        sum.extend(parts.map(|(part, place)| ([a, b, part, 1.0], place)));
+                        sum.extend(parts.map(|(part, place)| ([a, b, part, 1.0], place + at)));
                     }
                 }
                 fold(sum, FOLD);

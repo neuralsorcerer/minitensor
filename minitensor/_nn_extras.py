@@ -238,7 +238,9 @@ def cross_entropy(
     `nll_loss` does -- with `reduction="mean"` the loss is divided by the total
     weight of the positions kept. The fused kernel computes it, with either and
     with smoothing, from the logits themselves: the loss and each slope the
-    float nearest its exact value.
+    float nearest its exact value. Against a score per class it does too: each
+    row's `sum_c t_c (log S - d_c)`, `d_c = z_c - max z`, its sum or its mean
+    over the rows, and both gradients.
 
     `label_smoothing` in `[0, 1]` trains against `(1 - label_smoothing)` on the
     target and `label_smoothing / classes` spread over every class, rather than
