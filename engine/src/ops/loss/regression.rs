@@ -19,7 +19,7 @@ use crate::{
     ops::{
         activation::{
             CarriedSum, ShiftedExp, abs as activation_abs, infinite_slice_parts, less_offset,
-            log_softmax, log1p_of_rest, softmax,
+            log_softmax, log1p_of_rest,
         },
         arithmetic::sub,
         reduction::{mean, sum},
@@ -236,24 +236,12 @@ pub fn cross_entropy_loss(
     // unreachable after the final grad_fn is replaced and would retain saved
     // tensors until the whole graph is cleared. Outputs still propagate
     // `requires_grad`, so the custom node below remains correctly enabled.
-    let (loss, softmax_predictions, log_predictions) = {
+    let loss = {
         let _guard = NoGradGuard::new();
         let log_predictions = log_softmax(predictions, None)?;
-        // Keep probabilities only for the analytical backward formula, and only
-        // when there is one to take. The loss itself remains in log-space so
-        // finite log-probabilities cannot be turned into infinity by
-        // exponentiation underflow.
-        // From `softmax` itself rather than as `exp` of `log_softmax`, which
-        // turned the latter's rounding into `|log p|` ulps of `p`: some thirty
-        // at `p = e^-40`.
-        // Class indices take their gradient from the logits themselves
-        // (see `entropy_slopes`), and need none.
-        let softmax_predictions = if predictions_need_grad && !index_targets {
-            Some(softmax(predictions, None)?)
-        } else {
-            None
-        };
-        let saved_log_predictions = targets_need_grad.then(|| log_predictions.detach());
+        // Both gradients are taken from the logits themselves (see
+        // `entropy_slopes` and `dense_entropy_slopes`), which the backward
+        // keeps in place of the probabilities.
         let per_sample = if index_targets {
             nll_from_indices(&log_predictions, targets)?
         } else {
@@ -267,8 +255,7 @@ pub fn cross_entropy_loss(
         // Averaged over samples, not elements: only the true-class term per
         // sample is non-zero.
         let batch = per_sample.shape().dims().first().copied().unwrap_or(1) as f64;
-        let loss = reduce_detached(per_sample, reduction, batch, None)?;
-        (loss, softmax_predictions, saved_log_predictions)
+        reduce_detached(per_sample, reduction, batch, None)?
     };
 
     // Set up gradient function if needed
@@ -286,9 +273,7 @@ pub fn cross_entropy_loss(
             predictions_id,
             targets_id,
             reduction: reduction.to_string(),
-            softmax_predictions,
-            logits: (predictions_need_grad && index_targets).then(|| predictions.detach()),
-            log_predictions,
+            logits: Some(predictions.detach()),
             targets: targets_one_hot.map(|t| t.detach()),
             target_indices: index_targets.then(|| targets.detach()),
         });

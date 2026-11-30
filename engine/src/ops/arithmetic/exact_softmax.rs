@@ -1024,6 +1024,678 @@ fn exact_log_slice<T: Element + Output>(
     }
 }
 
+/// Cross entropy's gradients against dense targets `t`, each times `g /
+/// count` for its row's incoming gradient `g`: in the logits `T p_c - t_c`,
+/// `T` the row's sum of targets, and in the targets `-log p_c`, each the
+/// float nearest it, as [`softmax_slopes`] takes softmax's. Rows are
+/// `classes` long; a gradient not `wanted` comes back empty. A row with a NaN
+/// logit has NaN gradients, and a NaN target NaN ones in the logits; an
+/// infinite target gives the limit of the sum of `t_j (p_c - [j = c])`, and
+/// an entry without a share, `p_c = 0`, `-t_c` in its logit and `+inf` in its
+/// target. A zero, infinite or NaN `g` times each slope's exact value, a
+/// zero slope `+0`.
+pub(crate) fn dense_entropy_slopes<T: Element + Output>(
+    logits: &[T],
+    targets: &[T],
+    classes: usize,
+    upstream: &[f64],
+    count: f64,
+    shifted: Shifted<T>,
+    wanted: [bool; 2],
+) -> [Vec<T>; 2] {
+    let len = logits.len();
+    let mut outs = wanted.map(|want| {
+        if want {
+            vec![T::narrow(0.0); len]
+        } else {
+            Vec::new()
+        }
+    });
+    if classes == 0 || len == 0 {
+        return outs;
+    }
+    let rows = len / classes;
+    let per_task = (4096 / classes).max(1);
+    let [of_logits, of_targets] = &mut outs;
+    let parts = [
+        crate::parallel::Parts::of(of_logits),
+        crate::parallel::Parts::of(of_targets),
+    ];
+    crate::parallel::for_each_task(rows.div_ceil(per_task), &|task| {
+        let mut scratch = Scratch::default();
+        for r in task * per_task..((task + 1) * per_task).min(rows) {
+            let span = r * classes..(r + 1) * classes;
+            let g = upstream[if upstream.len() == 1 { 0 } else { r }];
+            // SAFETY: row `r` of each output is this task's alone, and inside
+            // it, which stays borrowed for the whole loop.
+            let [gz, gt] = [0, 1].map(|which| {
+                wanted[which].then(|| unsafe {
+                    std::slice::from_raw_parts_mut(parts[which].start().add(r * classes), classes)
+                })
+            });
+            let row = (&logits[span.clone()], &targets[span], g, count, shifted);
+            dense_slopes(row, &mut scratch, [gz, gt]);
+        }
+    });
+    outs
+}
+
+/// A dense row: its logits and targets, its incoming gradient, the count,
+/// and [`Shifted`].
+type Dense<'a, T> = (&'a [T], &'a [T], f64, f64, Shifted<T>);
+
+/// One row's gradients: see [`dense_entropy_slopes`]. Where `g` is a zero,
+/// an infinity or NaN, the row's slopes themselves, rounded once, give each
+/// gradient's sign, and an exact zero slope `+0` times `g`.
+fn dense_slopes<T: Element + Output>(
+    (z, t, g, count, shifted): Dense<'_, T>,
+    scratch: &mut Scratch,
+    mut outs: [Option<&mut [T]>; 2],
+) {
+    if z.is_empty() {
+        return;
+    }
+    let plain_g = g.is_finite() && g != 0.0;
+    let row = (
+        z,
+        t,
+        if plain_g { g } else { 1.0 },
+        if plain_g { count } else { 1.0 },
+        shifted,
+    );
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    if fma && !T::PLAIN {
+        // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
+        // multiply-add of its own.
+        #[allow(unused_unsafe)]
+        unsafe {
+            dense_fma(row, scratch, &mut outs)
+        };
+    } else {
+        dense_row::<T, false>(row, scratch, &mut outs);
+    }
+    if plain_g {
+        return;
+    }
+    // Which slopes are exact zeros: in the logits `T p_c = t_c`, which for an
+    // entry with no share is `t_c = 0`, for `k` equal shares `T = k t_c`, and
+    // otherwise, `p_c` being irrational, `T = t_c = 0`; in the targets
+    // `p_c = 1`, an entry with all of the share.
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, v| top.max(v.wide()));
+    differences(z, m, &mut scratch.d);
+    let d = &scratch.d;
+    let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
+    let shared = (0..z.len()).filter(|&c| shares(c)).count();
+    let even = (0..z.len()).all(|c| !shares(c) || d[c].0 == 0.0);
+    let whole = Total::of_wide(t.iter().map(|v| v.wide()));
+    for (which, out) in outs.iter_mut().enumerate() {
+        let Some(out) = out else { continue };
+        for (c, cell) in out.iter_mut().enumerate() {
+            let slope = cell.widen();
+            let exact = if which == 1 {
+                shares(c) && shared == 1
+            } else if !shares(c) {
+                t[c].wide() == 0.0
+            } else if let Ok(total) = &whole {
+                let mut terms: Vec<_> = halves(total.clone())
+                    .into_iter()
+                    .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                    .collect();
+                let k = if even { shared as f64 } else { 0.0 };
+                terms.push(([-t[c].wide(), k.max(1.0), 1.0, 1.0], 0));
+                sign(&Total::of_scaled(&terms)).is_none() && (even || t[c].wide() == 0.0)
+            } else {
+                false
+            };
+            let value = if slope.is_nan() || slope.is_infinite() {
+                slope * g
+            } else if exact {
+                0.0 * g
+            } else {
+                1f64.copysign(slope) * g
+            };
+            *cell = T::narrow(value);
+        }
+    }
+}
+
+/// [`dense_row`] compiled for fused multiply-adds.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn dense_fma<T: Element + Output>(
+    row: Dense<'_, T>,
+    scratch: &mut Scratch,
+    outs: &mut [Option<&mut [T]>; 2],
+) {
+    dense_row::<T, true>(row, scratch, outs);
+}
+
+/// One row's gradients for a finite `g` that is not zero: see
+/// [`dense_entropy_slopes`]. The exact ones first, then for float32 a pass
+/// in plain float64, then pairs of floats, and whole numbers for the rest.
+#[inline(always)]
+fn dense_row<T: Element + Output, const FMA: bool>(
+    (z, t, g, count, shifted): Dense<'_, T>,
+    scratch: &mut Scratch,
+    outs: &mut [Option<&mut [T]>; 2],
+) {
+    let n = z.len();
+    let inverse = 1.0 / count;
+    let Scratch {
+        d,
+        g: targets,
+        plain,
+        e,
+        terms,
+        kept,
+        pending,
+        cold,
+        ..
+    } = scratch;
+    let [gz, gt] = outs;
+    if z.iter().any(|v| v.wide().is_nan()) {
+        for out in [gz.as_deref_mut(), gt.as_deref_mut()].into_iter().flatten() {
+            out.fill(T::narrow(f64::NAN));
+        }
+        return;
+    }
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, v| top.max(v.wide()));
+    differences(z, m, d);
+    let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
+    kept.clear();
+    kept.extend((0..n).filter(|&c| shares(c)));
+    let shared = kept.len();
+    targets.clear();
+    targets.extend(t.iter().map(|v| v.wide()));
+    // The first of the largest, whose exponential is one and stays out of
+    // `S - 1`.
+    let top = kept.iter().copied().find(|&c| d[c].0 == 0.0);
+    let even = kept.iter().all(|&c| d[c].0 == 0.0);
+    // Exactly, `x g / (divisor count)` for a sum of scaled products `x`,
+    // and `+0` times `g` where `x` is a zero.
+    let exactly = |terms: &[([f64; 4], i32)], divisor: f64| -> T {
+        let scaled: Vec<_> = terms
+            .iter()
+            .map(|&([a, b, c, _], place)| ([a, b, c, g], place))
+            .collect();
+        let numerator = Total::of_scaled(&scaled);
+        if sign(&numerator).is_none() {
+            return T::narrow(0.0 * g);
+        }
+        numerator.quotient(Total::of_scaled(&[([count, divisor, 1.0, 1.0], 0)]))
+    };
+    // `-t_c g / count`, a zero `+0` times `g`.
+    let alone = |c: usize| -> T {
+        let w = targets[c];
+        if w == 0.0 {
+            return T::narrow(0.0 * g);
+        }
+        super::entropy::carried::<T, FMA>(Pair(-w, 0.0), 0.0, g, (count, inverse))
+            .unwrap_or_else(|| exactly(&[([-w, 1.0, 1.0, 1.0], 0)], 1.0))
+    };
+    // The targets' gradients `-log p_c`: `-log 0 = +inf` without a share and
+    // `-log 1`, an exact zero, with all of it; the rest `pending`.
+    pending.clear();
+    if let Some(out) = gt.as_deref_mut() {
+        for c in 0..n {
+            if shares(c) && shared > 1 {
+                pending.push(c);
+            } else {
+                out[c] = T::narrow(if shares(c) { 0.0 } else { f64::INFINITY } * g);
+            }
+        }
+    }
+    // The logits' gradients `T p_c - t_c`: NaN beside a NaN target and the
+    // limits of an infinite one; `-t_c` where `p_c` or `T` is zero and `(T -
+    // k t_c) / k` for `k` equal shares, each exactly; the rest `cold`.
+    cold.clear();
+    if let Some(out) = gz.as_deref_mut() {
+        if targets.iter().any(|w| w.is_nan()) {
+            out.fill(T::narrow(f64::NAN));
+        } else if targets.iter().any(|w| w.is_infinite()) {
+            let up = targets.iter().filter(|&&w| w == f64::INFINITY).count();
+            let down = targets.iter().filter(|&&w| w == f64::NEG_INFINITY).count();
+            for (c, cell) in out.iter_mut().enumerate() {
+                // `t_c (p_c - 1)` is against `t_c` in sign, zero where `p_c` is
+                // one, and `t_j p_c` with it, zero where `p_c` is.
+                let (none, all) = (!shares(c), shares(c) && shared == 1);
+                let (mine_up, mine_down) =
+                    (targets[c] == f64::INFINITY, targets[c] == f64::NEG_INFINITY);
+                let (others_up, others_down) =
+                    (up - usize::from(mine_up), down - usize::from(mine_down));
+                let nan = (all && (mine_up || mine_down)) || (none && others_up + others_down > 0);
+                let above = usize::from(mine_down && !all) + if none { 0 } else { others_up };
+                let below = usize::from(mine_up && !all) + if none { 0 } else { others_down };
+                let limit = match (nan, above > 0, below > 0) {
+                    (false, true, false) => f64::INFINITY,
+                    (false, false, true) => f64::NEG_INFINITY,
+                    _ => f64::NAN,
+                };
+                *cell = T::narrow(limit * g);
+            }
+        } else {
+            // `T` is zero where its carried sum lies within its bound of zero
+            // and the whole numbers say so.
+            let size = targets.iter().map(|w| w.abs()).sum::<f64>();
+            let none = carried(targets).abs() <= n as f64 * 2f64.powi(-104) * size
+                && Total::of_wide(targets.iter().copied())
+                    .is_ok_and(|total| sign(&total).is_none());
+            for c in (0..n).filter(|&c| none || !shares(c)) {
+                out[c] = alone(c);
+            }
+            if !none && !even {
+                cold.extend_from_slice(kept);
+            } else if !none && shared > 0 {
+                let k = shared as f64;
+                let whole =
+                    Total::of_wide(targets.iter().copied()).unwrap_or_else(|_| unreachable!());
+                let mut base: Vec<_> = halves(whole)
+                    .into_iter()
+                    .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                    .collect();
+                for &c in kept.iter() {
+                    base.push(([-targets[c], k, 1.0, 1.0], 0));
+                    out[c] = exactly(&base, k);
+                    base.pop();
+                }
+            }
+        }
+    }
+    if pending.is_empty() && cold.is_empty() {
+        return;
+    }
+    if T::PLAIN && m.is_finite() {
+        // For float32, plain float64 first, as softmax's gradient takes it:
+        // the exponentials of the differences within an ulp or two, each
+        // difference's trailing part put back to first order, floored at
+        // `e^-700`, so that a term is at most that much too large, and their
+        // sums carried; each gradient within 2^-46 of the terms that make it
+        // and of what the floor may add.
+        plain.clear();
+        plain.resize(n, 0.0);
+        shifted(z, T::narrow(m), plain);
+        for (value, &(_, low)) in plain.iter_mut().zip(d.iter()) {
+            *value *= 1.0 + low;
+        }
+        let floor = 2f64.powi(-1009);
+        let floored = |c: usize| d[c].0 < -700.0;
+        let excess = kept.iter().filter(|&&c| floored(c)).count() as f64 * floor;
+        let scale = g.abs() * inverse;
+        // The float32 nearest, where the bound leaves no doubt of it, nor of
+        // a zero's sign.
+        let settled = |value: f64, bound: f64| {
+            let bound = bound + 2f64.powi(-1070);
+            let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
+            (clear && (narrow.widen() != 0.0 || value.abs() > bound)).then_some(narrow)
+        };
+        if let Some(out) = gt.as_deref_mut() {
+            // `-log p_c = log1p(R) - d_c`, two terms of one sign, for `R` the
+            // others' sum.
+            let lead = top.map_or(0.0, |c| std::mem::take(&mut plain[c]));
+            let log = carried(plain).ln_1p();
+            if let Some(c) = top {
+                plain[c] = lead;
+            }
+            pending.retain(|&c| {
+                let (high, low) = d[c];
+                let value = ((log - high) - low) * g * inverse;
+                let bound = (2f64.powi(-46) * (log - high) + excess) * scale;
+                settled(value, bound).map(|value| out[c] = value).is_none()
+            });
+        }
+        if let Some(out) = gz.as_deref_mut() {
+            // `T` carried, within `n 2^-105` of the targets' magnitudes; a
+            // floored entry's `T p_c` at most `e^-700` of them off, and a
+            // subnormal share's last bit.
+            let whole = carried(targets);
+            let size = targets.iter().map(|w| w.abs()).sum::<f64>();
+            let reciprocal = 1.0 / carried(plain);
+            cold.retain(|&c| {
+                let share = plain[c] * reciprocal;
+                let value = (whole * share - targets[c]) * g * inverse;
+                let own = if floored(c) { floor } else { 2f64.powi(-1074) };
+                let bound = (2f64.powi(-46) * (size * share + targets[c].abs())
+                    + size * (share * excess + own))
+                    * scale;
+                settled(value, bound).map(|value| out[c] = value).is_none()
+            });
+        }
+        if pending.is_empty() && cold.is_empty() {
+            return;
+        }
+    }
+    // The exponentials as pairs, and the sums both gradients take of them.
+    let near = |(high, _): (f64, f64)| high >= FAR;
+    let argument = |pair: (f64, f64)| {
+        if near(pair) {
+            Pair(pair.0, pair.1)
+        } else {
+            Pair(0.0, 0.0)
+        }
+    };
+    let keep = |pair: (f64, f64), value: Pair| if near(pair) { value } else { Pair(0.0, 0.0) };
+    e.clear();
+    e.resize(n, Pair(0.0, 0.0));
+    if !even {
+        for (block, cells) in d.chunks(WIDTH).zip(e.chunks_mut(WIDTH)) {
+            if FMA && !T::PLAIN && block.len() == WIDTH {
+                let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
+                for (lane, cell) in cells.iter_mut().enumerate() {
+                    *cell = keep(block[lane], values.lane(lane));
+                }
+            } else {
+                for (cell, &pair) in cells.iter_mut().zip(block) {
+                    *cell = keep(pair, exp_pair::<FMA>(argument(pair)));
+                }
+            }
+        }
+    } else {
+        for &c in kept.iter() {
+            e[c] = Pair(1.0, 0.0);
+        }
+    }
+    let far = kept.iter().filter(|&&c| !near(d[c])).count();
+    let relative = 2f64.powi(-95) + n as f64 * 2f64.powi(-103);
+    let reach = far as f64 * 2f64.powi(-864);
+    let total = pair_sum(e);
+    let reciprocal = Pair(1.0, 0.0).div::<FMA>(total);
+    if let Some(out) = gt.as_deref_mut()
+        && !pending.is_empty()
+    {
+        // `-log p_c = log S - d_c`, two terms of one sign: `log1p` of the
+        // others' sum, within 2^-95 of itself and what the far terms add,
+        // less the exact difference; one past float64's range in whole
+        // numbers.
+        let mut rest = Pair(0.0, 0.0);
+        for (j, &term) in e.iter().enumerate() {
+            if Some(j) != top {
+                rest = rest.add(term);
+            }
+        }
+        let log = crate::ops::arithmetic::extended::ln_1p_pair::<FMA>(rest);
+        let slack = rest.0 * relative + reach + log.0 * 2f64.powi(-95);
+        pending.retain(|&c| {
+            let (high, low) = d[c];
+            let s = log.add(Pair(-high, -low));
+            let bound = slack + s.0.abs() * 2f64.powi(-104);
+            (high != f64::MIN)
+                .then(|| super::entropy::carried::<T, FMA>(s, bound, g, (count, inverse)))
+                .flatten()
+                .map(|value| out[c] = value)
+                .is_none()
+        });
+        if !pending.is_empty() {
+            exact_log_targets(z, d, m, top, kept, pending, (g, count), out);
+        }
+    }
+    let Some(out) = gz.as_deref_mut().filter(|_| !cold.is_empty()) else {
+        return;
+    };
+    // `T` scaled so that the largest target is near one, carried in four
+    // chains within `off` of itself.
+    let largest = targets
+        .iter()
+        .fold(0.0f64, |largest, &w| largest.max(w.abs()));
+    let power = if largest == 0.0 {
+        0
+    } else {
+        largest.log2().floor() as i32
+    };
+    let step = (-power).clamp(-1000, 1000);
+    let [first, second] = [step, -power - step].map(|p| f64::from_bits(((p + 1023) as u64) << 52));
+    terms.clear();
+    terms.extend(targets.iter().map(|&w| w * first * second));
+    let (high, low) = carried_pair(terms);
+    let sum = Pair(high, low);
+    let off = n as f64
+        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + 2f64.powi(-1070));
+    let scale = scaled(g, power);
+    cold.retain(|&c| {
+        // `p_c` as a pair and a power of two: below `FAR` scaled, and past
+        // `BEYOND` anything below 2^-4296.
+        let (share, own, below) = if near(d[c]) {
+            (e[c].mul::<FMA>(reciprocal), 0, 0.0)
+        } else if d[c].0 >= BEYOND {
+            let (value, power) = scaled_exp((-d[c].0, -d[c].1));
+            (value.mul::<FMA>(reciprocal), -power, 0.0)
+        } else {
+            (Pair(0.0, 0.0), 0, 2f64.powi(-4296))
+        };
+        let q = share.mul::<FMA>(sum);
+        let q = Pair(scaled(q.0, own), scaled(q.1, own));
+        let slope = q.add(Pair(-terms[c], 0.0));
+        let bound = q.0.abs() * (3.0 * relative + reach)
+            + 2f64.powi(-104) * (q.0.abs() + terms[c].abs())
+            + 1.01 * scaled(share.0.abs() * off, own)
+            + below * (high.abs() + off)
+            + 2f64.powi(-1070);
+        (scale.abs() < 2f64.powi(990))
+            .then(|| super::entropy::carried::<T, FMA>(slope, bound, scale, (count, inverse)))
+            .flatten()
+            .filter(|value| value.widen() != 0.0 || slope.0.abs() > bound + slope.1.abs())
+            .map(|value| out[c] = value)
+            .is_none()
+    });
+    if !cold.is_empty() {
+        let whole = Total::of_wide(targets.iter().copied()).unwrap_or_else(|_| unreachable!());
+        exact_dense_logits(d, targets, kept, cold, &whole, (g, count), out);
+    }
+}
+
+/// `log(1 + rest)` to `l` limbs for a `rest` that is not negative: `log1p`
+/// of it up to one, and past that of `(1 + rest) 2^-k - 1` with `k log 2`
+/// added, `k` the power of two below `1 + rest`.
+fn log1p_wide_any(rest: &Wide, l: usize) -> Wide {
+    if rest.top() <= 0 {
+        return super::wide::log1p_wide(rest, l);
+    }
+    let mut whole = rest.plus(&Wide::of(1.0), false, l + 1);
+    let k = whole.top() - 1;
+    whole.e -= k;
+    let u = whole.plus(&Wide::of(1.0), true, l + 1);
+    super::wide::log1p_wide(&u, l).plus(
+        &super::wide::log_2_wide(l).times(&Wide::of(k as f64), l),
+        false,
+        l,
+    )
+}
+
+/// The targets' gradients `pending` of a dense row in whole numbers,
+/// `(log S - d_c) g / count`, `d_c = z_c - m` from the values themselves where
+/// it lies past float64's range: at each level `S - 1` at either end of what
+/// its exponentials may lack, its `log1p` within 2^-(64 l - 96) of itself,
+/// and the gradient at both ends, between which the exact one lies, as it
+/// grows with `S`. Past the last level, the value at the exponentials
+/// themselves.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exact_log_targets<T: Element + Output>(
+    z: &[T],
+    d: &[(f64, f64)],
+    m: f64,
+    top: Option<usize>,
+    kept: &[usize],
+    pending: &[usize],
+    (g, count): (f64, f64),
+    out: &mut [T],
+) {
+    let mut pending = pending.to_vec();
+    let others: Vec<usize> = kept.iter().copied().filter(|&j| Some(j) != top).collect();
+    for level in 0..=LIMBS.len() {
+        let l = if level == 0 { 3 } else { LIMBS[level - 1] };
+        let floor = if level == 0 {
+            -200
+        } else {
+            -(64 * l as i64 + 40)
+        };
+        // `S - 1` at its two ends and at the exponentials themselves.
+        let mut sides: [Vec<([f64; 4], i32)>; 3] = Default::default();
+        for &j in &others {
+            let (value, reach) = term(d[j], level, floor);
+            let [low, high, middle] = &mut sides;
+            for terms in [&mut *low, &mut *high, &mut *middle] {
+                push(terms, &value, 1.0, 0);
+            }
+            if let Some(reach) = reach {
+                push(low, &value, -1.0, reach);
+                push(high, &value, 1.0, reach);
+            }
+        }
+        let reach = 96 - 64 * l as i64;
+        let logs = sides.map(|terms| {
+            let (_, limbs, least) = Total::of_scaled(&terms).difference();
+            log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
+        });
+        let last = level == LIMBS.len();
+        pending.retain(|&c| {
+            let value = |log: &Wide, side: f64| {
+                let mut terms: Vec<_> = log
+                    .parts(1.0, 0)
+                    .chain(log.parts(side, reach).filter(|_| side != 0.0))
+                    .map(|(part, place)| ([part, g, 1.0, 1.0], place))
+                    .collect();
+                if d[c].0 == f64::MIN {
+                    terms.push(([m, g, 1.0, 1.0], 0));
+                    terms.push(([-z[c].wide(), g, 1.0, 1.0], 0));
+                } else {
+                    terms.push(([-d[c].0, g, 1.0, 1.0], 0));
+                    terms.push(([-d[c].1, g, 1.0, 1.0], 0));
+                }
+                let value: T = Total::of_scaled(&terms)
+                    .quotient(Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]));
+                value
+            };
+            let [low, high] = [value(&logs[0], -1.0), value(&logs[1], 1.0)];
+            if low.widen().to_bits() == high.widen().to_bits() {
+                out[c] = low;
+                return false;
+            }
+            // The exact one is above zero times `g`, and below the upper end:
+            // where that rounds to a zero, so does it.
+            if high.widen() == 0.0 {
+                out[c] = T::narrow(0.0 * g);
+                return false;
+            }
+            if last {
+                out[c] = value(&logs[2], 0.0);
+                return false;
+            }
+            true
+        });
+        if pending.is_empty() {
+            return;
+        }
+    }
+}
+
+/// The logits' gradients `pending` of a dense row in whole numbers,
+/// `(T p_c - t_c) g / count`: at each level `p_c` at the corners of what
+/// `e_c` and the others' sum `R` may lack, `e / (e + R)`, and the gradient at
+/// both, between which the exact one lies, as it moves one way with `p_c`.
+/// Past the last level, the value at the exponentials themselves.
+#[cold]
+#[inline(never)]
+fn exact_dense_logits<T: Element + Output>(
+    d: &[(f64, f64)],
+    targets: &[f64],
+    kept: &[usize],
+    pending: &[usize],
+    whole: &Total,
+    (g, count): (f64, f64),
+    out: &mut [T],
+) {
+    let mut pending = pending.to_vec();
+    for level in 0..=LIMBS.len() {
+        let floor = if level == 0 {
+            -200
+        } else {
+            -(64 * LIMBS[level - 1] as i64 + 40)
+        };
+        let terms: Vec<_> = kept.iter().map(|&j| term(d[j], level, floor)).collect();
+        let mut parts: [Vec<([f64; 4], i32)>; 3] = Default::default();
+        for (value, reach) in &terms {
+            let [center, low, high] = &mut parts;
+            push(center, value, 1.0, 0);
+            if let Some(reach) = *reach {
+                push(low, value, -1.0, reach);
+                push(high, value, 1.0, reach);
+            }
+        }
+        let [center, mut low, mut high] = parts;
+        low.extend_from_slice(&center);
+        high.extend_from_slice(&center);
+        let [center, low, high] = [center, low, high].map(|terms| halves(Total::of_scaled(&terms)));
+        let last = level == LIMBS.len();
+        pending.retain(|&c| {
+            let (own, reach) = match kept.binary_search(&c) {
+                Ok(index) if d[c].0 >= floor as f64 * LN_2.0 - 2.0 => terms[index].clone(),
+                _ => term(d[c], level, -4296),
+            };
+            let [e_low, e_high, e_mid] =
+                [Some(-1.0), Some(1.0), None].map(|side| halves(widened(&own, side.zip(reach))));
+            // `(T e - t_c S) g / (count S)` at `S = R + e`, from `S`'s end and
+            // the `e_c` that went into it, and the `e` of the corner.
+            let corner = |s: &[(f64, i32)], taken: &[(f64, i32)], e: &[(f64, i32)]| {
+                let mut sum: Vec<_> = s
+                    .iter()
+                    .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                    .collect();
+                sum.extend(
+                    taken
+                        .iter()
+                        .map(|&(part, place)| ([-part, 1.0, 1.0, 1.0], place)),
+                );
+                sum.extend(
+                    e.iter()
+                        .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place)),
+                );
+                let divisor = Total::of_scaled(&sum);
+                let e_total = Total::of_scaled(
+                    &e.iter()
+                        .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                        .collect::<Vec<_>>(),
+                );
+                let mut numerator: Vec<_> = halves(times(e_total, whole.clone()))
+                    .into_iter()
+                    .map(|(part, place)| ([part, g, 1.0, 1.0], place))
+                    .collect();
+                numerator.extend(
+                    halves(divisor.clone())
+                        .into_iter()
+                        .map(|(part, place)| ([part, -targets[c], g, 1.0], place)),
+                );
+                let below = times(divisor, Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]));
+                let numerator = Total::of_scaled(&numerator);
+                let zero = sign(&numerator).is_none();
+                let value: T = numerator.quotient(below);
+                (value, zero)
+            };
+            let ends = [
+                corner(&low, &e_low, &e_high),
+                corner(&high, &e_high, &e_low),
+            ];
+            if ends[0].1 && ends[1].1 {
+                // Both corners exact zeros: `p_c` is known exactly, and the
+                // slope is a zero, `+0` times `g`.
+                out[c] = T::narrow(0.0 * g);
+                return false;
+            }
+            if ends[0].0.widen().to_bits() == ends[1].0.widen().to_bits() {
+                out[c] = ends[0].0;
+                return false;
+            }
+            if last {
+                out[c] = corner(&center, &e_mid, &e_mid).0;
+                return false;
+            }
+            true
+        });
+        if pending.is_empty() {
+            return;
+        }
+    }
+}
+
 /// The exponential `e^d` of an exact difference `d = high + low` at a level
 /// of [`exact_slice`]: the value, and how far from it the exponential may
 /// lie, as a power of two of it -- none where it is exact, at a difference of

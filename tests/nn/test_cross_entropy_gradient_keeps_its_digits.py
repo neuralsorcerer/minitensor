@@ -11,8 +11,8 @@ rounded probability near it, so a confident, correct row's gradient there --
 `-(1 - p)`, small -- was all rounding: 1.7e7 ulps out in float32 and 9e15 in
 float64. The probabilities themselves were `exp(log_softmax(z))`, which turned
 `log_softmax`'s rounding into `|log p|` ulps of `p`, some thirty at
-`p = e^-40`. They are now `softmax`'s own, and the target class's `1 - p` the
-sum of the row's other probabilities.
+`p = e^-40`. Each gradient is now the float nearest its exact value, against
+class indices and dense targets alike.
 """
 
 from __future__ import annotations
@@ -89,33 +89,18 @@ def test_hard_targets(dense, confident, dtype):
     one_hot[np.arange(len(k)), k] = 1.0
     target = mt.Tensor(one_hot, dtype=dtype) if dense else mt.Tensor(k, dtype="int64")
     got = _grad(z, target, dtype)
-    bound = 1 if dtype == "float32" else 3
     for r, (_, want, _) in enumerate(_rows(z.astype(np.float64), one_hot)):
         for c, w in enumerate(want):
-            expected = _rounded(w, dtype)
-            unit = float(np.spacing(np.array(abs(expected), dtype=dtype)))
-            assert abs(got[r, c] - expected) <= bound * unit, (
-                r,
-                c,
-                got[r, c],
-                expected,
-            )
+            assert got[r, c] == _rounded(w, dtype), (r, c, got[r, c])
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_soft_targets_to_an_ulp_of_their_terms(dtype):
-    # Where a soft target is met its two terms cancel, and what is left is
-    # their roundings: a few ulps of the larger term.
+def test_soft_targets(dtype):
     rng = np.random.default_rng(24)
     z, _ = _logits(200, 10, False, rng)
     z = z.astype(dtype)
     t = rng.dirichlet(np.ones(10), 200).astype(dtype)
     got = _grad(z, mt.Tensor(t, dtype=dtype), dtype)
-    for r, (p, want, row_t) in enumerate(
-        _rows(z.astype(np.float64), t.astype(np.float64))
-    ):
-        mass = sum(row_t)
+    for r, (_, want, _) in enumerate(_rows(z.astype(np.float64), t.astype(np.float64))):
         for c, w in enumerate(want):
-            scale = max(float(p[c]) * mass, row_t[c])
-            unit = float(np.spacing(np.array(scale, dtype=dtype)))
-            assert abs(got[r, c] - float(w)) <= 4 * unit, (r, c, got[r, c], float(w))
+            assert got[r, c] == _rounded(w, dtype), (r, c, got[r, c])

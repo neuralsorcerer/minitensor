@@ -293,7 +293,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
 /// A slope's pair, within `bound` of it, times `g` and over the count: the
 /// value of `T` nearest it where the bound settles which that is.
 #[inline(always)]
-fn carried<T: Output, const FMA: bool>(
+pub(super) fn carried<T: Output, const FMA: bool>(
     slope: Pair,
     bound: f64,
     g: f64,

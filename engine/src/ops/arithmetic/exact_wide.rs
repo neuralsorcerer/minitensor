@@ -135,8 +135,12 @@ impl Wide {
 }
 
 /// `2 atanh(z) = log((1 + z) / (1 - z))`, for `z` at most a third: twice
-/// `z + z^3 / 3 + z^5 / 5 + ...`, to where a term falls below the limbs kept.
+/// `z + z^3 / 3 + z^5 / 5 + ...`, to where a term falls below the limbs kept;
+/// zero for zero, whose terms never fall below it.
 pub(super) fn atanh_twice(z: &Wide, l: usize) -> Wide {
+    if z.m.is_empty() {
+        return z.clone();
+    }
     let square = z.times(z, l);
     let (mut power, mut sum) = (z.clone(), z.clone());
     for k in (3u64..).step_by(2) {
@@ -184,7 +188,7 @@ pub(super) fn exp_wide((high, low): (f64, f64), l: usize) -> Wide {
 /// `log 2` to `l` limbs, as `2 atanh(1 / 3)`: taken once for each `l` on a
 /// thread and kept, as a slice's last resort takes the exponentials of all
 /// its entries at once.
-fn log_2_wide(l: usize) -> Wide {
+pub(super) fn log_2_wide(l: usize) -> Wide {
     thread_local! {
         static KNOWN: std::cell::RefCell<Vec<(usize, Wide)>> =
             const { std::cell::RefCell::new(Vec::new()) };
