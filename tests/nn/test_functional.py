@@ -457,6 +457,34 @@ def test_softmax_scalar_returns_one():
     assert result.item() == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_scalar_is_a_slice_of_one_value(dtype):
+    # NaN for NaN, none of the mass for `-inf`, and all of it otherwise, as
+    # the softmax of `[v]` along its one axis gives; a masked value has none.
+    # A 0-d tensor had all of it whatever its value.
+    def single(fn, v, *masked):
+        mask = [mt.Tensor(np.array(m)) for m in masked]
+        lone = fn(mt.Tensor(np.array(v, dtype=dtype), dtype=dtype), *mask)
+        assert lone.shape == ()
+        return lone.item()
+
+    def row(fn, v, *masked):
+        mask = [mt.Tensor(np.array([m])) for m in masked]
+        x = mt.Tensor(np.array([v], dtype=dtype), dtype=dtype)
+        return fn(x, *mask, dim=0).numpy()[0]
+
+    for v in (math.nan, -math.inf, math.inf, -2.0, 3.5):
+        cases = [(F.softmax, ()), (F.log_softmax, ())]
+        for masked in (False, True):
+            cases += [(F.masked_softmax, (masked,)), (F.masked_log_softmax, (masked,))]
+        for fn, masked in cases:
+            got, want = single(fn, v, *masked), row(fn, v, *masked)
+            assert (math.isnan(got) and math.isnan(want)) or got == want, (fn, v)
+    assert single(F.softmax, -math.inf) == 0.0
+    assert math.isnan(single(F.log_softmax, math.nan))
+    assert single(F.log_softmax, -math.inf) == -math.inf
+
+
 def test_softmax_empty_dim_returns_empty():
     x = mt.Tensor.zeros((2, 0, 3), dtype="float32")
     result = F.softmax(x, dim=1)

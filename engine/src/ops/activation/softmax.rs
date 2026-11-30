@@ -658,6 +658,21 @@ impl<'a> MaskWalk<'a> {
     }
 }
 
+/// The softmax, or with `log` the log-softmax, of a slice of one value, as
+/// a 0-d tensor's is taken: NaN for NaN, none of the mass for `-inf`, as a
+/// slice of `-inf` has none, and all of it otherwise.
+pub(crate) fn lone_share<T: Float>(v: T, log: bool) -> T {
+    if v.is_nan() {
+        v
+    } else if v == T::neg_infinity() {
+        if log { v } else { T::zero() }
+    } else if log {
+        T::zero()
+    } else {
+        T::one()
+    }
+}
+
 /// How many entries of a slice are `+inf`, and whether it holds a NaN.
 ///
 /// A slice whose maximum is `+inf` has no shift that makes its exponentials

@@ -61,20 +61,42 @@ pub fn masked_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Res
             .unwrap_or(false);
         match tensor.dtype() {
             DataType::Float32 => {
+                let value = tensor
+                    .data()
+                    .as_f32_slice()
+                    .and_then(|values| values.first().copied())
+                    .ok_or_else(|| {
+                        MinitensorError::internal_error("A 0-d tensor without its value")
+                    })?;
                 let output_slice = output_data.as_f32_slice_mut().ok_or_else(|| {
                     MinitensorError::internal_error(
                         "Failed to get mutable f32 slice from output data",
                     )
                 })?;
-                output_slice[0] = if mask_value { 0.0 } else { 1.0 };
+                output_slice[0] = if mask_value {
+                    0.0
+                } else {
+                    lone_share(value, false)
+                };
             }
             DataType::Float64 => {
+                let value = tensor
+                    .data()
+                    .as_f64_slice()
+                    .and_then(|values| values.first().copied())
+                    .ok_or_else(|| {
+                        MinitensorError::internal_error("A 0-d tensor without its value")
+                    })?;
                 let output_slice = output_data.as_f64_slice_mut().ok_or_else(|| {
                     MinitensorError::internal_error(
                         "Failed to get mutable f64 slice from output data",
                     )
                 })?;
-                output_slice[0] = if mask_value { 0.0 } else { 1.0 };
+                output_slice[0] = if mask_value {
+                    0.0
+                } else {
+                    lone_share(value, false)
+                };
             }
             _ => {
                 return Err(MinitensorError::invalid_operation(
@@ -188,20 +210,42 @@ pub fn masked_log_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) ->
             .unwrap_or(false);
         match tensor.dtype() {
             DataType::Float32 => {
+                let value = tensor
+                    .data()
+                    .as_f32_slice()
+                    .and_then(|values| values.first().copied())
+                    .ok_or_else(|| {
+                        MinitensorError::internal_error("A 0-d tensor without its value")
+                    })?;
                 let output_slice = output_data.as_f32_slice_mut().ok_or_else(|| {
                     MinitensorError::internal_error(
                         "Failed to get mutable f32 slice from output data",
                     )
                 })?;
-                output_slice[0] = if mask_value { f32::NEG_INFINITY } else { 0.0 };
+                output_slice[0] = if mask_value {
+                    f32::NEG_INFINITY
+                } else {
+                    lone_share(value, true)
+                };
             }
             DataType::Float64 => {
+                let value = tensor
+                    .data()
+                    .as_f64_slice()
+                    .and_then(|values| values.first().copied())
+                    .ok_or_else(|| {
+                        MinitensorError::internal_error("A 0-d tensor without its value")
+                    })?;
                 let output_slice = output_data.as_f64_slice_mut().ok_or_else(|| {
                     MinitensorError::internal_error(
                         "Failed to get mutable f64 slice from output data",
                     )
                 })?;
-                output_slice[0] = if mask_value { f64::NEG_INFINITY } else { 0.0 };
+                output_slice[0] = if mask_value {
+                    f64::NEG_INFINITY
+                } else {
+                    lone_share(value, true)
+                };
             }
             _ => {
                 return Err(MinitensorError::invalid_operation(
