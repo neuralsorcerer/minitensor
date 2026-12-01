@@ -887,11 +887,10 @@ where
     // element of each, by this function's contract.
     unsafe {
         build_vec_with::<U, Infallible, _>(numel, |spare| {
-            if numel < threshold {
-                task(0, spare);
-            } else {
-                par_out_chunks(spare, PAR_CHUNK, &task);
-            }
+            // Below the threshold one chunk, run on the calling thread by
+            // the same task rather than a second copy of it.
+            let chunk = if numel < threshold { numel } else { PAR_CHUNK };
+            par_out_chunks(spare, chunk, &task);
             Ok(())
         })
     }
@@ -1000,23 +999,15 @@ where
         }
     };
 
-    // For small tensors a sequential row walk avoids rayon task overhead.
-    if numel < BINARY_PAR_THRESHOLD {
-        // SAFETY: `walk` writes every element of the spare slice.
-        let out = unsafe {
-            build_vec_with::<U, Infallible, _>(numel, |spare| {
-                walk(0, spare);
-                Ok(())
-            })
-        }
-        .unwrap_or_else(|e| match e {});
-        return Ok(out);
-    }
-
-    // Parallelize over groups of whole rows so each rayon task carries enough
-    // work regardless of the inner-run length.
-    let rows_per_chunk = (PAR_CHUNK / inner).max(1);
-    let chunk_len = rows_per_chunk * inner;
+    // Groups of whole rows to a task, so each carries enough work whatever
+    // the inner run's length. A tensor too small to be worth splitting is one
+    // group, walked on the calling thread -- through the same walk, so that
+    // each operation compiles its rows once rather than once for each path.
+    let chunk_len = if numel < BINARY_PAR_THRESHOLD {
+        numel
+    } else {
+        (PAR_CHUNK / inner).max(1) * inner
+    };
     // SAFETY: the chunks partition the spare slice into whole rows and every
     // row is fully written.
     let out = unsafe {
