@@ -79,7 +79,7 @@ pub(crate) use self::margin::{
 
 #[path = "exact_norm.rs"]
 mod norm;
-pub(crate) use self::norm::row_norm_slopes;
+pub(crate) use self::norm::{Nearest, cross_norm_slopes, row_norm_slopes};
 
 #[path = "exact_pool.rs"]
 mod pool;

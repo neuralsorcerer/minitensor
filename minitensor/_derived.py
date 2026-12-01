@@ -130,26 +130,54 @@ class _Distances(_Function):
         else:
             result = _F._row_distances(a, b, p, shift)
         ctx.save_for_backward(a, b)
-        ctx.p, ctx.shift, ctx.cross, ctx.result = p, shift, cross, result
+        ctx.p, ctx.shift, ctx.cross = p, shift, cross
         return result
 
     @staticmethod
     def backward(ctx, grad_output):
         a, b = ctx.saved_tensors
+        grad = grad_output.astype(str(a.dtype))
         if not ctx.cross:
             # Each entry the float nearest the slope of the exact shifted
             # difference's norm, the gradient in `b` its negative.
-            grad = grad_output.astype(str(a.dtype))
             slopes = _F._row_distance_slopes(a, b, ctx.p, ctx.shift, grad)
             return slopes, -slopes, None, None, None
-        difference = a.unsqueeze(-2) - b.unsqueeze(-3)
-        if ctx.p == 1:
-            direction = _F.sign(difference)
-        else:
-            length = ctx.result.unsqueeze(-1)
-            direction = _F.where(length == 0, difference * 0, difference / length)
-        weighted = grad_output.unsqueeze(-1) * direction
-        return weighted.sum(-2), -weighted.sum(-3), None, None, None
+        # Each entry the float nearest its sum over the other batch's rows.
+        into_a = _F._cross_distance_slopes(a, b, ctx.p, grad)
+        into_b = _F._cross_distance_slopes(b, a, ctx.p, grad.transpose(1, 2))
+        return into_a, into_b, None, None, None
+
+
+class _PairDistances(_Function):
+    """`pdist`'s distances rounded once, with each row's gradient its sum
+    over the pairs it is in, rounded once: the pairs' incoming gradients set
+    out as a symmetric matrix, and the row's distances to every row, itself
+    included, differentiated at it."""
+
+    @staticmethod
+    def forward(ctx, tensor, p, pairs):
+        first = _F.squeeze(_F.narrow(pairs, 0, 0, 1), 0)
+        second = _F.squeeze(_F.narrow(pairs, 0, 1, 1), 0)
+        left = _F.index_select(tensor, 0, first)
+        right = _F.index_select(tensor, 0, second)
+        ctx.save_for_backward(tensor)
+        ctx.p, ctx.places = p, (first, second)
+        return _F._row_distances(left, right, p, 0.0)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (tensor,) = ctx.saved_tensors
+        rows = int(tensor.shape[0])
+        first, second = ctx.places
+        grad = grad_output.astype(str(tensor.dtype)).reshape(-1)
+        # Each pair's gradient at both its places, a place to each.
+        places = _F.cat([first * rows + second, second * rows + first], 0)
+        matrix = Tensor.zeros([rows * rows], dtype=str(tensor.dtype))
+        matrix = matrix.scatter(0, places, _F.cat([grad, grad], 0))
+        whole = tensor.unsqueeze(0)
+        flows = matrix.reshape([1, rows, rows])
+        slopes = _F._cross_distance_slopes(whole, whole, ctx.p, flows)
+        return slopes.squeeze(0), None, None
 
 
 def dist(input: object, other: object, p: float = 2.0) -> Tensor:
@@ -178,10 +206,11 @@ def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
 
     `input` is `(..., n, d)` and `other` is `(..., m, d)`; the result is
     `(..., n, m)`. For `p` 1 and 2 each distance is the float nearest the exact
-    one, taken a pair of rows at a time. Any other `p` forms the difference in
-    full, at `n * m * d` elements of memory -- fine for the batch sizes a
-    distance matrix is usually wanted at, and the reason to reach for `matmul`
-    instead when it is not.
+    one, taken a pair of rows at a time, and each entry of the gradient the
+    float nearest its sum over the other batch's rows. Any other `p` forms the
+    difference in full, at `n * m * d` elements of memory -- fine for the
+    batch sizes a distance matrix is usually wanted at, and the reason to
+    reach for `matmul` instead when it is not.
     """
 
     a, b = _operand_pair(input, other)
@@ -310,7 +339,9 @@ def pdist(input: object, p: float = 2.0) -> Tensor:
 
     It is built from the pairs rather than from that matrix, so it forms
     `n * (n - 1) / 2` differences instead of `n * n` of them: the half that is
-    wanted, and not the half that would be discarded.
+    wanted, and not the half that would be discarded. For `p` 1 and 2 each
+    distance is the float nearest the exact one, and each entry of a row's
+    gradient the float nearest its sum over the pairs the row is in.
     """
 
     tensor = _require_float(_atleast_tensor(input), "pdist")
@@ -320,10 +351,10 @@ def pdist(input: object, p: float = 2.0) -> Tensor:
         )
     rows = int(tensor.shape[0])
     pairs = _triu_indices(rows, rows, 1)
+    if _rounded_once(p):
+        return _PairDistances.apply(tensor, float(p), pairs)
     left = _F.index_select(tensor, 0, _F.squeeze(_F.narrow(pairs, 0, 0, 1), 0))
     right = _F.index_select(tensor, 0, _F.squeeze(_F.narrow(pairs, 0, 1, 1), 0))
-    if _rounded_once(p):
-        return _Distances.apply(left, right, float(p), 0.0, False)
     return _F.norm(left - right, p, [-1])
 
 

@@ -256,3 +256,94 @@ def test_float64_flows_too_small_for_pairs():
     t.norm(2, 1, False).backward(mt.Tensor(flows, dtype="float64"))
     want = _norm_gradient(x, flows.reshape(2, 1), [1], "float64")
     np.testing.assert_array_equal(t.grad.numpy(), want)
+
+
+def _root(square: Fraction) -> Fraction:
+    """`sqrt(square)` to some 200 bits, as a fraction."""
+
+    if square == 0:
+        return Fraction(0)
+    size = square.numerator.bit_length() - square.denominator.bit_length()
+    k = 200 - size // 2
+    scaled = square * Fraction(4) ** k
+    return Fraction(isqrt(scaled.numerator // scaled.denominator), 2**k)
+
+
+def _cross_gradients(a, b, grad, p, dtype):
+    """The exact `Σ_j g_ij sign(d)` or `Σ_j g_ij d / N_ij` for each row of
+    `a` against the rows of `b`, rounded once."""
+
+    out = np.zeros(a.shape)
+    for i in range(a.shape[0]):
+        rows = []
+        for j in range(b.shape[0]):
+            d = [Fraction(float(u)) - Fraction(float(v)) for u, v in zip(a[i], b[j])]
+            rows.append((d, _root(sum(v * v for v in d))))
+        for k in range(a.shape[1]):
+            total = Fraction(0)
+            for j, (d, norm) in enumerate(rows):
+                g = Fraction(float(grad[i, j]))
+                if p == 1:
+                    total += g * (0 if d[k] == 0 else (1 if d[k] > 0 else -1))
+                elif norm != 0:
+                    total += g * d[k] / norm
+            out[i, k] = _nearest(total, dtype)
+    return out
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("p", [1, 2])
+def test_cdist_gradients(dtype, p):
+    rng = np.random.default_rng(71 + p)
+    for _ in range(4):
+        n, m, width = (int(v) for v in rng.integers(1, 6, 3))
+        a = rng.standard_normal((n, width)).astype(dtype)
+        b = rng.standard_normal((m, width)).astype(dtype)
+        if m > 1:
+            b[0] = a[0]
+        A = mt.Tensor(a, dtype=dtype, requires_grad=True)
+        B = mt.Tensor(b, dtype=dtype, requires_grad=True)
+        grad = rng.standard_normal((n, m)).astype(dtype)
+        mt.cdist(A, B, p=p).backward(mt.Tensor(grad, dtype=dtype))
+        want_a = _cross_gradients(a, b, grad, p, dtype)
+        want_b = _cross_gradients(b, a, grad.T, p, dtype)
+        np.testing.assert_array_equal(A.grad.numpy().astype(np.float64), want_a)
+        np.testing.assert_array_equal(B.grad.numpy().astype(np.float64), want_b)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_cdist_gradients_that_cancel_or_halve(dtype):
+    def gradient(a, b, grad):
+        A = mt.Tensor(a, dtype=dtype, requires_grad=True)
+        B = mt.Tensor(b, dtype=dtype)
+        mt.cdist(A, B).backward(mt.Tensor(grad, dtype=dtype))
+        return A.grad.numpy().astype(np.float64)
+
+    # Rows the same way from the first, a root of two either way, and one
+    # twice as far: each sum is exactly zero.
+    for b in ([[1.0, 1.0], [-1.0, -1.0]], [[1.0, 1.0], [-2.0, -2.0]]):
+        got = gradient([[0.0, 0.0]], b, [[1.0, 1.0]])
+        np.testing.assert_array_equal(got, [[0.0, 0.0]])
+        assert not np.signbit(got).any()
+    # `-(1 + 2^-53)` in float64 and `-(1 + 2^-24)` in float32: halfway
+    # between two floats, the tie to the even one.
+    small = 2.0**-53 if dtype == "float64" else 2.0**-24
+    got = gradient([[0.0]], [[2.0], [4.0]], [[1.0, small]])
+    np.testing.assert_array_equal(got, [[-1.0]])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("p", [1, 2])
+def test_pdist_gradient(dtype, p):
+    rng = np.random.default_rng(13 + p)
+    x = rng.standard_normal((5, 3)).astype(dtype)
+    x[3] = x[1]
+    t = mt.Tensor(x, dtype=dtype, requires_grad=True)
+    pairs = [(i, j) for i in range(5) for j in range(i + 1, 5)]
+    grad = rng.standard_normal(len(pairs)).astype(dtype)
+    mt.pdist(t, p=p).backward(mt.Tensor(grad, dtype=dtype))
+    flows = np.zeros((5, 5))
+    for (i, j), g in zip(pairs, grad):
+        flows[i, j] = flows[j, i] = g
+    want = _cross_gradients(x, x, flows, p, dtype)
+    np.testing.assert_array_equal(t.grad.numpy().astype(np.float64), want)

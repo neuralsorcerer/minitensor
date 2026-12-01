@@ -16,10 +16,12 @@
 //! slope a pair settled by its bound, and where that cannot say, formed in
 //! whole numbers.
 
+use super::wide::Wide;
 use super::{
     Carried, Element, Output, Total, binary_exponent, distance_part, product_error, root_parts,
     two_sum,
 };
+use crate::ops::arithmetic::extended::Pair;
 use crate::ops::map::{PAR_THRESHOLD, par_out_chunks};
 use std::sync::OnceLock;
 
@@ -312,4 +314,347 @@ fn exact_slopes<T: Output>(out: &mut [T], parts: &dyn Fn(usize) -> [f64; 3], g: 
             exact_slope([x, y, z], d < 0.0, g, &total)
         };
     }
+}
+
+/// How the cross slopes round to the dtype asked for: each value the one
+/// nearest, held as a float64, which holds it exactly, so that the kernel is
+/// built once rather than once a dtype.
+#[derive(Clone, Copy)]
+pub(crate) struct Nearest {
+    /// Whether the dtype is float32.
+    plain: bool,
+    /// The value nearest every number within a bound of a pair; see
+    /// `Output::settle`.
+    settle: fn(f64, f64, f64) -> Option<f64>,
+    /// The value nearest an exact total.
+    exact: fn(Total) -> f64,
+    /// The value nearest a float64.
+    narrow: fn(f64) -> f64,
+}
+
+impl Nearest {
+    pub(crate) fn of<T: Output>() -> Self {
+        Self {
+            plain: T::PLAIN,
+            settle: |value, rest, bound| T::settle(value, rest, bound).map(T::widen),
+            exact: |total| total.rounded::<T>().widen(),
+            narrow: |value| T::narrow(value).widen(),
+        }
+    }
+}
+
+/// [`cross_slopes`] of each row of `a`, laid out `[batch, n, width]`,
+/// against the rows of `b`, `[batch, m, width]`, at `grad`,
+/// `[batch, n, m]`, each rounded as `nearest` says: whole rows of `a` to a
+/// task.
+pub(crate) fn cross_norm_slopes(
+    (a, b): (&[f64], &[f64]),
+    grad: &[f64],
+    (n, m, width): (usize, usize, usize),
+    taxicab: bool,
+    nearest: Nearest,
+) -> Vec<f64> {
+    let mut out = vec![0.0; a.len()];
+    if width == 0 || n == 0 {
+        return out;
+    }
+    let rows = (16_384 / (width * m).max(1)).max(1);
+    par_out_chunks(&mut out, rows * width, &|start, block| {
+        for (j, slots) in block.chunks_mut(width).enumerate() {
+            let row = start / width + j;
+            let others = &b[row / n * m * width..][..m * width];
+            let x = &a[row * width..][..width];
+            let grad = &grad[row * m..][..m];
+            cross_slopes(x, others, grad, taxicab, nearest, slots);
+        }
+    });
+    out
+}
+
+/// `g / N` for the 2-distance `N` between two rows, or what keeps it from
+/// being a pair.
+#[derive(Clone, Copy)]
+enum Factor {
+    /// A pair `high + low`, and a bound on it relative to it.
+    Pair(f64, f64, f64),
+    /// The rows coincide, or `g` is zero: nothing to add.
+    Nothing,
+    /// The norm, or `g` over it, too far out for pairs.
+    Far,
+    /// An operand or `g` not finite: the formula's terms, against this
+    /// norm.
+    Formula(f64),
+}
+
+/// The [`Factor`] of rows `x` and `y` at `g`, from their exact differences'
+/// squares carried as the distance carries them, rooted as [`root_parts`]
+/// roots them.
+fn factor(x: &[f64], y: &[f64], g: f64) -> Factor {
+    let part = distance_part(x, y, true, 0.0);
+    let loose = part.loose * (1.0 + 2f64.powi(-50));
+    let carried = Carried {
+        slack: part.carried.slack + loose + 4.0 * x.len() as f64 * f64::from_bits(1),
+        ..part.carried
+    };
+    let total = carried.sum + carried.error;
+    let coincide = || x.iter().zip(y).all(|(p, q)| p == q);
+    let finite = x.iter().chain(y).all(|p| p.is_finite());
+    if !g.is_finite() || !finite {
+        let nan = x.iter().chain(y).any(|p| p.is_nan());
+        // An infinite `g` over a finite norm moves as its terms do.
+        return Factor::Formula(if finite {
+            total.sqrt()
+        } else if nan {
+            f64::NAN
+        } else if coincide() {
+            0.0
+        } else {
+            f64::INFINITY
+        });
+    }
+    if g == 0.0 || (total == 0.0 && coincide()) {
+        return Factor::Nothing;
+    }
+    let range = f64::from_bits((1023 - 800) << 52)..=f64::from_bits((1023 + 800) << 52);
+    if !(part.finite && range.contains(&total)) {
+        return Factor::Far;
+    }
+    let (norm, rest, bound, ordinary) = root_parts::<false>(carried);
+    let magnitude = g.abs();
+    let inverse = magnitude / norm;
+    let product = norm * inverse;
+    let remainder = -((product - magnitude) + product_error(norm, inverse, product));
+    let tail = (remainder - rest * inverse) / norm;
+    if !(ordinary && (SMALL..=1.0 / SMALL).contains(&inverse)) {
+        return Factor::Far;
+    }
+    let relative =
+        (bound / norm * (1.0 + 2f64.powi(-40)) + 2f64.powi(-100)) * (1.0 + 2f64.powi(-40));
+    let sign = if g < 0.0 { -1.0 } else { 1.0 };
+    Factor::Pair(sign * inverse, sign * tail, relative)
+}
+
+/// Each `Σ_j g_j (x_k - y_jk) / N_j` for a row `x` and the rows `y_j` of
+/// `others`, each as long, at `grad`, one value for each, `N_j` their exact
+/// 2-distance -- with `taxicab` each `Σ_j g_j sign(x_k - y_jk)` -- into
+/// `out`, each the value nearest it.
+///
+/// Each `g_j / N_j` is a pair, each term its product with the exact
+/// difference, and their sum carried and settled by its bound; where that
+/// cannot say, or a norm is too far out for pairs, the sum is taken by
+/// [`Roots`] in whole numbers. A term where the rows coincide is nothing,
+/// the norm's corner taken flat, and a total that cancels exactly is `+0`.
+/// Where an operand or `g` is not finite, each is the formula's sum.
+fn cross_slopes(
+    x: &[f64],
+    others: &[f64],
+    grad: &[f64],
+    taxicab: bool,
+    nearest: Nearest,
+    out: &mut [f64],
+) {
+    let width = x.len();
+    let row = |j: usize| &others[j * width..][..width];
+    if taxicab {
+        let mut terms = vec![0.0; grad.len()];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let mut total = Carried::default();
+            for (j, term) in terms.iter_mut().enumerate() {
+                let d = x[k] - row(j)[k];
+                *term = grad[j] * if d == 0.0 { 0.0 } else { d.signum() };
+                let sum = *term;
+                total = total.merge_tracked(Carried {
+                    sum,
+                    ..Carried::default()
+                });
+            }
+            let (value, rest) = two_sum(total.sum, total.error);
+            *slot = (nearest.settle)(value, rest, total.slack).unwrap_or_else(|| {
+                Total::of_wide(terms.iter().copied()).map_or_else(nearest.narrow, nearest.exact)
+            });
+        }
+        return;
+    }
+    let factors: Vec<Factor> = (0..grad.len())
+        .map(|j| factor(x, row(j), grad[j]))
+        .collect();
+    if factors.iter().any(|f| matches!(f, Factor::Formula(_))) {
+        for (k, slot) in out.iter_mut().enumerate() {
+            let mut total = 0.0;
+            for (j, f) in factors.iter().enumerate() {
+                let y = row(j);
+                let norm = match *f {
+                    Factor::Formula(norm) => norm,
+                    Factor::Nothing if grad[j] != 0.0 => 0.0,
+                    _ => x
+                        .iter()
+                        .zip(y)
+                        .map(|(p, q)| (p - q).powi(2))
+                        .sum::<f64>()
+                        .sqrt(),
+                };
+                total += if norm == 0.0 {
+                    0.0
+                } else {
+                    grad[j] * (x[k] - y[k]) / norm
+                };
+            }
+            *slot = (nearest.narrow)(total);
+        }
+        return;
+    }
+    let far = factors.iter().any(|f| matches!(f, Factor::Far));
+    let mut roots = None;
+    for (k, slot) in out.iter_mut().enumerate() {
+        let mut total = Carried::default();
+        for (j, f) in factors.iter().enumerate() {
+            let Factor::Pair(high, low, relative) = *f else {
+                continue;
+            };
+            let (d, rest) = two_sum(x[k], -row(j)[k]);
+            let head = d * high;
+            let error = product_error(d, high, head) + d * low + rest * high;
+            total = total.merge(Carried {
+                sum: head,
+                error,
+                slack: head.abs() * relative + f64::from_bits(2),
+            });
+        }
+        let (value, rest) = two_sum(total.sum, total.error);
+        let settled = if far {
+            None
+        } else {
+            (nearest.settle)(value, rest, total.slack)
+        };
+        *slot = settled.unwrap_or_else(|| {
+            let roots = roots.get_or_insert_with(|| Roots::new(x, others, grad));
+            roots.slope(x, others, grad, k, nearest)
+        });
+    }
+}
+
+/// The limbs [`Roots`] takes a sum to, level by level.
+const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
+
+/// What [`cross_slopes`] falls back on for one row: the exact sums of the
+/// squares of its differences from each of the others -- none where the
+/// rows coincide or the incoming gradient is zero -- and their inverse
+/// roots, to as many limbs as each level has asked for.
+struct Roots {
+    squares: Vec<Option<Total>>,
+    levels: Vec<Vec<Wide>>,
+}
+
+impl Roots {
+    #[cold]
+    #[inline(never)]
+    fn new(x: &[f64], others: &[f64], grad: &[f64]) -> Self {
+        let width = x.len();
+        let squares = (0..grad.len())
+            .map(|j| {
+                let y = &others[j * width..][..width];
+                (grad[j] != 0.0 && x != y).then(|| squares_total(width, &|k| [x[k], -y[k], 0.0]))
+            })
+            .collect();
+        Self {
+            squares,
+            levels: Vec::new(),
+        }
+    }
+
+    /// Entry `k`'s sum `Σ_j g_j d_jk / N_j` at more limbs until both ends of
+    /// what a level leaves round alike: each term the exact `g_j d_jk` times
+    /// the inverse root, within a relative `2^-(64 l - 6)` of itself, the
+    /// positive and the negative ones added apart. Past the last level,
+    /// which only an exact halfway point or zero needs, the value nearest
+    /// the middle of the two ends, a tie going to the even value, and `+0`
+    /// between zeros.
+    #[cold]
+    #[inline(never)]
+    fn slope(
+        &mut self,
+        x: &[f64],
+        others: &[f64],
+        grad: &[f64],
+        k: usize,
+        nearest: Nearest,
+    ) -> f64 {
+        let width = x.len();
+        let terms = i64::from(usize::BITS - grad.len().leading_zeros());
+        let (mut low, mut high) = (0.0, 0.0);
+        for (level, &l) in LIMBS.iter().enumerate() {
+            if self.levels.len() == level {
+                let roots = self.squares.iter().map(|square| match square {
+                    Some(square) => inverse_root(square, l),
+                    None => Wide::of(0.0),
+                });
+                self.levels.push(roots.collect());
+            }
+            let (mut up, mut down) = (Wide::of(0.0), Wide::of(0.0));
+            for (j, square) in self.squares.iter().enumerate() {
+                let (d, rest) = two_sum(x[k], -others[j * width + k]);
+                if square.is_none() || d == 0.0 {
+                    continue;
+                }
+                let magnitude = Wide::pair(Pair(d.abs(), rest * d.signum()), 0, l + 1);
+                let term = (Wide::of(grad[j].abs()).times(&magnitude, l + 1))
+                    .times(&self.levels[level][j], l + 1);
+                if (grad[j] < 0.0) != (d < 0.0) {
+                    down = down.plus(&term, false, l + 1);
+                } else {
+                    up = up.plus(&term, false, l + 1);
+                }
+            }
+            // What the sums' and their terms' cuts may leave out.
+            let reach = 64 * (l as i64 - 1) - 8 - terms;
+            [low, high] = [-1.0, 1.0].map(|side| {
+                let parts: Vec<_> = (up.parts(1.0, 0))
+                    .chain(down.parts(-1.0, 0))
+                    .chain(up.parts(side, -reach))
+                    .chain(down.parts(side, -reach))
+                    .map(|(part, power)| ([part, 1.0, 1.0, 1.0], power))
+                    .collect();
+                (nearest.exact)(Total::of_scaled(&parts))
+            });
+            if low.to_bits() == high.to_bits() {
+                return low;
+            }
+        }
+        if low == 0.0 && high == 0.0 {
+            return 0.0;
+        }
+        // The two values either side of a halfway point: the even one.
+        let last = if nearest.plain {
+            (low as f32).to_bits() & 1
+        } else {
+            (low.to_bits() & 1) as u32
+        };
+        if last == 0 { low } else { high }
+    }
+}
+
+/// `1 / sqrt(square)` for a positive exact `square`, to `l` limbs within a
+/// relative `2^-(64 l - 3)` of itself: Newton's steps `y (3 - s y²) / 2`
+/// from float64's root, each doubling the bits it holds, every product cut
+/// to `l + 1` limbs.
+fn inverse_root(square: &Total, l: usize) -> Wide {
+    let (_, limbs, least) = square.clone().difference();
+    let s = Wide::cut(limbs, i64::from(least), l + 1);
+    // `s` over an even power of two lies in `[1, 4)`.
+    let top = s.top() - 1;
+    let shift = top - top.rem_euclid(2);
+    let lead: f64 = (s.parts(1.0, -shift))
+        .filter(|&(_, place)| place > -80)
+        .map(|(part, place)| part * 2f64.powi(place))
+        .sum();
+    let mut y = Wide::of(1.0 / lead.sqrt());
+    y.e -= shift / 2;
+    let steps = (64.0 * l as f64 / 50.0).log2().ceil() as usize + 1;
+    for _ in 0..steps {
+        let t = s.times(&y.times(&y, l + 1), l + 1);
+        let u = Wide::of(3.0).plus(&t, true, l + 1);
+        y = y.times(&u, l + 1);
+        y.e -= 1;
+    }
+    y
 }

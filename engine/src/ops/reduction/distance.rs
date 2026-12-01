@@ -96,6 +96,57 @@ pub fn row_distance_slopes(
     norm_slope_rows(&a, Some(&b), shift, grad, dims[dims.len() - 1], !euclidean)
 }
 
+/// The gradient in `a` of each [`cross_distances`] distance at `grad`,
+/// laid out `[batch, n, m]` as they are: each entry the float nearest
+/// `Σ_j g_j d_j / |d_j|` for the 2-distance and `Σ_j g_j sign(d_j)` for the
+/// 1-distance, `d_j` its exact difference from row `j` of `b`, a row of `b`
+/// that coincides with it adding nothing; see
+/// `arithmetic::exact_sum::cross_norm_slopes`. The gradient in `b` is this
+/// with the two swapped and `grad` transposed.
+pub fn cross_distance_slopes(a: &Tensor, b: &Tensor, p: f64, grad: &Tensor) -> Result<Tensor> {
+    let euclidean = check(a, b, p, "cross_distance_slopes")?;
+    let (ad, bd, gd) = (a.shape().dims(), b.shape().dims(), grad.shape().dims());
+    if ad.len() != 3
+        || bd.len() != 3
+        || ad[0] != bd[0]
+        || ad[2] != bd[2]
+        || gd != [ad[0], ad[1], bd[1]]
+    {
+        return Err(MinitensorError::invalid_operation(format!(
+            "cross_distance_slopes takes [batch, n, d], [batch, m, d] and a gradient \
+             [batch, n, m], got {ad:?}, {bd:?} and {gd:?}"
+        )));
+    }
+    use crate::ops::arithmetic::exact_sum::{Nearest, cross_norm_slopes};
+    // In float64, which holds the operands and the slopes exactly, each
+    // slope rounded to the operands' dtype.
+    let (dtype, layout) = (a.dtype(), (ad[1], bd[1], ad[2]));
+    let nearest = if dtype == DataType::Float32 {
+        Nearest::of::<f32>()
+    } else {
+        Nearest::of::<f64>()
+    };
+    let wide = |t: &Tensor| t.astype(DataType::Float64)?.contiguous();
+    let (a, b, grad) = (wide(a)?, wide(b)?, wide(grad)?);
+    let missing = || MinitensorError::internal_error("cross_distance_slopes: a float slice");
+    let read = |t: &Tensor| {
+        t.data()
+            .as_f64_slice()
+            .map(<[f64]>::to_vec)
+            .ok_or_else(missing)
+    };
+    let (x, y, g) = (read(&a)?, read(&b)?, read(&grad)?);
+    let slopes = cross_norm_slopes((&x, &y), &g, layout, !euclidean, nearest);
+    Tensor::new(
+        Arc::new(TensorData::from_vec_f64(slopes, a.device())),
+        a.shape().clone(),
+        DataType::Float64,
+        a.device(),
+        false,
+    )
+    .astype(dtype)
+}
+
 /// `arithmetic::exact_sum::row_norm_slopes` of the rows of contiguous float
 /// `a` -- and of `b`, like it -- `len` long, at `grad`, a value a row, as a
 /// tensor of `a`'s shape; `shift` as the dtype holds it.
