@@ -77,6 +77,10 @@ pub(crate) use self::margin::{
     hinge_losses, ranking_active, ranking_losses, soft_margin_losses, soft_margin_slopes,
 };
 
+#[path = "exact_norm.rs"]
+mod norm;
+pub(crate) use self::norm::row_norm_slopes;
+
 #[path = "exact_pool.rs"]
 mod pool;
 pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotient};
@@ -4446,33 +4450,12 @@ pub(crate) fn distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool,
     {
         return value;
     }
-    let part = if x.len() <= BLOCK {
-        // One block, as most rows are, without gathering it into a list.
-        distance_block(x, y, euclidean, shift)
-    } else {
-        let block = |xs: &[I], ys: &[I]| distance_block(xs, ys, euclidean, shift);
-        let parts = dot_blocks(x, y, block);
-        DistancePart {
-            finite: parts.iter().all(|part| part.finite),
-            unsure: parts.iter().any(|part| part.unsure),
-            loose: parts.iter().map(|part| part.loose).sum(),
-            carried: pairwise_fold(
-                parts.into_iter().map(|part| part.carried).collect(),
-                Carried::default(),
-                if euclidean {
-                    Carried::merge
-                } else {
-                    Carried::merge_tracked
-                },
-            ),
-        }
-    };
     let DistancePart {
         carried,
         loose,
         finite,
         unsure,
-    } = part;
+    } = distance_part(x, y, euclidean, shift);
     if !finite {
         return distance_formula(x, y, euclidean, shift);
     }
@@ -4494,6 +4477,32 @@ pub(crate) fn distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool,
         ..carried
     };
     root_settled(allowing).unwrap_or_else(|| exact_distance(x, y, euclidean, shift))
+}
+
+/// [`distance`]'s exact differences of a row, carried: block by block, the
+/// blocks spread across the pool and merged pairwise for a long row.
+#[inline(never)]
+fn distance_part<I: Element>(x: &[I], y: &[I], euclidean: bool, shift: f64) -> DistancePart {
+    if x.len() <= BLOCK {
+        // One block, as most rows are, without gathering it into a list.
+        return distance_block(x, y, euclidean, shift);
+    }
+    let block = |xs: &[I], ys: &[I]| distance_block(xs, ys, euclidean, shift);
+    let parts = dot_blocks(x, y, block);
+    DistancePart {
+        finite: parts.iter().all(|part| part.finite),
+        unsure: parts.iter().any(|part| part.unsure),
+        loose: parts.iter().map(|part| part.loose).sum(),
+        carried: pairwise_fold(
+            parts.into_iter().map(|part| part.carried).collect(),
+            Carried::default(),
+            if euclidean {
+                Carried::merge
+            } else {
+                Carried::merge_tracked
+            },
+        ),
+    }
 }
 
 /// A float32 distance taken plainly in float64, when its bound settles it.

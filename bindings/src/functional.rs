@@ -877,6 +877,23 @@ pub fn row_distances_rounded(
         .map_err(_convert_error)
 }
 
+/// The gradient in `a` of each `_row_distances` distance at `grad`, a value
+/// a row: each entry rounded once, the gradient in `b` its negative.
+#[pyfunction]
+#[pyo3(name = "_row_distance_slopes", signature = (a, b, p, shift, grad))]
+pub fn row_distance_slopes_rounded(
+    a: &Bound<PyAny>,
+    b: &Bound<PyAny>,
+    p: f64,
+    shift: f64,
+    grad: &Bound<PyAny>,
+) -> PyResult<PyTensor> {
+    let (a, b, grad) = (borrow_tensor(a)?, borrow_tensor(b)?, borrow_tensor(grad)?);
+    engine::ops::reduction::row_distance_slopes(a.tensor(), b.tensor(), p, shift, grad.tensor())
+        .map(PyTensor::from_tensor)
+        .map_err(_convert_error)
+}
+
 /// Every `p`-distance, `p` 1 or 2, between the rows of `a`, `[batch, n, d]`,
 /// and of `b`, `[batch, m, d]`, each rounded once. Behind `cdist`.
 #[pyfunction]
@@ -2659,6 +2676,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(addcdiv_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(affine_product_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(row_distances_rounded, parent)?)?;
+    parent.add_function(wrap_pyfunction!(row_distance_slopes_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(cross_distances_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(normalized_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(normalized_backward_rounded, parent)?)?;

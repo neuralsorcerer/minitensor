@@ -730,7 +730,10 @@ impl GradientFunction for QuantileBackward {
 ///
 /// written with the ratio inside the power rather than as
 /// `|x_i|^(p-1) / ||x||^(p-1)`: the ratio is bounded by 1, so neither half can
-/// overflow on its own for large `p` or large inputs.
+/// overflow on its own for large `p` or large inputs. For `p = 2` each entry
+/// is the float nearest `g x_i / N`, `N` the exact norm of its slice, where
+/// `g x / n` in the dtype rounded twice against the norm itself rounded; see
+/// `ops::reduction::euclidean_norm_gradient`.
 ///
 /// Two points are genuinely undefined rather than merely awkward, and both are
 /// resolved deliberately:
@@ -782,6 +785,13 @@ impl GradientFunction for NormBackward {
         // grad_output arrives at the output's rank; restore the reduced rank so
         // it lines up with the input before broadcasting.
         let grad_kd = grad_output.reshape(self.keepdim_shape.clone())?;
+        if self.p == 2.0 {
+            // A value a slice, against the slices themselves.
+            let grad =
+                crate::ops::reduction::euclidean_norm_gradient(&self.input, &grad_kd, &self.dims)?;
+            gradients.insert(self.input_id, grad);
+            return Ok(gradients);
+        }
         let grad_full = grad_kd.expand(full_dims.clone())?.contiguous()?;
         let norm_full = self.norm.expand(full_dims.clone())?.contiguous()?;
 
@@ -850,7 +860,8 @@ fn extremum_mask(input: &Tensor, extremum: &Tensor) -> Result<Tensor> {
 }
 
 /// The elementwise gradient itself. `divisor` is the broadcast norm for a
-/// finite order, or the broadcast tie count when `mask` is supplied for
+/// finite order other than 2, whose gradient `euclidean_norm_gradient`
+/// rounds once, or the broadcast tie count when `mask` is supplied for
 /// `p = ±inf`.
 fn norm_grad_kernel(
     input: &Tensor,
@@ -892,8 +903,6 @@ fn norm_grad_kernel(
                         0.0
                     } else if p == 1.0 {
                         g * sign_of(x)
-                    } else if p == 2.0 {
-                        g * x / n
                     } else {
                         let ratio = x.abs() / n;
                         g * sign_of(x) * ratio.powf(p_ty - 1.0)

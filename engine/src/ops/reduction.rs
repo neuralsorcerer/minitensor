@@ -45,7 +45,8 @@ pub use self::core_impl::*;
 pub use self::covariance_impl::covariance_matrix;
 pub(crate) use self::distance_impl::{cosine_embedding_slices, cosine_gradient_slices};
 pub use self::distance_impl::{
-    cosine_slices, cross_distances, normalized_gradient_slices, normalized_slices, row_distances,
+    cosine_slices, cross_distances, normalized_gradient_slices, normalized_slices,
+    row_distance_slopes, row_distances,
 };
 pub use self::integral_impl::trapezoid_integral;
 pub use self::logsumexp_impl::*;

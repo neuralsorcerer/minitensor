@@ -136,19 +136,20 @@ class _Distances(_Function):
     @staticmethod
     def backward(ctx, grad_output):
         a, b = ctx.saved_tensors
-        if ctx.cross:
-            difference = a.unsqueeze(-2) - b.unsqueeze(-3)
-        else:
-            difference = a - b + ctx.shift if ctx.shift else a - b
+        if not ctx.cross:
+            # Each entry the float nearest the slope of the exact shifted
+            # difference's norm, the gradient in `b` its negative.
+            grad = grad_output.astype(str(a.dtype))
+            slopes = _F._row_distance_slopes(a, b, ctx.p, ctx.shift, grad)
+            return slopes, -slopes, None, None, None
+        difference = a.unsqueeze(-2) - b.unsqueeze(-3)
         if ctx.p == 1:
             direction = _F.sign(difference)
         else:
             length = ctx.result.unsqueeze(-1)
             direction = _F.where(length == 0, difference * 0, difference / length)
         weighted = grad_output.unsqueeze(-1) * direction
-        if ctx.cross:
-            return weighted.sum(-2), -weighted.sum(-3), None, None, None
-        return weighted, -weighted, None, None, None
+        return weighted.sum(-2), -weighted.sum(-3), None, None, None
 
 
 def dist(input: object, other: object, p: float = 2.0) -> Tensor:

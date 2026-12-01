@@ -68,6 +68,76 @@ pub fn row_distances(a: &Tensor, b: &Tensor, p: f64, shift: f64) -> Result<Tenso
     ))
 }
 
+/// The gradient in `a` of each [`row_distances`] distance at `grad`, a value
+/// a row of the same float dtype: each entry the float nearest `g d / |d|`
+/// for the 2-distance and `g sign(d)` for the 1-distance, `d` the exact
+/// shifted difference, `+0` for the sign of a zero and nothing across a row
+/// of zeros; see `arithmetic::exact_sum::row_norm_slopes`. The gradient in
+/// `b` is its negative.
+pub fn row_distance_slopes(
+    a: &Tensor,
+    b: &Tensor,
+    p: f64,
+    shift: f64,
+    grad: &Tensor,
+) -> Result<Tensor> {
+    let euclidean = check(a, b, p, "row_distance_slopes")?;
+    let dims = a.shape().dims();
+    if a.shape() != b.shape() || a.ndim() == 0 || grad.shape().dims() != &dims[..dims.len() - 1] {
+        return Err(MinitensorError::invalid_operation(format!(
+            "row_distance_slopes takes two tensors of one shape with rows and a gradient a row, \
+             got {:?}, {:?} and {:?}",
+            dims,
+            b.shape().dims(),
+            grad.shape().dims()
+        )));
+    }
+    let (a, b) = (a.contiguous()?, b.contiguous()?);
+    norm_slope_rows(&a, Some(&b), shift, grad, dims[dims.len() - 1], !euclidean)
+}
+
+/// `arithmetic::exact_sum::row_norm_slopes` of the rows of contiguous float
+/// `a` -- and of `b`, like it -- `len` long, at `grad`, a value a row, as a
+/// tensor of `a`'s shape; `shift` as the dtype holds it.
+pub(crate) fn norm_slope_rows(
+    a: &Tensor,
+    b: Option<&Tensor>,
+    shift: f64,
+    grad: &Tensor,
+    len: usize,
+    taxicab: bool,
+) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::row_norm_slopes;
+    let missing = || MinitensorError::internal_error("norm slopes: a float slice");
+    let grad = grad.astype(a.dtype())?.contiguous()?;
+    let data = match a.dtype() {
+        DataType::Float32 => {
+            let read = TensorData::as_f32_slice;
+            let x = read(a.data()).ok_or_else(missing)?;
+            let y = b.map(|b| read(b.data()).ok_or_else(missing)).transpose()?;
+            let g = read(grad.data()).ok_or_else(missing)?;
+            let shift = f64::from(shift as f32);
+            let slopes = row_norm_slopes::<f32, f32>((x, y), shift, g, len, taxicab);
+            TensorData::from_vec_f32(slopes, a.device())
+        }
+        _ => {
+            let read = TensorData::as_f64_slice;
+            let x = read(a.data()).ok_or_else(missing)?;
+            let y = b.map(|b| read(b.data()).ok_or_else(missing)).transpose()?;
+            let g = read(grad.data()).ok_or_else(missing)?;
+            let slopes = row_norm_slopes::<f64, f64>((x, y), shift, g, len, taxicab);
+            TensorData::from_vec_f64(slopes, a.device())
+        }
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        a.shape().clone(),
+        a.dtype(),
+        a.device(),
+        false,
+    ))
+}
+
 /// Every `p`-distance, `p` 1 or 2, between the rows of `a`, laid out
 /// `[batch, n, d]`, and the rows of `b`, `[batch, m, d]`, of one float dtype:
 /// `[batch, n, m]`.

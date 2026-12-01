@@ -393,6 +393,41 @@ fn euclidean_norm(input: &Tensor, dims: &[usize]) -> Result<Option<Tensor>> {
     )))
 }
 
+/// The 2-norm's gradient over `dims` of a float tensor at `grad`, a value a
+/// reduced position at the reduced rank: each entry the float nearest
+/// `g x / N`, `N` the exact norm of its slice, and zero across a slice of
+/// zeros; see `arithmetic::exact_sum::row_norm_slopes`. The slices are read
+/// from a copy with the reduced axes moved last where they are not already,
+/// and the gradient moved back.
+pub(crate) fn euclidean_norm_gradient(
+    input: &Tensor,
+    grad: &Tensor,
+    dims: &[usize],
+) -> Result<Tensor> {
+    let shape = input.shape().dims();
+    let order: Vec<usize> = (0..shape.len())
+        .filter(|d| !dims.contains(d))
+        .chain(dims.iter().copied())
+        .collect();
+    let moved = order.iter().enumerate().any(|(place, &axis)| place != axis);
+    let source = if moved {
+        input.permute(order.iter().map(|&d| d as isize).collect())?
+    } else {
+        input.clone()
+    }
+    .contiguous()?;
+    let len = dims.iter().map(|&d| shape[d]).product();
+    let slopes = super::distance_impl::norm_slope_rows(&source, None, 0.0, grad, len, false)?;
+    if !moved {
+        return Ok(slopes);
+    }
+    let mut back = vec![0isize; order.len()];
+    for (place, &axis) in order.iter().enumerate() {
+        back[axis] = place as isize;
+    }
+    slopes.permute(back)?.contiguous()
+}
+
 /// Vector p-norm over `dim`, or over the flattened tensor when `dim` is `None`.
 ///
 /// Supported orders: any finite `p > 0`, plus `inf` (maximum magnitude), `-inf`
