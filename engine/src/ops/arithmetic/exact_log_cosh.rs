@@ -21,7 +21,7 @@
 //! is all but the difference, the difference less its cube over three is,
 //! and where it is all but one, the exact value is.
 
-use super::divergence::{Put, Quotient, Term, fold, settled_losses, settled_total};
+use super::divergence::{Put, Quotient, Term, fold, one_by_one, settled_losses, settled_total};
 use super::regression::{Operands, divided, in_range, rounded};
 use super::wide::{Wide, exp_neg, log1p_wide};
 use super::{Carried, Element, Output, Total, two_sum};
@@ -326,7 +326,7 @@ pub(crate) fn log_cosh_losses<T: Output>(
         let terms: Vec<_> = run.map(|i| (p[i], target(i))).collect();
         exact_losses(&terms, divisor, quotient)
     };
-    settled_losses(p.len(), term, exact, divisor)
+    settled_losses(p.len(), &one_by_one(term), &exact, divisor)
 }
 
 /// One term of [`log_cosh_losses`] as the sum takes it.

@@ -250,7 +250,7 @@ pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f
             .collect();
         exact_losses(&pairs, divisor, quotient)
     };
-    settled_losses(t.len(), term, exact, divisor)
+    settled_losses(t.len(), &one_by_one(term), &exact, divisor)
 }
 
 /// A total in whole numbers rounded to an output dtype, widened.
@@ -261,31 +261,37 @@ pub(super) type Quotient = fn(Total, Total) -> f64;
 /// they have for every input tried; a total over a divisor of zero, which
 /// has no terms, is NaN.
 ///
-/// `term(i, plain)` gives term `i` as a [`Term`], from plain float64 where
-/// `plain`, which float32 tries first, and otherwise from pairs of floats;
+/// `terms(run, plain, out)` gives the terms of a run, at most [`RUN`] of
+/// them, into `out` as [`Term`]s, from plain float64 where `plain`, which
+/// float32 tries first, and otherwise from pairs of floats;
 /// a sum adds the carried terms and settles their total over the divisor,
 /// and an infinity or NaN among the terms is the total's. Where the bound
 /// does not settle the value, or a term is left to the whole numbers,
 /// `exact(run, divisor, quotient)` gives the total of a run of terms over a
 /// divisor in whole numbers, rounded by `quotient`.
-pub(super) fn settled_losses<T, F, G>(len: usize, term: F, exact: G, divisor: Option<f64>) -> Vec<T>
-where
-    T: Output,
-    F: Fn(usize, bool) -> Term + Sync,
-    G: Fn(Range<usize>, f64, Quotient) -> f64 + Sync,
-{
+pub(super) fn settled_losses<T: Output>(
+    len: usize,
+    terms: &Terms<'_>,
+    exact: &Whole<'_>,
+    divisor: Option<f64>,
+) -> Vec<T> {
     let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
     let Some(divisor) = divisor else {
         let fill = |out: &mut [MaybeUninit<T>]| {
             crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
-                for (k, cell) in part.iter_mut().enumerate() {
-                    let i = start + k;
-                    let value = match term(i, T::PLAIN) {
-                        Term::Outright(value) => Some(T::narrow(value)),
-                        Term::Carried(total) => rounded::<T>(total),
-                        Term::Exact => None,
-                    };
-                    cell.write(value.unwrap_or_else(|| unsettled(i, &term, &exact)));
+                let mut taken = [Term::Exact; RUN];
+                for (k, cells) in part.chunks_mut(RUN).enumerate() {
+                    let from = start + k * RUN;
+                    let taken = &mut taken[..cells.len()];
+                    terms(from..from + cells.len(), T::PLAIN, taken);
+                    for (j, (cell, &term)) in cells.iter_mut().zip(taken.iter()).enumerate() {
+                        let value = match term {
+                            Term::Outright(value) => Some(T::narrow(value)),
+                            Term::Carried(total) => rounded::<T>(total),
+                            Term::Exact => None,
+                        };
+                        cell.write(value.unwrap_or_else(|| unsettled(from + j, terms, exact)));
+                    }
                 }
             });
         };
@@ -303,11 +309,17 @@ where
         let mut parts: Vec<Part> = vec![Default::default(); len.div_ceil(PER_TASK)];
         crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
             let (mut total, mut outright, mut exact) = Part::default();
-            for i in chunk * PER_TASK..((chunk + 1) * PER_TASK).min(len) {
-                match term(i, plain) {
-                    Term::Carried(part) => total = total.merge(part),
-                    Term::Outright(value) => outright += value,
-                    Term::Exact => exact = true,
+            let mut taken = [Term::Exact; RUN];
+            let end = ((chunk + 1) * PER_TASK).min(len);
+            for from in (chunk * PER_TASK..end).step_by(RUN) {
+                let taken = &mut taken[..(end - from).min(RUN)];
+                terms(from..from + taken.len(), plain, taken);
+                for &term in taken.iter() {
+                    match term {
+                        Term::Carried(part) => total = total.merge(part),
+                        Term::Outright(value) => outright += value,
+                        Term::Exact => exact = true,
+                    }
                 }
             }
             cell[0] = (total, outright, exact);
@@ -345,19 +357,41 @@ where
 /// numbers.
 #[cold]
 #[inline(never)]
-fn unsettled<T: Output>(
-    i: usize,
-    term: &impl Fn(usize, bool) -> Term,
-    exact: &impl Fn(Range<usize>, f64, Quotient) -> f64,
-) -> T {
-    if T::PLAIN
-        && let Term::Carried(total) = term(i, false)
+fn unsettled<T: Output>(i: usize, terms: &Terms<'_>, exact: &Whole<'_>) -> T {
+    let mut term = [Term::Exact];
+    if T::PLAIN {
+        terms(i..i + 1, false, &mut term);
+    }
+    if let Term::Carried(total) = term[0]
         && let Some(value) = rounded::<T>(total)
     {
         return value;
     }
     let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
     T::narrow(exact(i..i + 1, 1.0, quotient))
+}
+
+/// The most terms [`settled_losses`] takes in one run.
+pub(super) const RUN: usize = 64;
+
+/// What hands [`settled_losses`] the terms of a run.
+pub(super) type Terms<'a> = dyn Fn(Range<usize>, bool, &mut [Term]) + Sync + 'a;
+
+/// What gives [`settled_losses`] the total of a run of terms over a divisor
+/// in whole numbers, rounded by the [`Quotient`] it is handed.
+pub(super) type Whole<'a> = dyn Fn(Range<usize>, f64, Quotient) -> f64 + Sync + 'a;
+
+/// [`settled_losses`]'s terms of a run taken one at a time, `term(i,
+/// plain)` each.
+#[inline(always)]
+pub(super) fn one_by_one(
+    term: impl Fn(usize, bool) -> Term + Sync,
+) -> impl Fn(Range<usize>, bool, &mut [Term]) + Sync {
+    move |run, plain, out| {
+        for (i, slot) in run.zip(out.iter_mut()) {
+            *slot = term(i, plain);
+        }
+    }
 }
 
 /// A term of a loss as [`settled_losses`] takes it.

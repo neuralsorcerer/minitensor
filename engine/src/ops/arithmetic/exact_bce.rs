@@ -25,7 +25,7 @@
 //! carried with a bound.
 
 use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, settled_losses, settled_total, times, whole,
+    Put, Quotient, Term, fold, ln_pair, one_by_one, settled_losses, settled_total, times, whole,
 };
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, log1p_wide};
@@ -285,7 +285,7 @@ pub(crate) fn bce_losses<T: Element + Output>(p: &[T], t: &[T], divisor: Option<
         let pairs: Vec<_> = run.map(|i| (p[i].wide(), t[i].wide())).collect();
         exact_losses(&pairs, divisor, quotient)
     };
-    settled_losses(p.len(), term, exact, divisor)
+    settled_losses(p.len(), &one_by_one(term), &exact, divisor)
 }
 
 /// One term of [`bce_losses`] as the sum takes it.

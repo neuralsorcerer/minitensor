@@ -19,7 +19,7 @@
 //! numbers.
 
 use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, settled_losses, settled_total, times, whole,
+    Put, Quotient, Term, fold, ln_pair, one_by_one, settled_losses, settled_total, times, whole,
 };
 use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide};
 use super::{Carried, Element, Output, Total, two_sum};
@@ -55,7 +55,7 @@ pub(crate) fn poisson_losses<T: Element + Output>(
         let pairs: Vec<_> = run.map(|i| (x[i].wide(), t[i].wide())).collect();
         exact_losses(&pairs, poisson, divisor, quotient)
     };
-    settled_losses(x.len(), term, exact, divisor)
+    settled_losses(x.len(), &one_by_one(term), &exact, divisor)
 }
 
 /// The term of `x` and `t` as the sum takes it: outright where the formula

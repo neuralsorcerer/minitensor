@@ -566,15 +566,56 @@ pub(crate) fn logit_losses<T: Element + Output>(
 ) -> Vec<T> {
     let fma = !cfg!(target_arch = "x86_64") || super::fused();
     let at = |i: usize| (x[i].wide(), t[i].wide(), w.map_or(1.0, |w| w[i].wide()));
-    let term = |i: usize, plain: bool| {
-        let (x, t, w) = at(i);
-        logit_term(x, t, w, plain, fma)
+    let terms = |run: Range<usize>, plain: bool, out: &mut [Term]| {
+        if fma && !plain {
+            // SAFETY: where `fma` the CPU has avx2 and fma, or the target a
+            // fused multiply-add of its own.
+            #[allow(unused_unsafe)]
+            unsafe {
+                pair_terms_fma(run, &at, out)
+            };
+            return;
+        }
+        for (i, slot) in run.zip(out.iter_mut()) {
+            let (x, t, w) = at(i);
+            *slot = logit_term(x, t, w, plain, || tail::<false>(x.abs()));
+        }
     };
     let exact = |run: Range<usize>, divisor: f64, quotient: Quotient| {
         let terms: Vec<_> = run.map(at).collect();
         exact_logit_losses(&terms, divisor, quotient)
     };
-    settled_losses(x.len(), term, exact, divisor)
+    settled_losses(x.len(), &terms, &exact, divisor)
+}
+
+/// The terms of a run from pairs, compiled for fused multiply-adds: their
+/// tails side by side in blocks of [`WIDTH`], each a chain of some few
+/// hundred operations, which they run together, to the same bits.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn pair_terms_fma(run: Range<usize>, at: &dyn Fn(usize) -> (f64, f64, f64), out: &mut [Term]) {
+    let (from, whole) = (run.start, run.len() / WIDTH * WIDTH);
+    // A tail past `FAR`, or of a logit that is not finite, is not taken.
+    let reach = |x: f64| if x.abs() <= FAR { -x.abs() } else { 0.0 };
+    for block in (0..whole).step_by(WIDTH) {
+        let operands: [(f64, f64, f64); WIDTH] =
+            std::array::from_fn(|lane| at(from + block + lane));
+        let e = exp_lanes::<true>(Pairs::of(|lane| Pair(reach(operands[lane].0), 0.0)));
+        let tails = ln_1p_lanes::<true>(e);
+        for (lane, &(x, t, w)) in operands.iter().enumerate() {
+            out[block + lane] = logit_term(x, t, w, false, || tails.lane(lane));
+        }
+    }
+    for k in whole..run.len() {
+        let (x, t, w) = at(from + k);
+        out[k] = logit_term(x, t, w, false, || tail::<true>(x.abs()));
+    }
+}
+
+/// `log1p(e^-m)` as a pair for `m` from zero to [`FAR`], within 2^-97 of
+/// itself: `e^-m` and its `log1p` as pairs.
+#[inline(always)]
+fn tail<const FMA: bool>(m: f64) -> Pair {
+    ln_1p_pair::<FMA>(exp_pair::<FMA>(Pair(-m, 0.0)))
 }
 
 /// [`logit_losses`] for float32 without a weight, its plain float64 from
@@ -672,9 +713,10 @@ fn plain_logit_loss(x: f64, t: f64, w: f64) -> (f64, f64) {
     (linear + curved, linear.abs() + spread * tail)
 }
 
-/// One term of [`logit_losses`] as the sum takes it.
+/// One term of [`logit_losses`] as the sum takes it, `tail()` its
+/// `log1p(u)` as a pair where the logit is not past [`FAR`].
 #[inline(always)]
-fn logit_term(x: f64, t: f64, w: f64, plain: bool, fma: bool) -> Term {
+fn logit_term(x: f64, t: f64, w: f64, plain: bool, tail: impl FnOnce() -> Pair) -> Term {
     if !(x.is_finite() & t.is_finite() & w.is_finite()) {
         // NaN, an infinity or zero.
         return Term::Outright(plain_logit_loss(x, t, w).0);
@@ -702,11 +744,7 @@ fn logit_term(x: f64, t: f64, w: f64, plain: bool, fma: bool) -> Term {
     );
     let magnitude = x.abs();
     let (tail, bound) = if magnitude <= FAR {
-        let tail = if fma {
-            ln_1p_pair::<true>(exp_pair::<true>(Pair(-magnitude, 0.0)))
-        } else {
-            ln_1p_pair::<false>(exp_pair::<false>(Pair(-magnitude, 0.0)))
-        };
+        let tail = tail();
         (tail, tail.0 * 2f64.powi(-94))
     } else {
         // Below `u`, which is below 2^-865.
