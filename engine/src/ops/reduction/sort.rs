@@ -375,16 +375,13 @@ fn sort_by_key32<T, K>(
             )
         };
     }
+    // The complement as an exclusive or with every bit set, or with none, so
+    // that both directions are one sort rather than a copy each.
+    let flip = if descending { u32::MAX } else { 0 };
     if dim_size <= u32::MAX as usize {
-        match descending {
-            true => run!(move |d: usize, v: T| pack32(!key(v), d)),
-            false => run!(move |d: usize, v: T| pack32(key(v), d)),
-        }
+        run!(move |d: usize, v: T| pack32(key(v) ^ flip, d))
     } else {
-        match descending {
-            true => run!(move |d: usize, v: T| pack64(!key(v) as u64, d)),
-            false => run!(move |d: usize, v: T| pack64(key(v) as u64, d)),
-        }
+        run!(move |d: usize, v: T| pack64(u64::from(key(v) ^ flip), d))
     }
 }
 
@@ -418,10 +415,9 @@ fn sort_by_key64<T, K>(
             )
         };
     }
-    match descending {
-        true => run!(move |d: usize, v: T| pack64(!key(v), d)),
-        false => run!(move |d: usize, v: T| pack64(key(v), d)),
-    }
+    // The complement as an exclusive or, as for [`sort_by_key32`].
+    let flip = if descending { u64::MAX } else { 0 };
+    run!(move |d: usize, v: T| pack64(key(v) ^ flip, d))
 }
 
 /// Sort each slice along `dim`, returning the values and the argsort.
