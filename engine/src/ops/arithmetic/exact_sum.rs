@@ -39,7 +39,7 @@ use crate::ops::util::{pairwise_fold, pairwise_fold_vectors};
 
 #[path = "exact_bce.rs"]
 mod bce;
-pub(crate) use self::bce::bce_slopes;
+pub(crate) use self::bce::{bce_losses, bce_slopes};
 
 #[path = "exact_broadcast.rs"]
 mod broadcast;

@@ -4,7 +4,11 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Binary cross entropy's gradients, rounded once.
+//! Binary cross entropy's loss and gradients, rounded once.
+//!
+//! A term was formed in float64 with some five roundings and a sum or a
+//! mean of the terms so rounded; here each term, and each total, is the
+//! float nearest its exact value -- see [`bce_losses`].
 //!
 //! A term `-(t log p + (1 - t) log(1 - p))` of `binary_cross_entropy`, each
 //! logarithm floored at -100 -- `log p` below `e^-100`, `log(1 - p)` at one --
@@ -20,8 +24,11 @@
 //! cancel, its product with the incoming gradient and quotient by the count
 //! carried with a bound.
 
-use super::divergence::ln_pair;
+use super::divergence::{
+    Put, Quotient, Term, fold, ln_pair, settled_losses, settled_total, times, whole,
+};
 use super::regression::{divided, in_range, rounded};
+use super::wide::{Wide, log1p_wide};
 use super::{Carried, Element, Output, Total, product_error, ratio_settled, two_sum};
 use crate::ops::arithmetic::extended::{Pair, ln_1p_pair};
 use std::mem::MaybeUninit;
@@ -259,4 +266,145 @@ fn target_slope<T: Output>(p: f64, g: f64, (count, inverse): (f64, f64), fma: bo
 fn exact_target_slope<T: Output>(slope: Pair, g: f64, count: f64) -> T {
     let numerator = Total::of_terms(&[(slope.0, g, 1.0), (slope.1, g, 1.0)]);
     numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
+}
+
+/// `binary_cross_entropy`'s loss for predictions `p` and targets `t` from 0
+/// to 1: each term `t (-log p) + (1 - t) (-log(1 - p))`, each logarithm
+/// floored at -100, or with a divisor their total over it -- one for a sum,
+/// the count of terms for a mean -- as [`settled_losses`] rounds them.
+///
+/// Neither part of a term is negative, so nothing cancels: each logarithm
+/// is a pair within `2^-98 (1 + |log|)` of itself, `1 - t` and `1 - p` exact
+/// pairs, and the products carried with their bounds. Float32 tries plain
+/// float64 first, within 2^-48 of the parts' sizes. Where the bound does not
+/// settle the value it is taken in whole numbers. A NaN makes the term NaN.
+pub(crate) fn bce_losses<T: Element + Output>(p: &[T], t: &[T], divisor: Option<f64>) -> Vec<T> {
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let term = |i: usize, plain: bool| bce_term(p[i].wide(), t[i].wide(), plain, fma);
+    let exact = |run: std::ops::Range<usize>, divisor: f64, quotient: Quotient| {
+        let pairs: Vec<_> = run.map(|i| (p[i].wide(), t[i].wide())).collect();
+        exact_losses(&pairs, divisor, quotient)
+    };
+    settled_losses(p.len(), term, exact, divisor)
+}
+
+/// One term of [`bce_losses`] as the sum takes it.
+#[inline(always)]
+fn bce_term(p: f64, t: f64, plain: bool, fma: bool) -> Term {
+    if p.is_nan() || t.is_nan() {
+        return Term::Outright(f64::NAN);
+    }
+    let (above, below) = unfloored(p);
+    // Either part is nothing where its weight is, as with a hard label, and
+    // its logarithm is not taken.
+    let keep = 1.0 - t;
+    if plain {
+        let log_p = if !above {
+            -100.0
+        } else if t == 0.0 {
+            0.0
+        } else {
+            p.ln()
+        };
+        let log_q = if !below {
+            -100.0
+        } else if keep == 0.0 {
+            0.0
+        } else {
+            (-p).ln_1p()
+        };
+        let value = -(t * log_p + keep * log_q);
+        return Term::Carried(Carried {
+            sum: value,
+            error: 0.0,
+            slack: (t * log_p.abs() + log_q.abs()) * 2f64.powi(-48),
+        });
+    }
+    // `-log p` and `-log(1 - p)` as pairs with their bounds, or the floor.
+    let less_log = |x: Pair, unfloored: bool| {
+        if !unfloored {
+            return (Pair(100.0, 0.0), 0.0);
+        }
+        let log = ln_pair(x, fma);
+        (log.neg(), (1.0 + log.0.abs()) * 2f64.powi(-98))
+    };
+    let mut total = Carried::default();
+    if t != 0.0 {
+        let (of_p, bound) = less_log(Pair(p, 0.0), above);
+        let Some(part) = times(t, of_p, t * bound) else {
+            return Term::Exact;
+        };
+        total = total.merge(part);
+    }
+    if keep != 0.0 {
+        let (q, q_low) = two_sum(1.0, -p);
+        let (of_q, bound) = less_log(Pair(q, q_low), below);
+        // `1 - t` exactly, as a pair.
+        let (keep, keep_low) = two_sum(1.0, -t);
+        for factor in [keep, keep_low] {
+            let Some(part) = times(factor, of_q, factor.abs() * bound) else {
+                return Term::Exact;
+            };
+            total = total.merge(part);
+        }
+    }
+    Term::Carried(total)
+}
+
+/// [`bce_losses`]'s total of `pairs` over `divisor` in whole numbers (see
+/// [`settled_total`]): each logarithm as a whole multiple of `log 2` and the
+/// `log1p` of what is left, `p = 2^k (1 + u)` from its digits and `1 - p`
+/// exactly, and a floor as the exact hundred.
+#[cold]
+#[inline(never)]
+fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
+    let (mut exact, mut multiple, mut size, mut logs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(p, t) in pairs {
+        let (above, below) = unfloored(p);
+        // `t (-log p)`.
+        if !above {
+            exact.push(([t, 100.0, 1.0, 1.0], 0));
+        } else if p < 1.0 {
+            let (b, e) = whole(p);
+            let k = f64::from(e + 52);
+            multiple.push(([-t, k, 1.0, 1.0], 0));
+            size.push(([t, -k, 1.0, 1.0], 0));
+            logs.push((vec![b - (1 << 52)], -52, [(-t, t), (0.0, 0.0)]));
+        }
+        // `(1 - t) (-log(1 - p))`, `1 - t` as `1` and `-t`.
+        if !below {
+            exact.push(([100.0, 1.0, 1.0, 1.0], 0));
+            exact.push(([-t, 100.0, 1.0, 1.0], 0));
+        } else if p > 0.0 {
+            let rest = Total::of_scaled(&[([1.0, 1.0, 1.0, 1.0], 0), ([-p, 1.0, 1.0, 1.0], 0)]);
+            let (_, limbs, least) = rest.difference();
+            let top = limbs.iter().rposition(|&limb| limb != 0).expect("positive");
+            let k = least + 64 * top as i32 + 63 - limbs[top].leading_zeros() as i32;
+            for (factor, size_of) in [(-1.0, 1.0), (t, t)] {
+                multiple.push(([factor, f64::from(k), 1.0, 1.0], 0));
+                size.push(([size_of, f64::from(k.abs()), 1.0, 1.0], 0));
+            }
+            let u = Total::of_scaled(&[
+                ([1.0, 1.0, 1.0, 1.0], -k),
+                ([-p, 1.0, 1.0, 1.0], -k),
+                ([-1.0, 1.0, 1.0, 1.0], 0),
+            ]);
+            let (_, limbs, least) = u.difference();
+            logs.push((limbs, i64::from(least), [(-1.0, 1.0), (t, t)]));
+        }
+        for terms in [&mut exact, &mut multiple, &mut size] {
+            fold(terms);
+        }
+    }
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        for (limbs, least, factors) in &logs {
+            let u = Wide::cut(limbs.clone(), *least, l + 1);
+            let log = log1p_wide(&u, l);
+            let signed: Vec<_> = factors.iter().map(|&(signed, _)| (signed, 0)).collect();
+            let sizes: Vec<_> = factors.iter().map(|&(_, size)| (size, 0)).collect();
+            put(&log, &signed, &sizes);
+        }
+    };
+    settled_total(&exact, (&multiple, &size), &wides, divisor, quotient)
 }

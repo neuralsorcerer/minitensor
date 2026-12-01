@@ -21,8 +21,8 @@ Each formed its terms from pieces that cancel exactly where a model does well:
   term exact, and every piece's rounding is carried to one at the end.
 
 Each term is now formed without cancelling, in float64, and a float32 one is
-narrowed once; a `kl_div` or `log_cosh_loss` term is the float nearest its
-exact value, in either width.
+narrowed once; a `kl_div`, `binary_cross_entropy` or `log_cosh_loss` term is
+the float nearest its exact value, in either width.
 """
 
 from __future__ import annotations
@@ -122,7 +122,8 @@ def test_binary_cross_entropy_of_a_small_prediction(dtype):
     with localcontext() as context:
         context.prec = 60
         want = [_nearest(_bce(float(a), float(b)), dtype) for a, b in zip(p, t)]
-    _check(got, want, dtype, 2)
+    # Each term the float nearest its exact value, in either width.
+    _check(got, want, dtype, 0)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

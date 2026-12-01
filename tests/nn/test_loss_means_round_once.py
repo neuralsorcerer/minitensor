@@ -13,9 +13,9 @@ rounded to float32, so a mean over 2^24 + 1 terms divided by 2^24. Each mean
 is now the float nearest the exact sum of the terms `reduction="none"` gives
 over the count. `cross_entropy`'s mean is the float nearest the exact mean of
 its rows' losses from the logits themselves, which
-`test_cross_entropy_loss_rounds_once` checks, and `kl_div`'s and
-`log_cosh_loss`'s means the float nearest those of their exact terms, which
-`test_kl_div_loss_rounds_once` and `test_log_cosh_loss_rounds_once` check.
+`test_cross_entropy_loss_rounds_once` checks, and the means of `kl_div`,
+`log_cosh_loss` and `binary_cross_entropy` the float nearest those of their
+exact terms, which their own `..._rounds_once` tests check.
 """
 
 from __future__ import annotations
@@ -58,14 +58,6 @@ def _logits(rng, dtype):
     )
 
 
-def _probabilities(rng, dtype):
-    n = int(rng.integers(3, 300))
-    return (
-        mt.Tensor(rng.random(n) * 0.98 + 0.01, dtype=dtype),
-        mt.Tensor(rng.random(n), dtype=dtype),
-    )
-
-
 def _pairs(rng, dtype):
     n = int(rng.integers(3, 300))
     return (
@@ -76,7 +68,6 @@ def _pairs(rng, dtype):
 
 LOSSES = {
     "focal_loss": (F.focal_loss, _logits),
-    "binary_cross_entropy": (F.binary_cross_entropy, _probabilities),
     "binary_cross_entropy_with_logits": (F.binary_cross_entropy_with_logits, _pairs),
 }
 

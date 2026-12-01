@@ -806,20 +806,13 @@ pub fn binary_cross_entropy_loss(
         let _guard = NoGradGuard::new();
 
         // BCE: -[targets * log(predictions) + (1 - targets) * log(1 - predictions)],
-        // in float64 and narrowed once. The logs are clamped to >= -100 so a
-        // saturated prediction (exactly 0 or 1) yields a finite loss instead
-        // of +inf, and `log(1 - p)` is `log1p(-p)`: `1 - p` rounded first,
-        // and for a small prediction against a target of 0 -- a loss near
-        // `p` -- the rounding was most of the answer.
-        let negative_bce = wide_terms(predictions, targets, |p, t| {
-            let floor = |log: f64| if log < -100.0 { -100.0 } else { log };
-            let (log_p, log_q) = (floor(p.ln()), floor((-p).ln_1p()));
-            0.0 - (t * log_p + (1.0 - t) * log_q)
-        })?;
-
-        // Apply reduction
-        let n = negative_bce.numel() as f64;
-        reduce_detached(negative_bce, reduction, n, None)?
+        // each term and for a sum or a mean their total the float nearest its
+        // exact value; see [`bce_values`]. The logs are clamped to >= -100 so
+        // a saturated prediction (exactly 0 or 1) yields a finite loss instead
+        // of +inf, and `log(1 - p)` is of the exact `1 - p`: rounded first,
+        // for a small prediction against a target of 0 -- a loss near `p` --
+        // the rounding was most of the answer.
+        bce_values(predictions, targets, reduction)?
     };
 
     // Set up gradient function if needed
@@ -843,43 +836,43 @@ pub fn binary_cross_entropy_loss(
     }
 }
 
-/// A loss's elementwise terms: `term(a, b)` of each pair of `a` and `b`, one
-/// float dtype and shape, taken in float64 and narrowed once to that dtype.
-fn wide_terms(
-    a: &Tensor,
-    b: &Tensor,
-    term: impl Fn(f64, f64) -> f64 + Send + Sync,
-) -> Result<Tensor> {
-    let (a, b) = (a.contiguous()?, b.contiguous()?);
-    let missing = || MinitensorError::internal_error("loss operands are not the loss's dtype");
-    let data = match a.dtype() {
+/// `binary_cross_entropy`'s values: each term, or for a sum or a mean their
+/// total over the count, the float nearest its exact value; see
+/// `arithmetic::exact_sum::bce_losses`. A mean over no terms is NaN.
+fn bce_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::bce_losses;
+    let divisor = match reduction {
+        "none" => None,
+        "sum" => Some(1.0),
+        "mean" => Some(predictions.numel() as f64),
+        _ => return Err(invalid_reduction(reduction, false)),
+    };
+    let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
+    let (dtype, device) = (p.dtype(), p.device());
+    let missing = || MinitensorError::internal_error("binary_cross_entropy: a float slice");
+    let data = match dtype {
         DataType::Float32 => {
-            let x = a.data().as_f32_slice().ok_or_else(missing)?;
-            let y = b.data().as_f32_slice().ok_or_else(missing)?;
-            let values = crate::ops::map::binary_map(x, y, |x: f32, y: f32| {
-                term(f64::from(x), f64::from(y)) as f32
-            });
-            TensorData::from_vec(values, DataType::Float32, a.device())
+            let x = p.data().as_f32_slice().ok_or_else(missing)?;
+            let y = t.data().as_f32_slice().ok_or_else(missing)?;
+            TensorData::from_vec(bce_losses(x, y, divisor), dtype, device)
         }
         DataType::Float64 => {
-            let x = a.data().as_f64_slice().ok_or_else(missing)?;
-            let y = b.data().as_f64_slice().ok_or_else(missing)?;
-            let values = crate::ops::map::binary_map(x, y, &term);
-            TensorData::from_vec(values, DataType::Float64, a.device())
+            let x = p.data().as_f64_slice().ok_or_else(missing)?;
+            let y = t.data().as_f64_slice().ok_or_else(missing)?;
+            TensorData::from_vec(bce_losses(x, y, divisor), dtype, device)
         }
         other => {
             return Err(MinitensorError::invalid_operation(format!(
-                "this loss needs floating-point inputs, got {other:?}"
+                "binary_cross_entropy needs floating-point inputs, got {other:?}"
             )));
         }
     };
-    Ok(Tensor::new(
-        Arc::new(data),
-        a.shape().clone(),
-        a.dtype(),
-        a.device(),
-        false,
-    ))
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        p.shape().clone()
+    };
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
 }
 
 /// Binary cross entropy computed directly from logits.
