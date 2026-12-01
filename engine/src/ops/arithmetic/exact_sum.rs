@@ -73,7 +73,9 @@ pub(crate) use self::logits::{logit_losses, logit_slopes, plain_logit_losses};
 
 #[path = "exact_margin.rs"]
 mod margin;
-pub(crate) use self::margin::{hinge_losses, ranking_active, ranking_losses};
+pub(crate) use self::margin::{
+    hinge_losses, ranking_active, ranking_losses, soft_margin_losses, soft_margin_slopes,
+};
 
 #[path = "exact_pool.rs"]
 mod pool;

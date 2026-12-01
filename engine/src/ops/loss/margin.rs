@@ -24,8 +24,8 @@ use crate::{
     autograd::{CosineSimilarityBackward, NoGradGuard, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
-        activation::{relu, softplus},
-        arithmetic::{add, mul, neg, sub},
+        activation::relu,
+        arithmetic::{add, sub},
         loss::{check_finite_parameter, invalid_reduction, reduce_loss},
         reduction::norm,
         util::create_scalar_tensor,
@@ -277,6 +277,7 @@ fn divisor_of(reduction: &str, count: usize) -> Result<Option<f64>> {
 enum Margin {
     Hinge(f64),
     Ranking(f64),
+    Soft,
 }
 
 /// A margin loss's values over its contiguous operands, at the first one's
@@ -285,7 +286,7 @@ enum Margin {
 /// and `ranking_losses`.
 #[inline(never)]
 fn margin_values(operands: &[&Tensor], loss: Margin, divisor: Option<f64>) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::{hinge_losses, ranking_losses};
+    use crate::ops::arithmetic::exact_sum::{hinge_losses, ranking_losses, soft_margin_losses};
     let like = operands[0];
     let values = (operands.iter())
         .map(|operand| wide_values(operand))
@@ -307,6 +308,14 @@ fn margin_values(operands: &[&Tensor], loss: Margin, divisor: Option<f64>) -> Re
                 dtype,
                 device,
             )
+        }
+        (Margin::Soft, true) => {
+            let terms = soft_margin_losses::<f32>((&values[0], &values[1]), divisor);
+            TensorData::from_vec(terms, dtype, device)
+        }
+        (Margin::Soft, false) => {
+            let terms = soft_margin_losses::<f64>((&values[0], &values[1]), divisor);
+            TensorData::from_vec(terms, dtype, device)
         }
         (Margin::Ranking(margin), false) => {
             let operands = (&values[0][..], &values[1][..], &values[2][..]);
@@ -590,19 +599,82 @@ pub fn triplet_margin_loss(
     reduce_loss(relu(&gap)?, reduction)
 }
 
-/// `log(1 + exp(-target * input))`, for a `target` of `+1` or `-1`.
+/// `log(1 + exp(-target * input))`, the smooth hinge, for a `target` of `+1`
+/// or `-1` -- and of any other value, as the formula has it. Each term, and
+/// for a sum or a mean their total, is the float nearest its exact value,
+/// `max(-s, 0) + log1p(e^-|s|)` for `s` the exact product, so that a margin
+/// far either way keeps its digits; see
+/// `arithmetic::exact_sum::soft_margin_losses`. So is each gradient; see
+/// [`SoftMarginBackward`].
 pub fn soft_margin_loss(input: &Tensor, target: &Tensor, reduction: &str) -> Result<Tensor> {
     let [input, target] = float_operands("soft_margin_loss", 1, [input, target])?;
     let (input, target) = (&input, &target);
     check_same_shape("soft_margin_loss", &[("input", input), ("target", target)])?;
-    // `softplus` rather than `log1p(exp(...))`, whose exponential overflows to
-    // infinity where the loss is an ordinary number: softplus takes it as
-    // `max(z, 0) + log1p(exp(-|z|))`, which cannot. With no threshold, which
-    // would take the loss past it as `z` and its slope as one: past 20 that
-    // left `log1p(e^-z)` out, 5.7e5 float64 ulps of the loss there and 1.8e7
-    // of the slope.
-    let values = softplus(&neg(&mul(target, input)?)?, 1.0, f64::INFINITY)?;
-    reduce_loss(values, reduction)
+    let divisor = divisor_of(reduction, input.numel())?;
+    let needs_grad = manual_backward_needed(&[input, target]);
+    let (x, y) = (input.contiguous()?, target.contiguous()?);
+    let loss = margin_values(&[&x, &y], Margin::Soft, divisor)?;
+    if !needs_grad {
+        return Ok(loss);
+    }
+    let grad_fn = Arc::new(SoftMarginBackward {
+        operands: [x.detach(), y.detach()],
+        divisor,
+        input_ids: [input.id(), target.id()],
+        input_requires_grad: [input.requires_grad(), target.requires_grad()],
+    });
+    with_grad_fn(loss.requires_grad_(true), grad_fn)
+}
+
+/// The gradients of [`soft_margin_loss`]: `-target σ(-s)` in the input and
+/// `-input σ(-s)` in the target, `s` their product and `σ(-s) = 1 / (1 +
+/// e^s)`, times the incoming gradient over the divisor for a sum or a mean,
+/// each the float nearest its exact value; see
+/// `arithmetic::exact_sum::soft_margin_slopes`.
+pub struct SoftMarginBackward {
+    /// The operands, contiguous, in their dtype.
+    operands: [Tensor; 2],
+    divisor: Option<f64>,
+    input_ids: [crate::autograd::TensorId; 2],
+    input_requires_grad: [bool; 2],
+}
+
+impl crate::autograd::GradientFunction for SoftMarginBackward {
+    fn backward(
+        &self,
+        grad_output: &Tensor,
+    ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
+        use crate::ops::arithmetic::exact_sum::soft_margin_slopes;
+        let (x, y) = (
+            wide_values(&self.operands[0])?,
+            wide_values(&self.operands[1])?,
+        );
+        let upstream = wide_values(&grad_output.contiguous()?)?;
+        let count = self.divisor.unwrap_or(1.0);
+        let like = &self.operands[0];
+        let (dtype, device) = (like.dtype(), like.device());
+        let mut gradients = rustc_hash::FxHashMap::default();
+        for (index, of_target) in [(0, false), (1, true)] {
+            if !self.input_requires_grad[index] {
+                continue;
+            }
+            let operands = (&x[..], &y[..]);
+            let data = if dtype == DataType::Float32 {
+                let slopes = soft_margin_slopes::<f32>(operands, &upstream, count, of_target);
+                TensorData::from_vec(slopes, dtype, device)
+            } else {
+                let slopes = soft_margin_slopes::<f64>(operands, &upstream, count, of_target);
+                TensorData::from_vec(slopes, dtype, device)
+            };
+            let grad = Tensor::new(Arc::new(data), like.shape().clone(), dtype, device, false);
+            crate::autograd::accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
+        }
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[crate::autograd::TensorId] {
+        &self.input_ids
+    }
 }
 
 /// The negative log-likelihood of a Poisson observation.
