@@ -51,7 +51,7 @@ pub(crate) use self::covariance::{Refusal, Sample, covariances};
 
 #[path = "exact_divergence.rs"]
 mod divergence;
-pub(crate) use self::divergence::kl_target_slopes;
+pub(crate) use self::divergence::{kl_losses, kl_target_slopes};
 
 #[path = "exact_entropy.rs"]
 mod entropy;

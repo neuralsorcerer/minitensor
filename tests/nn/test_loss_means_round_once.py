@@ -9,11 +9,13 @@
 `focal_loss`, both binary cross entropies, `kl_div` and `log_cosh_loss` took
 the sum of their terms, rounded, and divided it, rounding again: a fifth to
 two-fifths of the means were not the nearest float. A float32 count was itself
-rounded to float32, so a mean over 2^24 + 1 terms divided by 2^24. Each mean,
-and `kl_div`'s `batchmean`, is now the float nearest the exact sum of the terms
-`reduction="none"` gives over the count. `cross_entropy`'s mean is the float
-nearest the exact mean of its rows' losses from the logits themselves, which
-`test_cross_entropy_loss_rounds_once` checks.
+rounded to float32, so a mean over 2^24 + 1 terms divided by 2^24. Each mean
+is now the float nearest the exact sum of the terms `reduction="none"` gives
+over the count. `cross_entropy`'s mean is the float nearest the exact mean of
+its rows' losses from the logits themselves, which
+`test_cross_entropy_loss_rounds_once` checks, and `kl_div`'s mean and
+`batchmean` the float nearest those of its exact terms, which
+`test_kl_div_loss_rounds_once` checks.
 """
 
 from __future__ import annotations
@@ -72,20 +74,10 @@ def _pairs(rng, dtype):
     )
 
 
-def _distributions(rng, dtype):
-    n, c = int(rng.integers(3, 30)), int(rng.integers(2, 9))
-    p, q = rng.random((n, c)) + 0.01, rng.random((n, c)) + 0.01
-    return (
-        mt.Tensor(p / p.sum(1, keepdims=True), dtype=dtype),
-        mt.Tensor(q / q.sum(1, keepdims=True), dtype=dtype),
-    )
-
-
 LOSSES = {
     "focal_loss": (F.focal_loss, _logits),
     "binary_cross_entropy": (F.binary_cross_entropy, _probabilities),
     "binary_cross_entropy_with_logits": (F.binary_cross_entropy_with_logits, _pairs),
-    "kl_div": (F.kl_div, _distributions),
     "log_cosh_loss": (F.log_cosh_loss, _pairs),
 }
 
@@ -95,15 +87,12 @@ LOSSES = {
 def test_the_mean_is_the_nearest_float(name, dtype):
     fn, make = LOSSES[name]
     rng = np.random.default_rng(701)
-    reductions = ["mean", "batchmean"] if name == "kl_div" else ["mean"]
     for _ in range(25):
         args = make(rng, dtype)
         terms = fn(*args, reduction="none").numpy().astype(np.float64).reshape(-1)
         total = sum(Fraction(float(v)) for v in terms)
-        for reduction in reductions:
-            count = args[0].shape[0] if reduction == "batchmean" else terms.size
-            got = float(fn(*args, reduction=reduction).item())
-            assert got == _nearest(total / count, dtype), (reduction, got)
+        got = float(fn(*args, reduction="mean").item())
+        assert got == _nearest(total / terms.size, dtype), got
 
 
 def test_a_float32_count_past_two_to_the_twenty_fourth_is_exact():

@@ -987,30 +987,49 @@ pub(crate) fn kl_div_batch_size(predictions: &Tensor) -> f64 {
     }
 }
 
-/// `t log(t / p)`, a term of `kl_div` for a target `t` and a prediction `p`,
-/// neither negative; zero where the target is.
-///
-/// The logarithm of the ratio, not the difference of two: where the two are
-/// near each other, as a good prediction's are, `log t - log p` cancelled
-/// down to the roundings of the two logarithms, and terms were tens of ulps
-/// out. Within a factor of two of each other the difference `t - p` is exact
-/// and the term is `log1p((t - p) / p)`; further apart it is the logarithm of
-/// the rounded ratio, which is at least `log 2` and so keeps the ratio's
-/// relative error; and where the ratio leaves the normal floats, the
-/// logarithms are far enough apart for their difference.
-fn kl_term(t: f64, p: f64) -> f64 {
-    if t == 0.0 {
-        return 0.0;
-    }
-    let ratio = t / p;
-    let log_ratio = if (0.5..=2.0).contains(&ratio) {
-        ((t - p) / p).ln_1p()
-    } else if ratio.is_normal() {
-        ratio.ln()
-    } else {
-        t.ln() - p.ln()
+/// `kl_div`'s loss for targets `t` and predictions `p` of one shape: each
+/// term `t log(t / p)` for `"none"`, and otherwise their total over the
+/// divisor of the reduction -- one, the count of terms, or the batch for
+/// `"batchmean"` -- each the float nearest its exact value; see
+/// `arithmetic::exact_sum::kl_losses`. A mean over no terms is NaN.
+fn kl_values(targets: &Tensor, predictions: &Tensor, reduction: &str) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::kl_losses;
+    let divisor = match reduction {
+        "none" => None,
+        "sum" => Some(1.0),
+        "mean" => Some(predictions.numel() as f64),
+        "batchmean" => Some(match predictions.shape().dims() {
+            [batch, rest @ ..] if !rest.is_empty() => *batch as f64,
+            _ => 1.0,
+        }),
+        _ => return Err(invalid_reduction(reduction, true)),
     };
-    t * log_ratio
+    let (t, p) = (targets.contiguous()?, predictions.contiguous()?);
+    let (dtype, device) = (p.dtype(), p.device());
+    let missing = || MinitensorError::internal_error("kl_div operands are not the loss's dtype");
+    let data = match dtype {
+        DataType::Float32 => {
+            let x = t.data().as_f32_slice().ok_or_else(missing)?;
+            let y = p.data().as_f32_slice().ok_or_else(missing)?;
+            TensorData::from_vec(kl_losses(x, y, divisor), dtype, device)
+        }
+        DataType::Float64 => {
+            let x = t.data().as_f64_slice().ok_or_else(missing)?;
+            let y = p.data().as_f64_slice().ok_or_else(missing)?;
+            TensorData::from_vec(kl_losses(x, y, divisor), dtype, device)
+        }
+        other => {
+            return Err(MinitensorError::invalid_operation(format!(
+                "kl_div needs floating-point inputs, got {other:?}"
+            )));
+        }
+    };
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        p.shape().clone()
+    };
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
 }
 
 /// `kl_div`'s gradients, in its predictions where `wanted[0]` and in its
@@ -1123,8 +1142,8 @@ pub fn kl_div_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
     let loss = {
         let _guard = NoGradGuard::new();
 
-        // Each term `target * log(target / prediction)`, in float64 and
-        // narrowed once; see [`kl_term`].
+        // Each term `t log(t / p)`, and for a reduction their total over its
+        // divisor, the float nearest its exact value; see [`kl_values`].
         //
         // A zero in the target makes that product `0 * -inf`, which is NaN, and
         // one NaN term takes the whole reduction with it. A zero-probability
@@ -1134,9 +1153,6 @@ pub fn kl_div_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
         // limit as the target goes to zero, so the result is taken as zero
         // rather than the logarithm being nudged away from the singularity --
         // a zero *and* a zero prediction at the same position included.
-        let kld = wide_terms(targets, predictions, kl_term)?;
-
-        // Apply reduction.
         //
         // `mean` is the element-wise mean, as it is for every other loss here.
         // It used to divide by the batch dimension instead -- `batchmean` --
@@ -1144,12 +1160,7 @@ pub fn kl_div_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
         // element count, so forward and backward disagreed by a factor of
         // `numel / batch` (4x for a 3x4 input) whenever there was more than one
         // column. `batchmean` is now spelled out, and scales its gradient to match.
-        reduce_detached(
-            kld,
-            reduction,
-            predictions.numel().max(1) as f64,
-            Some(kl_div_batch_size(predictions)),
-        )?
+        kl_values(targets, predictions, reduction)?
     };
 
     // Set up gradient function if needed
