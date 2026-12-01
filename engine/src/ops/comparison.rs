@@ -505,46 +505,66 @@ pub fn compare_with_wide_integer(
     answer_posed(tensor, &Shape::scalar(), tensor.shape().clone(), posed)
 }
 
-macro_rules! cmp_op {
-    ($fn_name:ident, $op:tt, $relation:expr) => {
-        pub fn $fn_name(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-            if lhs.device() != rhs.device() {
-                return Err(MinitensorError::device_mismatch(
-                    format!("{:?}", lhs.device()),
-                    format!("{:?}", rhs.device()),
-                ));
-            }
-            if let Some(result) = scalar_comparison(lhs, rhs, $relation)? {
-                return Ok(result);
-            }
-            if let Some((data, shape)) = mixed_comparison(lhs, rhs, $relation)? {
-                return Ok(Tensor::new(
-                    Arc::new(data),
-                    shape,
-                    DataType::Bool,
-                    lhs.device(),
-                    false,
-                ));
-            }
-            let (lhs_cast, rhs_cast, common_dtype) =
-                coerce_binary_operands(lhs, rhs, BinaryOpKind::Add)?;
+/// `lhs ? rhs` for any of the six relations: one kernel a dtype for all of
+/// them. Each element is found below, equal to, above or unordered with the
+/// other -- unordered only beside a NaN, unequal to everything and neither
+/// below nor above anything -- and the relation keeps the ones it holds of,
+/// with no branch to stop the loop vectorizing.
+// The one closure serves every dtype, booleans among them, ordered with
+// `false < true`.
+#[allow(clippy::bool_comparison)]
+#[inline(never)]
+fn compare(lhs: &Tensor, rhs: &Tensor, relation: Relation) -> Result<Tensor> {
+    if lhs.device() != rhs.device() {
+        return Err(MinitensorError::device_mismatch(
+            format!("{:?}", lhs.device()),
+            format!("{:?}", rhs.device()),
+        ));
+    }
+    if let Some(result) = scalar_comparison(lhs, rhs, relation)? {
+        return Ok(result);
+    }
+    if let Some((data, shape)) = mixed_comparison(lhs, rhs, relation)? {
+        return Ok(Tensor::new(
+            Arc::new(data),
+            shape,
+            DataType::Bool,
+            lhs.device(),
+            false,
+        ));
+    }
+    let (lhs_cast, rhs_cast, common_dtype) = coerce_binary_operands(lhs, rhs, BinaryOpKind::Add)?;
 
-            let lhs_ref = lhs_cast.as_ref();
-            let rhs_ref = rhs_cast.as_ref();
+    let lhs_ref = lhs_cast.as_ref();
+    let rhs_ref = rhs_cast.as_ref();
 
-            let output_shape = lhs_ref.shape().broadcast_with(rhs_ref.shape())?;
-            let output_data =
-                cmp_dispatch!(lhs_ref, rhs_ref, common_dtype, &output_shape, |a, b| a $op b);
-
-            Ok(Tensor::new(
-                Arc::new(output_data),
-                output_shape,
-                DataType::Bool,
-                lhs.device(),
-                false,
-            ))
-        }
+    let output_shape = lhs_ref.shape().broadcast_with(rhs_ref.shape())?;
+    let (below, equal, above, unordered) = match relation {
+        Relation::Eq => (false, true, false, false),
+        Relation::Ne => (true, false, true, true),
+        Relation::Lt => (true, false, false, false),
+        Relation::Le => (true, true, false, false),
+        Relation::Gt => (false, false, true, false),
+        Relation::Ge => (false, true, true, false),
     };
+    let output_data = cmp_dispatch!(
+        lhs_ref,
+        rhs_ref,
+        common_dtype,
+        &output_shape,
+        move |a, b| {
+            let (less, same, more) = (a < b, a == b, a > b);
+            (less & below) | (same & equal) | (more & above) | (!(less | same | more) & unordered)
+        }
+    );
+
+    Ok(Tensor::new(
+        Arc::new(output_data),
+        output_shape,
+        DataType::Bool,
+        lhs.device(),
+        false,
+    ))
 }
 
 pub fn isclose(
@@ -600,16 +620,40 @@ pub fn allclose(lhs: &Tensor, rhs: &Tensor, rtol: f64, atol: f64, equal_nan: boo
         .all(|block| block.iter().fold(true, |all, &value| all & value)))
 }
 
-cmp_op!(eq, ==, Relation::Eq);
-cmp_op!(ne, !=, Relation::Ne);
+/// Element-wise `lhs == rhs`, as a boolean tensor.
+pub fn eq(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Eq)
+}
+
+/// Element-wise `lhs != rhs`, as a boolean tensor.
+pub fn ne(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Ne)
+}
+
 // Ordered comparisons apply to booleans as well, with `false < true`. Refusing
 // them was inconsistent with everything around it: `eq`/`ne` accepted booleans,
 // `minimum`/`maximum` already ordered them, and a boolean compared against a
 // number promoted and compared fine -- only two boolean operands were rejected.
-cmp_op!(lt, <, Relation::Lt);
-cmp_op!(le, <=, Relation::Le);
-cmp_op!(gt, >, Relation::Gt);
-cmp_op!(ge, >=, Relation::Ge);
+
+/// Element-wise `lhs < rhs`, as a boolean tensor.
+pub fn lt(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Lt)
+}
+
+/// Element-wise `lhs <= rhs`, as a boolean tensor.
+pub fn le(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Le)
+}
+
+/// Element-wise `lhs > rhs`, as a boolean tensor.
+pub fn gt(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Gt)
+}
+
+/// Element-wise `lhs >= rhs`, as a boolean tensor.
+pub fn ge(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    compare(lhs, rhs, Relation::Ge)
+}
 
 #[cfg(test)]
 mod tests {

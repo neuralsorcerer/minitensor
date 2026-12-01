@@ -35,71 +35,67 @@ fn unexpected_float(op: &str, dtype: DataType) -> MinitensorError {
     ))
 }
 
-/// `&`, `|` and `^`, over the promoted dtype. `$op` is applied at all three
-/// integral dtypes, so it must be written generically (`|a, b| a $op b`).
-macro_rules! bitwise_op {
-    ($name:ident, $op:tt, $doc:literal) => {
-        #[doc = $doc]
-        pub fn $name(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-            let (lhs_cast, rhs_cast, dtype, output_shape) =
-                coerce_and_broadcast(lhs, rhs, BinaryOpKind::Bitwise)?;
-            let lhs_ref = lhs_cast.as_ref();
-            let rhs_ref = rhs_cast.as_ref();
-
-            let output_data = match dtype {
-                DataType::Bool => broadcast_binary_arm!(
-                    lhs_ref,
-                    rhs_ref,
-                    &output_shape,
-                    as_bool_slice,
-                    "bool",
-                    |a, b| a $op b
-                ),
-                DataType::Int32 => broadcast_binary_arm!(
-                    lhs_ref,
-                    rhs_ref,
-                    &output_shape,
-                    as_i32_slice,
-                    "i32",
-                    |a, b| a $op b
-                ),
-                DataType::Int64 => broadcast_binary_arm!(
-                    lhs_ref,
-                    rhs_ref,
-                    &output_shape,
-                    as_i64_slice,
-                    "i64",
-                    |a, b| a $op b
-                ),
-                float => return Err(unexpected_float(stringify!($name), float)),
-            };
-
-            Ok(Tensor::new(
-                Arc::new(output_data),
-                output_shape,
-                dtype,
-                lhs.device(),
-                false,
-            ))
-        }
-    };
+/// `&`, `|` or `^`.
+#[derive(Clone, Copy, PartialEq)]
+enum Bitwise {
+    And,
+    Or,
+    Xor,
 }
 
-bitwise_op!(
-    bitwise_and,
-    &,
-    "Element-wise bitwise AND, and logical AND for booleans."
-);
-bitwise_op!(
-    bitwise_or,
-    |,
-    "Element-wise bitwise OR, and logical OR for booleans."
-);
-bitwise_op!(
-    bitwise_xor,
-    ^,
-    "Element-wise bitwise XOR, and logical XOR for booleans."
-);
+/// `&`, `|` or `^`, over the promoted dtype: one kernel a dtype for all three.
+/// Each element takes all three and keeps the one the operation's mask, all
+/// ones or none, picks, with no branch to stop the loop vectorizing.
+#[inline(never)]
+fn bitwise(lhs: &Tensor, rhs: &Tensor, op: Bitwise, name: &str) -> Result<Tensor> {
+    let (lhs_cast, rhs_cast, dtype, output_shape) =
+        coerce_and_broadcast(lhs, rhs, BinaryOpKind::Bitwise)?;
+    let lhs_ref = lhs_cast.as_ref();
+    let rhs_ref = rhs_cast.as_ref();
+    let [and, or, xor] = [Bitwise::And, Bitwise::Or, Bitwise::Xor].map(|each| each == op);
+    macro_rules! picked {
+        ($accessor:ident, $tyname:literal, $mask:expr) => {{
+            let [and, or, xor] = [and, or, xor].map($mask);
+            broadcast_binary_arm!(
+                lhs_ref,
+                rhs_ref,
+                &output_shape,
+                $accessor,
+                $tyname,
+                move |a, b| (a & b & and) | ((a | b) & or) | ((a ^ b) & xor)
+            )
+        }};
+    }
+    let output_data = match dtype {
+        DataType::Bool => picked!(as_bool_slice, "bool", |on: bool| on),
+        DataType::Int32 => picked!(as_i32_slice, "i32", |on: bool| -i32::from(on)),
+        DataType::Int64 => picked!(as_i64_slice, "i64", |on: bool| -i64::from(on)),
+        float => return Err(unexpected_float(name, float)),
+    };
+
+    Ok(Tensor::new(
+        Arc::new(output_data),
+        output_shape,
+        dtype,
+        lhs.device(),
+        false,
+    ))
+}
+
+/// Element-wise bitwise AND, and logical AND for booleans.
+pub fn bitwise_and(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    bitwise(lhs, rhs, Bitwise::And, "bitwise_and")
+}
+
+/// Element-wise bitwise OR, and logical OR for booleans.
+pub fn bitwise_or(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    bitwise(lhs, rhs, Bitwise::Or, "bitwise_or")
+}
+
+/// Element-wise bitwise XOR, and logical XOR for booleans.
+pub fn bitwise_xor(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    bitwise(lhs, rhs, Bitwise::Xor, "bitwise_xor")
+}
 
 /// Element-wise bitwise NOT (`~`): logical NOT for bool tensors, two's
 /// complement NOT for integer tensors, rejected for floats.
