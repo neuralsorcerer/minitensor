@@ -657,14 +657,27 @@ pub(super) type Put<'a> = dyn FnMut(&Wide, &[(f64, i32)], &[(f64, i32)]) + 'a;
 /// `+0`.
 pub(super) fn settled_total(
     exact: &Products,
-    (multiple, size): (&Products, &Products),
+    pieces: (&Products, &Products),
     wides: &dyn Fn(usize, i32, &mut Put<'_>),
     divisor: f64,
     quotient: Quotient,
 ) -> f64 {
+    let divisor = [([divisor, 1.0, 1.0, 1.0], 0)];
+    settled_ratio(exact, pieces, wides, &divisor, quotient)
+}
+
+/// [`settled_total`] over a divisor that is itself a sum of exact products,
+/// which is not zero.
+pub(super) fn settled_ratio(
+    exact: &Products,
+    (multiple, size): (&Products, &Products),
+    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    divisor: &Products,
+    quotient: Quotient,
+) -> f64 {
     let halves = |terms: &Products| super::softmax::halves(Total::of_scaled(terms));
     let (exact, multiple, size) = (halves(exact), halves(multiple), halves(size));
-    let divisor = Total::of_scaled(&[([divisor, 1.0, 1.0, 1.0], 0)]);
+    let divisor = Total::of_scaled(divisor);
     for (level, &l) in LIMBS.iter().enumerate() {
         let reach = 96 - 64 * l as i32;
         // The total at the parts, and what they may lack, in size.

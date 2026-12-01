@@ -77,7 +77,7 @@ pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotie
 
 #[path = "exact_poisson.rs"]
 mod poisson;
-pub(crate) use self::poisson::{Poisson, poisson_losses};
+pub(crate) use self::poisson::{Poisson, poisson_losses, poisson_slopes};
 
 #[path = "exact_regression.rs"]
 mod regression;

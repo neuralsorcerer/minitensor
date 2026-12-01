@@ -11,13 +11,15 @@ A log-rate `x` moves the term `exp(x) - t x` by `exp(x) - t`, and a rate by
 its counts, and as tensor operations each was formed from two rounded terms
 -- 1.7e7 ulps out in float32 and 4e8 in float64 near the fit. They are now
 formed where they cancel without taking either term rounded first, and the
-terms themselves rounded once.
+terms and the gradients are each the float nearest its exact value.
 """
 
 from __future__ import annotations
 
 import decimal
+import math
 from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -25,16 +27,29 @@ import pytest
 import minitensor as mt
 from minitensor import functional as F
 
-_BOUND = {"float32": 1, "float64": 3}
+_FORMATS = {"float32": (24, -149, 128), "float64": (53, -1074, 1024)}
 _EPS = 1e-8
 
 
+def _nearest(value, dtype: str) -> float:
+    """The float of `dtype` nearest `value`, ties to even."""
+
+    value = Fraction(value)
+    if value == 0:
+        return 0.0
+    digits, least, top = _FORMATS[dtype]
+    sign = -1.0 if value < 0 else 1.0
+    magnitude = abs(value)
+    exponent = magnitude.numerator.bit_length() - magnitude.denominator.bit_length()
+    if Fraction(2) ** exponent > magnitude:
+        exponent -= 1
+    unit = Fraction(2) ** max(exponent - digits + 1, least)
+    rounded = round(magnitude / unit) * unit
+    return sign * (math.inf if rounded >= Fraction(2) ** top else float(rounded))
+
+
 def _close(got: float, want: Decimal, dtype: str) -> bool:
-    expected = float(want)
-    unit = float(np.spacing(np.array(abs(expected), dtype=dtype)))
-    if expected == 0.0:
-        unit = float(np.finfo(dtype).smallest_subnormal)
-    return abs(Decimal(float(got)) - want) <= _BOUND[dtype] * Decimal(unit)
+    return float(got) == _nearest(want, dtype)
 
 
 def _exact(x: float, t: float, log_input: bool):
