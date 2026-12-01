@@ -74,6 +74,10 @@ pub(crate) use self::logits::logit_slopes;
 mod pool;
 pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotient};
 
+#[path = "exact_poisson.rs"]
+mod poisson;
+pub(crate) use self::poisson::{Poisson, poisson_losses};
+
 #[path = "exact_regression.rs"]
 mod regression;
 pub(crate) use self::regression::{Slope, regression_slopes};

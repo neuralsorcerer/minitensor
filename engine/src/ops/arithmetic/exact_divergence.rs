@@ -33,6 +33,7 @@ use super::wide::{Wide, log_2_wide, log1p_wide};
 use super::{Carried, Element, Exact, Output, Total, product_error, two_sum};
 use crate::ops::arithmetic::extended::{LN_2, Pair, ln_1p_pair};
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 /// `e` as four floats, each the float64 nearest what the ones before leave:
 /// within 2^-217 of it.
@@ -221,15 +222,13 @@ fn exact_target_slope<T: Output>(slope: Pair, g: f64, count: f64) -> T {
     numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
 }
 
-/// The limbs [`exact_losses`] takes logarithms to, level by level.
+/// The limbs [`settled_total`] takes its parts to, level by level.
 const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// `kl_div`'s loss for targets `t` and predictions `p`, neither negative:
 /// each term `t log(t / p)`, or with a divisor their total over it -- one for
-/// a sum, the count of terms for a mean, the batch for `batchmean`. Each is
-/// the value of `T` nearest it wherever 65 limbs settle which that is, as
-/// they have for every input tried; a total over a divisor of zero, which
-/// has no terms, is NaN.
+/// a sum, the count of terms for a mean, the batch for `batchmean` -- as
+/// [`settled_losses`] rounds them.
 ///
 /// A term is carried with a bound: within a factor of two of each other as
 /// `(t - p) + p φ(w)` for `w = (t - p) / p`, the first part exact and the
@@ -237,33 +236,61 @@ const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 /// its target -- where the terms of a sum all but cancel, to some `w^2` of
 /// themselves -- what the bound covers is that much smaller; further apart
 /// as `t log(t / p)` from the ratio as a pair (see [`log_ratio`]). Float32
-/// tries plain float64 first, within 2^-46 of each term. Where the bound
-/// does not settle the value, or a part lies past what a product splits,
-/// the value is taken in whole numbers. A zero target's term is zero
-/// whatever the prediction, and so is the term of a target equal to its
-/// prediction; a NaN makes the term NaN, and a zero or infinite prediction,
-/// or an infinite target, the formula's infinity or NaN.
+/// tries plain float64 first, within 2^-46 of each term. A zero target's
+/// term is zero whatever the prediction, and so is the term of a target
+/// equal to its prediction; a NaN makes the term NaN, and a zero or infinite
+/// prediction, or an infinite target, the formula's infinity or NaN.
 pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f64>) -> Vec<T> {
     let fma = !cfg!(target_arch = "x86_64") || super::fused();
-    let quotient: fn(Total, Total) -> f64 =
-        |numerator, divisor| numerator.quotient::<T>(divisor).widen();
-    let tiers: &[bool] = if T::PLAIN { &[true, false] } else { &[false] };
+    let term = |i: usize, plain: bool| kl_term(t[i].wide(), p[i].wide(), plain, fma);
+    let exact = |run: Range<usize>, divisor: f64, quotient: Quotient| {
+        let pairs: Vec<(f64, f64)> = run
+            .map(|i| (t[i].wide(), p[i].wide()))
+            .filter(|&(t, p)| t != 0.0 && t != p)
+            .collect();
+        exact_losses(&pairs, divisor, quotient)
+    };
+    settled_losses(t.len(), term, exact, divisor)
+}
+
+/// A total in whole numbers rounded to an output dtype, widened.
+pub(super) type Quotient = fn(Total, Total) -> f64;
+
+/// A loss of `len` terms: each term, or with a divisor their total over it,
+/// the value of `T` nearest it wherever 65 limbs settle which that is, as
+/// they have for every input tried; a total over a divisor of zero, which
+/// has no terms, is NaN.
+///
+/// `term(i, plain)` gives term `i` as a [`Term`], from plain float64 where
+/// `plain`, which float32 tries first, and otherwise from pairs of floats;
+/// a sum adds the carried terms and settles their total over the divisor,
+/// and an infinity or NaN among the terms is the total's. Where the bound
+/// does not settle the value, or a term is left to the whole numbers,
+/// `exact(run, divisor, quotient)` gives the total of a run of terms over a
+/// divisor in whole numbers, rounded by `quotient`.
+pub(super) fn settled_losses<T, F, G>(len: usize, term: F, exact: G, divisor: Option<f64>) -> Vec<T>
+where
+    T: Output,
+    F: Fn(usize, bool) -> Term + Sync,
+    G: Fn(Range<usize>, f64, Quotient) -> f64 + Sync,
+{
+    let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
     let Some(divisor) = divisor else {
         let fill = |out: &mut [MaybeUninit<T>]| {
             crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
                 for (k, cell) in part.iter_mut().enumerate() {
-                    let (t, p) = (t[start + k].wide(), p[start + k].wide());
-                    let value = match term(t, p, T::PLAIN, fma) {
+                    let i = start + k;
+                    let value = match term(i, T::PLAIN) {
                         Term::Outright(value) => Some(T::narrow(value)),
                         Term::Carried(total) => rounded::<T>(total),
                         Term::Exact => None,
                     };
-                    cell.write(value.unwrap_or_else(|| unsettled(t, p, fma)));
+                    cell.write(value.unwrap_or_else(|| unsettled(i, &term, &exact)));
                 }
             });
         };
         // SAFETY: the chunks cover the output, and each element is written.
-        return unsafe { crate::ops::map::build_vec(t.len(), fill) };
+        return unsafe { crate::ops::map::build_vec(len, fill) };
     };
     if divisor == 0.0 {
         return vec![T::narrow(f64::NAN)];
@@ -273,11 +300,11 @@ pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f
     // left to the whole numbers.
     type Part = (Carried, f64, bool);
     let gather = |plain: bool| {
-        let mut parts: Vec<Part> = vec![Default::default(); t.len().div_ceil(PER_TASK)];
+        let mut parts: Vec<Part> = vec![Default::default(); len.div_ceil(PER_TASK)];
         crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
             let (mut total, mut outright, mut exact) = Part::default();
-            for i in chunk * PER_TASK..((chunk + 1) * PER_TASK).min(t.len()) {
-                match term(t[i].wide(), p[i].wide(), plain, fma) {
+            for i in chunk * PER_TASK..((chunk + 1) * PER_TASK).min(len) {
+                match term(i, plain) {
                     Term::Carried(part) => total = total.merge(part),
                     Term::Outright(value) => outright += value,
                     Term::Exact => exact = true,
@@ -291,6 +318,7 @@ pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f
                 (total.merge(part.0), outright + part.1, exact | part.2)
             })
     };
+    let tiers: &[bool] = if T::PLAIN { &[true, false] } else { &[false] };
     for &plain in tiers {
         let (total, outright, exact) = gather(plain);
         if outright != 0.0 {
@@ -309,33 +337,32 @@ pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f
             return vec![value];
         }
     }
-    let pairs: Vec<(f64, f64)> = (t.iter().zip(p))
-        .map(|(t, p)| (t.wide(), p.wide()))
-        .filter(|&(t, p)| t != 0.0 && t != p)
-        .collect();
-    vec![T::narrow(exact_losses(&pairs, divisor, quotient))]
+    vec![T::narrow(exact(0..len, divisor, quotient))]
 }
 
-/// A term of [`kl_losses`] that its first pass did not settle: from pairs
-/// of floats for float32, which tried plain float64 first, and otherwise in
-/// whole numbers.
+/// A term [`settled_losses`] did not settle at first: from pairs of floats
+/// for float32, which tried plain float64 first, and otherwise in whole
+/// numbers.
 #[cold]
 #[inline(never)]
-fn unsettled<T: Output>(t: f64, p: f64, fma: bool) -> T {
+fn unsettled<T: Output>(
+    i: usize,
+    term: &impl Fn(usize, bool) -> Term,
+    exact: &impl Fn(Range<usize>, f64, Quotient) -> f64,
+) -> T {
     if T::PLAIN
-        && let Term::Carried(total) = term(t, p, false, fma)
+        && let Term::Carried(total) = term(i, false)
         && let Some(value) = rounded::<T>(total)
     {
         return value;
     }
-    let quotient: fn(Total, Total) -> f64 =
-        |numerator, divisor| numerator.quotient::<T>(divisor).widen();
-    T::narrow(exact_losses(&[(t, p)], 1.0, quotient))
+    let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
+    T::narrow(exact(i..i + 1, 1.0, quotient))
 }
 
-/// A term of `kl_div` as [`kl_losses`] takes it.
+/// A term of a loss as [`settled_losses`] takes it.
 #[derive(Clone, Copy)]
-enum Term {
+pub(super) enum Term {
     /// Carried with its bound.
     Carried(Carried),
     /// Outright: zero, NaN or an infinity.
@@ -349,7 +376,7 @@ enum Term {
 /// carried, from plain float64 where `plain`. A product below 2^-900 in size
 /// is only its bound, which it adds to.
 #[inline(always)]
-fn term(t: f64, p: f64, plain: bool, fma: bool) -> Term {
+fn kl_term(t: f64, p: f64, plain: bool, fma: bool) -> Term {
     if t == 0.0 {
         return Term::Outright(0.0);
     }
@@ -397,7 +424,15 @@ fn term(t: f64, p: f64, plain: bool, fma: bool) -> Term {
 /// the leading product split exactly, the trailing one rounded beside it.
 /// Below 2^-900 in size only a bound on it, and None past 2^900.
 #[inline(always)]
-fn times(factor: f64, pair: Pair, bound: f64) -> Option<Carried> {
+pub(super) fn times(factor: f64, pair: Pair, bound: f64) -> Option<Carried> {
+    if factor == 0.0 || pair.0 == 0.0 {
+        // Exactly zero, but for what the pair may lack.
+        return Some(Carried {
+            sum: 0.0,
+            error: 0.0,
+            slack: bound,
+        });
+    }
     let product = factor * pair.0;
     if product.abs() > 2f64.powi(900) {
         return None;
@@ -505,37 +540,13 @@ fn plain_term(t: f64, p: f64) -> f64 {
 }
 
 /// `Σ t log(t / p)` over `pairs` -- positive, finite and unequal -- over
-/// `divisor`, rounded by `quotient`, in whole numbers.
-///
-/// Each logarithm is `±(k log 2 + log1p(u))`, the larger of the two over the
-/// smaller as `2^k (1 + u)`, `u = n / s` for whole numbers `n` below `s`. At
-/// each level `log 2` and each `log1p(u)` are taken to `l` limbs, within
-/// some 2^-(64 l - 88) of themselves, and the sum at both ends of what they
-/// may lack, settled where the ends round alike; past the last level, which
-/// no input has needed, the value at the logarithms themselves. The `log 2`
-/// parts are gathered as one multiple of it, exactly, so that terms whose
-/// logarithms are whole multiples of `log 2` cancel exactly where they do.
+/// `divisor`, rounded by `quotient`, in whole numbers (see
+/// [`settled_total`]): each logarithm `±(k log 2 + log1p(u))`, the larger of
+/// the two over the smaller as `2^k (1 + u)`, `u = n / s` for whole numbers
+/// `n` below `s`.
 #[cold]
 #[inline(never)]
-fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: fn(Total, Total) -> f64) -> f64 {
-    const FOLD: usize = 1 << 16;
-    let fold = |terms: &mut Vec<([f64; 4], i32)>| {
-        if terms.len() > FOLD {
-            let halves = super::softmax::halves(Total::of_scaled(terms));
-            terms.clear();
-            terms.extend(
-                halves
-                    .into_iter()
-                    .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)),
-            );
-        }
-    };
-    // Each float as a whole number of 53 bits and its power of two.
-    let whole = |x: f64| {
-        let exact = Exact::float(x).expect("finite");
-        let shift = exact.magnitude.leading_zeros() - 11;
-        (exact.magnitude << shift, exact.exponent - shift as i32)
-    };
+fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
     // The multiple of `log 2`, signed and in size, and each term's signed
     // target, target and `u`.
     let (mut multiple, mut size, mut terms) = (Vec::new(), Vec::new(), Vec::new());
@@ -550,20 +561,85 @@ fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: fn(Total, Total) -
         if k != 0 {
             multiple.push(([sign * t, f64::from(k), 1.0, 1.0], 0));
             size.push(([t, f64::from(k), 1.0, 1.0], 0));
+            fold(&mut multiple);
+            fold(&mut size);
         }
         if n != 0 {
             terms.push((sign * t, t, n, s));
         }
     }
-    let halves = |terms: &[([f64; 4], i32)]| super::softmax::halves(Total::of_scaled(terms));
-    let (multiple, size) = (halves(&multiple), halves(&size));
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        for &(signed, t, n, s) in &terms {
+            let u = Wide::of(n as f64).over(s, l);
+            put(&log1p_wide(&u, l), &[(signed, 0)], &[(t, 0)]);
+        }
+    };
+    settled_total(&[], (&multiple, &size), &wides, divisor, quotient)
+}
+
+/// A positive finite float as a whole number of 53 bits, its leading bit
+/// set, and its power of two.
+pub(super) fn whole(x: f64) -> (u64, i32) {
+    let exact = Exact::float(x).expect("finite");
+    let shift = exact.magnitude.leading_zeros() - 11;
+    (exact.magnitude << shift, exact.exponent - shift as i32)
+}
+
+/// `terms` folded, once they pass 2^16, into the halves of their total.
+pub(super) fn fold(terms: &mut Vec<([f64; 4], i32)>) {
+    if terms.len() > 1 << 16 {
+        let halves = super::softmax::halves(Total::of_scaled(terms));
+        terms.clear();
+        terms.extend(
+            halves
+                .into_iter()
+                .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)),
+        );
+    }
+}
+
+/// Products of four floats, each times a power of two, as
+/// [`Total::of_scaled`] adds them.
+pub(super) type Products = [([f64; 4], i32)];
+
+/// What [`settled_total`] hands its parts to: a positive number to `l`
+/// limbs, the factors it is taken at, each with a power of two, and the
+/// sizes of those factors with theirs, against which what it may lack is
+/// measured.
+pub(super) type Put<'a> = dyn FnMut(&Wide, &[(f64, i32)], &[(f64, i32)]) + 'a;
+
+/// The total `exact + c log 2 + Σ f W` over `divisor`, rounded by
+/// `quotient`, in whole numbers: `exact` a sum of exact products, `c` the
+/// sum of `multiple`'s and `size` that of its terms' sizes, and the `W`
+/// positive numbers `wides(l, reach, put)` hands to `put` taken to `l`
+/// limbs, within some 2^-(64 l - 88) of themselves, each with its factors
+/// `f` and their sizes.
+///
+/// At each level the total is taken at both ends of what the `W` and
+/// `log 2` may lack, 2^`reach` of each in size, and settled where the ends
+/// round alike; past the last level, which no input has needed, it is the
+/// value at the `W` themselves. Gathered as one multiple, `log 2` cancels
+/// exactly where whole multiples of it do, so that such a total is an exact
+/// `+0`.
+pub(super) fn settled_total(
+    exact: &Products,
+    (multiple, size): (&Products, &Products),
+    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    divisor: f64,
+    quotient: Quotient,
+) -> f64 {
+    let halves = |terms: &Products| super::softmax::halves(Total::of_scaled(terms));
+    let (exact, multiple, size) = (halves(exact), halves(multiple), halves(size));
     let divisor = Total::of_scaled(&[([divisor, 1.0, 1.0, 1.0], 0)]);
     for (level, &l) in LIMBS.iter().enumerate() {
         let reach = 96 - 64 * l as i32;
-        // The sum at the logarithms, and what they may lack, in size.
-        let (mut middle, mut spread) = (Vec::new(), Vec::new());
-        let mut put = |log: &Wide, signed: &[(f64, i32)], sizes: &[(f64, i32)]| {
-            for (part, place) in log.parts(1.0, 0) {
+        // The total at the parts, and what they may lack, in size.
+        let mut middle: Vec<_> = (exact.iter())
+            .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
+            .collect();
+        let mut spread = Vec::new();
+        let mut put = |wide: &Wide, signed: &[(f64, i32)], sizes: &[(f64, i32)]| {
+            for (part, place) in wide.parts(1.0, 0) {
                 for &(factor, at) in signed {
                     middle.push(([factor, part, 1.0, 1.0], place + at));
                 }
@@ -575,10 +651,7 @@ fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: fn(Total, Total) -
             fold(&mut spread);
         };
         put(&log_2_wide(l), &multiple, &size);
-        for &(signed, t, n, s) in &terms {
-            let u = Wide::of(n as f64).over(s, l);
-            put(&log1p_wide(&u, l), &[(signed, 0)], &[(t, 0)]);
-        }
+        wides(l, reach, &mut put);
         let (middle, spread) = (halves(&middle), halves(&spread));
         let end = |side: f64| {
             let parts: Vec<_> = (middle.iter().map(|&(part, place)| (part, place)))

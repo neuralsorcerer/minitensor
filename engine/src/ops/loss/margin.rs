@@ -19,18 +19,19 @@
 use std::sync::Arc;
 
 use super::regression_impl::manual_backward_needed;
+use crate::ops::arithmetic::exact_sum::{Poisson, poisson_losses};
 use crate::{
     autograd::{CosineSimilarityBackward, NoGradGuard, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
         activation::{relu, softplus},
         arithmetic::{add, mul, neg, sub},
-        loss::{check_finite_parameter, reduce_loss},
+        loss::{check_finite_parameter, invalid_reduction, reduce_loss},
         reduction::norm,
         selection::where_op,
         util::create_scalar_tensor,
     },
-    tensor::{DataType, Shape, Tensor},
+    tensor::{DataType, Shape, Tensor, TensorData},
 };
 
 /// A scalar of the same dtype and device as `like`, ready to broadcast.
@@ -369,8 +370,10 @@ pub fn soft_margin_loss(input: &Tensor, target: &Tensor, reduction: &str) -> Res
 /// and the numerically kind one) or the rate itself. `full` adds the Stirling
 /// term that makes the result an actual log-likelihood rather than one short
 /// of a constant; it changes no gradient in `input`, since it depends only on
-/// `target`. Each term and its gradients are rounded once; see
-/// [`PoissonBackward`].
+/// `target`. Each term, Stirling's included, and for a sum or a mean their
+/// total, is the float nearest its exact value; see
+/// `arithmetic::exact_sum::poisson_losses`. Each gradient is rounded once
+/// from a pair of floats; see [`PoissonBackward`].
 pub fn poisson_nll_loss(
     input: &Tensor,
     target: &Tensor,
@@ -389,35 +392,79 @@ pub fn poisson_nll_loss(
     }
 
     ensure_counts(target)?;
-
-    let mut values = poisson_terms(input, target, log_input, eps)?;
-
-    if full {
-        values = add(&values, &stirling_correction(target)?)?;
-    }
-
-    reduce_loss(values, reduction)
+    let divisor = match reduction {
+        "none" => None,
+        "sum" => Some(1.0),
+        "mean" => Some(input.numel() as f64),
+        _ => return Err(invalid_reduction(reduction, false)),
+    };
+    poisson_terms(
+        input,
+        target,
+        Poisson {
+            log_input,
+            full,
+            eps,
+        },
+        divisor,
+    )
 }
 
 /// Each Poisson term, `exp(x) - t x` for a log-rate and `x - t log(x + eps)`
-/// for a rate, rounded once from float64 pairs; with its gradient,
+/// for a rate with Stirling's term beside it where asked, or with a divisor
+/// their total over it, the float nearest its exact value; see
+/// `arithmetic::exact_sum::poisson_losses`. With its gradient,
 /// [`PoissonBackward`].
-fn poisson_terms(input: &Tensor, target: &Tensor, log_input: bool, eps: f64) -> Result<Tensor> {
+fn poisson_terms(
+    input: &Tensor,
+    target: &Tensor,
+    poisson: Poisson,
+    divisor: Option<f64>,
+) -> Result<Tensor> {
     let needs_grad = manual_backward_needed(&[input, target]);
-    let (x, t) = (widened(input)?, widened(target)?);
-    let (values, counts) = (f64_values(&x)?, f64_values(&t)?);
-    let mut out = vec![0.0f64; values.len()];
-    let wide = input.dtype() == DataType::Float64;
-    poisson_pass(values, counts, None, (log_input, eps, wide), &mut out);
-    let terms = narrowed(out, input)?;
+    let (x, t) = (input.contiguous()?, target.contiguous()?);
+    let (dtype, device) = (x.dtype(), x.device());
+    let missing = || MinitensorError::internal_error("poisson_nll_loss: a float operand");
+    let data = match dtype {
+        DataType::Float32 => {
+            let values = x.data().as_f32_slice().ok_or_else(missing)?;
+            let counts = t.data().as_f32_slice().ok_or_else(missing)?;
+            TensorData::from_vec(
+                poisson_losses(values, counts, poisson, divisor),
+                dtype,
+                device,
+            )
+        }
+        DataType::Float64 => {
+            let values = x.data().as_f64_slice().ok_or_else(missing)?;
+            let counts = t.data().as_f64_slice().ok_or_else(missing)?;
+            TensorData::from_vec(
+                poisson_losses(values, counts, poisson, divisor),
+                dtype,
+                device,
+            )
+        }
+        other => {
+            return Err(MinitensorError::invalid_operation(format!(
+                "poisson_nll_loss needs floating-point inputs, got {other:?}"
+            )));
+        }
+    };
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        input.shape().clone()
+    };
+    let terms = Tensor::new(Arc::new(data), shape, dtype, device, false);
     if !needs_grad {
         return Ok(terms);
     }
     let grad_fn = Arc::new(PoissonBackward {
-        input: x.detach(),
-        target: t.detach(),
-        log_input,
-        eps,
+        input: widened(input)?.detach(),
+        target: widened(target)?.detach(),
+        poisson,
+        divisor,
+        dtype,
         input_ids: [input.id(), target.id()],
         input_requires_grad: [input.requires_grad(), target.requires_grad()],
     });
@@ -427,14 +474,18 @@ fn poisson_terms(input: &Tensor, target: &Tensor, log_input: bool, eps: f64) -> 
 /// The gradient of [`poisson_terms`]: in the input `g` times `exp(x) - t`, or
 /// `1 - t / (x + eps)`, each formed where its two terms cancel -- near the
 /// fit, `exp(x)` or `x` beside `t` -- without taking either rounded first,
-/// and in the target `-g x` or `-g log(x + eps)`, the logarithm a pair;
-/// each rounded once.
+/// and in the target `-g x` or `-g log(x + eps)`, the logarithm a pair, with
+/// Stirling's `log t + 1 / (2 t)` beside it for a count above one where it
+/// was asked for; each rounded once. For a sum or a mean the incoming
+/// gradient is the same for every term, over the divisor.
 pub struct PoissonBackward {
     /// The operands, widened to float64.
     input: Tensor,
     target: Tensor,
-    log_input: bool,
-    eps: f64,
+    poisson: Poisson,
+    divisor: Option<f64>,
+    /// The operands' dtype, which the gradients take.
+    dtype: DataType,
     input_ids: [crate::autograd::TensorId; 2],
     input_requires_grad: [bool; 2],
 }
@@ -446,36 +497,30 @@ impl crate::autograd::GradientFunction for PoissonBackward {
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
         let mut gradients = rustc_hash::FxHashMap::default();
         let flowing = widened(grad_output)?;
-        let (x, t, g) = (
+        let (x, t, upstream) = (
             f64_values(&self.input)?,
             f64_values(&self.target)?,
             f64_values(&flowing)?,
         );
-        let like = grad_output;
-        let wide = like.dtype() == DataType::Float64;
-        if self.input_requires_grad[0] {
+        // A reduction's incoming gradient is one value, the same for every
+        // term over the divisor.
+        let spread;
+        let g = match self.divisor {
+            Some(divisor) => {
+                spread = vec![upstream[0] / divisor; x.len()];
+                spread.as_slice()
+            }
+            None => upstream,
+        };
+        let wide = self.dtype == DataType::Float64;
+        for (index, of_target) in [(0, false), (1, true)] {
+            if !self.input_requires_grad[index] {
+                continue;
+            }
             let mut out = vec![0.0f64; x.len()];
-            poisson_pass(
-                x,
-                t,
-                Some((g, false)),
-                (self.log_input, self.eps, wide),
-                &mut out,
-            );
-            let grad = narrowed(out, like)?;
-            crate::autograd::accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
-        }
-        if self.input_requires_grad[1] {
-            let mut out = vec![0.0f64; x.len()];
-            poisson_pass(
-                x,
-                t,
-                Some((g, true)),
-                (self.log_input, self.eps, wide),
-                &mut out,
-            );
-            let grad = narrowed(out, like)?;
-            crate::autograd::accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
+            poisson_pass(x, t, (g, of_target), (self.poisson, wide), &mut out);
+            let grad = narrowed(out, &self.input, self.dtype)?;
+            crate::autograd::accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
         }
         Ok(gradients)
     }
@@ -497,9 +542,10 @@ fn f64_values(tensor: &Tensor) -> Result<&[f64]> {
         .ok_or_else(|| MinitensorError::internal_error("poisson_nll_loss: a float64 operand"))
 }
 
-/// `values` as a tensor of `like`'s shape and dtype, rounded once.
-fn narrowed(values: Vec<f64>, like: &Tensor) -> Result<Tensor> {
-    let data = crate::tensor::TensorData::from_vec_f64(values, like.device());
+/// `values` as a tensor of `like`'s shape and device and of `dtype`, rounded
+/// once.
+fn narrowed(values: Vec<f64>, like: &Tensor, dtype: DataType) -> Result<Tensor> {
+    let data = TensorData::from_vec_f64(values, like.device());
     let wide = Tensor::new(
         Arc::new(data),
         like.shape().clone(),
@@ -507,19 +553,19 @@ fn narrowed(values: Vec<f64>, like: &Tensor) -> Result<Tensor> {
         like.device(),
         false,
     );
-    wide.astype(like.dtype())
+    wide.astype(dtype)
 }
 
-/// The Poisson terms of `x` and `t` into `out`, or with `g` their slopes
-/// times it: in `x`, or with the flag in `t`. `wide` asks for float64's
-/// digits, where float32's are wanted otherwise: float64 arithmetic gives
-/// either everywhere but where two terms all but cancel, and there a pair
-/// takes over, for float32 only once the cancellation reaches 2^-20.
+/// The slopes of the Poisson terms of `x` and `t` times `g`, in `x`, or with
+/// the flag in `t`, into `out`. `wide` asks for float64's digits, where
+/// float32's are wanted otherwise: float64 arithmetic gives either everywhere
+/// but where two terms all but cancel, and there a pair takes over, for
+/// float32 only once the cancellation reaches 2^-20.
 fn poisson_pass(
     x: &[f64],
     t: &[f64],
-    g: Option<(&[f64], bool)>,
-    setting: (bool, f64, bool),
+    (g, of_t): (&[f64], bool),
+    setting: (Poisson, bool),
     out: &mut [f64],
 ) {
     use crate::ops::arithmetic::extended::fused;
@@ -529,14 +575,13 @@ fn poisson_pass(
         crate::ops::map::PAR_THRESHOLD / 8,
         &|start, part| {
             let end = start + part.len();
-            let (x, t) = (&x[start..end], &t[start..end]);
-            let g = g.map(|(g, of_t)| (&g[start..end], of_t));
+            let (x, t, g) = (&x[start..end], &t[start..end], (&g[start..end], of_t));
             fused!(
                 poisson_part(
                     x: &[f64],
                     t: &[f64],
-                    g: Option<(&[f64], bool)>,
-                    setting: (bool, f64, bool),
+                    g: (&[f64], bool),
+                    setting: (Poisson, bool),
                     part: &mut [f64],
                 ) -> ()
             )
@@ -548,28 +593,51 @@ fn poisson_pass(
 fn poisson_part<const FMA: bool>(
     x: &[f64],
     t: &[f64],
-    g: Option<(&[f64], bool)>,
-    (log_input, eps, wide): (bool, f64, bool),
+    (g, of_t): (&[f64], bool),
+    (poisson, wide): (Poisson, bool),
     out: &mut [f64],
 ) {
     use crate::ops::arithmetic::extended::Pair;
+    let Poisson {
+        log_input,
+        full,
+        eps,
+    } = poisson;
     // The logarithms of the counts below 64 as pairs, found once a task.
     let mut logs = [Pair(f64::NAN, 0.0); 64];
     for (k, slot) in out.iter_mut().enumerate() {
         let (x, t) = (x[k], t[k]);
-        *slot = match (g, log_input) {
-            (None, true) => log_rate_term::<FMA>(x, t, wide),
-            (None, false) => rate_term::<FMA>(x, t, eps, wide),
-            (Some((g, false)), true) => {
-                rate_less_count::<FMA>(x, t, wide, &mut logs).times_rounded::<FMA>(g[k])
-            }
-            (Some((g, false)), false) => {
-                Pair(rate_slope(x, t, eps), 0.0).times_rounded::<FMA>(g[k])
-            }
-            (Some((g, true)), true) => -(g[k] * x),
-            (Some((g, true)), false) => -log_shifted(x, eps).times_rounded::<FMA>(g[k]),
+        let slope = match (of_t, log_input) {
+            (false, true) => rate_less_count::<FMA>(x, t, wide, &mut logs),
+            (false, false) => Pair(rate_slope(x, t, eps), 0.0),
+            (true, true) => stirling_slope::<FMA>(Pair(-x, 0.0), t, full),
+            (true, false) => stirling_slope::<FMA>(log_pair::<FMA>(x, eps).neg(), t, full),
         };
+        *slot = slope.times_rounded::<FMA>(g[k]);
     }
+}
+
+/// `base`, and for a count above one where `full` asks for it Stirling's
+/// slope in the count beside it, `log t + 1 / (2 t)`: the logarithm a pair,
+/// and the reciprocal with its exact remainder.
+#[inline(always)]
+fn stirling_slope<const FMA: bool>(
+    base: crate::ops::arithmetic::extended::Pair,
+    t: f64,
+    full: bool,
+) -> crate::ops::arithmetic::extended::Pair {
+    use crate::ops::arithmetic::extended::{Pair, error_of};
+    use crate::ops::arithmetic::rounded_once::two_sum;
+    if !(full && t > 1.0) {
+        return base;
+    }
+    let half = 0.5 / t;
+    let back = half * t;
+    // `back` is within a rounding of a half, so the first difference is
+    // exact, and the remainder is exact as well.
+    let rest = (0.5 - back) - error_of::<FMA>(half, t, back);
+    let (head, tail) = two_sum(half, rest / t);
+    base.add(log_pair::<FMA>(t, 0.0)).add(Pair(head, tail))
 }
 
 /// How far below its terms' magnitudes a difference taken in float64 may
@@ -579,53 +647,6 @@ fn poisson_part<const FMA: bool>(
 fn cancels(difference: f64, magnitudes: f64, wide: bool) -> bool {
     let share = if wide { 0.25 } else { 2f64.powi(-20) };
     difference.abs() < share * magnitudes
-}
-
-/// `exp(x) - t x`: in float64 where the two are apart, and where they all
-/// but cancel with the exponential a pair, the product exact, rounded once.
-#[inline(always)]
-fn log_rate_term<const FMA: bool>(x: f64, t: f64, wide: bool) -> f64 {
-    use crate::ops::arithmetic::extended::{Pair, exp_pair};
-    let (e, p) = (x.exp(), t * x);
-    let plain = e - p;
-    if !(cancels(plain, e + p.abs(), wide) && x.abs() <= 708.0 && t.is_finite()) {
-        return plain;
-    }
-    let product = Pair(t, 0.0).mul::<FMA>(Pair(x, 0.0));
-    exp_pair::<FMA>(Pair(x, 0.0)).add(product.neg()).0
-}
-
-/// `x - t log(x + eps)`: in float64 where the two are apart, the logarithm
-/// as [`log_shifted`] takes it, and where they all but cancel with the
-/// logarithm a pair, rounded once.
-#[inline(always)]
-fn rate_term<const FMA: bool>(x: f64, t: f64, eps: f64, wide: bool) -> f64 {
-    use crate::ops::arithmetic::extended::Pair;
-    let log = log_shifted(x, eps);
-    let taken = t * log.0;
-    let plain = x - (taken + t * log.1);
-    let finite = x.is_finite() && t.is_finite() && log.0.is_finite();
-    if !(finite && cancels(plain, x.abs() + taken.abs(), wide)) {
-        return plain;
-    }
-    let log = log_pair::<FMA>(x, eps);
-    Pair(x, 0.0).add(log.mul::<FMA>(Pair(t, 0.0)).neg()).0
-}
-
-/// `log(x + eps)`, with a trailing correction: near one, where it is small,
-/// `log1p` of the exact `x + eps - 1` and the share of what that leaves out,
-/// where the rounded sum's logarithm would keep few of its digits; the
-/// float64 logarithm elsewhere. Within an ulp or two either way.
-#[inline(always)]
-fn log_shifted(x: f64, eps: f64) -> crate::ops::arithmetic::extended::Pair {
-    use crate::ops::arithmetic::extended::Pair;
-    use crate::ops::arithmetic::rounded_once::two_sum;
-    let (s, s_lo) = two_sum(x, eps);
-    let (w, w_lo) = two_sum(s, -1.0);
-    if w.is_nan() || w.abs() >= 0.5 {
-        return Pair((x + eps).ln(), 0.0);
-    }
-    Pair(w.ln_1p(), (w_lo + s_lo) / (1.0 + w))
 }
 
 /// `log(x + eps)` as a pair, of the sum a pair, where that is positive and in
@@ -712,34 +733,6 @@ fn ensure_counts(target: &Tensor) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-/// `target * log(target) - target + 0.5 * log(2 pi target)`, and zero where
-/// `target` is 0 or 1.
-///
-/// Stirling's approximation to `log(target!)`, which is the constant the short
-/// form of the Poisson likelihood drops. It is only an approximation above 1;
-/// below that the exact value of `log(target!)` is zero, which is also what
-/// the formula would give at `target = 1` and what it cannot give at 0.
-fn stirling_correction(target: &Tensor) -> Result<Tensor> {
-    let one = scalar(1.0, target)?;
-    let large = crate::ops::comparison::gt(target, &one)?;
-
-    // Evaluated on a floored copy so `log(0)` never runs on the branch that is
-    // about to be discarded: `where` picks between two finished tensors, and a
-    // `-inf * 0` in the unused one would still be NaN.
-    let safe = crate::ops::minmax::maximum(target, &one)?;
-    let log_target = crate::ops::activation::log(&safe)?;
-    let two_pi = scalar(std::f64::consts::TAU, target)?;
-    let stirling = add(
-        &sub(&mul(&safe, &log_target)?, &safe)?,
-        &mul(
-            &scalar(0.5, target)?,
-            &crate::ops::activation::log(&mul(&two_pi, &safe)?)?,
-        )?,
-    )?;
-
-    where_op(&large, &stirling, &scalar(0.0, target)?)
 }
 
 /// `target == 1`, as the boolean mask the two-sided margin losses select with.
