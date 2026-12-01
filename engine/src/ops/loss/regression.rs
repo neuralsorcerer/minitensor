@@ -1457,11 +1457,12 @@ pub(crate) fn regression_gradients(
     Ok([wanted[0].then_some(grad), by_target])
 }
 
-/// Log-cosh loss for robust regression: `log(cosh(p - t))`, each term the
-/// value of the exact difference in float64, an integer target's included,
-/// narrowed once for float32; see [`log_cosh_term`]. The gradient, `tanh(p -
-/// t)` times the incoming gradient and over the count for a mean, is the
-/// float nearest it where a bound settles it; see `regression_gradients`.
+/// Log-cosh loss for robust regression: `log(cosh(p - t))` of the exact
+/// difference, an integer target's included, each term and for a sum or a
+/// mean their total the float nearest its exact value; see [`log_cosh_values`].
+/// The gradient, `tanh(p - t)` times the incoming gradient and over the
+/// count for a mean, is the float nearest it where a bound settles it; see
+/// `regression_gradients`.
 ///
 /// It was `|d| + log1p(exp(-2|d|)) - log 2`, which is right where the
 /// difference is large and cancels where it is small: the loss there is near
@@ -1478,17 +1479,7 @@ pub fn log_cosh_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) ->
     let needs_grad = manual_backward_needed(&[predictions, targets]);
     let loss = {
         let _guard = NoGradGuard::new();
-        // The exact difference as a two-sum's pair.
-        let values = if targets.dtype() == predictions.dtype() {
-            wide_terms(predictions, targets, |p, t| {
-                let (head, tail) = crate::ops::arithmetic::rounded_once::two_sum(p, -t);
-                log_cosh_term(head, tail)
-            })?
-        } else {
-            log_cosh_integer_terms(predictions, targets)?
-        };
-        let n = values.numel() as f64;
-        reduce_detached(values, reduction, n, None)?
+        log_cosh_values(predictions, targets, reduction)?
     };
     if !needs_grad {
         return Ok(loss);
@@ -1496,96 +1487,39 @@ pub fn log_cosh_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) ->
     regression_backward(loss, (predictions, targets), Slope::Tanh, reduction)
 }
 
-/// [`log_cosh_term`] of each prediction less an integer target, narrowed
-/// once to the predictions' dtype: the target as its parts, and the
-/// difference a pair within 2^-105 of it. It was the term of the difference
-/// rounded to the predictions' dtype, which for float32 is 2^-24 of it.
-fn log_cosh_integer_terms(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
-    use crate::ops::arithmetic::rounded_once::two_sum;
+/// `log_cosh_loss`'s values: each term, or for a sum or a mean their total
+/// over the count, the float nearest its exact value; see
+/// `arithmetic::exact_sum::log_cosh_losses`. The predictions are widened to
+/// float64, and an integer target is taken as its float64 parts, exactly.
+/// A mean over no terms is NaN.
+fn log_cosh_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::log_cosh_losses;
+    let divisor = match reduction {
+        "none" => None,
+        "sum" => Some(1.0),
+        "mean" => Some(predictions.numel() as f64),
+        _ => return Err(invalid_reduction(reduction, false)),
+    };
     let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
     let x = widened(&p)?;
-    let (highs, lows) = integer_parts(&t)?;
-    let lows = lows.unwrap_or_else(|| vec![0.0; x.len()]);
-    let term = |p: f64, high: f64, low: f64| {
-        let (first, error) = two_sum(p, -high);
-        if !first.is_finite() {
-            // An infinite prediction's, or NaN's.
-            return log_cosh_term(first, 0.0);
-        }
-        let (head, second) = two_sum(first, -low);
-        let (head, tail) = two_sum(head, error + second);
-        log_cosh_term(head, tail)
-    };
-    let (dtype, device) = (p.dtype(), p.device());
-    let values = crate::ops::map::ternary_map(&x, &highs, &lows, term);
-    let data = if dtype == DataType::Float32 {
-        let values: Vec<f32> = values.iter().map(|&value| value as f32).collect();
-        TensorData::from_vec(values, dtype, device)
+    let (highs, lows) = if t.dtype().is_float() {
+        (widened(&t)?, None)
     } else {
-        TensorData::from_vec(values, dtype, device)
+        integer_parts(&t)?
     };
-    Ok(Tensor::new(
-        Arc::new(data),
-        p.shape().clone(),
-        dtype,
-        device,
-        false,
-    ))
-}
-
-/// `log(cosh(d))` for the difference `d = head + tail`, a two-sum's pair,
-/// with each piece's rounding carried to one at the end.
-///
-/// Below `|d| = 1` it is `log1p(c)` for `c = cosh(d) - 1`, which cancels
-/// nothing: `c` is the series `d^2/2 + d^4/24 + ...` as a pair, its leading
-/// term formed exactly, and the pair's tail moves the logarithm of its head
-/// by the slope, `1 / (1 + c)`. From `1` up it is `|d| - log 2` -- exact, as
-/// a pair against `log 2` in two parts -- plus `log1p(exp(-2|d|))`, at most a
-/// third of it. The tail of `d` moves the value by `tanh(d)` times itself.
-///
-/// It took `log1p(u^2 / (2 (1 + u)))` for `u = expm1(|d|)` below 20, which
-/// doubles the error of `expm1` in `u^2` and rounds four times besides: up to
-/// four ulps, more with a coarser `expm1`.
-fn log_cosh_term(head: f64, tail: f64) -> f64 {
-    use crate::ops::arithmetic::rounded_once::{product_error, two_sum};
-    /// `log 2` less the float64 nearest it.
-    const LN_2_LOW: f64 = 2.319_046_813_846_299_6e-17;
-    /// `1 / (2k)!` for `k` from 2 to 9: the series of `cosh(d) - 1 - d^2/2`
-    /// in `s = d^2`, to the term below `2^-53` of the whole at `|d| = 1`.
-    const SERIES: [f64; 8] = [
-        1.0 / 24.0,
-        1.0 / 720.0,
-        1.0 / 40_320.0,
-        1.0 / 3_628_800.0,
-        1.0 / 479_001_600.0,
-        1.0 / 87_178_291_200.0,
-        1.0 / 20_922_789_888_000.0,
-        1.0 / 6_402_373_705_728_000.0,
-    ];
-
-    if !head.is_finite() {
-        // NaN stays NaN; an infinite difference, or one past the largest
-        // float, has an infinite loss.
-        return head.abs();
-    }
-    let slope = head.tanh() * tail;
-    let magnitude = head.abs();
-    if magnitude >= 1.0 {
-        let (excess, excess_low) = two_sum(magnitude, -std::f64::consts::LN_2);
-        let rest = (-2.0 * magnitude).exp().ln_1p();
-        return excess + (((excess_low - LN_2_LOW) + rest) + slope);
-    }
-    let half = 0.5 * magnitude;
-    let leading = magnitude * half;
-    if leading < 1e-290 {
-        // `d^2/2` rounded once, and nothing past it within reach of the
-        // float: the series' next term is `d^2/12` of this one.
-        return leading + slope;
-    }
-    let s = magnitude * magnitude;
-    let series = SERIES.iter().rev().fold(0.0, |acc, &c| acc * s + c) * s * s;
-    let (c, c_low) = two_sum(leading, product_error(magnitude, half, leading) + series);
-    c.ln_1p() + (c_low / (1.0 + c) + slope)
+    let target = (highs.as_slice(), lows.as_deref());
+    let (dtype, device) = (p.dtype(), p.device());
+    let data = if dtype == DataType::Float32 {
+        TensorData::from_vec(log_cosh_losses::<f32>(&x, target, divisor), dtype, device)
+    } else {
+        TensorData::from_vec(log_cosh_losses::<f64>(&x, target, divisor), dtype, device)
+    };
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        p.shape().clone()
+    };
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
 }
 
 // Helper functions

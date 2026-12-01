@@ -176,10 +176,15 @@ pub(super) fn exp_series(r: &Wide, l: usize) -> Wide {
 /// Each step's rounding is below 2^-64(l - 1) of its result, and some ten
 /// thousand of them, `k` up to 4300, reach 2^-(64 l - 80).
 pub(super) fn exp_wide((high, low): (f64, f64), l: usize) -> Wide {
-    let k = (high * LOG2_E.0).ceil() + 1.0;
-    let log_2 = log_2_wide(l);
     let y = Wide::of(high).plus(&Wide::of(low.abs()), low < 0.0, l);
-    let r = log_2.times(&Wide::of(k), l).plus(&y, true, l);
+    exp_neg(&y, high, l)
+}
+
+/// [`exp_wide`] of `y` itself, to `l` limbs, and `approx` within a few ulps
+/// of it, which places `k`.
+pub(super) fn exp_neg(y: &Wide, approx: f64, l: usize) -> Wide {
+    let k = (approx * LOG2_E.0).ceil() + 1.0;
+    let r = log_2_wide(l).times(&Wide::of(k), l).plus(y, true, l);
     let mut u = exp_series(&r, l);
     u.e -= k as i64;
     u

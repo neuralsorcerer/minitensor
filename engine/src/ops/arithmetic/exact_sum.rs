@@ -65,6 +65,7 @@ pub(crate) use self::huber::{Huber, huber_terms, huber_total};
 
 #[path = "exact_log_cosh.rs"]
 mod log_cosh;
+pub(crate) use self::log_cosh::log_cosh_losses;
 
 #[path = "exact_logits.rs"]
 mod logits;

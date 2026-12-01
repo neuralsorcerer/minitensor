@@ -21,8 +21,8 @@ Each formed its terms from pieces that cancel exactly where a model does well:
   term exact, and every piece's rounding is carried to one at the end.
 
 Each term is now formed without cancelling, in float64, and a float32 one is
-narrowed once; a `kl_div` term is the float nearest its exact value, in
-either width.
+narrowed once; a `kl_div` or `log_cosh_loss` term is the float nearest its
+exact value, in either width.
 """
 
 from __future__ import annotations
@@ -137,7 +137,8 @@ def test_log_cosh_of_a_small_difference(dtype):
     with localcontext() as context:
         context.prec = 80
         want = [_nearest(_log_cosh(float(a), float(b)), dtype) for a, b in zip(p, t)]
-    _check(got, want, dtype, 2)
+    # Each term the float nearest its exact value, in either width.
+    _check(got, want, dtype, 0)
 
 
 def test_log_cosh_on_either_side_of_one():
@@ -158,7 +159,7 @@ def test_log_cosh_on_either_side_of_one():
         want = [
             _nearest(_log_cosh(float(a), float(b)), "float64") for a, b in zip(p, t)
         ]
-    _check(got, want, "float64", 2)
+    _check(got, want, "float64", 0)
 
 
 def test_log_cosh_ends_and_reductions():

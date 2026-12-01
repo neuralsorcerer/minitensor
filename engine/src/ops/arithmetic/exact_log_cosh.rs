@@ -4,7 +4,12 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The log-cosh loss's gradient, rounded once.
+//! The log-cosh loss and its gradient, each rounded once.
+//!
+//! A term `log(cosh(d))` was formed in float64 with each piece's rounding
+//! carried to one at the end, within an ulp or two, and a sum or a mean was
+//! of the terms so rounded. Here each term, and each total, is the float
+//! nearest its exact value; see [`log_cosh_losses`].
 //!
 //! The gradient of `log(cosh(p - t))` in a prediction is `tanh(p - t)`, times
 //! the upstream gradient `g` and over the count `n` for a mean. It was `tanh`
@@ -16,9 +21,13 @@
 //! is all but the difference, the difference less its cube over three is,
 //! and where it is all but one, the exact value is.
 
+use super::divergence::{Put, Quotient, Term, fold, settled_losses, settled_total};
 use super::regression::{Operands, divided, in_range, rounded};
+use super::wide::{Wide, exp_neg, log1p_wide};
 use super::{Carried, Element, Output, Total, two_sum};
-use crate::ops::arithmetic::extended::{Pair, Pairs, WIDTH, error_of, expm1, expm1_lanes};
+use crate::ops::arithmetic::extended::{
+    LN_2, Pair, Pairs, WIDTH, error_of, exp_pair, expm1, expm1_lanes, ln_1p_pair,
+};
 use std::mem::MaybeUninit;
 
 /// Past this size of the difference `tanh` is within 2^-102 of one.
@@ -291,4 +300,241 @@ fn exact_slope<T: Output>((head, tail): (f64, f64), g: f64, count: f64, nudge: f
         Total::of_terms(&[(sign * th.0, g, 1.0), (sign * th.1, g, 1.0)])
     };
     numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
+}
+
+/// `log_cosh_loss`'s loss for predictions `p` and targets `high + low` -- an
+/// integer target's float64 parts, `low` zero but past 2^53 -- each term
+/// `log(cosh(p - t))`, or with a divisor their total over it -- one for a
+/// sum, the count of terms for a mean -- as [`settled_losses`] rounds them.
+///
+/// Below `|d| = 1` a term is `log1p(c)` for `c = cosh(d) - 1`, which is
+/// `u^2 / (2 (1 + u))` for `u = expm1(|d|)`: every piece a pair of floats
+/// and none of them cancelling, within 2^-94 of the term. From one up it is
+/// `|d| - log 2 + log1p(e^(-2|d|))`, within `2^-96 (1 + |d|)`, the last part
+/// only its bound past `|d| = 330`. Float32 tries plain float64 first,
+/// within 2^-46 of each term. A NaN, or an infinite difference, takes the
+/// formula's value.
+pub(crate) fn log_cosh_losses<T: Output>(
+    p: &[f64],
+    (highs, lows): (&[f64], Option<&[f64]>),
+    divisor: Option<f64>,
+) -> Vec<T> {
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let target = |i: usize| (highs[i], lows.map_or(0.0, |lows| lows[i]));
+    let term = |i: usize, plain: bool| log_cosh_term(p[i], target(i), plain, fma);
+    let exact = |run: std::ops::Range<usize>, divisor: f64, quotient: Quotient| {
+        let terms: Vec<_> = run.map(|i| (p[i], target(i))).collect();
+        exact_losses(&terms, divisor, quotient)
+    };
+    settled_losses(p.len(), term, exact, divisor)
+}
+
+/// One term of [`log_cosh_losses`] as the sum takes it.
+#[inline(always)]
+fn log_cosh_term(p: f64, (high, low): (f64, f64), plain: bool, fma: bool) -> Term {
+    let first = p - high;
+    if !first.is_finite() {
+        // NaN stays NaN; an infinite difference, or one past the largest
+        // float, has an infinite loss. Taken before the pair, whose error
+        // terms an infinity would make NaN.
+        return Term::Outright((first - low).abs());
+    }
+    let (head, tail) = difference(p, (high, low));
+    if head == 0.0 {
+        return Term::Outright(0.0);
+    }
+    if plain {
+        let value = plain_term(head, tail);
+        return Term::Carried(Carried {
+            sum: value,
+            error: 0.0,
+            slack: value * 2f64.powi(-46),
+        });
+    }
+    let (size, low) = if head < 0.0 {
+        (-head, -tail)
+    } else {
+        (head, tail)
+    };
+    if size < 2f64.powi(-450) {
+        return Term::Exact;
+    }
+    let ln_1p = |w: Pair| {
+        if fma {
+            ln_1p_pair::<true>(w)
+        } else {
+            ln_1p_pair::<false>(w)
+        }
+    };
+    let (value, bound) = if size < 1.0 {
+        let u = if fma {
+            expm1::<true>(Pair(size, low))
+        } else {
+            expm1::<false>(Pair(size, low))
+        };
+        let c = u
+            .mul::<false>(u)
+            .div::<false>(Pair(2.0, 0.0).add(Pair(2.0 * u.0, 2.0 * u.1)));
+        let value = ln_1p(c);
+        (value, value.0 * 2f64.powi(-90))
+    } else {
+        let rest = if size <= 330.0 {
+            let e = if fma {
+                exp_pair::<true>(Pair(-2.0 * size, -2.0 * low))
+            } else {
+                exp_pair::<false>(Pair(-2.0 * size, -2.0 * low))
+            };
+            ln_1p(e)
+        } else {
+            Pair(0.0, 0.0)
+        };
+        let value = Pair(size, low).add(LN_2.neg()).add(rest);
+        // Below 2^-952 past 330.
+        (value, (1.0 + size) * 2f64.powi(-96) + 2f64.powi(-952))
+    };
+    Term::Carried(Carried {
+        sum: value.0,
+        error: value.1,
+        slack: bound,
+    })
+}
+
+/// [`log_cosh_losses`]'s total of `terms` over `divisor` in whole numbers
+/// (see [`settled_total`]): below `|d| = 1` `log1p` of `cosh(d) - 1`, its
+/// series to as many limbs as it takes, and from one up `|d|` exactly less
+/// `log 2` and the `log1p` of `e^(-2|d|)`, which below `e^-2980` is a
+/// positive amount under 2^-4298.
+#[cold]
+#[inline(never)]
+fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -> f64 {
+    /// A term's part taken to `l` limbs at each level: `log1p(cosh(d) -
+    /// 1)`, or `log1p(e^(-2|d|))`, for `|d|` exactly.
+    enum Piece {
+        Cosh(Vec<u64>, i64),
+        Exp(Vec<u64>, i64, f64),
+        Tiny,
+    }
+    let (mut exact, mut multiple, mut size, mut pieces) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(p, (high, low)) in terms {
+        let difference = [
+            ([p, 1.0, 1.0, 1.0], 0),
+            ([-high, 1.0, 1.0, 1.0], 0),
+            ([-low, 1.0, 1.0, 1.0], 0),
+        ];
+        let (negative, limbs, least) = Total::of_scaled(&difference).difference();
+        if limbs.iter().all(|&limb| limb == 0) {
+            continue;
+        }
+        let approx = ((p - high) - low).abs();
+        if approx < 1.0 {
+            pieces.push(Piece::Cosh(limbs, i64::from(least)));
+            continue;
+        }
+        let sign = if negative { -1.0 } else { 1.0 };
+        exact.extend(difference.map(|([part, ..], place)| ([sign * part, 1.0, 1.0, 1.0], place)));
+        multiple.push(([-1.0, 1.0, 1.0, 1.0], 0));
+        size.push(([1.0, 1.0, 1.0, 1.0], 0));
+        pieces.push(if approx > 1490.0 {
+            Piece::Tiny
+        } else {
+            Piece::Exp(limbs, i64::from(least) + 1, 2.0 * approx)
+        });
+        for terms in [&mut exact, &mut multiple, &mut size] {
+            fold(terms);
+        }
+    }
+    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+        for piece in &pieces {
+            match piece {
+                Piece::Cosh(limbs, least) => {
+                    // `cosh(d) - 1`, every term of its series positive.
+                    let d = Wide::cut(limbs.clone(), *least, l + 1);
+                    let square = d.times(&d, l);
+                    let mut term = square.over(2, l);
+                    let mut sum = term.clone();
+                    for k in 2u64.. {
+                        term = term.times(&square, l).over((2 * k - 1) * (2 * k), l);
+                        if term.top() < sum.top() - 64 * l as i64 - 8 {
+                            break;
+                        }
+                        sum = sum.plus(&term, false, l);
+                    }
+                    put(&log1p_wide(&sum, l), &[(1.0, 0)], &[(1.0, 0)]);
+                }
+                Piece::Exp(limbs, least, approx) => {
+                    let y = Wide::cut(limbs.clone(), *least, l + 1);
+                    put(
+                        &log1p_wide(&exp_neg(&y, *approx, l), l),
+                        &[(1.0, 0)],
+                        &[(1.0, 0)],
+                    );
+                }
+                Piece::Tiny => {
+                    // Between zero and 2^-4298: its middle, and all of it as
+                    // what it may lack.
+                    let tiny = Wide::cut(vec![1], -4299, 1);
+                    put(&tiny, &[(1.0, 0)], &[(1.0, -reach)]);
+                }
+            }
+        }
+    };
+    settled_total(&exact, (&multiple, &size), &wides, divisor, quotient)
+}
+
+/// `log(cosh(d))` for the difference `d = head + tail`, a two-sum's pair,
+/// with each piece's rounding carried to one at the end.
+///
+/// Below `|d| = 1` it is `log1p(c)` for `c = cosh(d) - 1`, which cancels
+/// nothing: `c` is the series `d^2/2 + d^4/24 + ...` as a pair, its leading
+/// term formed exactly, and the pair's tail moves the logarithm of its head
+/// by the slope, `1 / (1 + c)`. From `1` up it is `|d| - log 2` -- exact, as
+/// a pair against `log 2` in two parts -- plus `log1p(exp(-2|d|))`, at most a
+/// third of it. The tail of `d` moves the value by `tanh(d)` times itself.
+///
+/// It took `log1p(u^2 / (2 (1 + u)))` for `u = expm1(|d|)` below 20, which
+/// doubles the error of `expm1` in `u^2` and rounds four times besides: up to
+/// four ulps, more with a coarser `expm1`.
+fn plain_term(head: f64, tail: f64) -> f64 {
+    use crate::ops::arithmetic::rounded_once::{product_error, two_sum};
+    /// `log 2` less the float64 nearest it.
+    const LN_2_LOW: f64 = 2.319_046_813_846_299_6e-17;
+    /// `1 / (2k)!` for `k` from 2 to 9: the series of `cosh(d) - 1 - d^2/2`
+    /// in `s = d^2`, to the term below `2^-53` of the whole at `|d| = 1`.
+    const SERIES: [f64; 8] = [
+        1.0 / 24.0,
+        1.0 / 720.0,
+        1.0 / 40_320.0,
+        1.0 / 3_628_800.0,
+        1.0 / 479_001_600.0,
+        1.0 / 87_178_291_200.0,
+        1.0 / 20_922_789_888_000.0,
+        1.0 / 6_402_373_705_728_000.0,
+    ];
+
+    if !head.is_finite() {
+        // NaN stays NaN; an infinite difference, or one past the largest
+        // float, has an infinite loss.
+        return head.abs();
+    }
+    // The tail's share, `tanh(d)` of it: none for a float32 difference,
+    // which float64 holds exactly.
+    let slope = if tail == 0.0 { 0.0 } else { head.tanh() * tail };
+    let magnitude = head.abs();
+    if magnitude >= 1.0 {
+        let (excess, excess_low) = two_sum(magnitude, -std::f64::consts::LN_2);
+        let rest = (-2.0 * magnitude).exp().ln_1p();
+        return excess + (((excess_low - LN_2_LOW) + rest) + slope);
+    }
+    let half = 0.5 * magnitude;
+    let leading = magnitude * half;
+    if leading < 1e-290 {
+        // `d^2/2` rounded once, and nothing past it within reach of the
+        // float: the series' next term is `d^2/12` of this one.
+        return leading + slope;
+    }
+    let s = magnitude * magnitude;
+    let series = SERIES.iter().rev().fold(0.0, |acc, &c| acc * s + c) * s * s;
+    let (c, c_low) = two_sum(leading, product_error(magnitude, half, leading) + series);
+    c.ln_1p() + (c_low / (1.0 + c) + slope)
 }
