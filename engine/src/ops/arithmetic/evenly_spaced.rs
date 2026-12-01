@@ -507,14 +507,17 @@ pub fn evenly_spaced_data(
             },
             |index| point_integer(start, end, index, intervals),
         ),
-        DataType::Bool => build(
-            steps,
-            dtype,
-            device,
-            spacing,
-            |near| (near.value != 0.0, near.settled),
-            |index| point_nonzero(start, end, index, intervals),
-        ),
+        DataType::Bool => {
+            // Whether each point is nonzero: its float64 rounding is, or for
+            // one that rounds to zero, its exact numerator -- from the float64
+            // points, rather than a build of the fill of its own.
+            let wide = evenly_spaced_data(start, end, steps, DataType::Float64, device);
+            let points = wide.as_f64_slice().unwrap_or(&[]);
+            let nonzero = (points.iter().enumerate())
+                .map(|(index, &point)| point != 0.0 || point_nonzero(start, end, index, intervals))
+                .collect();
+            TensorData::from_vec(nonzero, dtype, device)
+        }
     }
 }
 
