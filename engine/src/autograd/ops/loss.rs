@@ -107,6 +107,9 @@ pub struct CrossEntropyLossBackward {
     pub target_indices: Option<Tensor>,
     /// Each row's weight, where the classes are weighted or one is ignored.
     pub(crate) rows: Option<RowWeights>,
+    /// The label smoothing of dense targets, `ε`: each row trained against
+    /// `(1 - ε) t_c + ε / C`.
+    pub(crate) smoothing: f64,
 }
 
 impl GradientFunction for CrossEntropyLossBackward {
@@ -140,9 +143,9 @@ impl GradientFunction for CrossEntropyLossBackward {
             logits,
             targets,
             grad_output,
-            &self.predictions_shape,
-            &self.reduction,
+            (&self.predictions_shape, &self.reduction),
             ids.map(|id| id.is_some()),
+            self.smoothing,
         )?;
         for (id, grad) in ids.into_iter().zip(grads) {
             if let (Some(id), Some(grad)) = (id, grad) {
@@ -317,9 +320,9 @@ fn dense_cross_entropy_slopes(
     logits: &Tensor,
     targets: &Tensor,
     grad_output: &Tensor,
-    shape: &[usize],
-    reduction: &str,
+    (shape, reduction): (&[usize], &str),
     wanted: [bool; 2],
+    smoothing: f64,
 ) -> Result<[Option<Tensor>; 2]> {
     use crate::ops::activation::ShiftedExp;
     use crate::ops::arithmetic::exact_sum::dense_entropy_slopes;
@@ -345,7 +348,7 @@ fn dense_cross_entropy_slopes(
                 t.data().as_f32_slice().ok_or_else(missing)?,
             );
             let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted)
+            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted, smoothing)
                 .map(|values| TensorData::from_vec(values, dtype, device))
         }
         DataType::Float64 => {
@@ -354,7 +357,7 @@ fn dense_cross_entropy_slopes(
                 t.data().as_f64_slice().ok_or_else(missing)?,
             );
             let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted)
+            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted, smoothing)
                 .map(|values| TensorData::from_vec(values, dtype, device))
         }
         _ => {

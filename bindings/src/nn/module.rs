@@ -45,7 +45,7 @@ use engine::ops::conv2d as conv2d_op;
 use engine::ops::conv3d as conv3d_op;
 use engine::ops::grid_sample::{Padding as GridPadding, SampleMode, grid_sample as grid_sample_op};
 use engine::ops::interpolate::{InterpolateMode, interpolate as interpolate_op};
-use engine::ops::loss::cross_entropy as cross_entropy_op;
+use engine::ops::loss::cross_entropy_smoothed as cross_entropy_op;
 use engine::ops::loss::{
     cosine_embedding_loss as cosine_embedding_loss_op, ctc_loss as ctc_loss_op,
     focal_loss as focal_loss_op, hinge_embedding_loss as hinge_embedding_loss_op,
@@ -766,14 +766,15 @@ fn batch_norm(
     Ok(PyTensor::from_tensor(result))
 }
 
-/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1.
+/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1. `label_smoothing`, for a score per class, trains against `(1 - label_smoothing) t + label_smoothing / classes`, the smoothed targets never rounded.
 #[pyfunction]
-#[pyo3(signature = (input, target, reduction="mean", dim=1))]
+#[pyo3(signature = (input, target, reduction="mean", dim=1, label_smoothing=0.0))]
 fn cross_entropy(
     input: &Bound<PyAny>,
     target: &Bound<PyAny>,
     reduction: &str,
     dim: isize,
+    label_smoothing: f64,
 ) -> PyResult<PyTensor> {
     let input_tensor = class_operand(input)?;
     let target_tensor = class_operand(target)?;
@@ -784,8 +785,14 @@ fn cross_entropy(
         "cross_entropy: dim (the class axis)",
     )
     .map_err(_convert_error)?;
-    let result =
-        cross_entropy_op(&input_tensor, &target_tensor, reduction, axis).map_err(_convert_error)?;
+    let result = cross_entropy_op(
+        &input_tensor,
+        &target_tensor,
+        reduction,
+        axis,
+        label_smoothing,
+    )
+    .map_err(_convert_error)?;
     Ok(PyTensor::from_tensor(result))
 }
 

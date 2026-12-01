@@ -240,7 +240,8 @@ def cross_entropy(
     with smoothing, from the logits themselves: the loss and each slope the
     float nearest its exact value. Against a score per class it does too: each
     row's `sum_c t_c (log S - d_c)`, `d_c = z_c - max z`, its sum or its mean
-    over the rows, and both gradients.
+    over the rows, and both gradients -- with smoothing, against the scores
+    `(1 - label_smoothing) t + label_smoothing / classes`, never rounded.
 
     `label_smoothing` in `[0, 1]` trains against `(1 - label_smoothing)` on the
     target and `label_smoothing / classes` spread over every class, rather than
@@ -262,16 +263,9 @@ def cross_entropy(
                 "cross_entropy weight applies to class-index targets; for "
                 "per-class scores, scale the target instead"
             )
-        if smoothing:
-            axis = dim + scores.ndim() if dim < 0 else dim
-            if not 0 <= axis < scores.ndim():
-                raise IndexError(
-                    f"cross_entropy dim {dim} is out of range for a "
-                    f"{scores.ndim()}-dimensional input"
-                )
-            classes = scores.shape[axis]
-            labels = labels * (1.0 - smoothing) + smoothing / classes
-        return _cross_entropy_kernel(scores, labels, reduction, dim)
+        # The kernel smooths the scores itself: `(1 - ε) t + ε / C` is never
+        # rounded, in the loss or in either gradient.
+        return _cross_entropy_kernel(scores, labels, reduction, dim, smoothing)
     if not smoothing and weight is None and not bool(_F.any(labels == ignore_index)):
         return _cross_entropy_kernel(scores, labels, reduction, dim)
     per_class = None if weight is None else _atleast_tensor(weight)

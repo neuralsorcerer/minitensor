@@ -520,8 +520,15 @@ pub(crate) enum Mass<'a> {
     Index(&'a [usize], &'a [f64]),
     /// Each row's class, its target smoothed.
     Smoothed(&'a [usize], &'a Smoothing),
-    /// Each row's score on each class, and how many classes a row has.
-    Dense(&'a [f64], usize),
+    /// Each row's score `t_c` on each class, how many classes `C` a row has,
+    /// and the label smoothing `ε` that trains against `(1 - ε) t_c + ε / C`.
+    Dense(&'a [f64], usize, f64),
+}
+
+/// `C ε` exactly, as a pair, for `C` classes and the smoothing `ε`.
+fn spread(classes: f64, epsilon: f64) -> (f64, f64) {
+    let product = classes * epsilon;
+    (product, error_of::<false>(classes, epsilon, product))
 }
 
 impl Mass<'_> {
@@ -529,7 +536,7 @@ impl Mass<'_> {
     fn rows(&self) -> usize {
         match self {
             Self::Index(targets, _) | Self::Smoothed(targets, _) => targets.len(),
-            Self::Dense(scores, classes) => scores.len() / (*classes).max(1),
+            Self::Dense(scores, classes, _) => scores.len() / (*classes).max(1),
         }
     }
 
@@ -546,8 +553,15 @@ impl Mass<'_> {
     /// products of two floats: the classes under label smoothing.
     fn scale(&self) -> f64 {
         match self {
-            Self::Index(..) | Self::Dense(..) => 1.0,
+            Self::Index(..) => 1.0,
             Self::Smoothed(_, smoothing) => smoothing.classes,
+            Self::Dense(_, classes, epsilon) => {
+                if *epsilon == 0.0 {
+                    1.0
+                } else {
+                    *classes as f64
+                }
+            }
         }
     }
 
@@ -563,9 +577,20 @@ impl Mass<'_> {
                 [(w, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
             }
             Self::Smoothed(targets, smoothing) => smoothing.target(targets[r], c),
-            Self::Dense(scores, classes) => {
+            Self::Dense(scores, classes, epsilon) => {
                 let score = scores[r * classes + c];
-                [(score, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+                if *epsilon == 0.0 {
+                    return [(score, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+                }
+                // `C τ_c = C t_c - (C ε) t_c + ε`.
+                let count = *classes as f64;
+                let (high, low) = spread(count, *epsilon);
+                [
+                    (count, score),
+                    (-high, score),
+                    (-low, score),
+                    (*epsilon, 1.0),
+                ]
             }
         }
     }
@@ -579,14 +604,25 @@ impl Mass<'_> {
                 let whole = smoothing.whole(targets[r]);
                 whole.into_iter().map(|(a, b)| (a, b, 0)).collect()
             }
-            Self::Dense(scores, classes) => {
+            Self::Dense(scores, classes, epsilon) => {
                 let row = &scores[r * classes..(r + 1) * classes];
                 let terms: Vec<_> = row.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
                 let halves = super::softmax::halves(Total::of_scaled(&terms));
-                halves
-                    .into_iter()
-                    .map(|(part, place)| (part, 1.0, place))
-                    .collect()
+                if *epsilon == 0.0 {
+                    return (halves.into_iter())
+                        .map(|(part, place)| (part, 1.0, place))
+                        .collect();
+                }
+                // `C A = (C - C ε) T + C ε`, `T` the scores' sum.
+                let count = *classes as f64;
+                let (high, low) = spread(count, *epsilon);
+                let mut whole: Vec<_> = (halves.into_iter())
+                    .flat_map(|(part, place)| {
+                        [count, -high, -low].map(|factor| (factor, part, place))
+                    })
+                    .collect();
+                whole.push((*epsilon, count, 0));
+                whole
             }
         }
     }
@@ -601,7 +637,33 @@ impl Mass<'_> {
             Self::Smoothed(targets, smoothing) if c == targets[r] || smoothing.epsilon != 0.0 => {
                 smoothing.weight(c)
             }
-            Self::Dense(scores, classes) => scores[r * classes + c],
+            Self::Dense(scores, classes, epsilon) => {
+                let score = scores[r * classes + c];
+                if *epsilon == 0.0 {
+                    return score;
+                }
+                // `C τ_c`, its sign exact where rounding could leave it in
+                // doubt; NaN for an infinite score where `ε` is one.
+                let count = *classes as f64;
+                let (high, low) = spread(count, *epsilon);
+                let value = count * score - high * score - low * score + epsilon;
+                let size = (count * score).abs() + *epsilon;
+                if !value.is_finite() || value.abs() > size * 2f64.powi(-40) {
+                    return value;
+                }
+                let products = [
+                    (count, score),
+                    (-high, score),
+                    (-low, score),
+                    (*epsilon, 1.0),
+                ];
+                let terms = products.map(|(a, b)| ([a, b, 1.0, 1.0], 0));
+                match super::softmax::sign(&Total::of_scaled(&terms)) {
+                    None => 0.0,
+                    Some(true) => -f64::MIN_POSITIVE,
+                    Some(false) => f64::MIN_POSITIVE,
+                }
+            }
             _ => 0.0,
         }
     }
@@ -870,14 +932,9 @@ fn row_term(
         error: log.1,
         slack: bound,
     };
-    if let Mass::Dense(scores, _) = mass {
-        return dense_term(
-            &scores[r * classes..(r + 1) * classes],
-            d,
-            log,
-            power,
-            values,
-        );
+    if let Mass::Dense(scores, _, epsilon) = mass {
+        let row = &scores[r * classes..(r + 1) * classes];
+        return dense_term(row, *epsilon, d, log, power, values);
     }
     let unweighted = |weights: &[f64]| weights.get(r).copied().unwrap_or(1.0);
     if let (Mass::Index(_, weights), true) = (mass, power != 0 && top == Some(t)) {
@@ -911,9 +968,12 @@ fn row_term(
 /// A row of scores' term `T log S - Σ_c t_c d_c`, `T` their sum and `log` at
 /// `2^power` times itself: at that power where only the largest has a
 /// score, the term being `T log S` alone, and otherwise at its own, `log S`
-/// that small nothing beside the rest.
+/// that small nothing beside the rest. Smoothed by `ε`, the term times `C`,
+/// `C A log S - Σ_c C τ_c d_c`, with `C A = (C - C ε) T + C ε` and `C τ_c =
+/// (C - C ε) t_c + ε`.
 fn dense_term(
     row: &[f64],
+    epsilon: f64,
     d: &[(f64, f64)],
     log: Carried,
     power: i32,
@@ -921,6 +981,7 @@ fn dense_term(
 ) -> Term {
     let whole = super::carried_with(row, false);
     if power != 0
+        && epsilon == 0.0
         && row
             .iter()
             .zip(d)
@@ -931,10 +992,33 @@ fn dense_term(
             .map_or(Term::Exact, |total| Term::Carried(total, power));
     }
     let dot = dotted(d, Some(row), parts);
+    let smoothed = |total: Carried, uniform: Carried| {
+        // `(C - C ε) total + ε uniform`, the classes `C` the scale.
+        let classes = row.len() as f64;
+        let (high, low) = spread(classes, epsilon);
+        let mut sum = total.times(classes)?;
+        for factor in [-high, -low] {
+            sum = sum.merge(total.times(factor)?);
+        }
+        Some(sum.merge(uniform.times(epsilon)?))
+    };
+    let (mass, dot) = if epsilon == 0.0 {
+        (Some(whole), Some(dot))
+    } else {
+        let one = Carried {
+            sum: row.len() as f64,
+            error: 0.0,
+            slack: 0.0,
+        };
+        let uniform = dotted(d, None, parts);
+        (smoothed(whole, one), smoothed(dot, uniform))
+    };
     let total = log
         .times(2f64.powi(-power))
-        .and_then(|log| whole.product(log))
-        .map(|total| {
+        .zip(mass)
+        .and_then(|(log, mass)| mass.product(log))
+        .zip(dot)
+        .map(|(total, dot)| {
             total.merge(Carried {
                 sum: -dot.sum,
                 error: -dot.error,
@@ -1393,6 +1477,186 @@ fn smoothed<T: Element + Output>(
 
 /// [`smoothed`] in float64, each value rounded by `rounding`; a zero `g`
 /// times each slope's sign, a zero slope's `+0`.
+/// A row's masses under label smoothing, for its slopes `(A p_c - τ_c) g /
+/// count`: `A` and each `τ_c` as pairs with how far from them the exact
+/// ones may lie, and `C A` and each `C τ_c` as products of two floats for the
+/// whole numbers, `C` the classes.
+trait Masses {
+    /// The classes, `C`.
+    fn classes(&self) -> f64;
+    /// `A`, the masses' sum.
+    fn whole(&self) -> (Pair, f64);
+    /// `τ_c`.
+    fn tau(&self, c: usize) -> (Pair, f64);
+    /// `C A`, as products.
+    fn whole_products(&self) -> Vec<(f64, f64)>;
+    /// `C τ_c`, as products.
+    fn target_products(&self, c: usize) -> [(f64, f64); 4];
+}
+
+/// A row of class `t` under [`Smoothing`].
+struct Indexed<'a>(&'a Smoothing, usize);
+
+impl Masses for Indexed<'_> {
+    fn classes(&self) -> f64 {
+        self.0.classes
+    }
+
+    fn whole(&self) -> (Pair, f64) {
+        self.0.pairs[self.1][0]
+    }
+
+    fn tau(&self, c: usize) -> (Pair, f64) {
+        if c == self.1 {
+            self.0.pairs[self.1][1]
+        } else {
+            self.0.pairs[c][2]
+        }
+    }
+
+    fn whole_products(&self) -> Vec<(f64, f64)> {
+        self.0.whole(self.1).to_vec()
+    }
+
+    fn target_products(&self, c: usize) -> [(f64, f64); 4] {
+        self.0.target(self.1, c)
+    }
+}
+
+/// A row of finite scores `t` smoothed by `ε`: `τ_c = (1 - ε) t_c + ε / C`,
+/// `C τ_c = C t_c - (C ε) t_c + ε`, and `C A = (C - C ε) T + C ε` for `T`
+/// the scores' sum, exactly as the floats its whole numbers hold.
+struct Scored<'a> {
+    scores: &'a [f64],
+    epsilon: f64,
+    classes: f64,
+    spread: (f64, f64),
+    whole: Vec<(f64, f64)>,
+    pair: (Pair, f64),
+}
+
+impl<'a> Scored<'a> {
+    fn new(scores: &'a [f64], epsilon: f64) -> Self {
+        let classes = scores.len() as f64;
+        let spread = spread(classes, epsilon);
+        let terms: Vec<_> = scores.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
+        let mut whole = Vec::new();
+        for (part, place) in super::softmax::halves(Total::of_scaled(&terms)) {
+            // A whole number of at most 32 bits at a place no lower than the
+            // scores' least, which a float holds.
+            let part = super::softmax::scaled(part, place);
+            whole.extend([(classes, part), (-spread.0, part), (-spread.1, part)]);
+        }
+        whole.push((epsilon, classes));
+        let pair = over_classes(&whole, classes);
+        Self {
+            scores,
+            epsilon,
+            classes,
+            spread,
+            whole,
+            pair,
+        }
+    }
+}
+
+impl Masses for Scored<'_> {
+    fn classes(&self) -> f64 {
+        self.classes
+    }
+
+    fn whole(&self) -> (Pair, f64) {
+        self.pair
+    }
+
+    fn tau(&self, c: usize) -> (Pair, f64) {
+        over_classes(&self.target_products(c), self.classes)
+    }
+
+    fn whole_products(&self) -> Vec<(f64, f64)> {
+        self.whole.clone()
+    }
+
+    fn target_products(&self, c: usize) -> [(f64, f64); 4] {
+        let t = self.scores[c];
+        [
+            (self.classes, t),
+            (-self.spread.0, t),
+            (-self.spread.1, t),
+            (self.epsilon, 1.0),
+        ]
+    }
+}
+
+/// One row of scores' slopes in its logits under label smoothing `ε`,
+/// `(A p_c - τ_c) g / count` for `τ_c = (1 - ε) t_c + ε / C` and their sum
+/// `A`, each rounded once to `T`, as [`smoothed_wide`] takes those of a row
+/// of class indices. Where a score is not finite, `τ` as float64 makes it of
+/// each, and the slopes as float64 forms them.
+pub(crate) fn scored_slopes<T: Element + Output>(
+    z: &[T],
+    scores: &[T],
+    epsilon: f64,
+    (g, count): (f64, f64),
+    out: &mut [T],
+) {
+    let rounding = Rounding::of::<T>();
+    let plain: Vec<f64> = z.iter().map(|v| v.wide()).collect();
+    let row: Vec<f64> = scores.iter().map(|v| v.wide()).collect();
+    let mut values = vec![0.0; z.len()];
+    if row.iter().all(|t| t.is_finite()) {
+        let masses = Scored::new(&row, epsilon);
+        let (mut d, mut e, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+        masses_wide(
+            &plain,
+            &masses,
+            (g, (count, 0.0)),
+            (&mut d, &mut e, &mut pending),
+            &rounding,
+            &mut values,
+        );
+    } else {
+        let classes = z.len() as f64;
+        let tau: Vec<f64> = row
+            .iter()
+            .map(|&t| (1.0 - epsilon) * t + epsilon / classes)
+            .collect();
+        let whole: f64 = tau.iter().sum();
+        let m = plain.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
+        let total: f64 = plain.iter().map(|&v| (v - m).exp()).sum();
+        for ((value, &v), &tau) in values.iter_mut().zip(&plain).zip(&tau) {
+            *value = (whole * ((v - m).exp() / total) - tau) * g / count;
+        }
+    }
+    for (cell, &value) in out.iter_mut().zip(&values) {
+        *cell = T::narrow(value);
+    }
+}
+
+/// [`smoothed_wide`] for any [`Masses`].
+fn masses_wide(
+    z: &[f64],
+    masses: &impl Masses,
+    (g, count): (f64, (f64, f64)),
+    scratch: (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
+    rounding: &Rounding,
+    out: &mut [f64],
+) {
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
+    let nan = z.iter().any(|v| v.is_nan());
+    if nan || m.is_infinite() || !g.is_finite() {
+        return smoothed_special(z, (m, nan), masses, (g, count), rounding, out);
+    }
+    // A zero `g` times each slope's sign: the slopes for one, then times it.
+    let factor = if g == 0.0 { 1.0 } else { g };
+    smoothed_row(z, m, masses, (factor, count), scratch, rounding, out);
+    if g == 0.0 {
+        for value in out.iter_mut() {
+            *value *= g;
+        }
+    }
+}
+
 fn smoothed_wide(
     z: &[f64],
     target: usize,
@@ -1406,38 +1670,16 @@ fn smoothed_wide(
         out.fill(0.0 * g);
         return;
     }
-    let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
-    let nan = z.iter().any(|v| v.is_nan());
-    if nan || m.is_infinite() || !g.is_finite() {
-        return smoothed_special(z, target, (m, nan), smoothing, (g, count), rounding, out);
-    }
-    // A zero `g` times each slope's sign: the slopes for one, then times it.
-    let factor = if g == 0.0 { 1.0 } else { g };
-    smoothed_row(
-        z,
-        target,
-        m,
-        smoothing,
-        (factor, count),
-        scratch,
-        rounding,
-        out,
-    );
-    if g == 0.0 {
-        for value in out.iter_mut() {
-            *value *= g;
-        }
-    }
+    let masses = Indexed(smoothing, target);
+    masses_wide(z, &masses, (g, count), scratch, rounding, out);
 }
 
 /// [`smoothed_wide`] for a finite row, its largest logit `m`, beside a finite
 /// `g` that is not zero.
-#[allow(clippy::too_many_arguments)]
 fn smoothed_row(
     z: &[f64],
-    target: usize,
     m: f64,
-    smoothing: &Smoothing,
+    masses: &impl Masses,
     (g, (count, under)): (f64, (f64, f64)),
     (d, e, pending): (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
     rounding: &Rounding,
@@ -1453,14 +1695,8 @@ fn smoothed_row(
             two_sum(v, -m)
         }
     }));
-    let [(whole, whole_bound), (own, own_bound), _] = smoothing.pairs[target];
-    let tau = |c: usize| {
-        if c == target {
-            (own, own_bound)
-        } else {
-            smoothing.pairs[c][2]
-        }
-    };
+    let (whole, whole_bound) = masses.whole();
+    let tau = |c: usize| masses.tau(c);
     pending.clear();
     match rounding.plain {
         Some(settle) if under == 0.0 => {
@@ -1542,15 +1778,7 @@ fn smoothed_row(
         }
     }
     if !pending.is_empty() {
-        smoothed_exact(
-            d,
-            target,
-            smoothing,
-            (g, (count, under)),
-            pending,
-            rounding,
-            out,
-        );
+        smoothed_exact(d, masses, (g, (count, under)), pending, rounding, out);
     }
 }
 
@@ -1563,16 +1791,15 @@ fn smoothed_row(
 #[inline(never)]
 fn smoothed_exact(
     d: &[(f64, f64)],
-    t: usize,
-    smoothing: &Smoothing,
+    masses: &impl Masses,
     (g, (count, under)): (f64, (f64, f64)),
     pending: &[usize],
     rounding: &Rounding,
     out: &mut [f64],
 ) {
     let mut pending = pending.to_vec();
-    let whole = smoothing.whole(t);
-    let classes = smoothing.classes;
+    let whole = masses.whole_products();
+    let classes = masses.classes();
     for level in 0..=LIMBS.len() {
         let last = level == LIMBS.len();
         let terms: Vec<_> = d.iter().map(|&pair| term(pair, level)).collect();
@@ -1598,7 +1825,7 @@ fn smoothed_exact(
             [divisor(1.0), divisor(-1.0)]
         };
         pending.retain(|&c| {
-            let target = smoothing.target(t, c);
+            let target = masses.target_products(c);
             // `(C A e_c - C τ_c S) g`, `e_c` at `side` and `S` at `other`.
             let numerator = |side: f64, other: f64| {
                 let mut parts = Vec::new();
@@ -1647,20 +1874,19 @@ fn smoothed_exact(
 #[inline(never)]
 fn smoothed_special(
     z: &[f64],
-    t: usize,
     (m, nan): (f64, bool),
-    smoothing: &Smoothing,
+    masses: &impl Masses,
     (g, (count, under)): (f64, (f64, f64)),
     rounding: &Rounding,
     out: &mut [f64],
 ) {
     let infinities = z.iter().filter(|&&v| v == f64::INFINITY).count();
     let rounded = |products: &[(f64, f64)]| {
-        products.iter().map(|&(a, b)| a * b).sum::<f64>() / smoothing.classes
+        products.iter().map(|&(a, b)| a * b).sum::<f64>() / masses.classes()
     };
-    let whole = smoothing.whole(t);
+    let whole = masses.whole_products();
     for (c, cell) in out.iter_mut().enumerate() {
-        let target = smoothing.target(t, c);
+        let target = masses.target_products(c);
         let infinite = z[c] == f64::INFINITY && m == f64::INFINITY;
         let value = if nan {
             f64::NAN
@@ -1688,7 +1914,7 @@ fn smoothed_special(
             *cell = if numerator.positive == numerator.negative {
                 0.0 * g
             } else {
-                let classes = smoothing.classes;
+                let classes = masses.classes();
                 let divisor = [([k, classes, count, 1.0], 0), ([k, classes, under, 1.0], 0)];
                 (rounding.quotient)(numerator, Total::of_scaled(&divisor))
             };

@@ -174,11 +174,17 @@ fn index_entropy(
 }
 
 /// Cross entropy's loss against a score per class `targets`, in the logits'
-/// dtype, from the logits themselves: each row's `Σ_c t_c (log S - d_c)`,
-/// over the rows for a mean (see [`entropy_losses`]).
+/// dtype, from the logits themselves: each row's `Σ_c τ_c (log S - d_c)`,
+/// `τ_c = (1 - ε) t_c + ε / C` for the label smoothing `ε`, over the rows
+/// for a mean (see [`entropy_losses`]).
 ///
 /// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
-fn dense_entropy(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result<Tensor> {
+fn dense_entropy(
+    predictions: &Tensor,
+    targets: &Tensor,
+    reduction: &str,
+    smoothing: f64,
+) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum::Mass;
     check_reduction(reduction, false)?;
     let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
@@ -216,7 +222,7 @@ fn dense_entropy(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Res
             .collect(),
         _ => t.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
     };
-    let mass = Mass::Dense(&scores, classes);
+    let mass = Mass::Dense(&scores, classes, smoothing);
     entropy_tensor(predictions, classes, &mass, reduction, (rows as f64, 0.0))
 }
 
@@ -302,7 +308,7 @@ pub fn cross_entropy_loss(
     targets: &Tensor,
     reduction: &str,
 ) -> Result<Tensor> {
-    cross_entropy_loss_with(predictions, targets, reduction, None)
+    cross_entropy_loss_with(predictions, targets, reduction, None, 0.0)
 }
 
 /// [`cross_entropy_loss`] with each row weighed by `rows`, where its targets
@@ -313,6 +319,7 @@ fn cross_entropy_loss_with(
     targets: &Tensor,
     reduction: &str,
     rows: Option<RowWeights>,
+    smoothing: f64,
 ) -> Result<Tensor> {
     // Validate inputs
     validate_classification_inputs(predictions, targets, false)?;
@@ -365,7 +372,7 @@ fn cross_entropy_loss_with(
             let one_hot = targets_one_hot
                 .as_ref()
                 .expect("dense targets prepared above");
-            dense_entropy(predictions, one_hot, reduction)?
+            dense_entropy(predictions, one_hot, reduction, smoothing)?
         }
     };
 
@@ -388,6 +395,7 @@ fn cross_entropy_loss_with(
             targets: targets_one_hot.map(|t| t.detach()),
             target_indices: index_targets.then(|| targets.detach()),
             rows,
+            smoothing,
         });
 
         let mut loss_with_grad = loss.requires_grad_(true);
@@ -465,8 +473,34 @@ pub fn cross_entropy(
     reduction: &str,
     dim: usize,
 ) -> Result<Tensor> {
+    cross_entropy_smoothed(input, target, reduction, dim, 0.0)
+}
+
+/// [`cross_entropy`] against a score per class `t`, trained against `(1 -
+/// label_smoothing) t_c + label_smoothing / C` over the `C` classes: the
+/// loss and both gradients from the logits, each the float nearest its
+/// exact value, the smoothed targets never rounded. Class indices are
+/// smoothed by [`cross_entropy_rows`].
+pub fn cross_entropy_smoothed(
+    input: &Tensor,
+    target: &Tensor,
+    reduction: &str,
+    dim: usize,
+    label_smoothing: f64,
+) -> Result<Tensor> {
+    if !(0.0..=1.0).contains(&label_smoothing) {
+        return Err(MinitensorError::invalid_argument(format!(
+            "cross_entropy label_smoothing must be in [0, 1], got {label_smoothing}"
+        )));
+    }
+    let indices = matches!(target.dtype(), DataType::Int32 | DataType::Int64);
+    if label_smoothing != 0.0 && indices {
+        return Err(MinitensorError::invalid_operation(
+            "cross_entropy smooths class indices through cross_entropy_rows",
+        ));
+    }
     let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
-    let loss = cross_entropy_loss(&pred_2d, &tgt_flat, reduction)?;
+    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, None, label_smoothing)?;
     restored(loss, input, dim, reduction)
 }
 
@@ -508,7 +542,7 @@ pub fn cross_entropy_rows(
         };
         rows.smoothing = Some(smoothing);
     }
-    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows))?;
+    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows), 0.0)?;
     restored(loss, input, dim, reduction).map(Some)
 }
 

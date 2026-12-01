@@ -512,7 +512,7 @@ fn value_slice<T: Element + Output, const FMA: bool>(
                     .is_none()
         });
         if !pending.is_empty() {
-            exact_log_targets(z, d, m, top, kept, pending, (-1.0, 1.0), out);
+            exact_log_targets(z, d, m, top, kept, pending, (-1.0, 1.0, 0.0), out);
         }
         return;
     }
@@ -896,7 +896,7 @@ pub(super) fn pair_sum(terms: &[Pair]) -> Pair {
 
 /// `x 2^power`, exactly while it stays normal.
 #[inline(always)]
-fn scaled(mut x: f64, mut power: i32) -> f64 {
+pub(super) fn scaled(mut x: f64, mut power: i32) -> f64 {
     while power != 0 {
         let step = power.clamp(-1000, 1000);
         // `2^step` from its bits.
@@ -1585,6 +1585,7 @@ fn exact_log_slice<T: Element + Output>(
 /// an entry without a share, `p_c = 0`, `-t_c` in its logit and `+inf` in its
 /// target. A zero, infinite or NaN `g` times each slope's exact value, a
 /// zero slope `+0`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dense_entropy_slopes<T: Element + Output>(
     logits: &[T],
     targets: &[T],
@@ -1593,6 +1594,7 @@ pub(crate) fn dense_entropy_slopes<T: Element + Output>(
     count: f64,
     shifted: Shifted<T>,
     wanted: [bool; 2],
+    epsilon: f64,
 ) -> [Vec<T>; 2] {
     let len = logits.len();
     let mut outs = wanted.map(|want| {
@@ -1624,22 +1626,35 @@ pub(crate) fn dense_entropy_slopes<T: Element + Output>(
                     std::slice::from_raw_parts_mut(parts[which].start().add(r * classes), classes)
                 })
             });
-            let row = (&logits[span.clone()], &targets[span], g, count, shifted);
-            dense_slopes(row, &mut scratch, [gz, gt]);
+            let (z, t) = (&logits[span.clone()], &targets[span]);
+            if epsilon == 0.0 {
+                dense_slopes((z, t, g, count, shifted, 0.0), &mut scratch, [gz, gt]);
+                continue;
+            }
+            // Smoothed, the logits' slopes `(A p_c - τ_c) g / count` as those
+            // of class indices are (see `scored_slopes`), and the targets'
+            // `(1 - ε) (log S - d_c) g / count`.
+            if let Some(gz) = gz {
+                super::entropy::scored_slopes(z, t, epsilon, (g, count), gz);
+            }
+            if gt.is_some() {
+                dense_slopes((z, t, g, count, shifted, epsilon), &mut scratch, [None, gt]);
+            }
         }
     });
     outs
 }
 
 /// A dense row: its logits and targets, its incoming gradient, the count,
-/// and [`Shifted`].
-type Dense<'a, T> = (&'a [T], &'a [T], f64, f64, Shifted<T>);
+/// [`Shifted`], and the label smoothing `ε`, which scales the targets'
+/// slopes by `1 - ε`.
+type Dense<'a, T> = (&'a [T], &'a [T], f64, f64, Shifted<T>, f64);
 
 /// One row's gradients: see [`dense_entropy_slopes`]. Where `g` is a zero,
 /// an infinity or NaN, the row's slopes themselves, rounded once, give each
 /// gradient's sign, and an exact zero slope `+0` times `g`.
 fn dense_slopes<T: Element + Output>(
-    (z, t, g, count, shifted): Dense<'_, T>,
+    (z, t, g, count, shifted, epsilon): Dense<'_, T>,
     scratch: &mut Scratch,
     mut outs: [Option<&mut [T]>; 2],
 ) {
@@ -1653,6 +1668,7 @@ fn dense_slopes<T: Element + Output>(
         if plain_g { g } else { 1.0 },
         if plain_g { count } else { 1.0 },
         shifted,
+        epsilon,
     );
     let fma = !cfg!(target_arch = "x86_64") || super::fused();
     if fma && !T::PLAIN {
@@ -1684,7 +1700,7 @@ fn dense_slopes<T: Element + Output>(
         for (c, cell) in out.iter_mut().enumerate() {
             let slope = cell.widen();
             let exact = if which == 1 {
-                shares(c) && shared == 1
+                (shares(c) && shared == 1) || epsilon == 1.0
             } else if !shares(c) {
                 t[c].wide() == 0.0
             } else if let Ok(total) = &whole {
@@ -1725,12 +1741,26 @@ fn dense_fma<T: Element + Output>(
 /// in plain float64, then pairs of floats, and whole numbers for the rest.
 #[inline(always)]
 fn dense_row<T: Element + Output, const FMA: bool>(
-    (z, t, g, count, shifted): Dense<'_, T>,
+    (z, t, g, count, shifted, epsilon): Dense<'_, T>,
     scratch: &mut Scratch,
     outs: &mut [Option<&mut [T]>; 2],
 ) {
     let n = z.len();
     let inverse = 1.0 / count;
+    // The targets' slopes' factor `(1 - ε) g` as a pair, `1 - ε` exactly the
+    // sum of two floats, within `2^-104 (|f_0| + |g|)` of itself: in slope
+    // units `stray` times the slope's size; none without smoothing.
+    let (keep, kept_low) = two_sum(1.0, -epsilon);
+    let head = g * keep;
+    let factor = (
+        head,
+        crate::ops::arithmetic::extended::error_of::<FMA>(g, keep, head) + g * kept_low,
+    );
+    let stray = if epsilon == 0.0 {
+        0.0
+    } else {
+        2f64.powi(-104) * (1.0 + g.abs() / head.abs())
+    };
     let Scratch {
         d,
         g: targets,
@@ -1788,10 +1818,14 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     pending.clear();
     if let Some(out) = gt.as_deref_mut() {
         for c in 0..n {
-            if shares(c) && shared > 1 {
+            if shares(c) && shared > 1 && epsilon != 1.0 {
                 pending.push(c);
             } else {
-                out[c] = T::narrow(if shares(c) { 0.0 } else { f64::INFINITY } * g);
+                // `1 - ε` of `-log 1 = 0` or `-log 0 = +inf`, or of anything
+                // where `ε` is one: an exact zero, `+0` times `g`, beside a
+                // share, and `0 inf`, NaN, without one.
+                let value = if shares(c) { 0.0 } else { f64::INFINITY };
+                out[c] = T::narrow(value * (keep + kept_low) * g);
             }
         }
     }
@@ -1891,8 +1925,14 @@ fn dense_row<T: Element + Output, const FMA: bool>(
             // than nothing.
             pending.retain(|&c| {
                 let (high, low) = d[c];
-                let value = ((log - high) - low) * g * inverse;
-                let bound = (2f64.powi(-46) * (log - high) + excess) * scale;
+                // Times `1 - ε` rounded, twice more within 2^-53 of itself.
+                let value = ((log - high) - low) * g * inverse * keep;
+                let bound = (2f64.powi(-46) * (log - high) + excess) * scale * keep
+                    + if epsilon == 0.0 {
+                        0.0
+                    } else {
+                        value.abs() * 2f64.powi(-51)
+                    };
                 let signed = (high, low) == (0.0, 0.0);
                 settled(value, bound, signed)
                     .map(|value| out[c] = value)
@@ -1996,25 +2036,37 @@ fn dense_row<T: Element + Output, const FMA: bool>(
             let scaled = (lifted && (high, low) == (0.0, 0.0)).then(|| {
                 let (rest, slack) = scaled_rest(d, top);
                 if rest.0 == 0.0 {
-                    return (g.abs() * inverse * slack < 2f64.powi(-80))
-                        .then(|| T::narrow(0.0 * g));
+                    return (factor.0.abs() * inverse * slack < 2f64.powi(-80))
+                        .then(|| T::narrow(0.0 * factor.0));
                 }
-                let bound = slack * (1.0 + 2f64.powi(-699)) + rest.0 * 2f64.powi(-699);
-                super::entropy::carried_at::<T>(rest, bound, g, (count, inverse), -SCALE)
+                // The factor's trailing part, below 2^-52 of its lead, in the
+                // bound.
+                let trailing = if factor.1 == 0.0 { 0.0 } else { 2f64.powi(-51) };
+                let bound =
+                    slack * (1.0 + 2f64.powi(-699)) + rest.0 * (2f64.powi(-699) + trailing + stray);
+                super::entropy::carried_at::<T>(rest, bound, factor.0, (count, inverse), -SCALE)
             });
             let s = log.add(Pair(-high, -low));
-            let bound = slack + s.0.abs() * 2f64.powi(-104);
+            let bound = slack + s.0.abs() * (2f64.powi(-104) + stray);
             let x = Pair(-high, -low);
             scaled
                 .flatten()
                 .or_else(|| {
                     (high != f64::MIN)
-                        .then(|| super::entropy::carried::<T, FMA>(s, bound, g, (count, inverse)))
+                        .then(|| {
+                            super::entropy::carried_by::<T, FMA>(
+                                s,
+                                bound,
+                                factor,
+                                (count, 0.0),
+                                inverse,
+                            )
+                        })
                         .flatten()
                 })
                 .or_else(|| {
                     // `-d_c` on a halfway point, which `log S` moves off.
-                    (high != f64::MIN)
+                    (high != f64::MIN && epsilon == 0.0)
                         .then(|| super::entropy::beside_point::<T>(x, most, g, (count, inverse)))
                         .flatten()
                 })
@@ -2022,7 +2074,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
                 .is_none()
         });
         if !pending.is_empty() {
-            exact_log_targets(z, d, m, top, kept, pending, (g, count), out);
+            exact_log_targets(z, d, m, top, kept, pending, (g, count, epsilon), out);
         }
     }
     let Some(out) = gz.as_deref_mut().filter(|_| !cold.is_empty()) else {
@@ -2160,7 +2212,7 @@ fn exact_log_targets<T: Element + Output>(
     top: Option<usize>,
     kept: &[usize],
     pending: &[usize],
-    (g, count): (f64, f64),
+    (g, count, epsilon): (f64, f64, f64),
     out: &mut [T],
 ) {
     let mut pending = pending.to_vec();
@@ -2204,6 +2256,13 @@ fn exact_log_targets<T: Element + Output>(
                 } else {
                     terms.push(([-d[c].0, g, 1.0, 1.0], 0));
                     terms.push(([-d[c].1, g, 1.0, 1.0], 0));
+                }
+                if epsilon != 0.0 {
+                    // `(1 - ε) g`: each product again, times `-ε`.
+                    let smoothed: Vec<_> = (terms.iter())
+                        .map(|&([a, b, c, _], place)| ([a, b, c, -epsilon], place))
+                        .collect();
+                    terms.extend(smoothed);
                 }
                 let value: T = Total::of_scaled(&terms)
                     .quotient(Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]));
