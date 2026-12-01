@@ -1291,13 +1291,16 @@ fn log_add_exp_in_doubt(value: f64, rest: f64) -> bool {
     !value.is_nan() & (below != above)
 }
 
-/// Binary cross entropy of a logit `x` against a target `t`, in float64 and
-/// rounded once: `(1 - t) x + log(1 + exp(-x))`, as `k |x| + log(1 + exp(-|x|))`
-/// for `k = 1 - t` where `x` is not negative and `t` below -- two terms that
-/// do not cancel for a target in `[0, 1]`. At an infinite logit the loss is
-/// `k |x|`, and nothing where `k` is.
+/// Binary cross entropy of a logit `x` against a target `t` in float64,
+/// `(1 - t) x + log(1 + exp(-x))` as `k |x| + log(1 + exp(-|x|))` for
+/// `k = 1 - t` where `x` is not negative and `t` below, and a bound on its
+/// error: `exp` and `log` are each within an ulp or two, so the second term
+/// is within 2^-50 of itself, and `k |x|` within 2^-52; the bound is 2^-48
+/// of their sizes, and `10^-130` more for the clamp, past which the second
+/// term, below `e^-300`, is taken as `log1p(e^-300)`. At an infinite logit
+/// the loss is `k |x|`, and nothing where `k` is.
 #[inline(always)]
-fn bce_with_logits_one<const FMA: bool>(x: f32, t: f32) -> f32 {
+fn bce_with_logits_parts<const FMA: bool>(x: f32, t: f32) -> (f64, f64) {
     let (xd, td) = (x as f64, t as f64);
     let magnitude = xd.abs();
     // A comparison rather than `max`, so that a NaN stays one.
@@ -1313,7 +1316,34 @@ fn bce_with_logits_one<const FMA: bool>(x: f32, t: f32) -> f32 {
     let tail = log_core::<FMA, true>(u, c);
     let k = if xd >= 0.0 { 1.0 - td } else { td };
     let linear = if k == 0.0 { 0.0 } else { k * magnitude };
-    (linear + tail) as f32
+    const BOUND: f64 = 1.0 / 281_474_976_710_656.0; // 2^-48
+    const CLAMPED: f64 = 1e-130; // above e^-300
+    (linear + tail, (linear.abs() + tail) * BOUND + CLAMPED)
+}
+
+/// [`bce_with_logits_parts`] of each logit and target, into `values` and
+/// `bounds`.
+#[inline(always)]
+fn bce_with_logits_block<const FMA: bool>(
+    x: &[f32],
+    t: &[f32],
+    (values, bounds): (&mut [f64], &mut [f64]),
+) {
+    for (((value, bound), &x), &t) in values.iter_mut().zip(bounds).zip(x).zip(t) {
+        (*value, *bound) = bce_with_logits_parts::<FMA>(x, t);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn bce_with_logits_block_avx512(x: &[f32], t: &[f32], out: (&mut [f64], &mut [f64])) {
+    bce_with_logits_block::<true>(x, t, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn bce_with_logits_block_avx2(x: &[f32], t: &[f32], out: (&mut [f64], &mut [f64])) {
+    bce_with_logits_block::<true>(x, t, out)
 }
 
 /// `log(e^a + e^b)` and `log2(2^a + 2^b)` over float32 pairs, in float64 and
@@ -2263,12 +2293,6 @@ block_kernel2_fallback!(
     atan2_block_avx512,
     atan2_block_avx2
 );
-block_kernel2!(
-    bce_with_logits_block,
-    bce_with_logits_one,
-    bce_with_logits_block_avx512,
-    bce_with_logits_block_avx2
-);
 log_add_exp_kernel!(
     logaddexp_block,
     1.0,
@@ -2933,18 +2957,29 @@ impl F32Kernel {
     }
 
     /// Write the binary cross entropy of each logit of `x` against its
-    /// target in `t` into `out`; see `bce_with_logits_one`.
+    /// target in `t` into `values`, in float64, and a bound on its error
+    /// into `bounds`; see `bce_with_logits_parts`.
     #[inline]
-    pub(crate) fn bce_with_logits(self, x: &[f32], t: &[f32], out: &mut [MaybeUninit<f32>]) {
-        dispatch2!(
-            self,
-            x,
-            t,
-            out,
-            bce_with_logits_block,
-            bce_with_logits_block_avx512,
-            bce_with_logits_block_avx2
-        )
+    pub(crate) fn bce_with_logits(
+        self,
+        x: &[f32],
+        t: &[f32],
+        values: &mut [f64],
+        bounds: &mut [f64],
+    ) {
+        let out = (values, bounds);
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `select` returned this variant only after
+            // `is_x86_feature_detected!` confirmed avx512f on this CPU.
+            Backend::Avx512 => unsafe { bce_with_logits_block_avx512(x, t, out) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: as above, for avx2 and fma.
+            Backend::Avx2Fma => unsafe { bce_with_logits_block_avx2(x, t, out) },
+            #[cfg(target_arch = "aarch64")]
+            Backend::NativeFma => bce_with_logits_block::<true>(x, t, out),
+            Backend::Portable => bce_with_logits_block::<false>(x, t, out),
+        }
     }
 
     /// Write `log(exp(a[i]) + exp(b[i]))` into every element of `out`.

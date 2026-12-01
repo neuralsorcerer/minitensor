@@ -889,7 +889,9 @@ fn bce_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result
 /// from.
 ///
 /// Fusing the sigmoid in keeps every intermediate in range, so the loss needs no
-/// clamp and the gradient stays exact at any logit magnitude.
+/// clamp and the gradient stays exact at any logit magnitude. Each term, and
+/// each sum and mean, is the float nearest its exact value; see
+/// `bce_with_logits_values`.
 ///
 /// # Arguments
 /// * `logits` - Unnormalized scores; **not** probabilities
@@ -936,16 +938,20 @@ pub fn binary_cross_entropy_with_logits_loss(
         None => None,
     };
 
+    let divisor = match reduction {
+        "none" => None,
+        "sum" => Some(1.0),
+        "mean" => Some(logits.numel() as f64),
+        _ => return Err(invalid_reduction(reduction, false)),
+    };
     let logits_detached = logits.detach();
     let targets_detached = targets.detach();
-    let values = compute_bce_with_logits_elementwise(
+    let loss = bce_with_logits_values(
         &logits_detached,
         &targets_detached,
         pos_weight.as_ref(),
+        divisor,
     )?;
-
-    let n = values.numel() as f64;
-    let loss = reduce_detached(values, reduction, n, None)?;
 
     // The forward runs on detached data (the exact gradient comes from
     // BCEWithLogitsLossBackward), so gate on the inputs and turn grad back on

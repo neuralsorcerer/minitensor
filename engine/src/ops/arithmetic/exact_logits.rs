@@ -4,7 +4,13 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Binary cross entropy's gradients from logits, rounded once.
+//! Binary cross entropy from logits: its loss and gradients, rounded once.
+//!
+//! Each term of the loss was formed in float64 and rounded, and a sum or a
+//! mean was of the terms so rounded: a fifth of the float64 terms were not
+//! the float nearest the exact one, and more with a weight. Each term, and
+//! each sum and mean, is now the float nearest its exact value -- see
+//! [`logit_losses`].
 //!
 //! A term `(1 - t) x + (1 + (w - 1) t) softplus(-x)` of
 //! `binary_cross_entropy_with_logits`, `w` the positive class's weight, has
@@ -26,13 +32,15 @@
 //! of 64 bits: with what they may lack taken off and put on, and in more limbs
 //! until both ends round alike.
 
+use super::divergence::{Put, Quotient, Term, fold, settled_losses, settled_total, times};
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
-use super::{Carried, Element, Output, product_error, two_sum};
+use super::{Carried, Element, Output, Total, product_error, two_sum};
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
 };
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 /// Up to this size of a logit `u` is above 2^-866, and its pair within 2^-98
 /// of it; past it, `u` is below 2^-865.
@@ -534,4 +542,245 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: f64, count: f64) -> T {
         },
         at,
     )
+}
+
+/// `binary_cross_entropy_with_logits`'s loss for logits `x`, targets `t` and
+/// positive weights `w`, one each where there are none: each term
+/// `k |x| + c log1p(u)`, `u = e^-|x|`, `k = 1 - t` for a logit of zero or
+/// more and `w t` below, and `c = 1 - t + w t`, or with a divisor their
+/// total over it -- one for a sum, the count of terms for a mean -- as
+/// [`settled_losses`] rounds them.
+///
+/// For a target from 0 to 1 and a weight not negative neither part is
+/// negative, so nothing cancels: `k` is an exact pair and `c` the sum of
+/// two, `log1p(u)` a pair within 2^-94 of itself -- past [`FAR`] only its
+/// bound -- and the products are carried with their bounds. Float32 tries
+/// plain float64 first, within 2^-48 of the sizes of the parts. Where the
+/// bound does not settle the value it is taken in whole numbers. `c` is one
+/// where the weight is, whatever the target; where an operand is not finite
+/// the term is the formula's: NaN for a NaN, and at an infinite logit
+/// `k |x|`, nothing where `k` is.
+pub(crate) fn logit_losses<T: Element + Output>(
+    (x, t, w): (&[T], &[T], Option<&[T]>),
+    divisor: Option<f64>,
+) -> Vec<T> {
+    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let at = |i: usize| (x[i].wide(), t[i].wide(), w.map_or(1.0, |w| w[i].wide()));
+    let term = |i: usize, plain: bool| {
+        let (x, t, w) = at(i);
+        logit_term(x, t, w, plain, fma)
+    };
+    let exact = |run: Range<usize>, divisor: f64, quotient: Quotient| {
+        let terms: Vec<_> = run.map(at).collect();
+        exact_logit_losses(&terms, divisor, quotient)
+    };
+    settled_losses(x.len(), term, exact, divisor)
+}
+
+/// [`logit_losses`] for float32 without a weight, its plain float64 from
+/// the vectorized kernel: a term where the kernel's bound does not settle
+/// it, and a total where its terms' bounds do not, as [`logit_losses`]
+/// takes them.
+pub(crate) fn plain_logit_losses(x: &[f32], t: &[f32], divisor: Option<f64>) -> Vec<f32> {
+    const PIECE: usize = 256;
+    let kernel = crate::ops::simd::F32Kernel::select();
+    // Each piece of a run of terms in plain float64, with its bound.
+    let pieces = |run: Range<usize>, each: &mut dyn FnMut(usize, f64, f64)| {
+        let (mut values, mut bounds) = ([0.0; PIECE], [0.0; PIECE]);
+        for from in run.clone().step_by(PIECE) {
+            let to = (from + PIECE).min(run.end);
+            let (values, bounds) = (&mut values[..to - from], &mut bounds[..to - from]);
+            kernel.bce_with_logits(&x[from..to], &t[from..to], values, bounds);
+            for (k, (&value, &bound)) in values.iter().zip(bounds.iter()).enumerate() {
+                each(from + k, value, bound);
+            }
+        }
+    };
+    let Some(divisor) = divisor else {
+        let fill = |out: &mut [MaybeUninit<f32>]| {
+            crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
+                pieces(start..start + part.len(), &mut |i, value, bound| {
+                    let (low, high) = ((value - bound) as f32, (value + bound) as f32);
+                    part[i - start].write(if value.is_nan() || low.to_bits() == high.to_bits() {
+                        value as f32
+                    } else {
+                        logit_losses::<f32>((&x[i..=i], &t[i..=i], None), None)[0]
+                    });
+                });
+            });
+        };
+        // SAFETY: the chunks cover the output, and each element is written.
+        return unsafe { crate::ops::map::build_vec(x.len(), fill) };
+    };
+    if divisor == 0.0 {
+        return vec![f32::NAN];
+    }
+    const PER_TASK: usize = 1 << 12;
+    // Each block's total, and what its terms that are not finite add to.
+    let mut parts = vec![(Carried::default(), 0.0); x.len().div_ceil(PER_TASK)];
+    crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
+        let (mut total, mut outright) = (Carried::default(), 0.0);
+        let run = chunk * PER_TASK..((chunk + 1) * PER_TASK).min(x.len());
+        pieces(run, &mut |_, value, bound| {
+            if value.is_finite() {
+                let part = Carried {
+                    sum: value,
+                    error: 0.0,
+                    slack: bound,
+                };
+                total = total.merge(part);
+            } else {
+                outright += value;
+            }
+        });
+        cell[0] = (total, outright);
+    });
+    let (total, outright) = (parts.into_iter()).fold(
+        Default::default(),
+        |(total, outright): (Carried, f64), part| (total.merge(part.0), outright + part.1),
+    );
+    if outright != 0.0 {
+        // An infinity or NaN, over the divisor.
+        return vec![(outright / divisor) as f32];
+    }
+    match divided::<false>(total, (divisor, 1.0 / divisor)).and_then(rounded::<f32>) {
+        Some(value) => vec![value],
+        None => logit_losses::<f32>((x, t, None), Some(divisor)),
+    }
+}
+
+/// The term `k |x| + c log1p(u)` in plain float64, and the size of its
+/// parts, against which its roundings are measured -- `c`'s among them,
+/// where its two parts cancel. A NaN logit's is NaN whatever the
+/// coefficients, and a part whose coefficient is zero is nothing.
+#[inline(always)]
+fn plain_logit_loss(x: f64, t: f64, w: f64) -> (f64, f64) {
+    if x.is_nan() {
+        return (x, 0.0);
+    }
+    let magnitude = x.abs();
+    let tail = (-magnitude).exp().ln_1p();
+    let (keep, weighted) = (1.0 - t, w * t);
+    let k = if x >= 0.0 { keep } else { weighted };
+    let (c, spread) = if w == 1.0 {
+        (1.0, 1.0)
+    } else {
+        (keep + weighted, keep.abs() + weighted.abs())
+    };
+    let linear = if k == 0.0 { 0.0 } else { k * magnitude };
+    let curved = if c == 0.0 { 0.0 } else { c * tail };
+    (linear + curved, linear.abs() + spread * tail)
+}
+
+/// One term of [`logit_losses`] as the sum takes it.
+#[inline(always)]
+fn logit_term(x: f64, t: f64, w: f64, plain: bool, fma: bool) -> Term {
+    if !(x.is_finite() & t.is_finite() & w.is_finite()) {
+        // NaN, an infinity or zero.
+        return Term::Outright(plain_logit_loss(x, t, w).0);
+    }
+    if plain {
+        let (value, size) = plain_logit_loss(x, t, w);
+        return Term::Carried(Carried {
+            sum: value,
+            error: 0.0,
+            // And what an exponential that underflows may lose.
+            slack: size * 2f64.powi(-48) + 2f64.powi(-1000),
+        });
+    }
+    let weighted = w * t;
+    let large = 2f64.powi(990);
+    let split = (w == 0.0) | (t == 0.0) | in_range(weighted);
+    if (x.abs() >= large) | (t.abs() >= large) | !split {
+        return Term::Exact;
+    }
+    // `1 - t` and `w t` as exact pairs.
+    let (keep, keep_low) = two_sum(1.0, -t);
+    let (keep, weighted) = (
+        Pair(keep, keep_low),
+        Pair(weighted, product_error(w, t, weighted)),
+    );
+    let magnitude = x.abs();
+    let (tail, bound) = if magnitude <= FAR {
+        let tail = if fma {
+            ln_1p_pair::<true>(exp_pair::<true>(Pair(-magnitude, 0.0)))
+        } else {
+            ln_1p_pair::<false>(exp_pair::<false>(Pair(-magnitude, 0.0)))
+        };
+        (tail, tail.0 * 2f64.powi(-94))
+    } else {
+        // Below `u`, which is below 2^-865.
+        (Pair(0.0, 0.0), 2f64.powi(-865))
+    };
+    let k = if x >= 0.0 { keep } else { weighted };
+    let Some(mut total) = times(magnitude, k, 0.0) else {
+        return Term::Exact;
+    };
+    let parts = if w == 1.0 {
+        [1.0, 0.0, 0.0, 0.0]
+    } else {
+        [keep.0, keep.1, weighted.0, weighted.1]
+    };
+    for part in parts.into_iter().filter(|&part| part != 0.0) {
+        let Some(curved) = times(part, tail, part.abs() * bound) else {
+            return Term::Exact;
+        };
+        total = total.merge(curved);
+    }
+    Term::Carried(total)
+}
+
+/// [`logit_losses`]'s total of `terms` over `divisor` in whole numbers (see
+/// [`settled_total`]): `k |x|` and `c` exactly, and `log1p(u)` to as many
+/// limbs as it takes; past [`BEYOND`] a positive number below 2^-4298. A
+/// term at an infinite logit is nothing: it reaches here only where its `k`
+/// is.
+#[cold]
+#[inline(never)]
+fn exact_logit_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
+    let (mut exact, mut tails) = (Vec::new(), Vec::new());
+    for &(x, t, w) in terms.iter().filter(|(x, ..)| x.is_finite()) {
+        let magnitude = x.abs();
+        if x >= 0.0 {
+            exact.extend([
+                ([magnitude, 1.0, 1.0, 1.0], 0),
+                ([-t, magnitude, 1.0, 1.0], 0),
+            ]);
+        } else {
+            exact.push(([w, t, magnitude, 1.0], 0));
+        }
+        fold(&mut exact);
+        let factors = if w == 1.0 {
+            vec![(1.0, 0)]
+        } else {
+            super::softmax::halves(Total::of_scaled(&[
+                ([1.0, 1.0, 1.0, 1.0], 0),
+                ([-t, 1.0, 1.0, 1.0], 0),
+                ([w, t, 1.0, 1.0], 0),
+            ]))
+        };
+        if !factors.is_empty() {
+            tails.push((magnitude, factors));
+        }
+    }
+    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+        for (magnitude, factors) in &tails {
+            let sizes: Vec<_> = factors.iter().map(|&(part, at)| (part.abs(), at)).collect();
+            if *magnitude > BEYOND {
+                // Between zero and 2^-4298: its middle, and all of it as
+                // what it may lack.
+                let tiny = Wide::cut(vec![1], -4299, 1);
+                let all: Vec<_> = sizes.iter().map(|&(part, at)| (part, at - reach)).collect();
+                put(&tiny, factors, &all);
+                continue;
+            }
+            let u = if *magnitude == 0.0 {
+                Wide::of(1.0)
+            } else {
+                exp_wide((*magnitude, 0.0), l)
+            };
+            put(&log1p_wide(&u, l), factors, &sizes);
+        }
+    };
+    settled_total(&exact, (&[], &[]), &wides, divisor, quotient)
 }

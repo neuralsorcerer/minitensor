@@ -14,8 +14,8 @@ is now the float nearest the exact sum of the terms `reduction="none"` gives
 over the count. `cross_entropy`'s mean is the float nearest the exact mean of
 its rows' losses from the logits themselves, which
 `test_cross_entropy_loss_rounds_once` checks, and the means of `kl_div`,
-`log_cosh_loss` and `binary_cross_entropy` the float nearest those of their
-exact terms, which their own `..._rounds_once` tests check.
+`log_cosh_loss` and both binary cross entropies the float nearest those of
+their exact terms, which their own `..._rounds_once` tests check.
 """
 
 from __future__ import annotations
@@ -58,18 +58,7 @@ def _logits(rng, dtype):
     )
 
 
-def _pairs(rng, dtype):
-    n = int(rng.integers(3, 300))
-    return (
-        mt.Tensor(rng.standard_normal(n) * 2, dtype=dtype),
-        mt.Tensor(rng.standard_normal(n) * 2, dtype=dtype),
-    )
-
-
-LOSSES = {
-    "focal_loss": (F.focal_loss, _logits),
-    "binary_cross_entropy_with_logits": (F.binary_cross_entropy_with_logits, _pairs),
-}
+LOSSES = {"focal_loss": (F.focal_loss, _logits)}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

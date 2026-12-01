@@ -4,7 +4,6 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use crate::ops::map::{VECTOR_F32_PAR_THRESHOLD, outputs_per_task, par_out_chunks};
 use crate::{
     error::{MinitensorError, Result},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -90,65 +89,49 @@ pub(crate) fn mean_over(tensor: &Tensor, count: f64) -> Result<Tensor> {
     ))
 }
 
-/// Elementwise binary cross entropy from logits, `w` the positive weight
-/// (one without it):
+/// Binary cross entropy from logits, `w` the positive weight (one without
+/// it):
 ///
 /// ```text
 /// loss = (1 - t) x + c softplus(-x),   c = (1 - t) + w t
 ///      = k |x| + c log(1 + exp(-|x|)), k = 1 - t for x >= 0, w t below
 /// ```
 ///
-/// The second form is the same number, and for a target in `[0, 1]` and a
-/// weight not negative its two terms are not negative: nothing cancels. The
-/// first cancelled where the logit is negative and the target near zero --
-/// `(1 - t) x` near `x` against `softplus(-x)` near `-x` -- and at a logit of
-/// -20 against a target of 0 the loss of 2.06e-9 came out with the error of a
-/// number near 20, some 10^9 ulps. `exp` is only ever taken of a number that
-/// is not positive, so nothing overflows, and no sigmoid is formed to
-/// saturate: the obvious `-t log(sigmoid(x)) - (1 - t) log(1 - sigmoid(x))`
-/// reached `log(0)` by `|x| = 89` in float32 and had to be clamped, losing the
+/// Each term for no divisor, and otherwise their total over it -- one for a
+/// sum, the count of terms for a mean -- the float nearest its exact value;
+/// see `arithmetic::exact_sum::logit_losses`. The second form is the same
+/// number, and for a target in `[0, 1]` and a weight not negative its two
+/// terms are not negative: nothing cancels. The first cancelled where the
+/// logit is negative and the target near zero -- `(1 - t) x` near `x`
+/// against `softplus(-x)` near `-x` -- and at a logit of -20 against a
+/// target of 0 the loss of 2.06e-9 came out with the error of a number near
+/// 20, some 10^9 ulps. `exp` is only ever taken of a number that is not
+/// positive, so nothing overflows, and no sigmoid is formed to saturate: the
+/// obvious `-t log(sigmoid(x)) - (1 - t) log(1 - sigmoid(x))` reached
+/// `log(0)` by `|x| = 89` in float32 and had to be clamped, losing the
 /// gradient.
 ///
-/// A float32 loss is taken in float64 and narrowed once, through a
-/// vectorized kernel where there is no weight. At an infinite logit the loss
-/// is `k |x|`, and nothing where `k` is: a target of one against `+inf` is a
-/// perfect prediction.
-pub(crate) fn compute_bce_with_logits_elementwise(
+/// Float32 without a weight tries plain float64 from a vectorized kernel
+/// first. At an infinite logit the loss is `k |x|`, and nothing where `k`
+/// is: a target of one against `+inf` is a perfect prediction. A mean over
+/// no terms is NaN.
+pub(crate) fn bce_with_logits_values(
     logits: &Tensor,
     targets: &Tensor,
     pos_weight: Option<&Tensor>,
+    divisor: Option<f64>,
 ) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{logit_losses, plain_logit_losses};
     let missing = || MinitensorError::internal_error("binary_cross_entropy_with_logits: a slice");
     let data = match logits.dtype() {
         DataType::Float32 => {
             let x = logits.data().as_f32_slice().ok_or_else(missing)?;
             let t = targets.data().as_f32_slice().ok_or_else(missing)?;
             let values = match pos_weight {
-                None => {
-                    let kernel = crate::ops::simd::F32Kernel::select();
-                    // SAFETY: the block closure is one `F32Kernel` method
-                    // call, which writes every element of the block.
-                    unsafe {
-                        crate::ops::map::binary_map_blocks_threshold(
-                            x,
-                            t,
-                            VECTOR_F32_PAR_THRESHOLD,
-                            crate::ops::map::PAR_CHUNK,
-                            |x, t, out| kernel.bce_with_logits(x, t, out),
-                        )
-                    }
-                }
+                None => plain_logit_losses(x, t, divisor),
                 Some(w) => {
                     let w = w.data().as_f32_slice().ok_or_else(missing)?;
-                    let mut values = vec![0f32; x.len()];
-                    par_out_chunks(&mut values, outputs_per_task(3), &|offset, block| {
-                        for (i, o) in block.iter_mut().enumerate() {
-                            let at = offset + i;
-                            let term = bce_logit_term(x[at].into(), t[at].into(), w[at].into());
-                            *o = term as f32;
-                        }
-                    });
-                    values
+                    logit_losses((x, t, Some(w)), divisor)
                 }
             };
             TensorData::from_vec::<f32>(values, DataType::Float32, logits.device())
@@ -159,13 +142,7 @@ pub(crate) fn compute_bce_with_logits_elementwise(
             let w = pos_weight
                 .map(|w| w.data().as_f64_slice().ok_or_else(missing))
                 .transpose()?;
-            let mut values = vec![0f64; x.len()];
-            par_out_chunks(&mut values, outputs_per_task(3), &|offset, block| {
-                for (i, o) in block.iter_mut().enumerate() {
-                    let at = offset + i;
-                    *o = bce_logit_term(x[at], t[at], w.map_or(1.0, |w| w[at]));
-                }
-            });
+            let values = logit_losses((x, t, w), divisor);
             TensorData::from_vec::<f64>(values, DataType::Float64, logits.device())
         }
         _ => {
@@ -174,30 +151,18 @@ pub(crate) fn compute_bce_with_logits_elementwise(
             ));
         }
     };
-
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        logits.shape().clone()
+    };
     Ok(Tensor::new(
         Arc::new(data),
-        logits.shape().clone(),
+        shape,
         logits.dtype(),
         logits.device(),
         false,
     ))
-}
-
-/// One term of [`compute_bce_with_logits_elementwise`] in float64:
-/// `k |x| + c log(1 + exp(-|x|))`. A NaN logit is NaN whatever the
-/// coefficients.
-#[inline(always)]
-fn bce_logit_term(x: f64, t: f64, w: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let magnitude = x.abs();
-    let tail = (-magnitude).exp().ln_1p();
-    let k = if x >= 0.0 { 1.0 - t } else { w * t };
-    let c = (1.0 - t) + w * t;
-    let linear = if k == 0.0 { 0.0 } else { k * magnitude };
-    linear + if c == 0.0 { 0.0 } else { c * tail }
 }
 
 #[cfg(test)]

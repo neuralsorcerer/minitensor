@@ -12,8 +12,9 @@ zero, the first term is near `x` and the second near `-x`, and their sum --
 the small loss of a confident, correct prediction -- came out with the error
 of a number the size of `x`: at a logit of -20 against a target of 0 the loss
 is 2.06e-9 and was some 10^9 ulps out. It is now `k |x| + c log1p(exp(-|x|))`,
-the same number written as two terms that do not cancel, and a float32 loss
-is taken in float64 and narrowed once.
+the same number written as two terms that do not cancel, and each term the
+float nearest its exact value, which
+`test_binary_cross_entropy_with_logits_loss_rounds_once` checks.
 """
 
 from __future__ import annotations
@@ -74,9 +75,9 @@ def test_every_term_is_the_two_term_form(dtype, weighted):
             for a, b, c in zip(x, t, w)
         ]
     )
+    # Within half an ulp of the float64 form, and its few roundings.
     if dtype == "float32":
-        # Taken in float64 and narrowed once.
-        np.testing.assert_array_equal(got, want.astype(np.float32))
+        np.testing.assert_allclose(got, want, rtol=2.0**-24 + 2.0**-50, atol=2.0**-150)
     else:
         np.testing.assert_allclose(got, want, rtol=4e-16, atol=0)
 

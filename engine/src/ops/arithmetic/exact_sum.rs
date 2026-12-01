@@ -69,7 +69,7 @@ pub(crate) use self::log_cosh::log_cosh_losses;
 
 #[path = "exact_logits.rs"]
 mod logits;
-pub(crate) use self::logits::logit_slopes;
+pub(crate) use self::logits::{logit_losses, logit_slopes, plain_logit_losses};
 
 #[path = "exact_pool.rs"]
 mod pool;
