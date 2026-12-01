@@ -28,7 +28,6 @@ use crate::{
         arithmetic::{add, mul, neg, sub},
         loss::{check_finite_parameter, invalid_reduction, reduce_loss},
         reduction::norm,
-        selection::where_op,
         util::create_scalar_tensor,
     },
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -182,6 +181,11 @@ fn pairwise_distance(x1: &Tensor, x2: &Tensor, p: f64, eps: f64) -> Result<Tenso
 ///
 /// `target` is `+1` where `x1` should rank higher and `-1` where `x2` should,
 /// so the loss is zero exactly when the ranking is right by at least `margin`.
+/// Each term, and for a sum or a mean their total, is the float nearest its
+/// exact value, `margin` taken as given; see
+/// `arithmetic::exact_sum::ranking_losses`. So is each gradient, `-target`,
+/// `target` and `x2 - x1` where the term counts -- above zero exactly --
+/// times the incoming gradient over the divisor; see [`RankingBackward`].
 pub fn margin_ranking_loss(
     x1: &Tensor,
     x2: &Tensor,
@@ -196,15 +200,37 @@ pub fn margin_ranking_loss(
         "margin_ranking_loss",
         &[("input1", x1), ("input2", x2), ("target", target)],
     )?;
-    let signed = mul(&neg(target)?, &sub(x1, x2)?)?;
-    let values = relu(&add(&signed, &scalar(margin, &signed)?)?)?;
-    reduce_loss(values, reduction)
+    let divisor = divisor_of(reduction, x1.numel())?;
+    let needs_grad = manual_backward_needed(&[x1, x2, target]);
+    let (a, b, y) = (x1.contiguous()?, x2.contiguous()?, target.contiguous()?);
+    let loss = margin_values(&[&a, &b, &y], Margin::Ranking(margin), divisor)?;
+    if !needs_grad {
+        return Ok(loss);
+    }
+    let grad_fn = Arc::new(RankingBackward {
+        operands: [a.detach(), b.detach(), y.detach()],
+        margin,
+        divisor,
+        input_ids: [x1.id(), x2.id(), target.id()],
+        input_requires_grad: [
+            x1.requires_grad(),
+            x2.requires_grad(),
+            target.requires_grad(),
+        ],
+    });
+    with_grad_fn(loss.requires_grad_(true), grad_fn)
 }
 
 /// `x` where `target` is `+1`, `max(0, margin - x)` where it is `-1`.
 ///
 /// `x` is a distance, so a similar pair is penalised by how far apart it is
-/// and a dissimilar one by how much closer than `margin` it has come.
+/// and a dissimilar one by how much closer than `margin` it has come. A
+/// target other than one counts as a dissimilar pair. Each term, and for a
+/// sum or a mean their total, is the float nearest its exact value, `margin`
+/// taken as given; see `arithmetic::exact_sum::hinge_losses`. So is each
+/// gradient in the input, the incoming gradient where the target is one and
+/// its negative where `margin` is above the input, over the divisor; see
+/// [`HingeBackward`].
 pub fn hinge_embedding_loss(
     input: &Tensor,
     target: &Tensor,
@@ -218,9 +244,224 @@ pub fn hinge_embedding_loss(
         "hinge_embedding_loss",
         &[("input", input), ("target", target)],
     )?;
-    let similar = target_is_positive(target)?;
-    let apart = relu(&sub(&scalar(margin, input)?, input)?)?;
-    reduce_loss(where_op(&similar, input, &apart)?, reduction)
+    let divisor = divisor_of(reduction, input.numel())?;
+    let needs_grad = manual_backward_needed(&[input]);
+    let (x, y) = (input.contiguous()?, target.contiguous()?);
+    let loss = margin_values(&[&x, &y], Margin::Hinge(margin), divisor)?;
+    if !needs_grad {
+        return Ok(loss);
+    }
+    let grad_fn = Arc::new(HingeBackward {
+        input: x.detach(),
+        target: y.detach(),
+        margin,
+        divisor,
+        input_ids: [input.id()],
+    });
+    with_grad_fn(loss.requires_grad_(true), grad_fn)
+}
+
+/// The divisor of a reduction: none for `"none"`, one for `"sum"`, and the
+/// count of terms for `"mean"`.
+fn divisor_of(reduction: &str, count: usize) -> Result<Option<f64>> {
+    match reduction {
+        "none" => Ok(None),
+        "sum" => Ok(Some(1.0)),
+        "mean" => Ok(Some(count as f64)),
+        _ => Err(invalid_reduction(reduction, false)),
+    }
+}
+
+/// Which margin loss [`margin_values`] takes, with its margin.
+#[derive(Clone, Copy)]
+enum Margin {
+    Hinge(f64),
+    Ranking(f64),
+}
+
+/// A margin loss's values over its contiguous operands, at the first one's
+/// dtype: each term for no divisor, in that operand's shape, and otherwise
+/// their total over it, a scalar; see `arithmetic::exact_sum::hinge_losses`
+/// and `ranking_losses`.
+#[inline(never)]
+fn margin_values(operands: &[&Tensor], loss: Margin, divisor: Option<f64>) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{hinge_losses, ranking_losses};
+    let like = operands[0];
+    let values = (operands.iter())
+        .map(|operand| wide_values(operand))
+        .collect::<Result<Vec<_>>>()?;
+    let (dtype, device) = (like.dtype(), like.device());
+    let data = match (loss, dtype == DataType::Float32) {
+        (Margin::Hinge(margin), true) => {
+            let terms = hinge_losses::<f32>((&values[0], &values[1]), margin, divisor);
+            TensorData::from_vec(terms, dtype, device)
+        }
+        (Margin::Hinge(margin), false) => {
+            let terms = hinge_losses::<f64>((&values[0], &values[1]), margin, divisor);
+            TensorData::from_vec(terms, dtype, device)
+        }
+        (Margin::Ranking(margin), true) => {
+            let operands = (&values[0][..], &values[1][..], &values[2][..]);
+            TensorData::from_vec(
+                ranking_losses::<f32>(operands, margin, divisor),
+                dtype,
+                device,
+            )
+        }
+        (Margin::Ranking(margin), false) => {
+            let operands = (&values[0][..], &values[1][..], &values[2][..]);
+            TensorData::from_vec(
+                ranking_losses::<f64>(operands, margin, divisor),
+                dtype,
+                device,
+            )
+        }
+    };
+    let shape = if divisor.is_some() {
+        Shape::scalar()
+    } else {
+        like.shape().clone()
+    };
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
+}
+
+/// Each `s(p - t) g`, over the count of terms where `mean`, for the pieces
+/// `p` and `t` of each term, the operands' values or zero or one, `s` the
+/// slope of `slope` and `g` one incoming gradient for every term or each
+/// term's own, rounded once; see `regression_gradients`.
+#[inline(never)]
+fn piecewise_slopes(
+    like: &Tensor,
+    grad_output: &Tensor,
+    (slope, mean): (crate::ops::arithmetic::exact_sum::Slope, bool),
+    (p, t): (Vec<f64>, Vec<f64>),
+) -> Result<Tensor> {
+    let (dtype, device, shape) = (like.dtype(), like.device(), like.shape());
+    // The pieces are values of the operands' dtype, which takes them exactly.
+    let piece = |values: Vec<f64>| {
+        let data = TensorData::from_vec_f64(values, device);
+        Tensor::new(
+            Arc::new(data),
+            shape.clone(),
+            DataType::Float64,
+            device,
+            false,
+        )
+        .astype(dtype)
+    };
+    let pieces = (&piece(p)?, &piece(t)?);
+    let flowing = grad_output.astype(dtype)?;
+    let [grad, _] =
+        super::regression_impl::regression_gradients(pieces, &flowing, slope, mean, [true, false])?;
+    grad.ok_or_else(|| MinitensorError::internal_error("a margin loss's gradient"))
+}
+
+/// `tensor`'s values in float64.
+fn wide_values(tensor: &Tensor) -> Result<Vec<f64>> {
+    let missing = || MinitensorError::internal_error("a margin loss: a float operand");
+    Ok(match tensor.dtype() {
+        DataType::Float32 => (tensor.data().as_f32_slice().ok_or_else(missing)?.iter())
+            .map(|&v| f64::from(v))
+            .collect(),
+        _ => tensor.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
+    })
+}
+
+/// The gradient of [`hinge_embedding_loss`] in its input: the incoming
+/// gradient where the target is one, its negative where `margin` is above
+/// the input, and nothing elsewhere -- over the divisor for a sum or a mean
+/// -- each the float nearest its exact value.
+pub struct HingeBackward {
+    /// The operands, contiguous, in their dtype.
+    input: Tensor,
+    target: Tensor,
+    margin: f64,
+    divisor: Option<f64>,
+    input_ids: [crate::autograd::TensorId; 1],
+}
+
+impl crate::autograd::GradientFunction for HingeBackward {
+    fn backward(
+        &self,
+        grad_output: &Tensor,
+    ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
+        use crate::ops::arithmetic::exact_sum::Slope;
+        let (x, y) = (wide_values(&self.input)?, wide_values(&self.target)?);
+        let margin = self.margin;
+        // The sign of `p - t` is the slope: one, minus one or nothing.
+        let p = (x.iter().zip(&y))
+            .map(|(&x, &y)| {
+                if y == 1.0 {
+                    1.0
+                } else if margin > x {
+                    -1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let slope = (Slope::Absolute, self.divisor.is_some_and(|d| d != 1.0));
+        let grad = piecewise_slopes(&self.input, grad_output, slope, (p, vec![0.0; x.len()]))?;
+        let mut gradients = rustc_hash::FxHashMap::default();
+        crate::autograd::accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[crate::autograd::TensorId] {
+        &self.input_ids
+    }
+}
+
+/// The gradients of [`margin_ranking_loss`] where a term counts: `-target`
+/// in the first input, `target` in the second and `x2 - x1` in the target,
+/// each times the incoming gradient over the divisor for a sum or a mean,
+/// and the float nearest its exact value.
+pub struct RankingBackward {
+    /// The operands, contiguous, in their dtype.
+    operands: [Tensor; 3],
+    margin: f64,
+    divisor: Option<f64>,
+    input_ids: [crate::autograd::TensorId; 3],
+    input_requires_grad: [bool; 3],
+}
+
+impl crate::autograd::GradientFunction for RankingBackward {
+    fn backward(
+        &self,
+        grad_output: &Tensor,
+    ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
+        use crate::ops::arithmetic::exact_sum::{Slope, ranking_active};
+        let a = wide_values(&self.operands[0])?;
+        let b = wide_values(&self.operands[1])?;
+        let y = wide_values(&self.operands[2])?;
+        let active: Vec<bool> = (0..a.len())
+            .map(|i| ranking_active(a[i], b[i], y[i], self.margin))
+            .collect();
+        let mean = self.divisor.is_some_and(|d| d != 1.0);
+        let mut gradients = rustc_hash::FxHashMap::default();
+        for index in 0..3 {
+            if !self.input_requires_grad[index] {
+                continue;
+            }
+            // The slope as `p - t`, exactly: `-y`, `y`, or `x2 - x1`.
+            let pieces = (0..a.len())
+                .map(|i| match (active[i], index) {
+                    (false, _) => (0.0, 0.0),
+                    (true, 0) => (0.0, y[i]),
+                    (true, 1) => (y[i], 0.0),
+                    (true, _) => (b[i], a[i]),
+                })
+                .unzip();
+            let slope = (Slope::Huber(f64::INFINITY), mean);
+            let grad = piecewise_slopes(&self.operands[index], grad_output, slope, pieces)?;
+            crate::autograd::accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
+        }
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[crate::autograd::TensorId] {
+        &self.input_ids
+    }
 }
 
 /// `1 - cos(x1, x2)` where `target` is `+1`, `max(0, cos(x1, x2) - margin)`
@@ -550,16 +791,6 @@ fn ensure_counts(target: &Tensor) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-/// `target == 1`, as the boolean mask the two-sided margin losses select with.
-///
-/// `target` carries `+1` and `-1`, so testing against `+1` is enough and
-/// avoids a second comparison; a value that is neither lands on the `-1`
-/// branch, which is the conservative reading.
-fn target_is_positive(target: &Tensor) -> Result<Tensor> {
-    let one = create_scalar_tensor(1.0, target.dtype(), target.device())?;
-    crate::ops::comparison::eq(target, &one)
 }
 
 #[cfg(test)]

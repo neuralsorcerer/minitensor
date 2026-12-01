@@ -71,6 +71,10 @@ pub(crate) use self::log_cosh::log_cosh_losses;
 mod logits;
 pub(crate) use self::logits::{logit_losses, logit_slopes, plain_logit_losses};
 
+#[path = "exact_margin.rs"]
+mod margin;
+pub(crate) use self::margin::{hinge_losses, ranking_active, ranking_losses};
+
 #[path = "exact_pool.rs"]
 mod pool;
 pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotient};
