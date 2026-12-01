@@ -358,14 +358,19 @@ def binary_cross_entropy(
     A prediction or target outside `[0, 1]` raises, since the loss is
     meaningless there -- use `binary_cross_entropy_with_logits` for unbounded
     scores; a NaN still gives a NaN loss. `weight` scales each element's loss
-    and broadcasts against it.
+    and broadcasts against it: each weighted term, and its sum or mean, is
+    the float nearest its exact value, the weight taken inside the kernel,
+    and so is each gradient, the weight's included.
     """
 
     if weight is None:
         return _bce_kernel(input, target, reduction)
-    return _weighted(
-        _bce_kernel(input, target, "none"), weight, reduction, "binary_cross_entropy"
-    )
+    if reduction not in ("none", "mean", "sum"):
+        raise ValueError(
+            "binary_cross_entropy reduction must be 'none', 'mean' or 'sum', "
+            f"got {reduction!r}"
+        )
+    return _bce_kernel(input, target, reduction, weight)
 
 
 def binary_cross_entropy_with_logits(

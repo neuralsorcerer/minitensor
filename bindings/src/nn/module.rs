@@ -1122,18 +1122,30 @@ fn log_cosh_loss_functional(
 }
 
 /// Binary cross-entropy, taking probabilities. Use the `_with_logits` form for raw scores.
+/// A `weight` scales each term, read in the predictions' dtype and broadcast to their shape.
 #[pyfunction(name = "binary_cross_entropy")]
-#[pyo3(signature = (input, target, reduction="mean"))]
+#[pyo3(signature = (input, target, reduction="mean", weight=None))]
 fn binary_cross_entropy_functional(
     input: &Bound<PyAny>,
     target: &Bound<PyAny>,
     reduction: &str,
+    weight: Option<&Bound<PyAny>>,
 ) -> PyResult<PyTensor> {
     let [prediction, target_tensor] = loss_operands([input, target])?;
-    let loss = BCELoss::new(reduction);
-    let result = loss
-        .forward(&prediction, &target_tensor)
-        .map_err(_convert_error)?;
+    let result = match weight {
+        None => BCELoss::new(reduction).forward(&prediction, &target_tensor),
+        Some(weight) => {
+            let weight = crate::tensor::tensor_from_py_value(&prediction, weight)?;
+            let weight = weight.astype(prediction.dtype()).map_err(_convert_error)?;
+            engine::ops::loss::binary_cross_entropy_weighted(
+                &prediction,
+                &target_tensor,
+                Some(&weight),
+                reduction,
+            )
+        }
+    }
+    .map_err(_convert_error)?;
     Ok(PyTensor::from_tensor(result))
 }
 

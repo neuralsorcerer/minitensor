@@ -792,39 +792,83 @@ pub fn binary_cross_entropy_loss(
     targets: &Tensor,
     reduction: &str,
 ) -> Result<Tensor> {
+    binary_cross_entropy_weighted(predictions, targets, None, reduction)
+}
+
+/// [`binary_cross_entropy_loss`] with each term times `weight`, a tensor of
+/// the predictions' dtype that broadcasts to their shape: each weighted term,
+/// and for a sum or a mean their total, the float nearest its exact value,
+/// the weight taken inside the kernel rather than times the term rounded; so
+/// is each gradient, the weight's too -- over the terms each of its values
+/// scales, where it broadcasts.
+pub fn binary_cross_entropy_weighted(
+    predictions: &Tensor,
+    targets: &Tensor,
+    weight: Option<&Tensor>,
+    reduction: &str,
+) -> Result<Tensor> {
     // Validate inputs
     let (predictions, targets) = loss_operands(predictions, targets)?;
     let (predictions, targets) = (predictions.as_ref(), targets.as_ref());
     ensure_probabilities(predictions, "prediction")?;
     ensure_probabilities(targets, "target")?;
+    let spread = weight
+        .map(|weight| {
+            let fits = weight.dtype() == predictions.dtype()
+                && weight.shape().broadcast_with(predictions.shape()).ok()
+                    == Some(predictions.shape().clone());
+            if !fits {
+                return Err(MinitensorError::invalid_argument(
+                    "binary_cross_entropy takes a weight of the predictions' dtype that \
+                     broadcasts to their shape",
+                ));
+            }
+            let dims: Vec<isize> = predictions
+                .shape()
+                .dims()
+                .iter()
+                .map(|&d| d as isize)
+                .collect();
+            weight.detach().expand(dims)?.contiguous()
+        })
+        .transpose()?;
 
-    let needs_grad = manual_backward_needed(&[predictions, targets]);
+    let mut grads = vec![predictions, targets];
+    grads.extend(weight);
+    let needs_grad = manual_backward_needed(&grads);
 
     // Analytical backward below, so the primitive graph is not recorded as
     // well -- see [`manual_backward_needed`].
     let loss = {
         let _guard = NoGradGuard::new();
 
-        // BCE: -[targets * log(predictions) + (1 - targets) * log(1 - predictions)],
+        // BCE: -w [targets * log(predictions) + (1 - targets) * log(1 - predictions)],
         // each term and for a sum or a mean their total the float nearest its
         // exact value; see [`bce_values`]. The logs are clamped to >= -100 so
         // a saturated prediction (exactly 0 or 1) yields a finite loss instead
         // of +inf, and `log(1 - p)` is of the exact `1 - p`: rounded first,
         // for a small prediction against a target of 0 -- a loss near `p` --
         // the rounding was most of the answer.
-        bce_values(predictions, targets, reduction)?
+        bce_values(predictions, targets, spread.as_ref(), reduction)?
     };
 
     // Set up gradient function if needed
     if needs_grad {
+        let mut input_ids = vec![predictions.id(), targets.id()];
+        input_ids.extend(weight.map(|weight| weight.id()));
         let grad_fn = Arc::new(BCELossBackward {
             predictions_shape: predictions.shape().dims().to_vec(),
             targets_shape: targets.shape().dims().to_vec(),
-            input_ids: [predictions.id(), targets.id()],
-            input_requires_grad: [predictions.requires_grad(), targets.requires_grad()],
+            input_ids,
+            input_requires_grad: [
+                predictions.requires_grad(),
+                targets.requires_grad(),
+                weight.is_some_and(|weight| weight.requires_grad()),
+            ],
             reduction: reduction.to_string(),
             predictions: predictions.clone().detach(),
             targets: targets.clone().detach(),
+            weight: spread.zip(weight.map(|weight| weight.shape().clone())),
         });
 
         let mut loss_with_grad = loss.requires_grad_(true);
@@ -836,10 +880,16 @@ pub fn binary_cross_entropy_loss(
     }
 }
 
-/// `binary_cross_entropy`'s values: each term, or for a sum or a mean their
-/// total over the count, the float nearest its exact value; see
-/// `arithmetic::exact_sum::bce_losses`. A mean over no terms is NaN.
-fn bce_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result<Tensor> {
+/// `binary_cross_entropy`'s values: each term, times its weight where there
+/// is one, or for a sum or a mean their total over the count, the float
+/// nearest its exact value; see `arithmetic::exact_sum::bce_losses`. A mean
+/// over no terms is NaN.
+fn bce_values(
+    predictions: &Tensor,
+    targets: &Tensor,
+    weight: Option<&Tensor>,
+    reduction: &str,
+) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum::bce_losses;
     let divisor = match reduction {
         "none" => None,
@@ -850,16 +900,23 @@ fn bce_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Result
     let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
     let (dtype, device) = (p.dtype(), p.device());
     let missing = || MinitensorError::internal_error("binary_cross_entropy: a float slice");
+    let weights = weight
+        .map(|weight| weight.astype(DataType::Float64))
+        .transpose()?;
+    let weights = (weights.as_ref())
+        .map(|weights| weights.data().as_f64_slice().ok_or_else(missing))
+        .transpose()?;
+    let scale = weights.map(|weights| (weights, 1.0));
     let data = match dtype {
         DataType::Float32 => {
             let x = p.data().as_f32_slice().ok_or_else(missing)?;
             let y = t.data().as_f32_slice().ok_or_else(missing)?;
-            TensorData::from_vec(bce_losses(x, y, divisor), dtype, device)
+            TensorData::from_vec(bce_losses((x, y), scale, divisor), dtype, device)
         }
         DataType::Float64 => {
             let x = p.data().as_f64_slice().ok_or_else(missing)?;
             let y = t.data().as_f64_slice().ok_or_else(missing)?;
-            TensorData::from_vec(bce_losses(x, y, divisor), dtype, device)
+            TensorData::from_vec(bce_losses((x, y), scale, divisor), dtype, device)
         }
         other => {
             return Err(MinitensorError::invalid_operation(format!(

@@ -385,13 +385,16 @@ fn dense_cross_entropy_slopes(
 pub struct BCELossBackward {
     pub predictions_shape: Vec<usize>,
     pub targets_shape: Vec<usize>,
-    pub input_ids: [TensorId; 2],
-    /// Which of [predictions, targets] actually need a gradient; each is
-    /// computed only when it does.
-    pub input_requires_grad: [bool; 2],
+    /// The predictions', the targets' and, where there is one, the weight's.
+    pub input_ids: Vec<TensorId>,
+    /// Which of [predictions, targets, weight] actually need a gradient;
+    /// each is computed only when it does.
+    pub input_requires_grad: [bool; 3],
     pub reduction: String,
     pub predictions: Tensor,
     pub targets: Tensor,
+    /// The weight spread to the predictions' shape, and its own shape.
+    pub weight: Option<(Tensor, Shape)>,
 }
 impl GradientFunction for BCELossBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
@@ -402,12 +405,14 @@ impl GradientFunction for BCELossBackward {
         } else {
             1.0
         };
+        let [prediction, target, by_weight] = self.input_requires_grad;
         let [by_prediction, by_target] = bce_gradients(
             &self.predictions,
             &self.targets,
+            self.weight.as_ref().map(|(spread, _)| spread),
             grad_output,
             count,
-            self.input_requires_grad,
+            [prediction, target],
         )?;
         if let Some(grad) = by_target {
             accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
@@ -415,12 +420,131 @@ impl GradientFunction for BCELossBackward {
         if let Some(grad) = by_prediction {
             accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
         }
+        if let (true, Some((_, shape))) = (by_weight, &self.weight) {
+            let grad =
+                bce_weight_gradient(&self.predictions, &self.targets, grad_output, count, shape)?;
+            accumulate_grad(&mut gradients, self.input_ids[2], grad)?;
+        }
         Ok(gradients)
     }
 
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// The gradient of a binary cross entropy's weight, of `shape`: for each of
+/// its values `Σ term g / count` over the terms it scales -- one where it has
+/// the predictions' shape, and where it broadcasts every term along the axes
+/// it spreads over -- the float nearest the exact total, each group of terms
+/// gathered and summed as the loss sums them; see
+/// `arithmetic::exact_sum::bce_losses`.
+fn bce_weight_gradient(
+    predictions: &Tensor,
+    targets: &Tensor,
+    grad_output: &Tensor,
+    count: f64,
+    shape: &Shape,
+) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{Element, Output, bce_losses};
+    let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
+    let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
+    let missing = || MinitensorError::internal_error("binary_cross_entropy: a float operand");
+    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    let places = weight_places(p.shape().dims(), shape.dims());
+    fn grouped<T: Element + Output>(
+        (p, t): (&[T], &[T]),
+        flows: &[f64],
+        count: f64,
+        (places, groups): (&[usize], usize),
+    ) -> Vec<T> {
+        if groups == p.len() && places.iter().enumerate().all(|(i, &at)| i == at) {
+            return bce_losses((p, t), Some((flows, count)), None);
+        }
+        // Each group's terms side by side, in the order they come.
+        let mut starts = vec![0usize; groups + 1];
+        for &at in places {
+            starts[at + 1] += 1;
+        }
+        for group in 0..groups {
+            starts[group + 1] += starts[group];
+        }
+        let mut order = vec![0usize; p.len()];
+        let mut next = starts.clone();
+        for (i, &at) in places.iter().enumerate() {
+            order[next[at]] = i;
+            next[at] += 1;
+        }
+        let gather = |values: &[T]| order.iter().map(|&i| values[i]).collect::<Vec<T>>();
+        let (p, t) = (gather(p), gather(t));
+        let flows: Vec<f64> = if flows.len() == 1 {
+            flows.to_vec()
+        } else {
+            order.iter().map(|&i| flows[i]).collect()
+        };
+        (0..groups)
+            .map(|group| {
+                let span = starts[group]..starts[group + 1];
+                let flows = if flows.len() == 1 {
+                    &flows[..]
+                } else {
+                    &flows[span.clone()]
+                };
+                let operands = (&p[span.clone()], &t[span]);
+                bce_losses::<T>(operands, Some((flows, 1.0)), Some(count))[0]
+            })
+            .collect()
+    }
+    let layout = (&places[..], shape.numel());
+    let (dtype, device) = (p.dtype(), p.device());
+    let data = match dtype {
+        DataType::Float32 => {
+            let (x, y) = (p.data().as_f32_slice(), t.data().as_f32_slice());
+            let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
+            TensorData::from_vec(grouped((x, y), flows, count, layout), dtype, device)
+        }
+        _ => {
+            let (x, y) = (p.data().as_f64_slice(), t.data().as_f64_slice());
+            let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
+            TensorData::from_vec(grouped((x, y), flows, count, layout), dtype, device)
+        }
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        shape.clone(),
+        dtype,
+        device,
+        false,
+    ))
+}
+
+/// For each element of a tensor of `dims`, row by row, where the value of a
+/// weight of shape `weight` that broadcasts to it lies in the weight.
+fn weight_places(dims: &[usize], weight: &[usize]) -> Vec<usize> {
+    let offset = dims.len() - weight.len();
+    // The weight's stride along each axis, zero where it is broadcast.
+    let mut strides = vec![0usize; dims.len()];
+    let mut stride = 1;
+    for (axis, &size) in weight.iter().enumerate().rev() {
+        if size != 1 {
+            strides[offset + axis] = stride;
+        }
+        stride *= size;
+    }
+    let numel: usize = dims.iter().product();
+    let mut index = vec![0usize; dims.len()];
+    let mut places = Vec::with_capacity(numel);
+    for _ in 0..numel {
+        places.push(index.iter().zip(&strides).map(|(i, s)| i * s).sum());
+        for axis in (0..dims.len()).rev() {
+            index[axis] += 1;
+            if index[axis] < dims[axis] {
+                break;
+            }
+            index[axis] = 0;
+        }
+    }
+    places
 }
 
 /// Binary cross entropy's gradients at `predictions` against `targets`, times
@@ -441,6 +565,7 @@ impl GradientFunction for BCELossBackward {
 fn bce_gradients(
     predictions: &Tensor,
     targets: &Tensor,
+    weight: Option<&Tensor>,
     grad_output: &Tensor,
     count: f64,
     wanted: [bool; 2],
@@ -450,6 +575,10 @@ fn bce_gradients(
     let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
     let missing = || MinitensorError::internal_error("binary_cross_entropy: a float operand");
     let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    let weights = weight.map(|w| w.astype(DataType::Float64)).transpose()?;
+    let weights = (weights.as_ref())
+        .map(|w| w.data().as_f64_slice().ok_or_else(missing))
+        .transpose()?;
     let (dtype, device) = (p.dtype(), p.device());
     let mut out = [None, None];
     for (which, slot) in out.iter_mut().enumerate() {
@@ -461,12 +590,14 @@ fn bce_gradients(
             DataType::Float32 => {
                 let (x, y) = (p.data().as_f32_slice(), t.data().as_f32_slice());
                 let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-                TensorData::from_vec(bce_slopes((x, y), flows, count, of_target), dtype, device)
+                let slopes = bce_slopes((x, y), flows, weights, count, of_target);
+                TensorData::from_vec(slopes, dtype, device)
             }
             DataType::Float64 => {
                 let (x, y) = (p.data().as_f64_slice(), t.data().as_f64_slice());
                 let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-                TensorData::from_vec(bce_slopes((x, y), flows, count, of_target), dtype, device)
+                let slopes = bce_slopes((x, y), flows, weights, count, of_target);
+                TensorData::from_vec(slopes, dtype, device)
             }
             other => {
                 return Err(MinitensorError::invalid_operation(format!(
