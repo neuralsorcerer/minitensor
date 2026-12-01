@@ -2618,6 +2618,106 @@ pub(crate) fn weighted_shares<T: Element + Output>(
     }
 }
 
+/// A run's totals in whole numbers: the halves of `W` and of `Σ w v`, and
+/// `W^2`.
+type WholeTotals = (Vec<(f64, i32)>, Vec<(f64, i32)>, Total);
+
+/// Each `(values[i] - M) g / W`, for `M = Σ w v / W` the weighted mean and
+/// `W = Σ w` the weights' total, into `out`, the value nearest it: a
+/// weighted mean's gradient for its weights. Taken as `(v_i W - Σ w v) g /
+/// W^2`, `W` and `Σ w v` carried, settled against a bound, and where that
+/// cannot say, in whole numbers from the halves of both totals, a few
+/// products a value. A zero weight's infinite value adds nothing to `M`, as
+/// it adds nothing to the mean; its own slope, like every one where a value
+/// or weight is otherwise not finite, `g` is not, or `W` is exactly zero, is
+/// what float64 makes of `(v - M) g / W`. An exact zero slope is `+0 · g`,
+/// and a nonzero one times a zero `g` the zero its signs make.
+pub(crate) fn weighted_deviations<T: Element + Output>(
+    values: &[T],
+    weights: &[T],
+    g: f64,
+    out: &mut [T],
+) {
+    let weights: Vec<f64> = weights.iter().map(|w| w.wide()).collect();
+    let kept: Vec<f64> = (values.iter().zip(&weights))
+        .map(|(v, &w)| {
+            let v = v.wide();
+            if w == 0.0 && v.is_infinite() { 0.0 } else { v }
+        })
+        .collect();
+    let total = carried_with(&weights, true);
+    let dot = <f64 as Element>::carried_dot(&kept, &weights);
+    let whole = total.sum + total.error;
+    let plain = |v: f64| (v - (dot.sum + dot.error) / whole) * g / whole;
+    let finite = kept.iter().chain(&weights).all(|x| x.is_finite()) && g.is_finite();
+    let empty = (total.sum, total.error, total.slack) == (0.0, 0.0, 0.0);
+    if !finite || empty {
+        for (cell, v) in out.iter_mut().zip(values) {
+            *cell = T::narrow(plain(v.wide()));
+        }
+        return;
+    }
+    let square = total.product(total);
+    let less = Carried {
+        sum: -dot.sum,
+        error: -dot.error,
+        slack: dot.slack,
+    };
+    // The totals' halves and `W^2`, for the values the bound leaves open.
+    let mut exact: Option<WholeTotals> = None;
+    for (cell, v) in out.iter_mut().zip(values) {
+        let v = v.wide();
+        if v.is_infinite() {
+            *cell = T::narrow(plain(v));
+            continue;
+        }
+        let deviation = total.times(v).map(|part| part.merge(less));
+        let settled = deviation.and_then(|deviation| {
+            if (deviation.sum, deviation.error, deviation.slack) == (0.0, 0.0, 0.0) {
+                return Some(T::narrow(0.0 * g));
+            }
+            if g == 0.0 {
+                return None;
+            }
+            quotient_settled::<T>(deviation.times(g)?, square?)
+        });
+        *cell = settled.unwrap_or_else(|| {
+            let (whole, dotted, square) = exact.get_or_insert_with(|| {
+                let terms: Vec<_> = weights.iter().map(|&w| ([w, 1.0, 1.0, 1.0], 0)).collect();
+                let whole = softmax::halves(Total::of_scaled(&terms));
+                let products: Vec<_> = (kept.iter().zip(&weights))
+                    .map(|(&v, &w)| ([v, w, 1.0, 1.0], 0))
+                    .collect();
+                let dotted = softmax::halves(Total::of_scaled(&products));
+                let mut squares = Vec::new();
+                for &(a, p) in &whole {
+                    for &(b, q) in &whole {
+                        squares.push(([a, b, 1.0, 1.0], p + q));
+                    }
+                }
+                (whole, dotted, Total::of_scaled(&squares))
+            });
+            // `v W - Σ w v`, times `g`.
+            let deviation = |g: f64| {
+                let mut terms: Vec<_> = (whole.iter())
+                    .map(|&(part, place)| ([v, part, g, 1.0], place))
+                    .collect();
+                terms.extend(
+                    dotted
+                        .iter()
+                        .map(|&(part, place)| ([-part, g, 1.0, 1.0], place)),
+                );
+                Total::of_scaled(&terms)
+            };
+            match softmax::sign(&deviation(1.0)) {
+                None => T::narrow(0.0 * g),
+                Some(below) if g == 0.0 => T::narrow(if below { -0.0 } else { 0.0 } * g),
+                Some(_) => deviation(g).quotient(square.clone()),
+            }
+        });
+    }
+}
+
 /// The value nearest `Σ values[i] · weights[i] / Σ weights[i]` for int64
 /// operands: each product exact in 128 bits, the totals in 128 bits while
 /// they fit and in whole limbs past that, and their quotient rounded once.

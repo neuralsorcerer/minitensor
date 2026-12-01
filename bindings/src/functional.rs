@@ -625,6 +625,30 @@ pub fn weighted_shares(
         .map_err(_convert_error)
 }
 
+/// A weighted mean's gradient for its weights over `dim` -- every axis for
+/// `None` -- `grad` one value per mean: each `(values - mean) · grad / Σ
+/// weights`, rounded once.
+#[pyfunction]
+#[pyo3(name = "_weighted_deviations", signature = (values, weights, grad, dim))]
+pub fn weighted_deviations(
+    values: &Bound<PyAny>,
+    weights: &Bound<PyAny>,
+    grad: &Bound<PyAny>,
+    dim: Option<Vec<isize>>,
+) -> PyResult<PyTensor> {
+    let values = borrow_tensor(values)?;
+    let weights = borrow_tensor(weights)?;
+    let grad = borrow_tensor(grad)?;
+    engine::ops::reduction::weighted_deviations(
+        values.tensor(),
+        weights.tensor(),
+        grad.tensor(),
+        dim,
+    )
+    .map(PyTensor::from_tensor)
+    .map_err(_convert_error)
+}
+
 /// `input + weight · (end - input)`, broadcast together, each element the
 /// float nearest the exact value. Behind `lerp`, which types Python values
 /// and keeps integer results to the formula.
@@ -2622,6 +2646,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(vecdot, parent)?)?;
     parent.add_function(wrap_pyfunction!(weighted_mean, parent)?)?;
     parent.add_function(wrap_pyfunction!(weighted_shares, parent)?)?;
+    parent.add_function(wrap_pyfunction!(weighted_deviations, parent)?)?;
     parent.add_function(wrap_pyfunction!(lerp_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(addcmul_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(add_scaled_rounded, parent)?)?;

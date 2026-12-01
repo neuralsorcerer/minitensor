@@ -190,7 +190,8 @@ class _NllReduced(_Function):
     For `picked` the gradient is `-scale * g`, over `sum(scale)` for the mean,
     each rounded once, a position the scale leaves out a slope of zero; for
     `scale`, `-picked * g` rounded once for the sum, and for the mean
-    `(-picked - loss) * g / sum(scale)`.
+    `(-picked - loss) * g / sum(scale)` rounded once, from the exact loss and
+    total.
     """
 
     @staticmethod
@@ -212,7 +213,9 @@ class _NllReduced(_Function):
             grad_picked = _F._weighted_shares(scale, grad_output, None, ctx.mean, True)
         if ctx.needs_input_grad[1]:
             if ctx.mean:
-                grad_scale = grad_output * (-picked - ctx.loss) / _F.sum(scale)
+                grad_scale = _F._weighted_deviations(
+                    0.0 - picked, scale, grad_output, None
+                )
             else:
                 grad_scale = _F._weighted_shares(picked, grad_output, None, False, True)
         return grad_picked, grad_scale, None

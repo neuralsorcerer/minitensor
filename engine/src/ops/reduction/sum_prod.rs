@@ -5,8 +5,8 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::ops::arithmetic::exact_sum::{
-    Element, Output, Reduction, reduce_axis_exactly, weighted_mean_i64, weighted_mean_row,
-    weighted_shares as shares_row,
+    Element, Output, Reduction, reduce_axis_exactly, weighted_deviations as deviations_row,
+    weighted_mean_i64, weighted_mean_row, weighted_shares as shares_row,
 };
 use crate::ops::map::{
     FOLD_PAR_BYTES, PAR_CHUNK, outputs_per_task, par_all_chunk, par_any_chunk, par_fold_chunks,
@@ -759,6 +759,71 @@ fn shares<T: ExactFloat>(
                 let row = start / len + offset;
                 let g = slopes[row].wide();
                 shares_row(&weights[row * len..(row + 1) * len], g, sign, divide, run);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The gradient of a weighted mean over `dims` -- every axis for `None` --
+/// for its weights: each `(values - M) g / Σ weights`, `M` the mean and `g`
+/// its gradient, one per mean in order. Each is the float nearest its exact
+/// value, both totals taken whole (see [`deviations_row`]).
+pub fn weighted_deviations(
+    values: &Tensor,
+    weights: &Tensor,
+    grad: &Tensor,
+    dims: Option<Vec<isize>>,
+) -> Result<Tensor> {
+    let rows = Rows::of(weights, dims)?;
+    let float = matches!(weights.dtype(), DataType::Float32 | DataType::Float64);
+    let grad = grad.detach().astype(DataType::Float64)?.contiguous()?;
+    if !float
+        || values.dtype() != weights.dtype()
+        || values.shape() != weights.shape()
+        || grad.numel() != rows.count
+    {
+        return Err(MinitensorError::invalid_operation(format!(
+            "weighted_deviations needs float values and weights of one dtype and shape and one \
+             gradient per mean, {}; got {:?} values, {:?} weights and {} gradients",
+            rows.count,
+            values.dtype(),
+            weights.dtype(),
+            grad.numel(),
+        )));
+    }
+    let (moved_values, moved_weights) = (rows.moved(values)?, rows.moved(weights)?);
+    let mut data =
+        TensorData::zeros_on_device(moved_weights.numel(), weights.dtype(), weights.device());
+    let missing = || MinitensorError::internal_error("Failed to get a float slice");
+    let slopes = grad.data().as_f64_slice().ok_or_else(missing)?;
+    let (values_data, weights_data) = (moved_values.data(), moved_weights.data());
+    if weights.dtype() == DataType::Float32 {
+        deviations::<f32>(values_data, weights_data, slopes, &mut data, rows.len)?;
+    } else {
+        deviations::<f64>(values_data, weights_data, slopes, &mut data, rows.len)?;
+    }
+    rows.restored(data, weights)
+}
+
+/// [`weighted_deviations`] in `T` over runs of `len`, one slope a run.
+fn deviations<T: ExactFloat>(
+    values: &TensorData,
+    weights: &TensorData,
+    slopes: &[f64],
+    out: &mut TensorData,
+    len: usize,
+) -> Result<()> {
+    let missing = || MinitensorError::internal_error("Failed to get a float slice");
+    let values = T::values(values).ok_or_else(missing)?;
+    let weights = T::values(weights).ok_or_else(missing)?;
+    let out = T::values_mut(out).ok_or_else(missing)?;
+    if let Some(rows_per_task) = 65_536usize.checked_div(len) {
+        par_out_chunks(out, rows_per_task.max(1) * len, &|start, block| {
+            for (offset, run) in block.chunks_mut(len).enumerate() {
+                let row = start / len + offset;
+                let span = row * len..(row + 1) * len;
+                deviations_row(&values[span.clone()], &weights[span], slopes[row], run);
             }
         });
     }
