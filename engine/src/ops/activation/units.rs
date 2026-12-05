@@ -59,22 +59,34 @@ macro_rules! unary_unit {
         )
     };
 }
-pub(crate) use unary_unit;
 
-/// Attach a unit's chain rule to values computed some other way:
-/// `unary_unit_from_data!(tensor, name, values, GRAD_KERNEL, params)`.
-macro_rules! unary_unit_from_data {
-    ($tensor:expr, $name:expr, $values:expr, $grad:expr, $params:expr $(,)?) => {
-        $crate::ops::activation::units::unary_unit_from_data_with(
-            $tensor,
-            $name,
-            $values,
-            (|x, g, p| ($grad.0)(x, g, p), |x, g, p| ($grad.1)(x, g, p)),
-            $params,
-        )
-    };
+/// [`unary_unit!`] with the kernels called through their pointers: one copy
+/// of the element loops and of the chain rule's serves every unit applied so,
+/// rather than a copy each, some 15 KB apiece. For the units each of whose
+/// values costs far more than the indirect call -- the special functions,
+/// whose kernels are series and continued fractions -- where inlining them
+/// buys nothing; the cheap ones, a clamp or a line, keep [`unary_unit!`].
+pub(crate) fn unary_unit_called(
+    tensor: &Tensor,
+    name: &'static str,
+    value: UnitKernel,
+    grad: UnitGradKernel,
+    params: UnitParams<f64>,
+) -> Result<Tensor> {
+    unary_unit_with(tensor, name, value, grad, params)
 }
-pub(crate) use unary_unit_from_data;
+
+/// Attach a unit's chain rule, its kernel called through its pointer as in
+/// [`unary_unit_called`], to values computed some other way.
+pub(crate) fn unary_unit_from_data_called(
+    tensor: &Tensor,
+    name: &'static str,
+    output_data: TensorData,
+    grad: UnitGradKernel,
+    params: UnitParams<f64>,
+) -> Result<Tensor> {
+    unary_unit_from_data_with(tensor, name, output_data, grad, params)
+}
 
 /// Defines one [`UnitKernel`] from a single body, instantiated at both widths.
 /// The body has to typecheck as `f32` and as `f64`, so it may not name either.
@@ -503,7 +515,7 @@ where
 }
 
 /// The half of [`unary_unit!`] after the values exist: wrap them in a tensor
-/// and record the chain rule; see [`unary_unit_from_data!`].
+/// and record the chain rule; see [`unary_unit_from_data_called`].
 ///
 /// Split out for the units whose forward has a vectorized kernel and whose
 /// backward does not, so they can compute their own values without also
@@ -587,7 +599,7 @@ pub fn tanhshrink(tensor: &Tensor) -> Result<Tensor> {
         DataType::Float64 => activation_f64(tensor, Activation::Tanhshrink)?,
         _ => unit_forward_data(tensor, "tanhshrink", TANHSHRINK.0, TANHSHRINK.1, [0.0; 2])?,
     };
-    unary_unit_from_data!(tensor, "tanhshrink", output_data, TANHSHRINK_D, [0.0; 2])
+    unary_unit_from_data_called(tensor, "tanhshrink", output_data, TANHSHRINK_D, [0.0; 2])
 }
 /// `x * tanh(softplus(x))`: smooth, non-monotonic, and keeps a small negative
 /// tail.
@@ -608,7 +620,7 @@ pub fn mish(tensor: &Tensor) -> Result<Tensor> {
             )));
         }
     };
-    unary_unit_from_data!(tensor, "mish", output_data, MISH_D, [0.0; 2])
+    unary_unit_from_data_called(tensor, "mish", output_data, MISH_D, [0.0; 2])
 }
 /// `log(sigmoid(x))`, evaluated as `-softplus(-x)` so it stays exact where the
 /// direct form underflows.
@@ -645,7 +657,7 @@ pub fn logsigmoid(tensor: &Tensor) -> Result<Tensor> {
             )));
         }
     };
-    unary_unit_from_data!(tensor, "logsigmoid", output_data, LOGSIGMOID_D, [0.0; 2])
+    unary_unit_from_data_called(tensor, "logsigmoid", output_data, LOGSIGMOID_D, [0.0; 2])
 }
 
 /// `x` clamped to `[min_val, max_val]`, with no gradient outside them.
@@ -735,7 +747,7 @@ pub fn celu(tensor: &Tensor, alpha: f64) -> Result<Tensor> {
             "celu requires a finite, non-zero alpha, got {alpha}"
         )));
     }
-    unary_unit!(tensor, "celu", CELU, CELU_D, [alpha, 0.0])
+    unary_unit_called(tensor, "celu", CELU, CELU_D, [alpha, 0.0])
 }
 
 /// `softmax` of the negated input: the distribution that favours the smallest

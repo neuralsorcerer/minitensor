@@ -23,8 +23,8 @@ use crate::tensor::TensorData;
 use crate::{
     error::{MinitensorError, Result},
     ops::activation::units::{
-        UnitGradKernel, UnitKernel, UnitParams, unary_unit, unary_unit_from_data, unit_grad_kernel,
-        unit_kernel,
+        UnitGradKernel, UnitKernel, UnitParams, unary_unit_called, unary_unit_from_data_called,
+        unit_grad_kernel, unit_kernel,
     },
     tensor::{DataType, Tensor},
 };
@@ -126,9 +126,9 @@ pub fn cbrt(tensor: &Tensor) -> Result<Tensor> {
     }
     if tensor.dtype() == DataType::Float32 {
         let values = crate::ops::activation::cbrt_f32(tensor)?;
-        return unary_unit_from_data!(tensor, "cbrt", values, CBRT_D, [0.0; 2]);
+        return unary_unit_from_data_called(tensor, "cbrt", values, CBRT_D, [0.0; 2]);
     }
-    unary_unit!(tensor, "cbrt", CBRT, CBRT_D, [0.0; 2])
+    unary_unit_called(tensor, "cbrt", CBRT, CBRT_D, [0.0; 2])
 }
 
 // --- exp2 ------------------------------------------------------------------
@@ -188,9 +188,9 @@ pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
     }
     if tensor.dtype() == DataType::Float32 {
         let values = crate::ops::activation::exp2_f32(tensor)?;
-        return unary_unit_from_data!(tensor, "exp2", values, EXP2_D, [0.0; 2]);
+        return unary_unit_from_data_called(tensor, "exp2", values, EXP2_D, [0.0; 2]);
     }
-    unary_unit!(tensor, "exp2", EXP2, EXP2_D, [0.0; 2])
+    unary_unit_called(tensor, "exp2", EXP2, EXP2_D, [0.0; 2])
 }
 
 // --- logit -----------------------------------------------------------------
@@ -291,7 +291,7 @@ pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
         }
         Some(eps) => eps,
     };
-    unary_unit!(tensor, "logit", LOGIT, LOGIT_D, [clamp, 0.0])
+    unary_unit_called(tensor, "logit", LOGIT, LOGIT_D, [clamp, 0.0])
 }
 
 // --- sinc ------------------------------------------------------------------
@@ -464,7 +464,7 @@ pub fn sinc(tensor: &Tensor) -> Result<Tensor> {
         return crate::ops::util::narrowed(tensor, sinc(&widened));
     }
     let values = sinc_values(tensor)?;
-    unary_unit_from_data!(tensor, "sinc", values, SINC_D, [0.0; 2])
+    unary_unit_from_data_called(tensor, "sinc", values, SINC_D, [0.0; 2])
 }
 
 // --- lgamma and digamma ----------------------------------------------------
@@ -916,7 +916,7 @@ pub fn lgamma(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, lgamma(&widened));
     }
-    unary_unit!(tensor, "lgamma", LGAMMA, LGAMMA_D, [0.0; 2])
+    unary_unit_called(tensor, "lgamma", LGAMMA, LGAMMA_D, [0.0; 2])
 }
 
 /// `digamma(input)`, the derivative of `lgamma`.
@@ -926,7 +926,7 @@ pub fn digamma(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, digamma(&widened));
     }
-    unary_unit!(tensor, "digamma", DIGAMMA, DIGAMMA_D, [0.0; 2])
+    unary_unit_called(tensor, "digamma", DIGAMMA, DIGAMMA_D, [0.0; 2])
 }
 
 wide_kernel!(
@@ -960,7 +960,7 @@ pub fn polygamma(order: i64, tensor: &Tensor) -> Result<Tensor> {
              double, got {order}"
         )));
     }
-    unary_unit!(
+    unary_unit_called(
         tensor,
         "polygamma",
         POLYGAMMA,
@@ -1497,7 +1497,7 @@ pub fn i0(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, i0(&widened));
     }
-    unary_unit!(tensor, "i0", I0, I0_D, [0.0; 2])
+    unary_unit_called(tensor, "i0", I0, I0_D, [0.0; 2])
 }
 
 /// `i1(input)`, the modified Bessel function of the first kind, order one.
@@ -1507,7 +1507,7 @@ pub fn i1(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, i1(&widened));
     }
-    unary_unit!(tensor, "i1", I1, I1_D, [0.0; 2])
+    unary_unit_called(tensor, "i1", I1, I1_D, [0.0; 2])
 }
 
 /// `i0e(input)`, `exp(-|x|) i0(x)`.
@@ -1517,7 +1517,7 @@ pub fn i0e(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, i0e(&widened));
     }
-    unary_unit!(tensor, "i0e", I0E, I0E_D, [0.0; 2])
+    unary_unit_called(tensor, "i0e", I0E, I0E_D, [0.0; 2])
 }
 
 /// `i1e(input)`, `exp(-|x|) i1(x)`.
@@ -1527,7 +1527,7 @@ pub fn i1e(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, i1e(&widened));
     }
-    unary_unit!(tensor, "i1e", I1E, I1E_D, [0.0; 2])
+    unary_unit_called(tensor, "i1e", I1E, I1E_D, [0.0; 2])
 }
 
 // --- erfcx ------------------------------------------------------------------
@@ -1687,7 +1687,7 @@ pub fn erfcx(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, erfcx(&widened));
     }
-    unary_unit!(tensor, "erfcx", ERFCX, ERFCX_D, [0.0; 2])
+    unary_unit_called(tensor, "erfcx", ERFCX, ERFCX_D, [0.0; 2])
 }
 
 // --- erfinv ----------------------------------------------------------------
@@ -1750,7 +1750,7 @@ pub fn erfinv(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, erfinv(&widened));
     }
-    unary_unit!(tensor, "erfinv", ERFINV, ERFINV_D, [0.0; 2])
+    unary_unit_called(tensor, "erfinv", ERFINV, ERFINV_D, [0.0; 2])
 }
 
 #[cfg(test)]
