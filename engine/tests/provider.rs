@@ -549,7 +549,7 @@ fn an_element_wise_function_is_offered_whole_and_its_answer_used() {
     let _serial = begin();
     ufunc_offers().lock().unwrap().clear();
     let handled = tensor_f64(ramp_f64(HANDLED_LEN), vec![HANDLED_LEN]);
-    let out = engine::ops::activation::tanh(&handled).unwrap();
+    let out = engine::ops::activation::sinh(&handled).unwrap();
     assert!(
         out.data()
             .as_f64_slice()
@@ -559,13 +559,13 @@ fn an_element_wise_function_is_offered_whole_and_its_answer_used() {
     );
 
     let declined = tensor_f64(ramp_f64(HANDLED_LEN + 1), vec![HANDLED_LEN + 1]);
-    let out = engine::ops::activation::tanh(&declined).unwrap();
-    let want: Vec<f64> = ramp_f64(HANDLED_LEN + 1).iter().map(|v| v.tanh()).collect();
+    let out = engine::ops::activation::sinh(&declined).unwrap();
+    let want: Vec<f64> = ramp_f64(HANDLED_LEN + 1).iter().map(|v| v.sinh()).collect();
     assert_eq!(out.data().as_f64_slice().unwrap(), &want[..]);
 
     assert_eq!(
         *ufunc_offers().lock().unwrap(),
-        vec![(Ufunc::Tanh, HANDLED_LEN), (Ufunc::Tanh, HANDLED_LEN + 1)]
+        vec![(Ufunc::Sinh, HANDLED_LEN), (Ufunc::Sinh, HANDLED_LEN + 1)]
     );
 }
 
@@ -645,9 +645,8 @@ fn a_delegated_function_keeps_the_engines_gradient() {
         true,
     );
     // The provider answers with a constant, so the forward is wrong on purpose;
-    // what matters is that the backward still comes from the engine, built on
-    // the output it was handed.
-    let y = engine::ops::activation::tanh(&x).unwrap();
+    // what matters is that the backward still comes from the engine.
+    let y = engine::ops::activation::sinh(&x).unwrap();
     assert!(y.requires_grad());
     assert!(y.grad_fn().is_some());
 }

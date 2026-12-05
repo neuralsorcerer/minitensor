@@ -101,8 +101,10 @@ impl<T> Gemm<'_, T> {
 /// exact, so a provider's answer is the engine's to the bit; they are offered
 /// because the engine's is a scalar `libm` call.
 ///
-/// `exp`, `exp2`, `log`, `cbrt`, `tan`, the inverse circular functions,
-/// `atan2` and `pow` were offered too, and are not now: against values
+/// `tanh` is not offered: the engine's is the float nearest each exact
+/// value, which no faster library's is. `exp`, `exp2`, `log`, `cbrt`, `tan`,
+/// the inverse circular functions, `atan2` and `pow` were offered too, and
+/// are not now: against values
 /// formed at forty digits, NumPy's vectorized loops for them on an AVX-512
 /// machine missed the nearest float at up to 10% of inputs, and by up to
 /// 0.78 ulps, where the engine's own miss at under 0.2%, by at most 0.54.
@@ -112,7 +114,6 @@ impl<T> Gemm<'_, T> {
 /// input; no library that answers faster answers as well.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ufunc {
-    Tanh,
     Sinh,
     Cosh,
     Asinh,
@@ -130,7 +131,6 @@ impl Ufunc {
     /// The NumPy ufunc of the same function.
     pub fn numpy_name(self) -> &'static str {
         match self {
-            Ufunc::Tanh => "tanh",
             Ufunc::Sinh => "sinh",
             Ufunc::Cosh => "cosh",
             Ufunc::Asinh => "arcsinh",

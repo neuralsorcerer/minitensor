@@ -7,17 +7,17 @@
 use super::*;
 use crate::error::MinitensorError;
 use crate::error::Result;
-use crate::ops::map::{EXPENSIVE_PAR_THRESHOLD, par_out_chunks_gated};
-use crate::ops::util::{
-    accurate_indexed_sum, broadcast_mask_index, pairwise_fold_vectors, stable_sigmoid_f64,
-};
+use crate::ops::map::par_out_chunks_gated;
+use crate::ops::util::{accurate_indexed_sum, broadcast_mask_index, pairwise_fold_vectors};
 use crate::tensor::DataType;
 use crate::tensor::Shape;
 use crate::tensor::Strides;
 use crate::tensor::Tensor;
 use crate::tensor::TensorData;
 
-use crate::ops::arithmetic::exact_sum::{Output, softmax_row_values, softmax_values};
+use crate::ops::arithmetic::exact_sum::{
+    Activation, Output, activation_values, softmax_row_values, softmax_values,
+};
 use crate::ops::arithmetic::rounded_once::two_sum;
 
 use num_traits::Float;
@@ -271,8 +271,9 @@ pub(crate) fn tanh_f64(tensor: &Tensor) -> Result<TensorData> {
         MinitensorError::internal_error("Failed to get f64 slice from input tensor")
     })?;
 
-    let out = crate::ops::provider::offer_unary_f64(crate::ops::provider::Ufunc::Tanh, input_data)
-        .unwrap_or_else(|| unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, f64::tanh));
+    // Each value the float64 nearest the exact one, which neither the
+    // platform's `tanh` nor the provider's is; see `activation_values`.
+    let out = activation_values(input_data, Activation::Tanh);
     Ok(TensorData::from_vec::<f64>(
         out,
         DataType::Float64,
@@ -292,7 +293,8 @@ pub(crate) fn sigmoid_f64(tensor: &Tensor) -> Result<TensorData> {
         MinitensorError::internal_error("Failed to get f64 slice from input tensor")
     })?;
 
-    let out = unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, stable_sigmoid_f64);
+    // Each value the float64 nearest the exact one; see `activation_values`.
+    let out = activation_values(input_data, Activation::Sigmoid);
     Ok(TensorData::from_vec::<f64>(
         out,
         DataType::Float64,

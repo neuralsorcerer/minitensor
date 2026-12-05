@@ -333,7 +333,6 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 ///
 /// ```text
 ///   float64    engine         NumPy
-///   tanh        16%  1.59      17%  1.04
 ///   sinh        10%  1.42     0.8%  0.67
 ///   cosh       0.7%  0.95     0.6%  0.63
 ///   asinh       13%  1.27     0.4%  0.63
@@ -345,8 +344,8 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 ///   log10       14%  1.58     0.2%  0.56
 /// ```
 ///
-/// `tanh` crosses on its worst error, a third smaller, beside a share of
-/// misses a point larger. These stay, where delegated they ran 1.8-7.9x
+/// `tanh` crossed too, on its worst error, until the engine's became the
+/// float nearest every value. These stay, where delegated they ran 1.8-7.9x
 /// faster at a million elements but less accurately:
 ///
 /// ```text
@@ -371,7 +370,6 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 ///
 /// ```text
 ///   float64     1e3   1e5   1e6
-///   tanh       0.19  0.39  0.41
 ///   sinh       0.17  0.34  0.34
 ///   cosh       0.22  0.41  0.48
 ///   asinh      0.21  0.49  0.53
@@ -402,14 +400,13 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 /// were beating one NumPy thread, which [`apply_ufunc`] answers by giving
 /// NumPy the same four.
 ///
-/// Delegated, a million elements of the ten transcendentals take 1.4-6.2x
+/// Delegated, a million elements of the nine transcendentals take 1.4-6.2x
 /// less time than the engine's loop, and `remainder` and `fmod` about the
 /// same; when all twenty-two crossed, the slowest to gain at 512 elements,
 /// the threshold, still ran 1.45x faster than the engine.
 ///
 /// No float32 function crosses: see [`Ufunc`] for why.
-const UFUNC_ORDER: [Ufunc; 12] = [
-    Ufunc::Tanh,
+const UFUNC_ORDER: [Ufunc; 11] = [
     Ufunc::Sinh,
     Ufunc::Cosh,
     Ufunc::Asinh,

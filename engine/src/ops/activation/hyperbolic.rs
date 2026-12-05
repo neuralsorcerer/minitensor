@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
+use crate::ops::arithmetic::exact_sum::{Activation, activation_values};
 use crate::ops::simd::F32Kernel;
 use crate::ops::util::check_dim;
 use crate::{
@@ -985,16 +986,19 @@ vector_f32!(
     mish
 );
 
-float_unary_kernel!(silu_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
-    // `1/(1 + exp(-x))` overflows for large negative x and loses the tail; the
-    // stable form costs a branch and keeps it.
-    // At `-inf` the product is `-inf * 0`; the limit is 0.
-    if x == f64::NEG_INFINITY {
-        return -0.0;
-    }
-    let sigmoid = crate::ops::util::stable_sigmoid_f64(x);
-    x * sigmoid
-});
+/// `x σ(x)` in float64, each value the float nearest the exact one -- out to
+/// the subnormals, and a negative zero at `-inf`, the limit; see
+/// [`activation_values`].
+pub(crate) fn silu_f64(tensor: &Tensor) -> Result<TensorData> {
+    let input = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+    Ok(TensorData::from_vec::<f64>(
+        activation_values(input, Activation::Silu),
+        DataType::Float64,
+        tensor.device(),
+    ))
+}
 
 float_unary_kernel!(softsign_f32, as_f32_slice, f32, Float32, "f32", |x: f32| {
     // `inf / inf` at either end; the limits are -1 and 1.
