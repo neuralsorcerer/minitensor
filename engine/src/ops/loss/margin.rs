@@ -13,8 +13,9 @@
 //! is already differentiated -- two places to be wrong instead of one, for a
 //! forward that costs a few passes over a batch-sized tensor.
 //!
-//! The cosine is the exception, and the Poisson terms: rounded once, each is
-//! one kernel rather than a composition, and records its own backward.
+//! The cosine is the exception, and the Poisson terms, the margin terms and
+//! the triplet's distances: rounded once, each is one kernel rather than a
+//! composition, and records its own backward.
 
 use std::sync::Arc;
 
@@ -345,24 +346,28 @@ fn piecewise_slopes(
     (slope, mean): (crate::ops::arithmetic::exact_sum::Slope, bool),
     (p, t): (Vec<f64>, Vec<f64>),
 ) -> Result<Tensor> {
-    let (dtype, device, shape) = (like.dtype(), like.device(), like.shape());
     // The pieces are values of the operands' dtype, which takes them exactly.
-    let piece = |values: Vec<f64>| {
-        let data = TensorData::from_vec_f64(values, device);
-        Tensor::new(
-            Arc::new(data),
-            shape.clone(),
-            DataType::Float64,
-            device,
-            false,
-        )
-        .astype(dtype)
-    };
+    let piece = |values: Vec<f64>| in_dtype(values, like.shape().clone(), like);
     let pieces = (&piece(p)?, &piece(t)?);
-    let flowing = grad_output.astype(dtype)?;
+    let flowing = grad_output.astype(like.dtype())?;
     let [grad, _] =
         super::regression_impl::regression_gradients(pieces, &flowing, slope, mean, [true, false])?;
     grad.ok_or_else(|| MinitensorError::internal_error("a margin loss's gradient"))
+}
+
+/// `values`, float64s that the dtype of `like` holds exactly, as a tensor of
+/// that dtype, on its device, of `shape`.
+#[inline(never)]
+fn in_dtype(values: Vec<f64>, shape: Shape, like: &Tensor) -> Result<Tensor> {
+    let device = like.device();
+    let data = Arc::new(TensorData::from_vec_f64(values, device));
+    Tensor::new(data, shape, DataType::Float64, device, false).astype(like.dtype())
+}
+
+/// The values of three contiguous operands in float64.
+#[inline(never)]
+fn wide_rows([a, b, c]: &[Tensor; 3]) -> Result<[Vec<f64>; 3]> {
+    Ok([wide_values(a)?, wide_values(b)?, wide_values(c)?])
 }
 
 /// `tensor`'s values in float64.
@@ -551,6 +556,16 @@ pub fn cosine_embedding_loss(
 /// `d(anchor, negative)` and `d(positive, negative)`: if the positive is the
 /// one closer to the negative, that is the violation worth penalising, and
 /// ignoring it lets a triplet look satisfied while the classes still overlap.
+/// A tie keeps the anchor's.
+///
+/// For the 1-, 2- and largest-difference distances, each term, and for a
+/// sum or a mean their total, is the float nearest its exact value, each
+/// difference `x - y + eps` taken exactly; see
+/// `arithmetic::exact_sum::triplet_losses`. So is each gradient, where the
+/// term is above zero exactly, and nothing elsewhere: the incoming gradient
+/// over the divisor times each distance's slope, a largest difference's
+/// shared among the places it is taken at; see [`TripletBackward`]. Another
+/// `p` takes its distances as `norm` takes them.
 pub fn triplet_margin_loss(
     anchor: &Tensor,
     positive: &Tensor,
@@ -585,6 +600,63 @@ pub fn triplet_margin_loss(
         )));
     }
 
+    use crate::ops::arithmetic::exact_sum::{Measure, Triplet};
+    let measure = match p {
+        1.0 => Some(Measure::Taxicab),
+        2.0 => Some(Measure::Euclidean),
+        f64::INFINITY => Some(Measure::Largest),
+        _ => None,
+    };
+    if let Some(measure) = measure {
+        let triplet = Triplet {
+            margin,
+            shift: eps,
+            measure,
+            swap,
+        };
+        // A row of each operand a term: the last axis, or a 0-d operand's
+        // one value.
+        let width = anchor.shape().dims().last().copied().unwrap_or(1);
+        let mut terms = anchor.shape().dims().to_vec();
+        terms.pop();
+        let rows = terms.iter().product::<usize>();
+        let count = divisor_of(reduction, rows)?.map(|divisor| divisor as u64);
+        let needs_grad = manual_backward_needed(&[anchor, positive, negative]);
+        let [a, b, c] = [anchor, positive, negative];
+        let operands = [a.contiguous()?, b.contiguous()?, c.contiguous()?];
+        let [x, y, z] = &wide_rows(&operands)?;
+        let losses = crate::ops::arithmetic::exact_sum::triplet_losses(
+            triplet,
+            [x, y, z],
+            (rows, width),
+            count,
+            nearest_of(anchor.dtype()),
+        );
+        let shape = if count.is_some() {
+            Shape::scalar()
+        } else {
+            Shape::new(terms)
+        };
+        let loss = in_dtype(losses, shape, anchor)?;
+        if !needs_grad {
+            return Ok(loss);
+        }
+        let [a, b, c] = operands;
+        let grad_fn = Arc::new(TripletBackward {
+            operands: [a.detach(), b.detach(), c.detach()],
+            triplet,
+            layout: (rows, width),
+            count,
+            input_ids: [anchor.id(), positive.id(), negative.id()],
+            input_requires_grad: [
+                anchor.requires_grad(),
+                positive.requires_grad(),
+                negative.requires_grad(),
+            ],
+        });
+        return with_grad_fn(loss.requires_grad_(true), grad_fn);
+    }
+
     let to_positive = pairwise_distance(anchor, positive, p, eps)?;
     let mut to_negative = pairwise_distance(anchor, negative, p, eps)?;
     if swap {
@@ -597,6 +669,66 @@ pub fn triplet_margin_loss(
         &scalar(margin, &to_positive)?,
     )?;
     reduce_loss(relu(&gap)?, reduction)
+}
+
+/// How a value is rounded to `dtype`, float32 or float64.
+fn nearest_of(dtype: DataType) -> crate::ops::arithmetic::exact_sum::Nearest {
+    use crate::ops::arithmetic::exact_sum::Nearest;
+    if dtype == DataType::Float32 {
+        Nearest::of::<f32>()
+    } else {
+        Nearest::of::<f64>()
+    }
+}
+
+/// The gradients of [`triplet_margin_loss`] for the 1-, 2- and
+/// largest-difference distances: where a term is above zero exactly, the
+/// incoming gradient over the divisor times each distance's slope in each
+/// operand -- `(x - y + eps) / D` for the 2-distance, the difference's sign
+/// for the 1-distance, and for the largest difference its sign shared among
+/// the places it is taken at -- summed, each the float nearest its exact
+/// value; see `arithmetic::exact_sum::triplet_slopes`.
+pub struct TripletBackward {
+    /// The operands, contiguous, in their dtype.
+    operands: [Tensor; 3],
+    triplet: crate::ops::arithmetic::exact_sum::Triplet,
+    /// The terms, and the width of the rows each takes.
+    layout: (usize, usize),
+    /// The divisor of a sum or a mean.
+    count: Option<u64>,
+    input_ids: [crate::autograd::TensorId; 3],
+    input_requires_grad: [bool; 3],
+}
+
+impl crate::autograd::GradientFunction for TripletBackward {
+    fn backward(
+        &self,
+        grad_output: &Tensor,
+    ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
+        let like = &self.operands[0];
+        let [x, y, z] = &wide_rows(&self.operands)?;
+        let grad = wide_values(&grad_output.contiguous()?)?;
+        let slopes = crate::ops::arithmetic::exact_sum::triplet_slopes(
+            self.triplet,
+            [x, y, z],
+            self.layout,
+            (&grad, self.count.unwrap_or(1)),
+            self.input_requires_grad,
+            nearest_of(like.dtype()),
+        );
+        let mut gradients = rustc_hash::FxHashMap::default();
+        for (index, slopes) in slopes.into_iter().enumerate() {
+            if self.input_requires_grad[index] {
+                let grad = in_dtype(slopes, like.shape().clone(), like)?;
+                crate::autograd::accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
+            }
+        }
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[crate::autograd::TensorId] {
+        &self.input_ids
+    }
 }
 
 /// `log(1 + exp(-target * input))`, the smooth hinge, for a `target` of `+1`

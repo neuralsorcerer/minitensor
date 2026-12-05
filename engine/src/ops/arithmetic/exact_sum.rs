@@ -97,6 +97,10 @@ pub(crate) use self::regression::{Slope, regression_slopes};
 mod scatter;
 pub(crate) use self::scatter::{Scatter, add_scattered, add_scattered_rows, multiply_scattered};
 
+#[path = "exact_triplet.rs"]
+mod triplet;
+pub(crate) use self::triplet::{Measure, Triplet, triplet_losses, triplet_slopes};
+
 #[path = "exact_wide.rs"]
 mod wide;
 

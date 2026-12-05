@@ -21,7 +21,6 @@ use super::{
     Carried, Element, Output, Total, binary_exponent, distance_part, product_error, root_parts,
     two_sum,
 };
-use crate::ops::arithmetic::extended::Pair;
 use crate::ops::map::{PAR_THRESHOLD, par_out_chunks};
 use std::sync::OnceLock;
 
@@ -60,18 +59,21 @@ pub(crate) fn row_norm_slopes<I: Element, T: Output>(
 }
 
 /// The exact `a - b + shift` as a pair within `2^-103` of itself, its high
-/// part zero only where it is, and of its sign.
+/// part zero only where it is, and of its sign -- for a finite `shift`, an
+/// infinity of its sign where `a - b` is past float64's range or infinite,
+/// and NaN where it is.
 #[inline(always)]
-fn difference(a: f64, b: f64, shift: f64) -> (f64, f64) {
+pub(super) fn difference(a: f64, b: f64, shift: f64) -> (f64, f64) {
     let (high, low) = two_sum(a, -b);
     if shift == 0.0 {
         return (high, low);
     }
     // Where `high + shift` cancels it is exact and `low` is all that is
     // left beside it; where it does not, `low` is under `2^-52` of the sum,
-    // and adding it to the sum's error rounds by under `2^-104` of it.
+    // and adding it to the sum's error rounds by under `2^-104` of it. An
+    // infinite `high` leaves the errors NaN, and nothing to add.
     let (sum, error) = two_sum(high, shift);
-    two_sum(sum, error + low)
+    two_sum(sum, if high.is_finite() { error + low } else { 0.0 })
 }
 
 /// Each slope of the 2-norm of one row -- `g d_k / N`, `d = a - b + shift`
@@ -260,10 +262,11 @@ fn formula<T: Output>(out: &mut [T], high: &dyn Fn(usize) -> f64, formula: &dyn 
 /// the finite floats `parts(k)`.
 #[cold]
 #[inline(never)]
-fn squares_total(len: usize, parts: &dyn Fn(usize) -> [f64; 3]) -> Total {
-    let products = (0..len).flat_map(|k| {
+pub(super) fn squares_total(len: usize, parts: &dyn Fn(usize) -> [f64; 3]) -> Total {
+    let mut products = Vec::with_capacity(9 * len);
+    for k in 0..len {
         let [x, y, z] = parts(k);
-        [
+        products.extend([
             (x, x),
             (y, y),
             (z, z),
@@ -273,9 +276,9 @@ fn squares_total(len: usize, parts: &dyn Fn(usize) -> [f64; 3]) -> Total {
             (x, z),
             (y, z),
             (y, z),
-        ]
-    });
-    Total::of_products(products).expect("finite operands")
+        ]);
+    }
+    Total::of_products(products.iter().copied()).expect("finite operands")
 }
 
 /// The slope at a difference of the exact `parts`, negative where
@@ -322,14 +325,14 @@ fn exact_slopes<T: Output>(out: &mut [T], parts: &dyn Fn(usize) -> [f64; 3], g: 
 #[derive(Clone, Copy)]
 pub(crate) struct Nearest {
     /// Whether the dtype is float32.
-    plain: bool,
+    pub(super) plain: bool,
     /// The value nearest every number within a bound of a pair; see
     /// `Output::settle`.
-    settle: fn(f64, f64, f64) -> Option<f64>,
-    /// The value nearest an exact total.
-    exact: fn(Total) -> f64,
+    pub(super) settle: fn(f64, f64, f64) -> Option<f64>,
+    /// The value nearest an exact total over a whole number.
+    pub(super) exact: fn(Total, u64) -> f64,
     /// The value nearest a float64.
-    narrow: fn(f64) -> f64,
+    pub(super) narrow: fn(f64) -> f64,
 }
 
 impl Nearest {
@@ -337,10 +340,36 @@ impl Nearest {
         Self {
             plain: T::PLAIN,
             settle: |value, rest, bound| T::settle(value, rest, bound).map(T::widen),
-            exact: |total| total.rounded::<T>().widen(),
+            exact: |total, count| match count {
+                1 => total.rounded::<T>().widen(),
+                _ => total.divided::<T>(count).widen(),
+            },
             narrow: |value| T::narrow(value).widen(),
         }
     }
+}
+
+/// The value nearest a carried total over a whole number `count`, when its
+/// bound says which it is.
+pub(super) fn settled(total: Carried, count: u64, nearest: Nearest) -> Option<f64> {
+    let nothing = total.sum == 0.0 && total.error == 0.0 && total.slack == 0.0;
+    if count == 1 || nothing {
+        let (value, rest) = two_sum(total.sum, total.error);
+        return (nearest.settle)(value, rest, total.slack);
+    }
+    let (value, rest, bound, ordinary) = total.quotient_parts::<false>(count as f64);
+    if ordinary {
+        (nearest.settle)(value, rest, bound)
+    } else {
+        None
+    }
+}
+
+/// The exact sign of `x - y + shift`, a float: one, minus one or zero, and
+/// NaN where the difference is.
+pub(super) fn sign_of(x: f64, y: f64, shift: f64) -> f64 {
+    let d = difference(x, y, shift).0;
+    if d == 0.0 { 0.0 } else { d.signum() }
 }
 
 /// [`cross_slopes`] of each row of `a`, laid out `[batch, n, width]`,
@@ -362,17 +391,29 @@ pub(crate) fn cross_norm_slopes(
     par_out_chunks(&mut out, rows * width, &|start, block| {
         for (j, slots) in block.chunks_mut(width).enumerate() {
             let row = start / width + j;
-            let others = &b[row / n * m * width..][..m * width];
+            let others: Vec<Other> = (b[row / n * m * width..][..m * width].chunks(width))
+                .zip(&grad[row * m..][..m])
+                .map(|(row, &g)| Other { row, shift: 0.0, g })
+                .collect();
             let x = &a[row * width..][..width];
-            let grad = &grad[row * m..][..m];
-            cross_slopes(x, others, grad, taxicab, nearest, slots);
+            cross_slopes(x, &others, 1, taxicab, nearest, slots);
         }
     });
     out
 }
 
-/// `g / N` for the 2-distance `N` between two rows, or what keeps it from
-/// being a pair.
+/// One of the rows a row's slopes sum over: the row, the shift its
+/// differences from the first take, `x - row + shift`, and the incoming
+/// gradient of their distance.
+#[derive(Clone, Copy)]
+pub(super) struct Other<'a> {
+    pub(super) row: &'a [f64],
+    pub(super) shift: f64,
+    pub(super) g: f64,
+}
+
+/// `g / (count N)` for the 2-distance `N` between two rows, or what keeps it
+/// from being a pair.
 #[derive(Clone, Copy)]
 enum Factor {
     /// A pair `high + low`, and a bound on it relative to it.
@@ -382,35 +423,37 @@ enum Factor {
     /// The norm, or `g` over it, too far out for pairs.
     Far,
     /// An operand or `g` not finite: the formula's terms, against this
-    /// norm.
+    /// norm -- each zero, an infinity or NaN.
     Formula(f64),
 }
 
-/// The [`Factor`] of rows `x` and `y` at `g`, from their exact differences'
-/// squares carried as the distance carries them, rooted as [`root_parts`]
-/// roots them.
-fn factor(x: &[f64], y: &[f64], g: f64) -> Factor {
-    let part = distance_part(x, y, true, 0.0);
+/// The [`Factor`] of row `x` and `other` over `count`, from their exact
+/// differences' squares carried as the distance carries them, rooted as
+/// [`root_parts`] roots them.
+fn factor(x: &[f64], other: &Other, count: u64) -> Factor {
+    let Other { row: y, shift, g } = *other;
+    let part = distance_part(x, y, true, shift);
     let loose = part.loose * (1.0 + 2f64.powi(-50));
     let carried = Carried {
         slack: part.carried.slack + loose + 4.0 * x.len() as f64 * f64::from_bits(1),
         ..part.carried
     };
     let total = carried.sum + carried.error;
-    let coincide = || x.iter().zip(y).all(|(p, q)| p == q);
+    let coincide = || {
+        x.iter()
+            .zip(y)
+            .all(|(&p, &q)| difference(p, q, shift).0 == 0.0)
+    };
     let finite = x.iter().chain(y).all(|p| p.is_finite());
     if !g.is_finite() || !finite {
-        let nan = x.iter().chain(y).any(|p| p.is_nan());
-        // An infinite `g` over a finite norm moves as its terms do.
-        return Factor::Formula(if finite {
-            total.sqrt()
-        } else if nan {
-            f64::NAN
-        } else if coincide() {
+        // The norm the formula takes: NaN or infinite where an operand is.
+        let norm = if finite && coincide() {
             0.0
         } else {
-            f64::INFINITY
-        });
+            let squares = x.iter().zip(y).map(|(&p, &q)| (p - q + shift).powi(2));
+            squares.sum::<f64>().sqrt()
+        };
+        return Factor::Formula(norm);
     }
     if g == 0.0 || (total == 0.0 && coincide()) {
         return Factor::Nothing;
@@ -420,11 +463,15 @@ fn factor(x: &[f64], y: &[f64], g: f64) -> Factor {
         return Factor::Far;
     }
     let (norm, rest, bound, ordinary) = root_parts::<false>(carried);
+    // `count N` as a pair, `count` a whole number that float64 holds.
+    let count = count as f64;
+    let scaled = norm * count;
+    let scaled_rest = product_error(norm, count, scaled) + rest * count;
     let magnitude = g.abs();
-    let inverse = magnitude / norm;
-    let product = norm * inverse;
-    let remainder = -((product - magnitude) + product_error(norm, inverse, product));
-    let tail = (remainder - rest * inverse) / norm;
+    let inverse = magnitude / scaled;
+    let product = scaled * inverse;
+    let remainder = -((product - magnitude) + product_error(scaled, inverse, product));
+    let tail = (remainder - scaled_rest * inverse) / scaled;
     if !(ordinary && (SMALL..=1.0 / SMALL).contains(&inverse)) {
         return Factor::Far;
     }
@@ -434,84 +481,75 @@ fn factor(x: &[f64], y: &[f64], g: f64) -> Factor {
     Factor::Pair(sign * inverse, sign * tail, relative)
 }
 
-/// Each `Σ_j g_j (x_k - y_jk) / N_j` for a row `x` and the rows `y_j` of
-/// `others`, each as long, at `grad`, one value for each, `N_j` their exact
-/// 2-distance -- with `taxicab` each `Σ_j g_j sign(x_k - y_jk)` -- into
-/// `out`, each the value nearest it.
+/// Each `Σ_j g_j d_jk / N_j` over `count` for a row `x` and the rows `y_j`
+/// of `others`, each as long, `d_j = x - y_j + shift_j` exactly and `N_j`
+/// its 2-norm -- with `taxicab` each `Σ_j g_j sign(d_jk)` over `count` --
+/// into `out`, each the value nearest it.
 ///
-/// Each `g_j / N_j` is a pair, each term its product with the exact
+/// Each `g_j / (count N_j)` is a pair, each term its product with the exact
 /// difference, and their sum carried and settled by its bound; where that
 /// cannot say, or a norm is too far out for pairs, the sum is taken by
 /// [`Roots`] in whole numbers. A term where the rows coincide is nothing,
 /// the norm's corner taken flat, and a total that cancels exactly is `+0`.
-/// Where an operand or `g` is not finite, each is the formula's sum.
-fn cross_slopes(
+/// Where an operand or `g` is not finite, its terms are the formula's, each
+/// zero, an infinity or NaN; an entry where one is not zero is their sum,
+/// and the others' exact sum otherwise.
+pub(super) fn cross_slopes(
     x: &[f64],
-    others: &[f64],
-    grad: &[f64],
+    others: &[Other],
+    count: u64,
     taxicab: bool,
     nearest: Nearest,
     out: &mut [f64],
 ) {
-    let width = x.len();
-    let row = |j: usize| &others[j * width..][..width];
     if taxicab {
-        let mut terms = vec![0.0; grad.len()];
+        let mut terms = vec![0.0; others.len()];
         for (k, slot) in out.iter_mut().enumerate() {
             let mut total = Carried::default();
-            for (j, term) in terms.iter_mut().enumerate() {
-                let d = x[k] - row(j)[k];
-                *term = grad[j] * if d == 0.0 { 0.0 } else { d.signum() };
+            for (term, other) in terms.iter_mut().zip(others) {
+                *term = other.g * sign_of(x[k], other.row[k], other.shift);
                 let sum = *term;
                 total = total.merge_tracked(Carried {
                     sum,
                     ..Carried::default()
                 });
             }
-            let (value, rest) = two_sum(total.sum, total.error);
-            *slot = (nearest.settle)(value, rest, total.slack).unwrap_or_else(|| {
-                Total::of_wide(terms.iter().copied()).map_or_else(nearest.narrow, nearest.exact)
+            *slot = settled(total, count, nearest).unwrap_or_else(|| {
+                Total::of_wide(terms.iter().copied())
+                    .map_or_else(nearest.narrow, |total| (nearest.exact)(total, count))
             });
         }
         return;
     }
-    let factors: Vec<Factor> = (0..grad.len())
-        .map(|j| factor(x, row(j), grad[j]))
-        .collect();
-    if factors.iter().any(|f| matches!(f, Factor::Formula(_))) {
-        for (k, slot) in out.iter_mut().enumerate() {
-            let mut total = 0.0;
-            for (j, f) in factors.iter().enumerate() {
-                let y = row(j);
-                let norm = match *f {
-                    Factor::Formula(norm) => norm,
-                    Factor::Nothing if grad[j] != 0.0 => 0.0,
-                    _ => x
-                        .iter()
-                        .zip(y)
-                        .map(|(p, q)| (p - q).powi(2))
-                        .sum::<f64>()
-                        .sqrt(),
-                };
-                total += if norm == 0.0 {
-                    0.0
-                } else {
-                    grad[j] * (x[k] - y[k]) / norm
-                };
-            }
-            *slot = (nearest.narrow)(total);
-        }
-        return;
-    }
+    let factors: Vec<Factor> = others.iter().map(|other| factor(x, other, count)).collect();
+    let formula = factors.iter().any(|f| matches!(f, Factor::Formula(_)));
     let far = factors.iter().any(|f| matches!(f, Factor::Far));
     let mut roots = None;
     for (k, slot) in out.iter_mut().enumerate() {
+        if formula {
+            let special: f64 = (factors.iter().zip(others))
+                .map(|(f, other)| match *f {
+                    Factor::Formula(norm) if norm != 0.0 => {
+                        other.g * (x[k] - other.row[k] + other.shift) / norm
+                    }
+                    _ => 0.0,
+                })
+                .sum();
+            // NaN, or an infinity, is the entry's whatever the rest.
+            if special != 0.0 {
+                *slot = (nearest.narrow)(special);
+                continue;
+            }
+        }
         let mut total = Carried::default();
-        for (j, f) in factors.iter().enumerate() {
+        for (f, other) in factors.iter().zip(others) {
             let Factor::Pair(high, low, relative) = *f else {
                 continue;
             };
-            let (d, rest) = two_sum(x[k], -row(j)[k]);
+            let (d, rest) = difference(x[k], other.row[k], other.shift);
+            if d == 0.0 {
+                continue;
+            }
             let head = d * high;
             let error = product_error(d, high, head) + d * low + rest * high;
             total = total.merge(Carried {
@@ -527,19 +565,19 @@ fn cross_slopes(
             (nearest.settle)(value, rest, total.slack)
         };
         *slot = settled.unwrap_or_else(|| {
-            let roots = roots.get_or_insert_with(|| Roots::new(x, others, grad));
-            roots.slope(x, others, grad, k, nearest)
+            let roots = roots.get_or_insert_with(|| Roots::new(x, others, &factors));
+            roots.slope(x, others, k, count, nearest)
         });
     }
 }
 
-/// The limbs [`Roots`] takes a sum to, level by level.
-const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
+/// The limbs the last resorts take a value to, level by level.
+pub(super) const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// What [`cross_slopes`] falls back on for one row: the exact sums of the
-/// squares of its differences from each of the others -- none where the
-/// rows coincide or the incoming gradient is zero -- and their inverse
-/// roots, to as many limbs as each level has asked for.
+/// squares of its differences from each of the others whose terms are
+/// pairs or too far out for them, and their inverse roots, to as many limbs
+/// as each level has asked for.
 struct Roots {
     squares: Vec<Option<Total>>,
     levels: Vec<Vec<Wide>>,
@@ -548,12 +586,11 @@ struct Roots {
 impl Roots {
     #[cold]
     #[inline(never)]
-    fn new(x: &[f64], others: &[f64], grad: &[f64]) -> Self {
-        let width = x.len();
-        let squares = (0..grad.len())
-            .map(|j| {
-                let y = &others[j * width..][..width];
-                (grad[j] != 0.0 && x != y).then(|| squares_total(width, &|k| [x[k], -y[k], 0.0]))
+    fn new(x: &[f64], others: &[Other], factors: &[Factor]) -> Self {
+        let squares = (others.iter().zip(factors))
+            .map(|(other, f)| {
+                matches!(f, Factor::Pair(..) | Factor::Far)
+                    .then(|| squares_total(x.len(), &|k| [x[k], -other.row[k], other.shift]))
             })
             .collect();
         Self {
@@ -562,25 +599,36 @@ impl Roots {
         }
     }
 
-    /// Entry `k`'s sum `Σ_j g_j d_jk / N_j` at more limbs until both ends of
-    /// what a level leaves round alike: each term the exact `g_j d_jk` times
-    /// the inverse root, within a relative `2^-(64 l - 6)` of itself, the
-    /// positive and the negative ones added apart. Past the last level,
-    /// which only an exact halfway point or zero needs, the value nearest
-    /// the middle of the two ends, a tie going to the even value, and `+0`
-    /// between zeros.
+    /// Entry `k`'s sum `Σ_j g_j d_jk / N_j` over `count` at more limbs until
+    /// both ends of what a level leaves round alike: each term the exact
+    /// `g_j d_jk` times the inverse root, within a relative `2^-(64 l - 6)`
+    /// of itself, the positive and the negative ones added apart. Past the
+    /// last level, which only an exact halfway point or zero needs, the
+    /// value nearest the middle of the two ends, a tie going to the even
+    /// value, and `+0` between zeros.
     #[cold]
     #[inline(never)]
     fn slope(
         &mut self,
         x: &[f64],
-        others: &[f64],
-        grad: &[f64],
+        others: &[Other],
         k: usize,
+        count: u64,
         nearest: Nearest,
     ) -> f64 {
-        let width = x.len();
-        let terms = i64::from(usize::BITS - grad.len().leading_zeros());
+        let terms = i64::from(usize::BITS - others.len().leading_zeros());
+        // Each exact difference's sign and magnitude, none where it is zero.
+        let differences: Vec<_> = (others.iter().zip(&self.squares))
+            .map(|(other, square)| {
+                square.as_ref()?;
+                let total = Total::of_wide([x[k], -other.row[k], other.shift].into_iter());
+                let (negative, limbs, least) = total.expect("finite parts").difference();
+                limbs
+                    .iter()
+                    .any(|&limb| limb != 0)
+                    .then_some((negative, limbs, least))
+            })
+            .collect();
         let (mut low, mut high) = (0.0, 0.0);
         for (level, &l) in LIMBS.iter().enumerate() {
             if self.levels.len() == level {
@@ -591,19 +639,21 @@ impl Roots {
                 self.levels.push(roots.collect());
             }
             let (mut up, mut down) = (Wide::of(0.0), Wide::of(0.0));
-            for (j, square) in self.squares.iter().enumerate() {
-                let (d, rest) = two_sum(x[k], -others[j * width + k]);
-                if square.is_none() || d == 0.0 {
+            for (j, (other, difference)) in others.iter().zip(&differences).enumerate() {
+                let Some((negative, limbs, least)) = difference else {
                     continue;
-                }
-                let magnitude = Wide::pair(Pair(d.abs(), rest * d.signum()), 0, l + 1);
-                let term = (Wide::of(grad[j].abs()).times(&magnitude, l + 1))
+                };
+                let magnitude = Wide::cut(limbs.clone(), i64::from(*least), l + 1);
+                let term = (Wide::of(other.g.abs()).times(&magnitude, l + 1))
                     .times(&self.levels[level][j], l + 1);
-                if (grad[j] < 0.0) != (d < 0.0) {
+                if (other.g < 0.0) != *negative {
                     down = down.plus(&term, false, l + 1);
                 } else {
                     up = up.plus(&term, false, l + 1);
                 }
+            }
+            if count > 1 {
+                (up, down) = (up.over(count, l + 1), down.over(count, l + 1));
             }
             // What the sums' and their terms' cuts may leave out.
             let reach = 64 * (l as i64 - 1) - 8 - terms;
@@ -614,7 +664,7 @@ impl Roots {
                     .chain(down.parts(side, -reach))
                     .map(|(part, power)| ([part, 1.0, 1.0, 1.0], power))
                     .collect();
-                (nearest.exact)(Total::of_scaled(&parts))
+                (nearest.exact)(Total::of_scaled(&parts), 1)
             });
             if low.to_bits() == high.to_bits() {
                 return low;
@@ -624,20 +674,25 @@ impl Roots {
             return 0.0;
         }
         // The two values either side of a halfway point: the even one.
-        let last = if nearest.plain {
-            (low as f32).to_bits() & 1
-        } else {
-            (low.to_bits() & 1) as u32
-        };
-        if last == 0 { low } else { high }
+        even(low, high, nearest.plain)
     }
+}
+
+/// Of two neighbouring values of the dtype, the one whose last bit is zero.
+pub(super) fn even(low: f64, high: f64, plain: bool) -> f64 {
+    let last = if plain {
+        (low as f32).to_bits() & 1
+    } else {
+        (low.to_bits() & 1) as u32
+    };
+    if last == 0 { low } else { high }
 }
 
 /// `1 / sqrt(square)` for a positive exact `square`, to `l` limbs within a
 /// relative `2^-(64 l - 3)` of itself: Newton's steps `y (3 - s y²) / 2`
 /// from float64's root, each doubling the bits it holds, every product cut
 /// to `l + 1` limbs.
-fn inverse_root(square: &Total, l: usize) -> Wide {
+pub(super) fn inverse_root(square: &Total, l: usize) -> Wide {
     let (_, limbs, least) = square.clone().difference();
     let s = Wide::cut(limbs, i64::from(least), l + 1);
     // `s` over an even power of two lies in `[1, 4)`.
