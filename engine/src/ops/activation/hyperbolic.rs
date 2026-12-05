@@ -325,13 +325,8 @@ pub fn masked_log_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) ->
 /// dtype and map `$f` element-wise into a fresh, fully-initialized buffer (no
 /// zeroing pass; see `ops::map`). Only the mapping closure differs per
 /// op.
-///
-/// A trailing `offer Op` first offers the whole input to the installed
-/// provider as [`Ufunc::Op`](crate::ops::provider::Ufunc), and maps `$f` only
-/// if it declines -- see `ops::provider` for which ones it takes and why.
 macro_rules! float_unary_kernel {
-    ($name:ident, $accessor:ident, $ty:ty, $dtype:ident, $tyname:literal, $f:expr
-     $(, offer $op:ident)?) => {
+    ($name:ident, $accessor:ident, $ty:ty, $dtype:ident, $tyname:literal, $f:expr) => {
         pub(crate) fn $name(tensor: &Tensor) -> Result<TensorData> {
             let input_data = tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!(
@@ -340,17 +335,8 @@ macro_rules! float_unary_kernel {
                     " slice from input tensor"
                 ))
             })?;
-            let offered: Option<Vec<$ty>> = None;
-            $(let offered = offered.or_else(|| {
-                crate::ops::provider::offer_unary_f64(
-                    crate::ops::provider::Ufunc::$op,
-                    input_data,
-                )
-            });)?
             Ok(TensorData::from_vec::<$ty>(
-                offered.unwrap_or_else(|| {
-                    unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, $f)
-                }),
+                unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, $f),
                 DataType::$dtype,
                 tensor.device(),
             ))
@@ -569,10 +555,14 @@ float_unary_kernel!(atan_f64, as_f64_slice, f64, Float64, "f64", f64::atan);
 
 #[cfg(test)]
 mod atanh_tests {
-    use super::atanh_stable;
+    use super::{Activation, activation_values};
 
-    /// Values from a 40-digit evaluation at the doubles listed, chosen to sit
-    /// either side of the split at a half and to reach both tails.
+    fn atanh_stable(x: f64) -> f64 {
+        activation_values(&[x], Activation::Atanh)[0]
+    }
+
+    /// The doubles nearest a 40-digit evaluation at the doubles listed, from
+    /// both tails and about a half.
     #[test]
     fn atanh_matches_a_high_precision_reference() {
         const CASES: [(f64, f64); 12] = [
@@ -592,16 +582,16 @@ mod atanh_tests {
         ];
         for (x, want) in CASES {
             let got = atanh_stable(x);
-            let relative = ((got - want) / want).abs();
-            assert!(
-                relative < 4e-16,
-                "atanh({x}) = {got}, wanted {want} (relative {relative:e})"
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "atanh({x}) = {got}, wanted {want}"
             );
         }
     }
 
-    /// The ends of the domain and past them, which the split has to answer
-    /// before it divides by `1 - |x|`.
+    /// The ends of the domain and past them, answered before anything divides
+    /// by `1 - |x|`.
     #[test]
     fn atanh_answers_at_the_ends_of_its_domain() {
         assert_eq!(atanh_stable(1.0), f64::INFINITY);
@@ -610,14 +600,13 @@ mod atanh_tests {
         assert!(atanh_stable(-1.0000001).is_nan());
         assert!(atanh_stable(f64::NAN).is_nan());
         assert!(atanh_stable(f64::INFINITY).is_nan());
-        // Signed zero survives, which the sign-at-the-end form is there for.
+        // Signed zero survives.
         assert_eq!(atanh_stable(0.0), 0.0);
         assert!(atanh_stable(-0.0).is_sign_negative());
         assert_eq!(atanh_stable(-0.0), 0.0);
     }
 
-    /// Odd on both sides of the split, which a sign applied inside the branch
-    /// rather than at the end would break.
+    /// Odd, the sign applied at the end.
     #[test]
     fn atanh_stays_odd_across_the_split() {
         for i in 1..1000 {
@@ -655,50 +644,16 @@ pub(crate) fn cosh_f64(tensor: &Tensor) -> Result<TensorData> {
     activation_f64(tensor, Activation::Cosh)
 }
 
-/// Above this the `x^2` in the exact form would overflow long before it
-/// mattered: `asinh(a) - ln(2a)` is under `1/(4a^2)`, which at `2^28` is 3e-18
-/// against a result near 20 -- two orders of magnitude below the float64
-/// rounding already applied. Both float64 routines below switch here.
-const INVERSE_HYPERBOLIC_LARGE: f64 = 268_435_456.0; // 2^28
-
-/// Where float64 `acosh` stops being able to use the plain logarithm, measured
-/// rather than derived -- see the arm that reads it. Exactly representable, so
-/// the comparison has no rounding of its own.
-const ACOSH_SHIFTED_BELOW: f64 = 1.125;
-
 vector_f32!(
     /// Vectorized, and a correctness fix. See `ops::simd::transcendental`.
     asinh_f32,
     asinh
 );
 
-// `f64::asinh` forms `2x`, which is infinity for every `x > f64::MAX/2`, so it
-// answers infinity where `asinh(f64::MAX)` is 710.5. Float64 has nothing wider
-// to promote to, so the repair is the identity rather than the width, in the
-// three ranges each identity is the accurate one.
-//
-// Odd, so only the magnitude is evaluated and the sign is restored at the
-// end -- which is also what keeps `asinh(-0.0)` at `-0.0`. A NaN fails every
-// comparison and reaches the last arm, where it stays a NaN.
-float_unary_kernel!(asinh_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
-    let a = x.abs();
-    let y = if a > INVERSE_HYPERBOLIC_LARGE {
-        // `asinh(a) - ln(2a)` is already below the rounding here.
-        a.ln() + std::f64::consts::LN_2
-    } else if a > 2.0 {
-        // `ln(2a + 1/(a + sqrt(a^2+1)))`: the reciprocal is what `ln(2a)`
-        // leaves out, and forming it this way never subtracts two close
-        // numbers.
-        (2.0 * a + 1.0 / (a + (a * a + 1.0).sqrt())).ln()
-    } else {
-        // `a + a^2/(1 + sqrt(1 + a^2))` is `a + sqrt(1 + a^2) - 1` without the
-        // cancelling `- 1`, so it goes to zero with `a` and `ln_1p` is accurate
-        // exactly there -- which `ln` is not, since `1 + a` rounds to 1 for
-        // every `a` below the float64 epsilon and would answer zero.
-        (a + a * a / (1.0 + (1.0 + a * a).sqrt())).ln_1p()
-    };
-    y.copysign(x)
-}, offer Asinh);
+/// `asinh(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn asinh_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Asinh)
+}
 
 vector_f32!(
     /// Vectorized, and a correctness fix. See `ops::simd::transcendental`.
@@ -706,72 +661,9 @@ vector_f32!(
     acosh
 );
 
-// `f64::acosh` overflows the same way and at the same place. The domain is
-// `[1, inf)` and the last arm is what enforces it: below `-2^26` the `- 1` is
-// lost to rounding, `sqrt(x^2 - 1)` comes back as exactly `|x|`, and `x + |x|`
-// is zero, which a logarithm reads as a legitimate argument. A NaN fails both
-// comparisons and lands there too.
-//
-// Written around `t = x - 1` rather than around `x`. `acosh(1 + t)` is about
-// `sqrt(2t)`, so for a small `t` the answer is enormously larger than the
-// perturbation that produced it -- `x + sqrt(x^2 - 1)` is then `1 + sqrt(2t)`,
-// and adding `sqrt(2t)` to one discards half the digits of the result before
-// the logarithm ever sees it. Measured at `x = 1 + 2.2e-16`: 4e-9 relative,
-// against 1e-16 for the form below. `t + sqrt(t(t+2))` goes to zero with `t`
-// instead, and `ln_1p` is accurate exactly there.
-//
-// The float32 kernel can use the plain logarithm because it promotes: a
-// float32 `x` next to one perturbs the float64 argument in its twelfth digit,
-// and only seven survive the narrowing anyway. Float64 has nowhere to promote
-// to, so it needs the identity instead.
-float_unary_kernel!(acosh_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
-    if x > INVERSE_HYPERBOLIC_LARGE {
-        x.ln() + std::f64::consts::LN_2
-    } else if x >= ACOSH_SHIFTED_BELOW {
-        // Away from the edge nothing cancels and the plain `ln` is both
-        // accurate and the cheap one -- `ln_1p` costs twice as much (9.9ms
-        // against 19.7 over a million float64), so it is worth spending only
-        // where it buys something. Measured against an 80-bit reference, the
-        // two forms are within one ulp of each other above 1.125 and the plain
-        // one falls apart below: 2.7 ulp against 1.6 just above, 4.8 against
-        // 2.1 at 1.01, 3888 against 2.6 within a thousandth of the edge.
-        (x + ((x - 1.0) * (x + 1.0)).sqrt()).ln()
-    } else if x >= 1.0 {
-        // `t(t+2)` is `(x-1)(x+1)` shifted; `x - 1` is exact near one by
-        // Sterbenz, so `t` carries the whole perturbation.
-        let t = x - 1.0;
-        (t + (t * (t + 2.0)).sqrt()).ln_1p()
-    } else {
-        f64::NAN
-    }
-}, offer Acosh);
-
-/// `atanh(x)`, split at a half so one logarithm serves both sides.
-///
-/// `0.5 * ln((1 + x) / (1 - x))` is the definition and the worst way to
-/// evaluate it near zero: the ratio is near one and the logarithm keeps almost
-/// nothing of the answer -- 1.1e-10 measured against a 40-digit reference,
-/// where `libm`'s own routine manages 2.7e-15 and this 3.6e-16.
-///
-/// Below a half the argument goes to `log1p`, which is accurate about one
-/// where `ln` is not; above it the ratio is far enough from one that the plain
-/// logarithm is the better of the two. Writing it as the difference of two
-/// `log1p`s needs no split at all and is a shade more accurate again, but it
-/// is two logarithms rather than one and measured three times slower for it.
-fn atanh_stable(x: f64) -> f64 {
-    // Both branches take the magnitude and the sign goes on once at the end.
-    // Written on `x` itself the two sides round differently -- `1 - x` against
-    // `1 + x` -- and the function stops being exactly odd, which it is.
-    let magnitude = x.abs();
-    let value = if magnitude < 0.5 {
-        // `2m/(1-m)` rather than `m/(1-m)` doubled: the halving outside cancels
-        // against it and leaves `log1p` a single rounding of its argument.
-        0.5 * (2.0 * magnitude / (1.0 - magnitude)).ln_1p()
-    } else {
-        0.5 * ((1.0 + magnitude) / (1.0 - magnitude)).ln()
-    };
-    // `copysign` and not a test on the sign, so `-0.0` comes back as `-0.0`.
-    value.copysign(x)
+/// `acosh(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn acosh_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Acosh)
 }
 
 vector_f32!(
@@ -780,7 +672,10 @@ vector_f32!(
     atanh
 );
 
-float_unary_kernel!(atanh_f64, as_f64_slice, f64, Float64, "f64", atanh_stable, offer Atanh);
+/// `atanh(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn atanh_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Atanh)
+}
 
 /// Vectorized. `log1p(exp(beta*x))/beta`, with the linear tail above
 /// `threshold` selected per block rather than per element.

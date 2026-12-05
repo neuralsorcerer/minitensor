@@ -126,19 +126,16 @@ native, and the code carries no special case.
 
 ### Float64 transcendentals
 
-The engine's float64 exponentials, logarithms, `sinh`, `cosh` and `tanh`
-carry each value as a pair of floats and round it once, to the float nearest
-the exact value, at 13–34 ms a million elements on this container; they stay
-with the engine. Its other float64 transcendentals are scalar calls, one
-element at a time, where NumPy's are vectorized loops. Above 512 elements
-those of NumPy's that are at least as accurate -- `asinh`, `atanh` and
-`acosh` -- take over, on views of the engine's buffers, a large input split
-across the same number of threads the engine's own loop would have used,
-each releasing the interpreter lock while its chunk runs.
-`_core.dispatch.delegated_ufuncs()` lists them, and
-`bindings/src/provider.rs` has the accuracy of each against values formed at
-forty digits. `remainder` and `fmod` cross too, at about 1× at a million
-elements, and are exact.
+The engine's float64 exponentials, logarithms, hyperbolic functions and their
+inverses carry each value as a pair of floats and round it once, to the
+float nearest the exact value, at 13–34 ms a million elements on this
+container; they stay with the engine. Its other float64 transcendentals are
+scalar calls, one element at a time. Above 512 elements `remainder` and
+`fmod`, which are exact, go to NumPy's vectorized loops, on views of the
+engine's buffers, a large input split across the same number of threads the
+engine's own loop would have used, each releasing the interpreter lock while
+its chunk runs, at about 1× at a million elements.
+`_core.dispatch.delegated_ufuncs()` lists them.
 
 `cbrt`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2` and `power` crossed
 too, and were 1.8–7.9× faster for it at a million elements, and do not now:

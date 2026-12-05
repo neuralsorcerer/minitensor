@@ -15,10 +15,9 @@
 //! per-architecture assembly, chosen at load time from a table of them. A
 //! `float64` product does not cross: its entries are rounded once from pieces
 //! of its operands, whose products the engine takes a band at a time. And the
-//! float64 transcendentals go to
-//! `numpy`'s ufuncs, listed in [`UFUNC_ORDER`] with the measurements that put
-//! them there: in float64 the engine has nothing but scalar `libm` for them,
-//! where `numpy` runs vectorized loops that are faster and as accurate.
+//! float64 `remainder` and `fmod`, exact either way, go to `numpy`'s ufuncs,
+//! listed in [`UFUNC_ORDER`] with the measurements that put them there: the
+//! engine's are scalar `libm` calls, `numpy`'s vectorized loops.
 //!
 //! Reaching either costs array headers and one call. The engine's buffers are
 //! already contiguous and row-major -- the layout invariant the whole engine is
@@ -292,10 +291,6 @@ impl Provider for Numpy {
         matrix_product(&mut request)
     }
 
-    fn unary_f64(&self, op: Ufunc, input: &[f64], out: &mut [MaybeUninit<f64>]) -> bool {
-        apply_ufunc(op, [input], out)
-    }
-
     fn binary_f64(
         &self,
         op: Ufunc,
@@ -323,82 +318,35 @@ static MIN_UFUNC_LEN: AtomicUsize = AtomicUsize::new(DEFAULT_MIN_UFUNC_LEN);
 static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
     [const { PyOnceLock::new() }; UFUNC_ORDER.len()];
 
-/// Every [`Ufunc`], each with its slot in the ufunc cache; all of them cross.
+/// Every [`Ufunc`], each with its slot in the ufunc cache; both cross.
 ///
-/// A function crosses where NumPy's loop is faster and at least as accurate
-/// as the engine's own. Against values formed at forty digits -- the share
-/// of inputs not given the nearest float, and the worst error in ulps -- on a
-/// 4-core AVX-512 x86-64 container with NumPy 2.4, the engine's loop and then
-/// NumPy's:
-///
-/// ```text
-///   float64    engine         NumPy
-///   asinh       13%  1.27     0.4%  0.63
-///   atanh       19%  1.27     0.0%  0.50
-///   acosh       16%  1.97     1.0%  0.73
-/// ```
-///
-/// `sinh`, `cosh`, `tanh`, `expm1`, `log1p`, `log2` and `log10` crossed too,
-/// until the engine's became the float nearest every value, as `exp`, `exp2`
-/// and `log` are. These stay, where delegated they ran 1.8-7.9x faster at a
-/// million elements but less accurately:
-///
-/// ```text
-///   float64    engine         NumPy
-///   cbrt       0.0%  0.50     0.7%  0.53
-///   tan        0.1%  0.54     0.2%  0.54
-///   arcsin     0.1%  0.50     8.8%  0.76
-///   arccos     0.0%  0.51     9.9%  0.78
-///   arctan     0.1%  0.51     0.1%  0.55
-///   arctan2    0.0%  0.50     1.7%  0.68
-///   power      0.1%  0.50     5.3%  0.65
-/// ```
-///
-/// Where NumPy has no vectorized loop of its own for a function it calls the
-/// same `libm` the engine does, and the two agree; the tables are where they
-/// differ. Speed, as NumPy's time over the engine's (below 1 means NumPy is
-/// faster), over 1e3, 1e5 and 1e6 elements -- NumPy called directly,
-/// single-threaded, against the engine's parallel loop:
-///
-/// ```text
-///   float64     1e3   1e5   1e6
-///   asinh      0.21  0.49  0.53
-///   atanh      0.30  0.50  0.51
-/// ```
-///
-/// and over 1e4 and 1e6:
+/// `remainder` and `fmod` are exact, so they cross with no question of
+/// accuracy at all: the engine's arm is glibc's scalar `fmod`, NumPy's its
+/// own vectorized loop, and the bits are the same. As NumPy's time over the
+/// engine's (below 1 means NumPy is faster) over 1e4 and 1e6 elements --
+/// NumPy called directly, single-threaded, against the engine's parallel
+/// loop:
 ///
 /// ```text
 ///   float64     1e4   1e6
-///   arccosh    0.80  1.28
 ///   remainder  0.59  2.43
 ///   fmod       0.58  2.30
 /// ```
 ///
-/// `remainder` and `fmod` are exact, so unlike the rest they cross with no
-/// question of accuracy at all: the engine's arm is glibc's scalar `fmod`,
-/// NumPy's its own vectorized loop, and the bits are the same.
-///
-/// Float64 has no wider type to compute in and round from, which is the trick
-/// every float32 kernel in `ops::simd::transcendental` is built on, so the
-/// engine's float64 arms are scalar calls, one element at a time; NumPy's are
-/// vectorized loops. Where a column reads above 1 the engine's four threads
-/// were beating one NumPy thread, which [`apply_ufunc`] answers by giving
-/// NumPy the same four.
-///
-/// Delegated, a million elements of the three transcendentals take less time
-/// than the engine's loop, and `remainder` and `fmod` about the same; when
+/// Where a column reads above 1 the engine's four threads were beating one
+/// NumPy thread, which [`apply_ufunc`] answers by giving NumPy the same four;
+/// delegated, a million elements take about the engine's time, and when
 /// twenty-two functions crossed, the slowest to gain at 512 elements, the
 /// threshold, still ran 1.45x faster than the engine.
 ///
-/// No float32 function crosses: see [`Ufunc`] for why.
-const UFUNC_ORDER: [Ufunc; 5] = [
-    Ufunc::Asinh,
-    Ufunc::Atanh,
-    Ufunc::Acosh,
-    Ufunc::Remainder,
-    Ufunc::Fmod,
-];
+/// No transcendental crosses. The engine's exponentials, logarithms,
+/// hyperbolic functions and their inverses are each the float nearest the
+/// exact value, and its `cbrt`, `tan`, inverse circular functions, `arctan2`
+/// and `power` were the more accurate against values formed at forty digits,
+/// where the loops they would have crossed to ran 1.8-7.9x faster at a
+/// million elements. No float32 function crosses either: see [`Ufunc`] for
+/// why.
+const UFUNC_ORDER: [Ufunc; 2] = [Ufunc::Remainder, Ufunc::Fmod];
 
 #[cfg(not(feature = "blas"))]
 /// `out = numpy.<op>(*operands)`, or `false` with nothing promised about

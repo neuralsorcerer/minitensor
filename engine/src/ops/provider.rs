@@ -10,11 +10,10 @@
 //! exceptions are specific and measured: the single large float64 product a
 //! `float32` product is carried in -- that of its operands widened, from
 //! which each entry is rounded once -- where a tuned BLAS wins by 1.6-2.3x,
-//! and those float64 transcendentals where the engine calls scalar `libm` and
-//! NumPy runs vectorized loops that are both faster and, measured against
-//! exact values, at least as accurate. Where NumPy's are faster but less
-//! accurate, they are not offered: speed that costs the answer is not what
-//! this is for.
+//! and the float64 `remainder` and `fmod`, exact either way, where the engine
+//! calls scalar `libm` and NumPy runs vectorized loops. A function whose
+//! faster loop is less accurate is not offered: speed that costs the answer
+//! is not what this is for.
 //! A `float64` product is not among them: each of its entries is rounded once
 //! from the products of its operands' pieces, which the engine's kernel takes
 //! a cache-sized band at a time inside its own pool.
@@ -96,25 +95,22 @@ impl<T> Gemm<'_, T> {
 /// Only those a provider might do better are named: offering is a call and a
 /// match, and there is no point paying either for a function the engine
 /// always keeps. What *is* worth sending, and from which size, is the
-/// provider's decision. `Remainder` and `Fmod` take two operands and are
-/// offered through [`Provider::binary_f64`]; the rest take one. Those two are
-/// exact, so a provider's answer is the engine's to the bit; they are offered
-/// because the engine's is a scalar `libm` call.
+/// provider's decision. Both take two operands and are offered through
+/// [`Provider::binary_f64`]; both are exact, so a provider's answer is the
+/// engine's to the bit, and they are offered because the engine's is a
+/// scalar `libm` call.
 ///
-/// `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `log10`, `sinh`, `cosh`
-/// and `tanh` are not offered: the engine's value of each is the float
-/// nearest the exact one. Nor are `cbrt`, `tan`, the inverse circular
-/// functions, `atan2` and `pow`, against values formed at forty digits the
-/// more accurate in the engine's own loop.
+/// `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `log10`, the hyperbolic
+/// functions and their inverses are not offered: the engine's value of each
+/// is the float nearest the exact one. Nor are `cbrt`, `tan`, the inverse
+/// circular functions, `atan2` and `pow`, against values formed at forty
+/// digits the more accurate in the engine's own loop.
 ///
 /// Float64 only. Every float32 kernel in `ops::simd::transcendental` computes
 /// in float64 and rounds once, which makes it correctly rounded on every
 /// input; no library that answers faster answers as well.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ufunc {
-    Asinh,
-    Atanh,
-    Acosh,
     Remainder,
     Fmod,
 }
@@ -123,9 +119,6 @@ impl Ufunc {
     /// The NumPy ufunc of the same function.
     pub fn numpy_name(self) -> &'static str {
         match self {
-            Ufunc::Asinh => "arcsinh",
-            Ufunc::Atanh => "arctanh",
-            Ufunc::Acosh => "arccosh",
             Ufunc::Remainder => "remainder",
             Ufunc::Fmod => "fmod",
         }
@@ -150,12 +143,6 @@ pub trait Provider: Send + Sync {
     /// offered; their entries are rounded once from pieces of their
     /// operands.
     fn gemm_f64(&self, request: Gemm<'_, f64>) -> bool;
-
-    /// `out[i] = op(input[i])` for every `i`, or `false` having promised
-    /// nothing about `out`. The two slices are the same length.
-    fn unary_f64(&self, _op: Ufunc, _input: &[f64], _out: &mut [MaybeUninit<f64>]) -> bool {
-        false
-    }
 
     /// `out[i] = op(lhs[i], rhs[i])` for every `i`, or `false` having promised
     /// nothing about `out`. An operand is either `out`'s length or a single
@@ -234,13 +221,6 @@ pub(crate) fn offer_gemm_f64(request: Gemm<'_, f64>) -> bool {
 /// machine it is allowed.
 pub fn pool_threads() -> usize {
     crate::parallel::current_num_threads().max(1)
-}
-
-/// `op` over `input` from the provider, or `None` to compute it here.
-#[inline]
-pub(crate) fn offer_unary_f64(op: Ufunc, input: &[f64]) -> Option<Vec<f64>> {
-    let provider = provider()?;
-    collect(input.len(), |out| provider.unary_f64(op, input, out))
 }
 
 /// `op` over `lhs` and `rhs` from the provider, or `None` to compute it here.

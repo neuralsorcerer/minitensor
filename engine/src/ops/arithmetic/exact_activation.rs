@@ -27,7 +27,7 @@
 use std::mem::MaybeUninit;
 
 use super::divergence::{Put, settled_total};
-use super::norm::LIMBS;
+use super::norm::{LIMBS, inverse_root};
 use super::wide::{
     Wide, atanh_twice, exp_neg, exp_wide, log_2_wide, log1p_wide, quotient, settled,
 };
@@ -75,6 +75,12 @@ pub(crate) enum Activation {
     Sinh,
     /// `cosh(x)`.
     Cosh,
+    /// `asinh(x)`.
+    Asinh,
+    /// `acosh(x)`.
+    Acosh,
+    /// `atanh(x)`.
+    Atanh,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -128,6 +134,9 @@ fn fill<const FMA: bool>(input: &[f64], out: &mut [MaybeUninit<f64>], kind: Acti
             Activation::Exp2 => exp2_value::<FMA>(x),
             Activation::Sinh => sinh_value::<FMA>(x),
             Activation::Cosh => cosh_value::<FMA>(x),
+            Activation::Asinh => asinh_value::<FMA>(x),
+            Activation::Acosh => acosh_value::<FMA>(x),
+            Activation::Atanh => atanh_value::<FMA>(x),
         };
         slot.write(settled.unwrap_or_else(|| exact(x, kind)));
     }
@@ -638,6 +647,95 @@ fn cosh_value<const FMA: bool>(x: f64) -> Option<f64> {
     settle(Pair(0.5 * c.0, 0.5 * c.1), 2f64.powi(-95))
 }
 
+/// `sqrt(a)` as a pair for a pair `a` above zero: float64's root and one
+/// Newton step on the remainder, `a - s^2` exact but for `a`'s second part.
+#[inline(always)]
+fn sqrt_pair<const FMA: bool>(a: Pair) -> Pair {
+    let s = a.0.sqrt();
+    let square = s * s;
+    let rest = ((a.0 - square) - error_of::<FMA>(s, s, square) + a.1) / (2.0 * s);
+    let (high, low) = two_sum(s, rest);
+    Pair(high, low)
+}
+
+/// `log(2 m) ± 1 / (4 m^2)` as a pair for `m` past 2^28, where `asinh` and
+/// `acosh` are that within 2^-115.
+#[inline(always)]
+fn log_twice<const FMA: bool>(m: f64, plus: bool) -> Pair {
+    let (mm, k) = split_near_one(m);
+    let tail = ln_1p_pair::<FMA>(Pair(mm - 1.0, 0.0));
+    let small = 0.5 / m;
+    let small = if plus {
+        small * small
+    } else {
+        -(small * small)
+    };
+    (Pair(f64::from(k + 1), 0.0).mul::<FMA>(LN_2).add(tail)).add(Pair(small, 0.0))
+}
+
+/// `asinh(x)` as a pair, `log1p(m + m^2 / (1 + sqrt(1 + m^2)))` for `m = |x|`
+/// with the sign of `x`, every term positive, settled: `x` itself below
+/// 2^-27 in size, `m^3 / 6` below a quarter of its gap, and past 2^28
+/// `log(2m) + 1 / (4 m^2)`. A NaN and an infinity are themselves.
+#[inline(always)]
+fn asinh_value<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() || m.is_infinite() || m < 2f64.powi(-27) {
+        return Some(x);
+    }
+    let value = if m > 2f64.powi(28) {
+        log_twice::<FMA>(m, true)
+    } else {
+        let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+        let root = sqrt_pair::<FMA>(Pair(1.0, 0.0).add(square));
+        let w = Pair(m, 0.0).add(square.div::<FMA>(Pair(1.0, 0.0).add(root)));
+        ln_1p_pair::<FMA>(w)
+    };
+    settle(value, 2f64.powi(-94)).map(|v| v.copysign(x))
+}
+
+/// `acosh(x)` as a pair, `log1p(t + sqrt(t (t + 2)))` for the exact `t = x -
+/// 1`, settled; past 2^28 `log(2x) - 1 / (4 x^2)`. NaN below one, zero at
+/// it, and infinite at infinity.
+#[inline(always)]
+fn acosh_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() || x < 1.0 {
+        return Some(f64::NAN);
+    }
+    if x == 1.0 || x.is_infinite() {
+        return Some(x - 1.0);
+    }
+    let value = if x > 2f64.powi(28) {
+        log_twice::<FMA>(x, false)
+    } else {
+        let t = Pair(x - 1.0, 0.0);
+        let root = sqrt_pair::<FMA>(t.mul::<FMA>(t.add(Pair(2.0, 0.0))));
+        ln_1p_pair::<FMA>(t.add(root))
+    };
+    settle(value, 2f64.powi(-94))
+}
+
+/// `atanh(x)` as a pair, `log1p(2m / (1 - m)) / 2` for `m = |x|` with the sign
+/// of `x`, `1 - m` exact as a pair, settled: `x` itself below 2^-27 in size,
+/// `m^3 / 3` below a quarter of its gap, an infinity at one and NaN past it.
+#[inline(always)]
+fn atanh_value<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() || m < 2f64.powi(-27) {
+        return Some(x);
+    }
+    if m >= 1.0 {
+        return Some(if m == 1.0 {
+            f64::INFINITY.copysign(x)
+        } else {
+            f64::NAN
+        });
+    }
+    let (d, rest) = two_sum(1.0, -m);
+    let value = ln_1p_pair::<FMA>(Pair(2.0 * m, 0.0).div::<FMA>(Pair(d, rest)));
+    settle(Pair(0.5 * value.0, 0.5 * value.1), 2f64.powi(-94)).map(|v| v.copysign(x))
+}
+
 /// `w = 2^k (1 + u)` for a positive `w`, `u` from zero to under one.
 fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
     let k = w.top() - 1;
@@ -848,7 +946,45 @@ fn exact(x: f64, kind: Activation) -> f64 {
             numerator.push(one);
             over(&numerator, &times(parts, 2.0)).copysign(if sign < 0.0 { x } else { 1.0 })
         }),
+        Activation::Asinh | Activation::Acosh => exact_inverse_hyperbolic(m, kind).copysign(x),
+        Activation::Atanh => exact_atanh(m).copysign(x),
     }
+}
+
+/// `log(w)` in whole numbers for `w = m + sqrt(m^2 + 1)`, `asinh(m)`, or
+/// `m + sqrt(m^2 - 1)`, `acosh(m)`: the root from its square, exact, to as
+/// many limbs as it takes, `w = 2^k (1 + u)` at each, and `k log 2 +
+/// log1p(u)`; what `w` may lack, a relative 2^-(64 l - 66), is that much of
+/// the logarithm, beside the rest's own. See [`settled_total`].
+fn exact_inverse_hyperbolic(m: f64, kind: Activation) -> f64 {
+    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+    let one = if kind == Activation::Asinh { 1.0 } else { -1.0 };
+    let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (_, limbs, least) = square.clone().difference();
+        let whole = Wide::cut(limbs, i64::from(least), l + 1);
+        let root = whole.times(&inverse_root(&square, l), l);
+        let (k, u) = split_log(&Wide::of(m).plus(&root, false, l), l);
+        put(&log_2_wide(l), &[(k as f64, 0)], &[((k as f64).abs(), 0)]);
+        put(&log1p_wide(&u, l), &[(1.0, 0)], &[(1.0, 0)]);
+        put(&Wide::of(1.0), &[], &[(1.0, 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
+}
+
+/// `atanh(m)` in whole numbers, `(log(1 + m) - log(1 - m)) / 2`, both
+/// arguments exact as pairs. See [`exact_log`].
+fn exact_atanh(m: f64) -> f64 {
+    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+    let ends = [two_sum(1.0, m), two_sum(1.0, -m)];
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let split = ends.map(|(sum, rest)| split_log(&Wide::pair(Pair(sum, rest), 0, l + 1), l));
+        let k = (split[0].0 - split[1].0) as f64;
+        put(&log_2_wide(l), &[(0.5 * k, 0)], &[(0.5 * k.abs(), 0)]);
+        put(&log1p_wide(&split[0].1, l), &[(0.5, 0)], &[(0.5, 0)]);
+        put(&log1p_wide(&split[1].1, l), &[(-0.5, 0)], &[(0.5, 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
 }
 
 /// `log(w)`, `log2(w)` or `log10(w)` in whole numbers for a positive `w`,
@@ -1061,6 +1197,8 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Log2 | Activation::Log10 => log_base_slope::<FMA>(x, g, kind),
         Activation::Exp2 => exp2_slope::<FMA>(x, g),
         Activation::Sinh | Activation::Cosh => hyperbolic_slope::<FMA>(x, g, kind),
+        Activation::Asinh | Activation::Acosh => root_slope::<FMA>(x, g, kind),
+        Activation::Atanh => atanh_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -1449,6 +1587,57 @@ fn hyperbolic_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option
     times_settled::<FMA>(slope, g, 2f64.powi(-94))
 }
 
+/// `g / sqrt(x^2 + 1)` for `asinh` and `g / sqrt(x^2 - 1)` for `acosh`, the
+/// square a pair -- `x^2 - 1` as `t (t + 2)` for the exact `t = |x| - 1` --
+/// and past 2^28 `g / (|x| (1 ± 1 / (2 x^2)))`, within 2^-113. `acosh`'s is
+/// NaN below one and infinite at it.
+#[inline(always)]
+fn root_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
+    let m = x.abs();
+    let asinh = kind == Activation::Asinh;
+    if !asinh && (x.is_nan() || x < 1.0) {
+        return Some(f64::NAN);
+    }
+    if m.is_infinite() || g == 0.0 || (!asinh && m == 1.0) {
+        return Some(if asinh { g / m } else { g / (m - 1.0) });
+    }
+    if !(g.abs() > 2f64.powi(-900) && g.abs() < 2f64.powi(900)) {
+        return None;
+    }
+    let root = if m > 2f64.powi(28) {
+        let inverse = 1.0 / m;
+        let half = 0.5 * inverse * inverse;
+        Pair(m, 0.0).mul::<FMA>(Pair(1.0, if asinh { half } else { -half }))
+    } else if asinh {
+        let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+        sqrt_pair::<FMA>(Pair(1.0, 0.0).add(square))
+    } else {
+        let t = Pair(m - 1.0, 0.0);
+        sqrt_pair::<FMA>(t.mul::<FMA>(t.add(Pair(2.0, 0.0))))
+    };
+    settle(Pair(g, 0.0).div::<FMA>(root), 2f64.powi(-99))
+}
+
+/// `g / ((1 - x) (1 + x))`, both factors exact as pairs; `g` itself below
+/// 2^-27 in size, `x^2` below a quarter of its gap.
+#[inline(always)]
+fn atanh_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    let m = x.abs();
+    if m < 2f64.powi(-27) {
+        return Some(g);
+    }
+    let (below, above) = (two_sum(1.0, -m), two_sum(1.0, m));
+    if below.0 == 0.0 || m.is_infinite() || g == 0.0 {
+        return Some(g / (below.0 * above.0));
+    }
+    let within = |v: f64| v.abs() > 2f64.powi(-900) && v.abs() < 2f64.powi(900);
+    if !(within(g) && within(below.0) && m < 2f64.powi(500)) {
+        return None;
+    }
+    let divisor = Pair(below.0, below.1).mul::<FMA>(Pair(above.0, above.1));
+    settle(Pair(g, 0.0).div::<FMA>(divisor), 2f64.powi(-99))
+}
+
 /// A polynomial in `u` with float coefficients: for each power from zero,
 /// its coefficient as a sum of exact products of three floats.
 type Poly = [Vec<[f64; 3]>];
@@ -1617,6 +1806,20 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 &[c(g, 1.0), vec![], c(square, 1.0)],
                 &[vec![], c(2.0, 1.0)],
             )
+        }
+        // `g` times `1 / sqrt(x^2 ± 1)`, its square exact.
+        Activation::Asinh | Activation::Acosh => {
+            let one = if kind == Activation::Asinh { 1.0 } else { -1.0 };
+            let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, |n, d| n.quotient::<f64>(d))
+        }
+        // `g / (1 - x^2)`, one quotient of exact totals.
+        Activation::Atanh => {
+            let divisor = [([1.0, 1.0, 1.0, 1.0], 0), ([-m, m, 1.0, 1.0], 0)];
+            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
         }
     }
 }

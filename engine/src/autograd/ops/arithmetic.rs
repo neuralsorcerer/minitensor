@@ -659,14 +659,15 @@ impl GradientFunction for AsinhBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx asinh(x) = 1 / sqrt(1 + x^2), as `|r| / sqrt(1 + r^2)` with
         // `r = 1/x` where `x^2` would overflow.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "asinh", &|x| {
-            if x.abs() <= LARGE_SQUARE {
-                1.0 / (1.0 + x * x).sqrt()
-            } else {
-                let r = (1.0 / x).abs();
-                r / (1.0 + r * r).sqrt()
-            }
-        })?;
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Asinh, "asinh", &|x| {
+                if x.abs() <= LARGE_SQUARE {
+                    1.0 / (1.0 + x * x).sqrt()
+                } else {
+                    let r = (1.0 / x).abs();
+                    r / (1.0 + r * r).sqrt()
+                }
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -687,9 +688,10 @@ impl GradientFunction for AcoshBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx acosh(x) = 1 / (sqrt(x - 1) sqrt(x + 1)): `x - 1` exact near
         // one, and no product of the two to overflow.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "acosh", &|x| {
-            1.0 / ((x - 1.0).sqrt() * (x + 1.0).sqrt())
-        })?;
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Acosh, "acosh", &|x| {
+                1.0 / ((x - 1.0).sqrt() * (x + 1.0).sqrt())
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -710,9 +712,10 @@ impl GradientFunction for AtanhBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx atanh(x) = 1 / ((1 - x)(1 + x)): `1 - x` is exact near one,
         // where `1 - x^2` lost the digits of `x^2`.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "atanh", &|x| {
-            1.0 / ((1.0 - x) * (1.0 + x))
-        })?;
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Atanh, "atanh", &|x| {
+                1.0 / ((1.0 - x) * (1.0 + x))
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)

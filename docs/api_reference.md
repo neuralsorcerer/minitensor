@@ -5283,8 +5283,7 @@ the same moment -- with two exceptions, both work handed to NumPy. A large
 `float32` product goes to `numpy.matmul`, as the float64 product of its
 operands widened, and the element-wise
 functions listed by `minitensor._core.dispatch.delegated_ufuncs()` (the
-float64 inverse hyperbolic functions, `remainder` and `fmod`; nothing in
-float32) go
+float64 `remainder` and `fmod`; nothing in float32) go
 to NumPy's ufuncs above a few hundred elements; both release the GIL while their loops run.
 During that window another thread can run, and if it updates a tensor the
 operation is reading -- an optimizer `step()`, `copy_`, `fill_` or an item

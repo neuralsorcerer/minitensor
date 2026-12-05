@@ -6,10 +6,10 @@
 
 """The element-wise functions NumPy computes faster cross to it, unchanged.
 
-In float64 the engine has only scalar loops for `asinh`, `atanh`, `acosh`
-and the rest of the list `_core.dispatch.delegated_ufuncs()` reports, where
-NumPy runs vectorized loops that are faster and, against exact values, at
-least as accurate; so above a size threshold they are handed over,
+In float64 the engine's `remainder` and `fmod`, the list
+`_core.dispatch.delegated_ufuncs()` reports, are scalar loops, where NumPy
+runs vectorized ones that are faster and, both being exact, give the same
+bits; so above a size threshold they are handed over,
 zero-copy, with a large input split across threads. What has to hold is that
 the route makes no difference anyone could observe: the same values as NumPy,
 the same NaN, infinities and signed zeros as the engine's own loop, no
@@ -33,8 +33,6 @@ requires_delegation = pytest.mark.skipif(
     reason="built with --features blas: nothing is delegated",
 )
 
-_OURS = {"arcsinh": "asinh", "arctanh": "atanh", "arccosh": "acosh"}
-_NUMPY = {ours: theirs for theirs, ours in _OURS.items()}
 _BINARY = {"remainder", "fmod"}
 # Exact operations: whoever computes them owes the same bits.
 _EXACT = {"remainder", "fmod"}
@@ -75,17 +73,20 @@ def test_the_delegated_list_is_what_the_measurements_chose():
     if not dispatch.PROVIDER_EXPECTED:
         assert DELEGATED == []
         return
-    assert len(DELEGATED) == 5
+    assert DELEGATED == ["remainder", "fmod"]
     assert all(hasattr(np, name) for name in DELEGATED)
 
 
-# The engine keeps these: its exponentials, logarithms, `sinh`, `cosh` and
-# `tanh` are each the float nearest the exact value, and for the rest its own
-# loop measured the more accurate against exact values.
+# The engine keeps these: its exponentials, logarithms, hyperbolic functions
+# and their inverses are each the float nearest the exact value, and for the
+# rest its own loop measured the more accurate against exact values.
 _KEPT = {
     "tanh": "tanh",
     "sinh": "sinh",
     "cosh": "cosh",
+    "asinh": "arcsinh",
+    "acosh": "arccosh",
+    "atanh": "arctanh",
     "exp": "exp",
     "exp2": "exp2",
     "expm1": "expm1",
@@ -138,7 +139,7 @@ def _operands(name):
 @pytest.mark.filterwarnings("error")
 def test_delegated_values_are_numpys_and_agree_with_the_engine(name):
     operands = _operands(name)
-    op = getattr(mt, _OURS.get(name, name))
+    op = getattr(mt, name)
     tensors = [mt.from_numpy(values) for values in operands]
     delegated = _through(0, lambda: op(*tensors).numpy())
     native = _through(2**62, lambda: op(*tensors).numpy())
@@ -156,27 +157,34 @@ def test_delegated_values_are_numpys_and_agree_with_the_engine(name):
 
 
 @requires_delegation
-@pytest.mark.parametrize("name", ["asinh", "acosh"])
+@pytest.mark.parametrize("name", ["remainder", "fmod"])
 def test_a_large_input_split_across_threads_gives_the_same_answer(name):
-    values = np.abs(_values("float64", n=400_000, seed=3)) + 1.0
+    values = _values("float64", n=400_000, seed=3)
+    divisors = np.abs(_values("float64", n=400_000, seed=5)) + 0.25
     values[~np.isfinite(values)] = 1.0
+    divisors[~np.isfinite(divisors)] = 1.0
     op = getattr(mt, name)
-    got = _through(0, lambda: op(mt.from_numpy(values)).numpy())
-    np.testing.assert_array_equal(got, getattr(np, _NUMPY.get(name, name))(values))
+    got = _through(
+        0, lambda: op(mt.from_numpy(values), mt.from_numpy(divisors)).numpy()
+    )
+    np.testing.assert_array_equal(got, getattr(np, name)(values, divisors))
 
 
 @requires_delegation
 def test_concurrent_callers_each_get_their_own_answer():
     inputs = [np.linspace(-3, 3, 300_000) * (k + 1) / 4 for k in range(4)]
+    divisor = np.full(300_000, 0.75)
     results = [None] * 4
 
     def work(k):
-        results[k] = mt.asinh(mt.from_numpy(inputs[k])).numpy()
+        results[k] = mt.remainder(
+            mt.from_numpy(inputs[k]), mt.from_numpy(divisor)
+        ).numpy()
 
     threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
     _through(0, lambda: [t.start() for t in threads] and [t.join() for t in threads])
     for k in range(4):
-        np.testing.assert_array_equal(results[k], np.arcsinh(inputs[k]))
+        np.testing.assert_array_equal(results[k], np.remainder(inputs[k], divisor))
 
 
 @requires_delegation
@@ -205,15 +213,6 @@ def test_a_general_broadcast_is_not_offered_but_still_right():
     cols = np.linspace(-1.0, 3.0, 900).reshape(1, 900)
     got = _through(0, lambda: mt.pow(mt.from_numpy(rows), mt.from_numpy(cols)).numpy())
     np.testing.assert_allclose(got, rows**cols, rtol=4e-16, atol=0)
-
-
-@requires_delegation
-@pytest.mark.parametrize("name", ["asinh", "atanh"])
-def test_gradients_through_a_delegated_function(name):
-    rng = np.random.default_rng(7)
-    x = mt.Tensor(rng.random(600) * 0.8 + 0.1, dtype="float64", requires_grad=True)
-    op = getattr(mt, name)
-    assert _through(0, lambda: mt.gradcheck(lambda v: op(v).sum(), (x,)))
 
 
 @requires_delegation

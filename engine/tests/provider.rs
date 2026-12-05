@@ -88,17 +88,6 @@ impl Provider for Recorder {
         true
     }
 
-    fn unary_f64(&self, op: Ufunc, input: &[f64], out: &mut [MaybeUninit<f64>]) -> bool {
-        ufunc_offers().lock().unwrap().push((op, input.len()));
-        if input.len() != HANDLED_LEN {
-            return false;
-        }
-        for slot in out.iter_mut() {
-            slot.write(f64::from(SENTINEL));
-        }
-        true
-    }
-
     fn binary_f64(
         &self,
         op: Ufunc,
@@ -128,11 +117,6 @@ type BinaryOffer = (Ufunc, usize, usize, usize);
 
 fn binary_offers() -> &'static Mutex<Vec<BinaryOffer>> {
     static OFFERS: OnceLock<Mutex<Vec<BinaryOffer>>> = OnceLock::new();
-    OFFERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn ufunc_offers() -> &'static Mutex<Vec<(Ufunc, usize)>> {
-    static OFFERS: OnceLock<Mutex<Vec<(Ufunc, usize)>>> = OnceLock::new();
     OFFERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -541,39 +525,6 @@ fn a_provider_is_installed_once_and_the_second_attempt_says_so() {
     assert!(
         !set_provider(Box::new(Recorder)),
         "a second provider must not displace the first"
-    );
-}
-
-#[test]
-fn an_element_wise_function_is_offered_whole_and_its_answer_used() {
-    let _serial = begin();
-    ufunc_offers().lock().unwrap().clear();
-    let handled = tensor_f64(ramp_f64(HANDLED_LEN), vec![HANDLED_LEN]);
-    let out = engine::ops::activation::asinh(&handled).unwrap();
-    assert!(
-        out.data()
-            .as_f64_slice()
-            .unwrap()
-            .iter()
-            .all(|&v| v == f64::from(SENTINEL))
-    );
-
-    let declined = tensor_f64(ramp_f64(HANDLED_LEN + 1), vec![HANDLED_LEN + 1]);
-    let out = engine::ops::activation::asinh(&declined).unwrap();
-    // The engine's own values, from the seven the ramp repeats.
-    let seven = engine::ops::activation::asinh(&tensor_f64(ramp_f64(7), vec![7])).unwrap();
-    let seven = seven.data().as_f64_slice().unwrap();
-    assert!(seven.iter().all(|&v| v != f64::from(SENTINEL)));
-    let want: Vec<f64> = (0..HANDLED_LEN + 1).map(|i| seven[i % 7]).collect();
-    assert_eq!(out.data().as_f64_slice().unwrap(), &want[..]);
-
-    assert_eq!(
-        *ufunc_offers().lock().unwrap(),
-        vec![
-            (Ufunc::Asinh, HANDLED_LEN),
-            (Ufunc::Asinh, HANDLED_LEN + 1),
-            (Ufunc::Asinh, 7)
-        ]
     );
 }
 

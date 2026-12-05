@@ -4,8 +4,9 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""float64 `exp`, `expm1`, `exp2`, `log`, `log1p`, `log2`, `log10`, `sinh`
-and `cosh`, and their gradients, against exact values.
+"""float64 `exp`, `expm1`, `exp2`, `log`, `log1p`, `log2`, `log10`, `sinh`,
+`cosh`, `asinh`, `acosh` and `atanh`, and their gradients, against exact
+values.
 
 Each value is the float nearest the exact one, out to the subnormals, past
 the points where a value overflows, and at the inputs where it is exact; each
@@ -26,8 +27,11 @@ import minitensor as mt
 
 
 def _nearest(value) -> float:
-    """The float64 nearest `value`, ties to even, subnormals included."""
+    """The float64 nearest `value`, ties to even, subnormals included; a NaN
+    or an infinity is itself."""
 
+    if isinstance(value, float) and not math.isfinite(value):
+        return value
     value = Fraction(value)
     if value == 0:
         return 0.0
@@ -108,6 +112,38 @@ def _cosh(x: float) -> Decimal:
         return (e + 1 / e) / 2
 
 
+def _asinh(x: float):
+    if abs(x) < 1e-5:
+        f = Fraction(x)
+        return f - f**3 / 6 + 3 * f**5 / 40 - 15 * f**7 / 336
+    with localcontext() as context:
+        context.prec = 90
+        m = abs(Decimal(x))
+        value = (m + (m * m + 1).sqrt()).ln()
+        return value if x > 0 else -value
+
+
+def _acosh(x: float):
+    if not x >= 1:
+        return math.nan
+    with localcontext() as context:
+        context.prec = 90
+        d = Decimal(x)
+        return (d + ((d - 1) * (d + 1)).sqrt()).ln()
+
+
+def _atanh(x: float):
+    if abs(x) < 1e-5:
+        f = Fraction(x)
+        return f + f**3 / 3 + f**5 / 5 + f**7 / 7
+    if abs(x) >= 1:
+        return math.nan if abs(x) > 1 else math.copysign(math.inf, x)
+    with localcontext() as context:
+        context.prec = 90
+        d = Decimal(x)
+        return ((1 + d) / (1 - d)).ln() / 2
+
+
 _EXACT = {
     "exp": _exp,
     "expm1": _expm1,
@@ -118,6 +154,9 @@ _EXACT = {
     "log10": _log10,
     "sinh": _sinh,
     "cosh": _cosh,
+    "asinh": _asinh,
+    "acosh": _acosh,
+    "atanh": _atanh,
 }
 
 
@@ -140,6 +179,13 @@ def _slope(name: str, x: float):
             return 1 / (d * Decimal(2).ln())
         if name == "log10":
             return 1 / (d * Decimal(10).ln())
+        if name == "asinh":
+            return 1 / (d * d + 1).sqrt()
+        if name == "acosh":
+            return 1 / ((d - 1) * (d + 1)).sqrt()
+        if name == "atanh":
+            f = Fraction(x)
+            return 1 / ((1 - f) * (1 + f))
         e = d.exp()
         return (e + 1 / e) / 2 if name == "sinh" else (e - 1 / e) / 2
 
@@ -160,6 +206,24 @@ def _domain(name: str, rng) -> np.ndarray:
             rng.uniform(-1, 1, n),
             rng.uniform(-1076, -1018, n // 3),
             rng.uniform(1020, 1024, n // 3),
+        ]
+    elif name == "asinh":
+        parts = [
+            rng.choice([-1.0, 1.0], n) * 2.0 ** rng.uniform(-1074, 1024, n),
+            rng.standard_normal(n) * 4,
+            rng.choice([-1.0, 1.0], n) * 2.0 ** rng.uniform(-40, 40, n),
+        ]
+    elif name == "acosh":
+        parts = [
+            1 + 2.0 ** rng.uniform(-52, 0, n),
+            rng.uniform(1, 10, n),
+            2.0 ** rng.uniform(0, 1024, n),
+        ]
+    elif name == "atanh":
+        parts = [
+            rng.uniform(-1, 1, n),
+            rng.choice([-1.0, 1.0], n) * (1 - 2.0 ** rng.uniform(-53, -1, n)),
+            rng.choice([-1.0, 1.0], n) * 2.0 ** rng.uniform(-80, 0, n),
         ]
     elif name == "log1p":
         parts = [
@@ -280,6 +344,24 @@ def test_sinh_and_cosh_near_zero_and_where_they_overflow():
     assert c[0] == c[1] == 1.0 and c[2] == c[3] == c[4] == math.inf
 
 
+def test_inverse_hyperbolics_at_their_ends_and_exact_points():
+    _check("asinh", [2.0**-27, -(2.0**-27), 2.0**-26, 5e-324, 2.0**28, 2.0**29, 1e300])
+    _check("asinh", [-1.7976931348623157e308, 0.75, -0.75, 4 / 3])
+    _check("acosh", [1 + 2.0**-52, 1 + 2.0**-51, 1.25, 2.0**28, 2.0**29, 1e300])
+    _check("acosh", [1.7976931348623157e308, 5 / 4, 5 / 3, 17 / 8])
+    _check("atanh", [2.0**-27, -(2.0**-27), 0.5, -0.6, 1 - 2.0**-53, -(1 - 2.0**-53)])
+    x = mt.Tensor([0.0, -0.0, math.inf, -math.inf, math.nan], dtype="float64")
+    v = x.asinh().numpy()
+    assert math.copysign(1, v[0]) == 1 and math.copysign(1, v[1]) == -1
+    assert v[2] == math.inf and v[3] == -math.inf and math.isnan(v[4])
+    v = mt.Tensor([1.0, 0.5, -1.0, math.inf, math.nan], dtype="float64").acosh().numpy()
+    assert v[0] == 0.0 and math.isnan(v[1]) and math.isnan(v[2])
+    assert v[3] == math.inf and math.isnan(v[4])
+    v = mt.Tensor([1.0, -1.0, 1.5, -0.0, math.inf], dtype="float64").atanh().numpy()
+    assert v[0] == math.inf and v[1] == -math.inf and math.isnan(v[2])
+    assert math.copysign(1, v[3]) == -1 and math.isnan(v[4])
+
+
 @pytest.mark.parametrize("name", _NAMES)
 def test_gradients_are_the_nearest_floats(name):
     rng = np.random.default_rng(100 + len(name))
@@ -315,3 +397,9 @@ def test_gradients_at_their_ends():
     v = grad("exp", [-math.inf, math.inf, 0.0], [1.0, 1.0, -0.0])
     assert v[0] == 0.0 and v[1] == math.inf
     assert v[2] == 0.0 and math.copysign(1, v[2]) == -1
+    # `acosh`'s slope is infinite at one and NaN below it; `atanh`'s infinite
+    # at one, and `g / (1 - x^2)` past it.
+    v = grad("acosh", [1.0, 0.5, -2.0], [1.0, 1.0, 1.0])
+    assert v[0] == math.inf and math.isnan(v[1]) and math.isnan(v[2])
+    v = grad("atanh", [1.0, -1.0, 2.0], [1.0, -1.0, 3.0])
+    assert v[0] == math.inf and v[1] == -math.inf and v[2] == -1.0
