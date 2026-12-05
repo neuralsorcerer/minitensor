@@ -342,7 +342,7 @@ fn plain_term(p: f64, t: f64) -> f64 {
 /// `term` times a finite `w` over `per`: the carried total's product split
 /// exactly, and left to the whole numbers where it may not be.
 #[inline(always)]
-fn scaled(term: Term, w: f64, per: f64) -> Term {
+pub(super) fn scaled(term: Term, w: f64, per: f64) -> Term {
     if w == 1.0 && per == 1.0 {
         return term;
     }

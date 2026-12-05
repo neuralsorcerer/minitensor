@@ -32,6 +32,7 @@
 //! of 64 bits: with what they may lack taken off and put on, and in more limbs
 //! until both ends round alike.
 
+use super::bce::scaled;
 use super::divergence::{Put, Quotient, Term, fold, settled_losses, settled_total, times};
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
@@ -50,9 +51,16 @@ const FAR: f64 = 600.0;
 /// [`exact_logit_slope`].
 const BEYOND: f64 = 2980.0;
 
-/// The operands of a run of terms: logits, targets, the weights where there
-/// are any, and the upstream gradients, one for all or one a term.
-type Operands<'a, T> = (&'a [T], &'a [T], Option<&'a [T]>, &'a [f64]);
+/// The operands of a run of terms: logits, targets, the positive weights
+/// where there are any, the upstream gradients, one for all or one a term,
+/// and the terms' own weights where there are any, likewise.
+type Operands<'a, T> = (
+    &'a [T],
+    &'a [T],
+    Option<&'a [T]>,
+    &'a [f64],
+    Option<&'a [f64]>,
+);
 
 /// Each term's slope in its logit, or with `of_target` in its target, times
 /// `g / count`, `g` one incoming gradient for every term or each term's own:
@@ -62,9 +70,13 @@ type Operands<'a, T> = (&'a [T], &'a [T], Option<&'a [T]>, &'a [f64]);
 /// where `1 + (w - 1) t` is zero. Where an operand is NaN, or the target or
 /// the weight is infinite, it is the formula's; an infinite logit's is the
 /// limit's, and a zero `g` gives a zero signed as it and the slope sign it.
+///
+/// With `weights`, one a term or one for every term, each slope is the
+/// weighted term's: `g` is the incoming gradient times the weight, an exact
+/// pair, and in whole numbers each product is taken with each of its parts.
 pub(crate) fn logit_slopes<T: Element + Output>(
     (x, t, w): (&[T], &[T], Option<&[T]>),
-    upstream: &[f64],
+    (upstream, weights): (&[f64], Option<&[f64]>),
     count: f64,
     of_target: bool,
 ) -> Vec<T> {
@@ -76,11 +88,8 @@ pub(crate) fn logit_slopes<T: Element + Output>(
                 &x[start..end],
                 &t[start..end],
                 w.map(|w| &w[start..end]),
-                if upstream.len() == 1 {
-                    upstream
-                } else {
-                    &upstream[start..end]
-                },
+                spanned(upstream, start..end),
+                weights.map(|v| spanned(v, start..end)),
             );
             // Float32 settles in plain float64 and seldom reaches the pairs.
             if fma && !T::PLAIN {
@@ -94,6 +103,15 @@ pub(crate) fn logit_slopes<T: Element + Output>(
     };
     // SAFETY: the chunks cover the output, and a run writes each element.
     unsafe { crate::ops::map::build_vec(x.len(), fill) }
+}
+
+/// The values of a run, `span`, of one value for all or one a term.
+fn spanned(values: &[f64], span: Range<usize>) -> &[f64] {
+    if values.len() == 1 {
+        values
+    } else {
+        &values[span]
+    }
 }
 
 /// [`run`] compiled for fused multiply-adds.
@@ -111,7 +129,7 @@ fn run_fma<T: Element + Output>(
 /// operations, which they run together, to the same bits.
 #[inline(always)]
 fn run<T: Element + Output, const FMA: bool>(
-    (x, t, w, upstream): Operands<'_, T>,
+    (x, t, w, upstream, weights): Operands<'_, T>,
     (count, of_target): (f64, bool),
     out: &mut [MaybeUninit<T>],
 ) {
@@ -119,6 +137,15 @@ fn run<T: Element + Output, const FMA: bool>(
     let at = |i: usize| {
         let weight = w.map_or(1.0, |w| w[i].wide());
         let g = upstream[if upstream.len() == 1 { 0 } else { i }];
+        // The incoming gradient times the term's own weight, exactly.
+        let g = match weights {
+            None => Pair(g, 0.0),
+            Some(v) => {
+                let v = v[if v.len() == 1 { 0 } else { i }];
+                let product = g * v;
+                Pair(product, g.mul_add(v, -product))
+            }
+        };
         (x[i].wide(), t[i].wide(), weight, g)
     };
     let each = |i: usize| {
@@ -138,12 +165,13 @@ fn run<T: Element + Output, const FMA: bool>(
     let whole = out.len() / WIDTH * WIDTH;
     let (blocks, rest) = out.split_at_mut(whole);
     for (k, block) in blocks.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-        let operands: [(f64, f64, f64, f64); WIDTH] =
+        let operands: [(f64, f64, f64, Pair); WIDTH] =
             std::array::from_fn(|lane| at(WIDTH * k + lane));
+        let lanes = operands.map(|(x, t, w, g)| (x, t, w, g.0));
         let pairs = if of_target {
-            target_lanes::<FMA>(operands)
+            target_lanes::<FMA>(lanes)
         } else {
-            logit_lanes::<FMA>(operands)
+            logit_lanes::<FMA>(lanes)
         };
         for ((cell, (x, t, w, g)), pair) in block.iter_mut().zip(operands).zip(pairs) {
             cell.write(if of_target {
@@ -177,18 +205,18 @@ fn logit_slope<T: Output, const FMA: bool>(
     x: f64,
     t: f64,
     w: f64,
-    g: f64,
+    g: Pair,
     (count, inverse): (f64, f64),
     pair: impl FnOnce() -> (Pair, f64),
 ) -> T {
-    let ordinary = t.is_finite() & w.is_finite() & g.is_finite() & !x.is_nan();
-    if !ordinary || g == 0.0 {
+    let ordinary = t.is_finite() & w.is_finite() & g.1.is_finite() & !x.is_nan();
+    if !ordinary || g.0 == 0.0 {
         let (slope, terms) = logit_formula(x, t, w);
         if !ordinary {
-            return T::narrow(slope * g / count);
+            return T::narrow(slope * g.0 / count);
         }
-        return zero((slope, terms), g, || {
-            exact_logit_slope::<f64>(x, t, w, 1.0, 1.0)
+        return zero((slope, terms), g.0, || {
+            exact_logit_slope::<f64>(x, t, w, Pair(1.0, 0.0), 1.0)
         });
     }
     let near =
@@ -200,8 +228,8 @@ fn logit_slope<T: Output, const FMA: bool>(
         // For float32, plain float64 first: `u` within an ulp or two and a
         // few roundings, with a bound of 2^-48 of the terms.
         let (slope, terms) = logit_formula(x, t, w);
-        let value = slope * g * inverse;
-        let bound = terms * (g * inverse).abs() * 2f64.powi(-48);
+        let value = slope * g.0 * inverse;
+        let bound = terms * (g.0 * inverse).abs() * 2f64.powi(-48);
         let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
         if clear & in_range(value) & in_range(terms) {
             return narrow;
@@ -282,24 +310,24 @@ fn target_formula(x: f64, w: f64) -> (f64, f64) {
 fn target_slope<T: Output, const FMA: bool>(
     x: f64,
     w: f64,
-    g: f64,
+    g: Pair,
     (count, inverse): (f64, f64),
     pair: impl FnOnce() -> (Pair, f64),
 ) -> T {
-    let ordinary = w.is_finite() & g.is_finite() & x.is_finite();
-    if !ordinary || g == 0.0 {
-        if x.is_infinite() & w.is_finite() & !g.is_nan() {
+    let ordinary = w.is_finite() & g.1.is_finite() & x.is_finite();
+    if !ordinary || g.0 == 0.0 {
+        if x.is_infinite() & w.is_finite() & !g.0.is_nan() {
             // The limit, `-x` or `-w x`; below zero without a weight, `-0`.
             let lead = if x > 0.0 { 1.0 } else { w };
             let slope = if lead == 0.0 { -0.0 } else { -lead * x };
-            return T::narrow(slope * g / count);
+            return T::narrow(slope * g.0 / count);
         }
         let (slope, terms) = target_formula(x, w);
         if !ordinary {
-            return T::narrow(slope * g / count);
+            return T::narrow(slope * g.0 / count);
         }
-        return zero((slope, terms), g, || {
-            exact_target_slope::<f64>(x, w, 1.0, 1.0)
+        return zero((slope, terms), g.0, || {
+            exact_target_slope::<f64>(x, w, Pair(1.0, 0.0), 1.0)
         });
     }
     let near = (x.abs() <= FAR) & (w.abs() <= 2f64.powi(890));
@@ -310,8 +338,8 @@ fn target_slope<T: Output, const FMA: bool>(
         // For float32, plain float64 first: `u` and its `log1p` within an
         // ulp or two and a few roundings, with a bound of 2^-48 of the terms.
         let (slope, terms) = target_formula(x, w);
-        let value = slope * g * inverse;
-        let bound = terms * (g * inverse).abs() * 2f64.powi(-48);
+        let value = slope * g.0 * inverse;
+        let bound = terms * (g.0 * inverse).abs() * 2f64.powi(-48);
         let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
         if clear & in_range(value) & in_range(terms) {
             return narrow;
@@ -369,23 +397,24 @@ fn zero<T: Output>((slope, terms): (f64, f64), g: f64, exact: impl FnOnce() -> f
     T::narrow(slope.signum() * g)
 }
 
-/// A slope's pair, within `bound` of it, times `g` and over the count: the
-/// value of `T` nearest it where the bound settles which that is.
+/// A slope's pair, within `bound` of it, times the pair `g` and over the
+/// count: the value of `T` nearest it where the bound settles which that is.
 #[inline(always)]
 fn carried<T: Output, const FMA: bool>(
     slope: Pair,
     bound: f64,
-    g: f64,
+    g: Pair,
     (count, inverse): (f64, f64),
 ) -> Option<T> {
-    let product = slope.0 * g;
+    let product = slope.0 * g.0;
     let total = Carried {
         sum: product,
-        error: error_of::<FMA>(slope.0, g, product) + slope.1 * g,
-        // The bound, and the trailing product's rounding.
-        slack: bound * g.abs() + product.abs() * 2f64.powi(-104),
+        error: error_of::<FMA>(slope.0, g.0, product) + slope.1 * g.0 + slope.0 * g.1,
+        // The bound, and the trailing products' roundings and the one left
+        // out, `slope.1 g.1`.
+        slack: bound * g.0.abs() * (1.0 + 2f64.powi(-50)) + product.abs() * 2f64.powi(-103),
     };
-    let fine = in_range(product) & (g.abs() < 2f64.powi(990)) & (slope.0.abs() < 2f64.powi(990));
+    let fine = in_range(product) & (g.0.abs() < 2f64.powi(990)) & (slope.0.abs() < 2f64.powi(990));
     fine.then(|| divided::<FMA>(total, (count, inverse)))
         .flatten()
         .and_then(rounded::<T>)
@@ -405,7 +434,7 @@ fn vanishes<T: Output>(size: f64, count: f64) -> bool {
 /// where that does not settle, in whole numbers.
 #[cold]
 #[inline(never)]
-fn beyond_logit<T: Output>(x: f64, t: f64, w: f64, g: f64, how: (f64, f64)) -> T {
+fn beyond_logit<T: Output>(x: f64, t: f64, w: f64, g: Pair, how: (f64, f64)) -> T {
     if x.is_finite() && x.abs() > FAR {
         let reach = ((1.0 - t).abs() + (w * t).abs()) * 2f64.powi(-864);
         let limit = if x >= 0.0 {
@@ -423,12 +452,12 @@ fn beyond_logit<T: Output>(x: f64, t: f64, w: f64, g: f64, how: (f64, f64)) -> T
                     return value;
                 }
             }
-            None if vanishes::<T>(reach * g.abs(), how.0) => {
+            None if vanishes::<T>(reach * g.0.abs(), how.0) => {
                 // All of the slope is `c u` against it: `-w u` above zero,
                 // `t` being one, and `(1 - t) u` below, `w t` being zero.
                 let part = if x >= 0.0 { -w } else { 1.0 - t };
                 let part = if part == 0.0 { 0.0 } else { part.signum() };
-                return T::narrow(0.0f64.copysign(part) * g);
+                return T::narrow(0.0f64.copysign(part) * g.0);
             }
             None => {}
         }
@@ -444,7 +473,7 @@ fn beyond_logit<T: Output>(x: f64, t: f64, w: f64, g: f64, how: (f64, f64)) -> T
 /// numbers.
 #[cold]
 #[inline(never)]
-fn beyond_target<T: Output>(x: f64, w: f64, g: f64, how: (f64, f64)) -> T {
+fn beyond_target<T: Output>(x: f64, w: f64, g: Pair, how: (f64, f64)) -> T {
     if x.abs() > FAR {
         let reach = (w - 1.0).abs() * 2f64.powi(-864);
         let lead = if x >= 0.0 { 1.0 } else { w };
@@ -457,9 +486,9 @@ fn beyond_target<T: Output>(x: f64, w: f64, g: f64, how: (f64, f64)) -> T {
             if let Some(value) = value {
                 return value;
             }
-        } else if vanishes::<T>(reach * g.abs(), how.0) {
+        } else if vanishes::<T>(reach * g.0.abs(), how.0) {
             // All of the slope is `-log1p(u)`.
-            return T::narrow(-0.0 * g);
+            return T::narrow(-0.0 * g.0);
         }
     }
     exact_target_slope(x, w, g, how.0)
@@ -473,16 +502,18 @@ fn beyond_target<T: Output>(x: f64, w: f64, g: f64, how: (f64, f64)) -> T {
 /// far than a tie of the rest lies from any other value.
 #[cold]
 #[inline(never)]
-fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: f64, count: f64) -> T {
+fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: Pair, count: f64) -> T {
     let at = |parts: &[(f64, i32)]| {
-        let mut numerator = Vec::with_capacity(2 * parts.len() + 2);
-        if x >= 0.0 {
-            numerator.extend([([1.0, g, 1.0, 1.0], 0), ([-t, g, 1.0, 1.0], 0)]);
-            numerator.extend(parts.iter().map(|&(part, power)| ([-w, t, part, g], power)));
-        } else {
-            numerator.push(([-w, t, g, 1.0], 0));
-            for &(part, power) in parts {
-                numerator.extend([([1.0, part, g, 1.0], power), ([-t, part, g, 1.0], power)]);
+        let mut numerator = Vec::with_capacity(4 * parts.len() + 4);
+        for g in [g.0, g.1].into_iter().filter(|&g| g != 0.0) {
+            if x >= 0.0 {
+                numerator.extend([([1.0, g, 1.0, 1.0], 0), ([-t, g, 1.0, 1.0], 0)]);
+                numerator.extend(parts.iter().map(|&(part, power)| ([-w, t, part, g], power)));
+            } else {
+                numerator.push(([-w, t, g, 1.0], 0));
+                for &(part, power) in parts {
+                    numerator.extend([([1.0, part, g, 1.0], power), ([-t, part, g, 1.0], power)]);
+                }
             }
         }
         let mut divisor = vec![([count, 1.0, 1.0, 1.0], 0)];
@@ -491,7 +522,7 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: f64, count: f64) -> T
                 .iter()
                 .map(|&(part, power)| ([count, part, 1.0, 1.0], power)),
         );
-        quotient(&numerator, &divisor, g)
+        quotient(&numerator, &divisor, g.0)
     };
     let size = x.abs();
     if size == f64::INFINITY {
@@ -511,18 +542,21 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: f64, count: f64) -> T
 /// `log1p(u)`, below `u`, as for [`exact_logit_slope`]'s `u`.
 #[cold]
 #[inline(never)]
-fn exact_target_slope<T: Output>(x: f64, w: f64, g: f64, count: f64) -> T {
+fn exact_target_slope<T: Output>(x: f64, w: f64, g: Pair, count: f64) -> T {
     let (spare, spare_low) = two_sum(w, -1.0);
     let lead = if x >= 0.0 { 1.0 } else { w };
     let at = |parts: &[(f64, i32)]| {
-        let mut numerator = vec![([-lead, x, g, 1.0], 0)];
-        for &(part, power) in parts {
-            numerator.extend([
-                ([spare, part, g, 1.0], power),
-                ([spare_low, part, g, 1.0], power),
-            ]);
+        let mut numerator = Vec::with_capacity(4 * parts.len() + 2);
+        for g in [g.0, g.1].into_iter().filter(|&g| g != 0.0) {
+            numerator.push(([-lead, x, g, 1.0], 0));
+            for &(part, power) in parts {
+                numerator.extend([
+                    ([spare, part, g, 1.0], power),
+                    ([spare_low, part, g, 1.0], power),
+                ]);
+            }
         }
-        quotient(&numerator, &[([count, 1.0, 1.0, 1.0], 0)], g)
+        quotient(&numerator, &[([count, 1.0, 1.0, 1.0], 0)], g.0)
     };
     let size = x.abs();
     if spare == 0.0 {
@@ -560,30 +594,55 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: f64, count: f64) -> T {
 /// where the weight is, whatever the target; where an operand is not finite
 /// the term is the formula's: NaN for a NaN, and at an infinite logit
 /// `k |x|`, nothing where `k` is.
+///
+/// With `scale`, `(v, per)`, each term is `v` times it over `per`: `v` one
+/// weight a term, or one for every term -- the weighted loss with `per` one,
+/// and with `v` an incoming gradient and `per` the count, a weight's
+/// gradient. The weighted pair is the term's times `v`, split exactly, and in
+/// whole numbers `v` is a factor of every product. A weight that is not
+/// finite gives the formula's term times it.
 pub(crate) fn logit_losses<T: Element + Output>(
     (x, t, w): (&[T], &[T], Option<&[T]>),
+    scale: Option<(&[f64], f64)>,
     divisor: Option<f64>,
 ) -> Vec<T> {
     let fma = !cfg!(target_arch = "x86_64") || super::fused();
     let at = |i: usize| (x[i].wide(), t[i].wide(), w.map_or(1.0, |w| w[i].wide()));
+    let (weights, per) = scale.unwrap_or((&[1.0], 1.0));
+    let weight = |i: usize| weights[if weights.len() == 1 { 0 } else { i }];
     let terms = |run: Range<usize>, plain: bool, out: &mut [Term]| {
         if fma && !plain {
             // SAFETY: where `fma` the CPU has avx2 and fma, or the target a
             // fused multiply-add of its own.
             #[allow(unused_unsafe)]
             unsafe {
-                pair_terms_fma(run, &at, out)
+                pair_terms_fma(run.clone(), &at, out)
             };
+        } else {
+            for (i, slot) in run.clone().zip(out.iter_mut()) {
+                let (x, t, w) = at(i);
+                *slot = logit_term(x, t, w, plain, || tail::<false>(x.abs()));
+            }
+        }
+        if scale.is_none() {
             return;
         }
         for (i, slot) in run.zip(out.iter_mut()) {
-            let (x, t, w) = at(i);
-            *slot = logit_term(x, t, w, plain, || tail::<false>(x.abs()));
+            let v = weight(i);
+            *slot = if v.is_finite() {
+                scaled(*slot, v, per)
+            } else {
+                // The formula's term times a weight that is not finite.
+                let (x, t, w) = at(i);
+                Term::Outright(plain_logit_loss(x, t, w).0 * v / per)
+            };
         }
     };
     let exact = |run: Range<usize>, divisor: f64, quotient: Quotient| {
-        let terms: Vec<_> = run.map(at).collect();
-        exact_logit_losses(&terms, divisor, quotient)
+        let terms: Vec<_> = (run.map(|i| (at(i), weight(i))))
+            .map(|((x, t, w), v)| (x, t, w, v))
+            .collect();
+        exact_logit_losses(&terms, divisor * per, quotient)
     };
     settled_losses(x.len(), &terms, &exact, divisor)
 }
@@ -645,7 +704,7 @@ pub(crate) fn plain_logit_losses(x: &[f32], t: &[f32], divisor: Option<f64>) -> 
                     part[i - start].write(if value.is_nan() || low.to_bits() == high.to_bits() {
                         value as f32
                     } else {
-                        logit_losses::<f32>((&x[i..=i], &t[i..=i], None), None)[0]
+                        logit_losses::<f32>((&x[i..=i], &t[i..=i], None), None, None)[0]
                     });
                 });
             });
@@ -686,7 +745,7 @@ pub(crate) fn plain_logit_losses(x: &[f32], t: &[f32], divisor: Option<f64>) -> 
     }
     match divided::<false>(total, (divisor, 1.0 / divisor)).and_then(rounded::<f32>) {
         Some(value) => vec![value],
-        None => logit_losses::<f32>((x, t, None), Some(divisor)),
+        None => logit_losses::<f32>((x, t, None), None, Some(divisor)),
     }
 }
 
@@ -768,33 +827,30 @@ fn logit_term(x: f64, t: f64, w: f64, plain: bool, tail: impl FnOnce() -> Pair) 
     Term::Carried(total)
 }
 
-/// [`logit_losses`]'s total of `terms` over `divisor` in whole numbers (see
-/// [`settled_total`]): `k |x|` and `c` exactly, and `log1p(u)` to as many
-/// limbs as it takes; past [`BEYOND`] a positive number below 2^-4298. A
-/// term at an infinite logit is nothing: it reaches here only where its `k`
-/// is.
+/// [`logit_losses`]'s total of `terms`, each `(x, t, w, v)`, over `divisor`
+/// in whole numbers (see [`settled_total`]): `v k |x|` and `v c` exactly,
+/// and `log1p(u)` to as many limbs as it takes; past [`BEYOND`] a positive
+/// number below 2^-4298. A term at an infinite logit, or of no weight, is
+/// nothing: it reaches here only where its `k` is, or its weight.
 #[cold]
 #[inline(never)]
-fn exact_logit_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
+fn exact_logit_losses(terms: &[(f64, f64, f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
     let (mut exact, mut tails) = (Vec::new(), Vec::new());
-    for &(x, t, w) in terms.iter().filter(|(x, ..)| x.is_finite()) {
+    for &(x, t, w, v) in terms.iter().filter(|(x, .., v)| x.is_finite() && *v != 0.0) {
         let magnitude = x.abs();
         if x >= 0.0 {
-            exact.extend([
-                ([magnitude, 1.0, 1.0, 1.0], 0),
-                ([-t, magnitude, 1.0, 1.0], 0),
-            ]);
+            exact.extend([([magnitude, v, 1.0, 1.0], 0), ([-t, magnitude, v, 1.0], 0)]);
         } else {
-            exact.push(([w, t, magnitude, 1.0], 0));
+            exact.push(([w, t, magnitude, v], 0));
         }
         fold(&mut exact);
-        let factors = if w == 1.0 {
+        let factors = if w == 1.0 && v == 1.0 {
             vec![(1.0, 0)]
         } else {
             super::softmax::halves(Total::of_scaled(&[
-                ([1.0, 1.0, 1.0, 1.0], 0),
-                ([-t, 1.0, 1.0, 1.0], 0),
-                ([w, t, 1.0, 1.0], 0),
+                ([v, 1.0, 1.0, 1.0], 0),
+                ([-t, v, 1.0, 1.0], 0),
+                ([w, t, v, 1.0], 0),
             ]))
         };
         if !factors.is_empty() {

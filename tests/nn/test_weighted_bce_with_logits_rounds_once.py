@@ -1,0 +1,187 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the Apache-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""`binary_cross_entropy_with_logits` with a `weight`, against exact values.
+
+The weight multiplied each term after it was rounded, `losses * weight`, and
+a sum or a mean was of those products, rounded again: some weighted terms in
+four were not the float nearest the exact one. Each weighted term, each sum
+and mean, and each gradient -- in the logit, the target and the weight, over
+every term a broadcast weight scales -- is now the float nearest its exact
+value, `pos_weight` beside it or not.
+"""
+
+from __future__ import annotations
+
+import decimal
+import math
+from decimal import Decimal
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+import minitensor as mt
+from minitensor import functional as F
+
+_FORMATS = {"float32": (24, -149, 128), "float64": (53, -1074, 1024)}
+DTYPES = ("float32", "float64")
+
+
+def _nearest(value, dtype: str) -> float:
+    """The float of `dtype` nearest `value`, ties to even."""
+
+    value = Fraction(value)
+    if value == 0:
+        return 0.0
+    digits, least, top = _FORMATS[dtype]
+    sign = -1.0 if value < 0 else 1.0
+    magnitude = abs(value)
+    exponent = magnitude.numerator.bit_length() - magnitude.denominator.bit_length()
+    if Fraction(2) ** exponent > magnitude:
+        exponent -= 1
+    unit = Fraction(2) ** max(exponent - digits + 1, least)
+    rounded = round(magnitude / unit) * unit
+    return sign * (math.inf if rounded >= Fraction(2) ** top else float(rounded))
+
+
+def _softplus(z: Fraction) -> Fraction:
+    """`log(1 + e^z)` to the context's precision."""
+
+    exact = Decimal(z.numerator) / Decimal(z.denominator)
+    if exact > 0:
+        # `z + log(1 + e^-z)`, which keeps its digits far out.
+        return z + Fraction((1 + (-exact).exp()).ln())
+    return Fraction((1 + exact.exp()).ln())
+
+
+def _sigmoid(z: Fraction) -> Fraction:
+    exact = Decimal(z.numerator) / Decimal(z.denominator)
+    return Fraction(1 / (1 + (-exact).exp()))
+
+
+def _term(x, t, w) -> Fraction:
+    x, t, w = Fraction(x), Fraction(t), Fraction(w)
+    return (1 - t) * x + (1 + (w - 1) * t) * _softplus(-x)
+
+
+def _slopes(x, t, w):
+    """The term's slopes in the logit and in the target."""
+
+    x, t, w = Fraction(x), Fraction(t), Fraction(w)
+    by_x = (1 - t) * _sigmoid(x) - w * t * _sigmoid(-x)
+    by_t = -x + (w - 1) * _softplus(-x)
+    return by_x, by_t
+
+
+def _check(x, t, v, reduction, dtype, pos_weight=None, grad=None):
+    X = mt.Tensor(x, dtype=dtype, requires_grad=True)
+    T = mt.Tensor(t, dtype=dtype, requires_grad=True)
+    V = mt.Tensor(v, dtype=dtype, requires_grad=True)
+    P = None if pos_weight is None else mt.Tensor(pos_weight, dtype=dtype)
+    loss = F.binary_cross_entropy_with_logits(
+        X, T, pos_weight=P, reduction=reduction, weight=V
+    )
+    spread = np.broadcast_to(v, x.shape).reshape(-1)
+    positive = (
+        np.ones(x.size)
+        if pos_weight is None
+        else np.broadcast_to(pos_weight, x.shape).reshape(-1)
+    )
+    with decimal.localcontext(prec=60):
+        terms = [
+            _term(float(a), float(b), float(w))
+            for a, b, w in zip(x.reshape(-1), t.reshape(-1), positive)
+        ]
+        slopes = [
+            _slopes(float(a), float(b), float(w))
+            for a, b, w in zip(x.reshape(-1), t.reshape(-1), positive)
+        ]
+    weights = [Fraction(float(w)) for w in spread]
+    count = Fraction(x.size if reduction == "mean" else 1)
+    if reduction == "none":
+        want = [_nearest(term * w, dtype) for term, w in zip(terms, weights)]
+        np.testing.assert_array_equal(loss.numpy().astype(np.float64).reshape(-1), want)
+        flows = [Fraction(float(g)) for g in np.asarray(grad, dtype=dtype).reshape(-1)]
+        loss.backward(mt.Tensor(np.asarray(grad, dtype=dtype), dtype=dtype))
+    else:
+        total = sum((term * w for term, w in zip(terms, weights)), Fraction(0)) / count
+        assert float(loss.item()) == _nearest(total, dtype)
+        flows = [Fraction(1)] * x.size
+        loss.backward()
+    shares = [f * w / count for f, w in zip(flows, weights)]
+    want_x = [_nearest(s * by_x, dtype) for s, (by_x, _) in zip(shares, slopes)]
+    want_t = [_nearest(s * by_t, dtype) for s, (_, by_t) in zip(shares, slopes)]
+    np.testing.assert_array_equal(X.grad.numpy().astype(np.float64).reshape(-1), want_x)
+    np.testing.assert_array_equal(T.grad.numpy().astype(np.float64).reshape(-1), want_t)
+    # The weight's: each value's terms, times their incoming gradients.
+    by_v = np.zeros(v.size, dtype=object)
+    by_v[...] = Fraction(0)
+    index = np.broadcast_to(np.arange(v.size).reshape(v.shape), x.shape).reshape(-1)
+    for i, at in enumerate(index):
+        by_v[at] += terms[i] * flows[i] / count
+    want_v = np.array([_nearest(value, dtype) for value in by_v]).reshape(v.shape)
+    np.testing.assert_array_equal(V.grad.numpy().astype(np.float64), want_v)
+
+
+def _case(rng, shape, weight_shape, dtype):
+    x = (rng.standard_normal(shape) * 4).astype(dtype)
+    t = rng.uniform(0, 1, shape).astype(dtype)
+    v = (
+        rng.uniform(0.1, 3.0, weight_shape) * rng.choice([1.0, -1.0], weight_shape)
+    ).astype(dtype)
+    return x, t, v
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize(
+    "weight_shape", [(4, 5), (5,), (4, 1), (1,)], ids=lambda s: "x".join(map(str, s))
+)
+def test_weighted_terms_totals_and_gradients(dtype, reduction, weight_shape):
+    rng = np.random.default_rng(len(weight_shape) * 7 + len(reduction))
+    for _ in range(3):
+        x, t, v = _case(rng, (4, 5), weight_shape, dtype)
+        _check(x, t, v, reduction, dtype, grad=rng.standard_normal((4, 5)))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_weighted_with_a_positive_weight(dtype, reduction):
+    rng = np.random.default_rng(11)
+    x, t, v = _case(rng, (3, 4), (3, 1), dtype)
+    pos_weight = rng.uniform(0.5, 4.0, (4,)).astype(dtype)
+    _check(x, t, v, reduction, dtype, pos_weight, grad=rng.standard_normal((3, 4)))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_weighted_far_logits_and_hard_labels(dtype):
+    x = np.array([0.0, 40.0, -40.0, 700.0, -700.0, 3.5], dtype=dtype)
+    t = np.array([0.5, 1.0, 0.0, 0.0, 1.0, 0.25], dtype=dtype)
+    v = np.array([2.0, 0.5, 3.0, 1e-3, 0.0, -1.5], dtype=dtype)
+    _check(x, t, v, "none", dtype, grad=np.linspace(-1.0, 2.0, 6))
+    _check(x, t, v, "sum", dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_weights_that_are_not_finite(dtype):
+    x = mt.Tensor([0.3, 0.3, -2.0], dtype=dtype)
+    t = mt.Tensor([1.0, 0.0, 0.5], dtype=dtype)
+    v = mt.Tensor([math.inf, math.nan, -math.inf], dtype=dtype)
+    got = F.binary_cross_entropy_with_logits(x, t, reduction="none", weight=v).numpy()
+    assert got[0] == math.inf and math.isnan(got[1]) and got[2] == -math.inf
+
+
+def test_a_weight_that_does_not_broadcast_raises():
+    x = mt.Tensor(np.zeros((2, 3)), dtype="float32")
+    with pytest.raises(ValueError):
+        F.binary_cross_entropy_with_logits(
+            x, x, weight=mt.Tensor(np.ones(2), dtype="float32")
+        )
+    with pytest.raises(ValueError):
+        F.binary_cross_entropy_with_logits(
+            x, x, reduction="avg", weight=mt.Tensor([1.0])
+        )

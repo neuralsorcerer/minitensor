@@ -963,8 +963,25 @@ pub fn binary_cross_entropy_with_logits_loss(
     pos_weight: Option<&Tensor>,
     reduction: &str,
 ) -> Result<Tensor> {
+    binary_cross_entropy_with_logits_weighted(logits, targets, (pos_weight, None), reduction)
+}
+
+/// [`binary_cross_entropy_with_logits_loss`] with a `weight` as well, which
+/// scales each element's whole term, in the logits' dtype and broadcasting
+/// to their shape: each weighted term, and each sum and mean, is the float
+/// nearest its exact value, the weight taken inside the kernel -- a mean
+/// still divides by the count of terms. So are the gradients, in the
+/// weight's the terms it scales times their incoming gradients over the
+/// count; see `BCEWithLogitsLossBackward`.
+pub fn binary_cross_entropy_with_logits_weighted(
+    logits: &Tensor,
+    targets: &Tensor,
+    (pos_weight, weight): (Option<&Tensor>, Option<&Tensor>),
+    reduction: &str,
+) -> Result<Tensor> {
     let (logits, targets) = loss_operands(logits, targets)?;
     let (logits, targets) = (logits.as_ref(), targets.as_ref());
+    let dims: Vec<isize> = logits.shape().dims().iter().map(|&d| d as isize).collect();
 
     // Broadcast pos_weight up front so both the forward kernel and the backward
     // see one flat, aligned buffer rather than re-deriving the mapping.
@@ -982,9 +999,7 @@ pub fn binary_cross_entropy_with_logits_loss(
             // so it is read at the dtype the loss is computed in rather than
             // refused for having another.
             let w = &w.detach().astype(logits.dtype())?;
-            let target_dims: Vec<isize> =
-                logits.shape().dims().iter().map(|&d| d as isize).collect();
-            let expanded = w.expand(target_dims).map_err(|_| {
+            let expanded = w.expand(dims.clone()).map_err(|_| {
                 MinitensorError::shape_mismatch(
                     w.shape().dims().to_vec(),
                     logits.shape().dims().to_vec(),
@@ -994,6 +1009,20 @@ pub fn binary_cross_entropy_with_logits_loss(
         }
         None => None,
     };
+    let spread = weight
+        .map(|weight| {
+            let fits = weight.dtype() == logits.dtype()
+                && weight.shape().broadcast_with(logits.shape()).ok()
+                    == Some(logits.shape().clone());
+            if !fits {
+                return Err(MinitensorError::invalid_argument(
+                    "binary_cross_entropy_with_logits takes a weight of the logits' dtype \
+                     that broadcasts to their shape",
+                ));
+            }
+            weight.detach().expand(dims.clone())?.contiguous()
+        })
+        .transpose()?;
 
     let divisor = match reduction {
         "none" => None,
@@ -1006,21 +1035,29 @@ pub fn binary_cross_entropy_with_logits_loss(
     let loss = bce_with_logits_values(
         &logits_detached,
         &targets_detached,
-        pos_weight.as_ref(),
+        (pos_weight.as_ref(), spread.as_ref()),
         divisor,
     )?;
 
     // The forward runs on detached data (the exact gradient comes from
     // BCEWithLogitsLossBackward), so gate on the inputs and turn grad back on
     // explicitly rather than letting it propagate.
-    if (logits.requires_grad() || targets.requires_grad()) && crate::autograd::is_grad_enabled() {
+    let wanted = [
+        logits.requires_grad(),
+        targets.requires_grad(),
+        weight.is_some_and(|weight| weight.requires_grad()),
+    ];
+    if wanted.contains(&true) && crate::autograd::is_grad_enabled() {
+        let mut input_ids = vec![logits.id(), targets.id()];
+        input_ids.extend(weight.map(|weight| weight.id()));
         let grad_fn = Arc::new(BCEWithLogitsLossBackward {
-            input_ids: [logits.id(), targets.id()],
-            input_requires_grad: [logits.requires_grad(), targets.requires_grad()],
+            input_ids,
+            input_requires_grad: wanted,
             reduction: reduction.to_string(),
             logits: logits_detached,
             targets: targets_detached,
             pos_weight,
+            weight: spread.zip(weight.map(|weight| weight.shape().clone())),
         });
 
         let loss_with_grad = loss.requires_grad_(true);

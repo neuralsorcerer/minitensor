@@ -451,51 +451,27 @@ fn bce_weight_gradient(
     let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
     let missing = || MinitensorError::internal_error("binary_cross_entropy: a float operand");
     let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
-    let places = weight_places(p.shape().dims(), shape.dims());
     fn grouped<T: Element + Output>(
         (p, t): (&[T], &[T]),
         flows: &[f64],
         count: f64,
-        (places, groups): (&[usize], usize),
+        (dims, shape): (&[usize], &Shape),
     ) -> Vec<T> {
-        if groups == p.len() && places.iter().enumerate().all(|(i, &at)| i == at) {
-            return bce_losses((p, t), Some((flows, count)), None);
-        }
-        // Each group's terms side by side, in the order they come.
-        let mut starts = vec![0usize; groups + 1];
-        for &at in places {
-            starts[at + 1] += 1;
-        }
-        for group in 0..groups {
-            starts[group + 1] += starts[group];
-        }
-        let mut order = vec![0usize; p.len()];
-        let mut next = starts.clone();
-        for (i, &at) in places.iter().enumerate() {
-            order[next[at]] = i;
-            next[at] += 1;
-        }
-        let gather = |values: &[T]| order.iter().map(|&i| values[i]).collect::<Vec<T>>();
-        let (p, t) = (gather(p), gather(t));
-        let flows: Vec<f64> = if flows.len() == 1 {
-            flows.to_vec()
-        } else {
-            order.iter().map(|&i| flows[i]).collect()
-        };
-        (0..groups)
-            .map(|group| {
-                let span = starts[group]..starts[group + 1];
-                let flows = if flows.len() == 1 {
-                    &flows[..]
-                } else {
-                    &flows[span.clone()]
-                };
-                let operands = (&p[span.clone()], &t[span]);
-                bce_losses::<T>(operands, Some((flows, 1.0)), Some(count))[0]
-            })
-            .collect()
+        weight_gradient(
+            dims,
+            shape,
+            (flows, count),
+            &|order, scale, divisor| match order {
+                None => bce_losses((p, t), Some(scale), divisor),
+                Some(order) => bce_losses(
+                    (&gathered(p, order), &gathered(t, order)),
+                    Some(scale),
+                    divisor,
+                ),
+            },
+        )
     }
-    let layout = (&places[..], shape.numel());
+    let layout = (p.shape().dims(), shape);
     let (dtype, device) = (p.dtype(), p.device());
     let data = match dtype {
         DataType::Float32 => {
@@ -516,6 +492,116 @@ fn bce_weight_gradient(
         device,
         false,
     ))
+}
+
+/// The gradient of `binary_cross_entropy_with_logits`'s weight, of `shape`,
+/// as [`bce_weight_gradient`] takes a binary cross entropy's: each value's
+/// `Σ term g / count` over the terms it scales, the float nearest its exact
+/// total; see `arithmetic::exact_sum::logit_losses`.
+fn logit_weight_gradient(
+    (logits, targets, pos_weight): (&Tensor, &Tensor, Option<&Tensor>),
+    grad_output: &Tensor,
+    count: f64,
+    shape: &Shape,
+) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{Element, Output, logit_losses};
+    let (x, t) = (logits.contiguous()?, targets.contiguous()?);
+    let w = pos_weight.map(Tensor::contiguous).transpose()?;
+    let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
+    let missing =
+        || MinitensorError::internal_error("binary_cross_entropy_with_logits: a float operand");
+    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    fn grouped<T: Element + Output>(
+        (x, t, w): (&[T], &[T], Option<&[T]>),
+        flows: &[f64],
+        count: f64,
+        (dims, shape): (&[usize], &Shape),
+    ) -> Vec<T> {
+        weight_gradient(dims, shape, (flows, count), &|order, scale, divisor| {
+            let Some(order) = order else {
+                return logit_losses((x, t, w), Some(scale), divisor);
+            };
+            let (x, t) = (gathered(x, order), gathered(t, order));
+            let w = w.map(|w| gathered(w, order));
+            logit_losses((&x, &t, w.as_deref()), Some(scale), divisor)
+        })
+    }
+    let layout = (x.shape().dims(), shape);
+    let (dtype, device) = (x.dtype(), x.device());
+    macro_rules! gradient {
+        ($slice:ident) => {{
+            let (a, b) = (x.data().$slice(), t.data().$slice());
+            let (a, b) = (a.ok_or_else(missing)?, b.ok_or_else(missing)?);
+            let c = match &w {
+                Some(w) => Some(w.data().$slice().ok_or_else(missing)?),
+                None => None,
+            };
+            TensorData::from_vec(grouped((a, b, c), flows, count, layout), dtype, device)
+        }};
+    }
+    let data = match dtype {
+        DataType::Float32 => gradient!(as_f32_slice),
+        _ => gradient!(as_f64_slice),
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        shape.clone(),
+        dtype,
+        device,
+        false,
+    ))
+}
+
+/// The values at the places `order` gives.
+fn gathered<T: Copy>(values: &[T], order: &[usize]) -> Vec<T> {
+    order.iter().map(|&i| values[i]).collect()
+}
+
+/// For a weight of `shape` that scales the terms of a tensor of `dims`, each
+/// of its values' total `Σ term g / count` over the terms it scales, `g` the
+/// incoming gradients `flows`, one for all or one a term: `losses` takes the
+/// terms -- all of them in order where it is given no places, and otherwise
+/// those at the places given -- each times its incoming gradient over a
+/// divisor, and with a further divisor their total over it. Where the
+/// weight has the tensor's shape each value has one term; otherwise each
+/// value's terms are gathered and totalled together.
+#[allow(clippy::type_complexity)]
+fn weight_gradient<T: Copy>(
+    dims: &[usize],
+    shape: &Shape,
+    (flows, count): (&[f64], f64),
+    losses: &dyn Fn(Option<&[usize]>, (&[f64], f64), Option<f64>) -> Vec<T>,
+) -> Vec<T> {
+    let places = weight_places(dims, shape.dims());
+    let groups = shape.numel();
+    if groups == places.len() && places.iter().enumerate().all(|(i, &at)| i == at) {
+        return losses(None, (flows, count), None);
+    }
+    // Each group's terms side by side, in the order they come.
+    let mut starts = vec![0usize; groups + 1];
+    for &at in &places {
+        starts[at + 1] += 1;
+    }
+    for group in 0..groups {
+        starts[group + 1] += starts[group];
+    }
+    let mut order = vec![0usize; places.len()];
+    let mut next = starts.clone();
+    for (i, &at) in places.iter().enumerate() {
+        order[next[at]] = i;
+        next[at] += 1;
+    }
+    (0..groups)
+        .map(|group| {
+            let order = &order[starts[group]..starts[group + 1]];
+            let flows = if flows.len() == 1 {
+                flows.to_vec()
+            } else {
+                gathered(flows, order)
+            };
+            losses(Some(order), (&flows, 1.0), Some(count))[0]
+        })
+        .collect()
 }
 
 /// For each element of a tensor of `dims`, row by row, where the value of a
@@ -627,32 +713,41 @@ fn bce_gradients(
 /// exactly one past 17 in float32, and a confidently wrong logit's gradient,
 /// near one in size, is lost.
 pub struct BCEWithLogitsLossBackward {
-    pub input_ids: [TensorId; 2],
-    /// Which of [logits, targets] actually need a gradient; each is computed
-    /// only when it does.
-    pub input_requires_grad: [bool; 2],
+    /// The logits', the targets' and, where there is one, the weight's.
+    pub input_ids: Vec<TensorId>,
+    /// Which of [logits, targets, weight] actually need a gradient; each is
+    /// computed only when it does.
+    pub input_requires_grad: [bool; 3],
     pub reduction: String,
     pub logits: Tensor,
     pub targets: Tensor,
     /// Already broadcast to the logits' shape by the forward pass, so the
     /// backward is a flat elementwise walk.
     pub pos_weight: Option<Tensor>,
+    /// The weight spread to the logits' shape, and its own shape.
+    pub weight: Option<(Tensor, Shape)>,
 }
 impl GradientFunction for BCEWithLogitsLossBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
-        gradients.reserve(2);
+        gradients.reserve(3);
         let count = if self.reduction == "mean" {
             self.logits.numel() as f64
         } else {
             1.0
         };
         let operands = (&self.logits, &self.targets, self.pos_weight.as_ref());
-        let grads = bce_logit_gradients(operands, grad_output, count, self.input_requires_grad)?;
-        for (id, grad) in self.input_ids.into_iter().zip(grads) {
+        let [logit, target, by_weight] = self.input_requires_grad;
+        let spread = self.weight.as_ref().map(|(spread, _)| spread);
+        let grads = bce_logit_gradients(operands, spread, grad_output, count, [logit, target])?;
+        for (&id, grad) in self.input_ids.iter().zip(grads) {
             if let Some(grad) = grad {
                 accumulate_grad(&mut gradients, id, grad)?;
             }
+        }
+        if let (true, Some((_, shape))) = (by_weight, &self.weight) {
+            let grad = logit_weight_gradient(operands, grad_output, count, shape)?;
+            accumulate_grad(&mut gradients, self.input_ids[2], grad)?;
         }
         Ok(gradients)
     }
@@ -665,11 +760,13 @@ impl GradientFunction for BCEWithLogitsLossBackward {
 /// The gradients of `binary_cross_entropy_with_logits` in its logits and
 /// targets, those `wanted`: each term's slope -- `(1 - t) s(x) - w t s(-x)`
 /// in the logit and `-x + (w - 1) softplus(-x)` in the target -- times the
-/// incoming gradient over `count`, rounded once (see [`logit_slopes`]).
+/// incoming gradient and the term's `weight` over `count`, rounded once (see
+/// [`logit_slopes`]).
 ///
 /// [`logit_slopes`]: crate::ops::arithmetic::exact_sum::logit_slopes
 fn bce_logit_gradients(
     (logits, targets, pos_weight): (&Tensor, &Tensor, Option<&Tensor>),
+    weight: Option<&Tensor>,
     grad_output: &Tensor,
     count: f64,
     wanted: [bool; 2],
@@ -681,6 +778,10 @@ fn bce_logit_gradients(
     let missing =
         || MinitensorError::internal_error("binary_cross_entropy_with_logits: a float operand");
     let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    let weights = weight.map(|v| v.astype(DataType::Float64)).transpose()?;
+    let weights = (weights.as_ref())
+        .map(|v| v.data().as_f64_slice().ok_or_else(missing))
+        .transpose()?;
     let (dtype, device) = (x.dtype(), x.device());
     let mut out = [None, None];
     for (which, slot) in out.iter_mut().enumerate() {
@@ -696,7 +797,7 @@ fn bce_logit_gradients(
                     Some(w) => Some(w.data().$slice().ok_or_else(missing)?),
                     None => None,
                 };
-                let values = logit_slopes((x, t, w), flows, count, of_target);
+                let values = logit_slopes((x, t, w), (flows, weights), count, of_target);
                 TensorData::from_vec(values, dtype, device)
             }};
         }

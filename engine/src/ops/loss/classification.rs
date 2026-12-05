@@ -111,27 +111,35 @@ pub(crate) fn mean_over(tensor: &Tensor, count: f64) -> Result<Tensor> {
 /// `log(0)` by `|x| = 89` in float32 and had to be clamped, losing the
 /// gradient.
 ///
-/// Float32 without a weight tries plain float64 from a vectorized kernel
-/// first. At an infinite logit the loss is `k |x|`, and nothing where `k`
-/// is: a target of one against `+inf` is a perfect prediction. A mean over
-/// no terms is NaN.
+/// Float32 without either weight tries plain float64 from a vectorized
+/// kernel first. At an infinite logit the loss is `k |x|`, and nothing where
+/// `k` is: a target of one against `+inf` is a perfect prediction. A mean
+/// over no terms is NaN.
+///
+/// `weight`, spread to the logits' shape, scales each term inside the
+/// kernel, so that the weighted term and the total are rounded once too.
 pub(crate) fn bce_with_logits_values(
     logits: &Tensor,
     targets: &Tensor,
-    pos_weight: Option<&Tensor>,
+    (pos_weight, weight): (Option<&Tensor>, Option<&Tensor>),
     divisor: Option<f64>,
 ) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum::{logit_losses, plain_logit_losses};
     let missing = || MinitensorError::internal_error("binary_cross_entropy_with_logits: a slice");
+    let weight = weight.map(|v| v.astype(DataType::Float64)).transpose()?;
+    let weight = (weight.as_ref())
+        .map(|v| v.data().as_f64_slice().ok_or_else(missing))
+        .transpose()?;
+    let scale = weight.map(|v| (v, 1.0));
     let data = match logits.dtype() {
         DataType::Float32 => {
             let x = logits.data().as_f32_slice().ok_or_else(missing)?;
             let t = targets.data().as_f32_slice().ok_or_else(missing)?;
-            let values = match pos_weight {
-                None => plain_logit_losses(x, t, divisor),
-                Some(w) => {
-                    let w = w.data().as_f32_slice().ok_or_else(missing)?;
-                    logit_losses((x, t, Some(w)), divisor)
+            let values = match (pos_weight, scale) {
+                (None, None) => plain_logit_losses(x, t, divisor),
+                (w, _) => {
+                    let w = w.map(|w| w.data().as_f32_slice().ok_or_else(missing));
+                    logit_losses((x, t, w.transpose()?), scale, divisor)
                 }
             };
             TensorData::from_vec::<f32>(values, DataType::Float32, logits.device())
@@ -142,7 +150,7 @@ pub(crate) fn bce_with_logits_values(
             let w = pos_weight
                 .map(|w| w.data().as_f64_slice().ok_or_else(missing))
                 .transpose()?;
-            let values = logit_losses((x, t, w), divisor);
+            let values = logit_losses((x, t, w), scale, divisor);
             TensorData::from_vec::<f64>(values, DataType::Float64, logits.device())
         }
         _ => {

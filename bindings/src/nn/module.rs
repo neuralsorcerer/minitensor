@@ -1150,25 +1150,37 @@ fn binary_cross_entropy_functional(
 }
 
 /// Binary cross-entropy taking raw scores, fusing the sigmoid so large-magnitude logits do not saturate.
+/// A `weight` scales each term, read in the logits' dtype and broadcast to their shape.
 #[pyfunction(name = "binary_cross_entropy_with_logits")]
-#[pyo3(signature = (input, target, pos_weight=None, reduction="mean"))]
+#[pyo3(signature = (input, target, pos_weight=None, reduction="mean", weight=None))]
 fn binary_cross_entropy_with_logits_functional(
     input: &Bound<PyAny>,
     target: &Bound<PyAny>,
     pos_weight: Option<&Bound<PyAny>>,
     reduction: &str,
+    weight: Option<&Bound<PyAny>>,
 ) -> PyResult<PyTensor> {
     let [logits, target_tensor] = loss_operands([input, target])?;
-    let loss = match pos_weight {
-        Some(w) => {
-            let w = crate::tensor::tensor_from_py_value(&logits, w)?;
-            BCEWithLogitsLoss::with_pos_weight(reduction, w)
+    let pos_weight = pos_weight
+        .map(|w| crate::tensor::tensor_from_py_value(&logits, w))
+        .transpose()?;
+    let result = match (weight, pos_weight) {
+        (None, Some(w)) => {
+            BCEWithLogitsLoss::with_pos_weight(reduction, w).forward(&logits, &target_tensor)
         }
-        None => BCEWithLogitsLoss::new(reduction),
-    };
-    let result = loss
-        .forward(&logits, &target_tensor)
-        .map_err(_convert_error)?;
+        (None, None) => BCEWithLogitsLoss::new(reduction).forward(&logits, &target_tensor),
+        (Some(weight), pos_weight) => {
+            let weight = crate::tensor::tensor_from_py_value(&logits, weight)?;
+            let weight = weight.astype(logits.dtype()).map_err(_convert_error)?;
+            engine::ops::loss::binary_cross_entropy_with_logits_weighted(
+                &logits,
+                &target_tensor,
+                (pos_weight.as_ref(), Some(&weight)),
+                reduction,
+            )
+        }
+    }
+    .map_err(_convert_error)?;
     Ok(PyTensor::from_tensor(result))
 }
 

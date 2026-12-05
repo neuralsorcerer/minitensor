@@ -330,26 +330,6 @@ def cross_entropy(
     return _F.sum(losses) / total
 
 
-def _weighted(losses: Tensor, weight: object, reduction: str, name: str) -> Tensor:
-    """Scale per-element `losses` by `weight`, which broadcasts against them,
-    then reduce. A weighted mean still divides by the element count: the
-    weights rescale each element's say, not the number of elements."""
-
-    if reduction not in ("none", "mean", "sum"):
-        raise ValueError(
-            f"{name} reduction must be 'none', 'mean' or 'sum', got {reduction!r}"
-        )
-    scaled = losses * _atleast_tensor(weight).astype(losses.dtype)
-    if list(scaled.shape) != list(losses.shape):
-        raise ValueError(
-            f"{name} weight of shape {list(_atleast_tensor(weight).shape)} does not "
-            f"broadcast to the loss's shape {list(losses.shape)}"
-        )
-    if reduction == "none":
-        return scaled
-    return _F.sum(scaled) if reduction == "sum" else _F.mean(scaled)
-
-
 def binary_cross_entropy(
     input: object, target: object, reduction: str = "mean", *, weight: object = None
 ) -> Tensor:
@@ -385,17 +365,16 @@ def binary_cross_entropy_with_logits(
     the logits so large scores do not saturate.
 
     `pos_weight` scales the positive term of each class; `weight` scales each
-    element's whole loss and broadcasts against it.
+    element's whole loss and broadcasts against it, read in the logits'
+    dtype. A weighted mean still divides by the element count.
     """
 
-    if weight is None:
-        return _bce_logits_kernel(input, target, pos_weight, reduction)
-    return _weighted(
-        _bce_logits_kernel(input, target, pos_weight, "none"),
-        weight,
-        reduction,
-        "binary_cross_entropy_with_logits",
-    )
+    if reduction not in ("none", "mean", "sum"):
+        raise ValueError(
+            "binary_cross_entropy_with_logits reduction must be 'none', 'mean' or "
+            f"'sum', got {reduction!r}"
+        )
+    return _bce_logits_kernel(input, target, pos_weight, reduction, weight)
 
 
 def prelu(input: object, weight: object) -> Tensor:
