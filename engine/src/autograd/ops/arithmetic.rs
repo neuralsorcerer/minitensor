@@ -764,8 +764,9 @@ impl GradientFunction for LogBaseBackward {
 /// Gradient function for `erf` and `erfc`.
 ///
 /// `d/dx erf(x) = 2/sqrt(pi) * exp(-x^2)`, and `erfc = 1 - erf` so its
-/// derivative is the same thing negated. Both are
-/// [`crate::ops::gaussian::erf_slope`], in float64 for either dtype.
+/// derivative is the same thing negated: in float64 each `g` times it the
+/// float nearest the exact product, and in float32
+/// [`crate::ops::gaussian::erf_slope`].
 pub struct ErfBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -780,13 +781,22 @@ impl GradientFunction for ErfBackward {
 
         use crate::ops::gaussian::erf_slope;
         let sign = if self.complementary { -1.0 } else { 1.0 };
-        let grad = unary_chain_grad(
-            &self.input,
-            grad_output,
-            "erf",
-            move |x: f32, g: f32| erf_slope(f64::from(x), sign * f64::from(g)) as f32,
-            move |x: f64, g: f64| erf_slope(x, sign * g),
-        )?;
+        let grad = if self.input.dtype() == DataType::Float64 {
+            let kind = if self.complementary {
+                Activation::Erfc
+            } else {
+                Activation::Erf
+            };
+            activation_grad_f64(&self.input, grad_output, kind)?
+        } else {
+            unary_chain_grad(
+                &self.input,
+                grad_output,
+                "erf",
+                move |x: f32, g: f32| erf_slope(f64::from(x), sign * f64::from(g)) as f32,
+                move |x: f64, g: f64| erf_slope(x, sign * g),
+            )?
+        };
         gradients.insert(self.input_id, grad);
 
         Ok(gradients)

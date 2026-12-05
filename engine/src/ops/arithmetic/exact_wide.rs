@@ -208,6 +208,61 @@ pub(super) fn log_2_wide(l: usize) -> Wide {
     })
 }
 
+/// `π` to `l` limbs, as `2 Σ k! / (2k + 1)!!`: every term `k / (2k + 1)` of
+/// the one before, under half of it, to where a term falls below the limbs
+/// kept. Taken once for each `l` on a thread and kept, as [`log_2_wide`].
+pub(super) fn pi_wide(l: usize) -> Wide {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Vec<(usize, Wide)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    KNOWN.with(|known| {
+        if let Some((_, value)) = known.borrow().iter().find(|(limbs, _)| *limbs == l) {
+            return value.clone();
+        }
+        let (mut term, mut sum) = (Wide::of(1.0), Wide::of(1.0));
+        for k in 1u64.. {
+            term = term.times(&Wide::of(k as f64), l).over(2 * k + 1, l);
+            if term.top() < sum.top() - 64 * l as i64 - 8 {
+                break;
+            }
+            sum = sum.plus(&term, false, l);
+        }
+        sum.e += 1;
+        known.borrow_mut().push((l, sum.clone()));
+        sum
+    })
+}
+
+/// `1 / √s` to `l` limbs by Newton's iteration from `estimate`, within a few
+/// ulps of it: each step `y (3 - s y^2) / 2` squares the error.
+pub(super) fn inverse_sqrt_wide(s: &Wide, estimate: f64, l: usize) -> Wide {
+    let mut y = Wide::of(estimate);
+    for _ in 0..(64.0 * l as f64 / 50.0).log2().ceil() as usize + 1 {
+        let t = s.times(&y.times(&y, l + 1), l + 1);
+        y = y.times(&Wide::of(3.0).plus(&t, true, l + 1), l + 1);
+        y.e -= 1;
+    }
+    y
+}
+
+/// `Σ q^n / (2n + 1)!!` for a positive `q` to `l` limbs, `estimate` within a
+/// few ulps of `q`: every term positive and `q / (2n + 1)` of the one
+/// before, to where a term past `2q`, after which each is under half the one
+/// before, falls below the limbs kept. Times `x e^-x²` for `q = 2x²` it is
+/// `erf(x) √π / 2`.
+pub(super) fn gauss_sum_wide(q: &Wide, estimate: f64, l: usize) -> Wide {
+    let (mut term, mut sum) = (Wide::of(1.0), Wide::of(1.0));
+    for k in (3u64..).step_by(2) {
+        term = term.times(q, l).over(k, l);
+        if k as f64 > 2.0 * estimate + 2.0 && term.top() < sum.top() - 64 * l as i64 - 8 {
+            break;
+        }
+        sum = sum.plus(&term, false, l);
+    }
+    sum
+}
+
 /// `log1p(u)` to `l` limbs, for `u` from zero to one: `2 atanh(u / (2 + u))`,
 /// the reciprocal of `2 + u` by Newton's iteration from 0.4, which takes it
 /// from within a fifth to the limbs kept, squaring its error at each step.
@@ -369,6 +424,78 @@ mod tests {
                 };
                 let gap = apart(&log1p_wide(&u, l), known, power);
                 assert!(gap.abs() <= bound, "log1p(e^-{y}) at {l}: {gap:e}");
+            }
+        }
+    }
+
+    /// `π`, `1 / √π` and `1 / √(2π)`, and `erf(x) √π / 2` from the Gaussian
+    /// sum, against three floats each as mpmath gives them.
+    #[test]
+    fn wide_pi_and_the_gaussian_sum_keep_their_digits() {
+        let erfs = [
+            (
+                0.5,
+                [
+                    0.520_499_877_813_046_5,
+                    1.900_077_467_916_287e-17,
+                    -1.043_644_931_231_415_3e-33,
+                ],
+            ),
+            (
+                2.75,
+                [
+                    0.999_899_378_077_880_3,
+                    4.451_378_916_214_761e-17,
+                    2.009_834_609_156_946e-34,
+                ],
+            ),
+        ];
+        for l in [3, 5, 9] {
+            let bound = 2f64.powi(90 - 64 * l as i32).max(2f64.powi(-158));
+            let pi = pi_wide(l);
+            let known_pi = [
+                std::f64::consts::PI,
+                1.224_646_799_147_353_2e-16,
+                -2.994_769_809_718_339_7e-33,
+            ];
+            assert!(apart(&pi, known_pi, 0).abs() <= bound, "pi at {l}");
+            let root = inverse_sqrt_wide(&pi_wide(l + 1), 0.564_189_583_547_756_3, l);
+            let known_root = [
+                0.564_189_583_547_756_3,
+                7.667_729_806_582_94e-18,
+                -2.382_842_298_346_843e-34,
+            ];
+            assert!(
+                apart(&root, known_root, 0).abs() <= bound,
+                "1/sqrt(pi) at {l}"
+            );
+            let mut two_pi = pi_wide(l + 1);
+            two_pi.e += 1;
+            let root = inverse_sqrt_wide(&two_pi, 0.398_942_280_401_432_7, l);
+            let known_root = [
+                0.398_942_280_401_432_7,
+                -2.492_327_202_277_73e-17,
+                -3.424_925_447_729_621e-34,
+            ];
+            assert!(
+                apart(&root, known_root, 0).abs() <= bound,
+                "1/sqrt(2 pi) at {l}"
+            );
+            for (x, known) in erfs {
+                // `2/√π x e^-x² Σ (2x²)^n / (2n + 1)!!`.
+                let square = Wide::of(x).times(&Wide::of(x), l + 1);
+                let mut twice = square.clone();
+                twice.e += 1;
+                let mut erf = exp_neg(&square, x * x, l)
+                    .times(&gauss_sum_wide(&twice, 2.0 * x * x, l), l)
+                    .times(&Wide::of(x), l)
+                    .times(
+                        &inverse_sqrt_wide(&pi_wide(l + 1), 0.564_189_583_547_756_3, l),
+                        l,
+                    );
+                erf.e += 1;
+                let gap = apart(&erf, known, 0);
+                assert!(gap.abs() <= bound, "erf({x}) at {l}: {gap:e}");
             }
         }
     }

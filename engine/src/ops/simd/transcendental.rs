@@ -207,9 +207,10 @@
 //!
 //! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
 //! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sigmoid`, `silu`,
-//! `mish`, `softplus` and `-logsigmoid` look at each float64 before narrowing
-//! it. One within [`HALFWAY_SLACK`] float64 ulps of a float32 halfway point
-//! marks its lane, and a block with a marked lane redoes just those lanes
+//! `mish`, `softplus`, `-logsigmoid`, `erf` and `erfc` look at each float64
+//! before narrowing it. One within [`HALFWAY_SLACK`] float64 ulps of a
+//! float32 halfway point -- for `erfc`, [`ERFC_SLACK`] -- marks its lane, and
+//! a block with a marked lane redoes just those lanes
 //! through `activation_value_f32`, which rounds the exact value to float32
 //! directly. The look is a mask and a compare per lane, and the redo is rare:
 //! the slack spans `2^11` of the `2^29` float64 values between two float32
@@ -241,14 +242,13 @@
 //! once on all 2^32 inputs, the fallback pass included -- the handover at
 //! 2^20 is not visible in the output.
 //!
-//! `erf` and `erfc` are within one ulp of the correctly rounded result
-//! everywhere, and are *the* correctly rounded result on all but 68 and 131,334
-//! of the 2^32 inputs respectively. The routines they replace misround
-//! 127,576,760 (`erff`, 2.97%) and 19,954,784 (`erfcf`, 0.465%), so both are
-//! large accuracy gains as well as speedups. `erfc` misses more often than
-//! `erf` because below `|x| = 2` it does have to form `1 - erf`, which costs
-//! 7.7 bits at `x = 2`; above 2, where it matters, it reads the `erfc` branch
-//! directly and forms no difference at all.
+//! `erf` and `erfc` take the same check. Narrowing its float64 as it came,
+//! the fused `erf` was never out against exact values and `erfc` 24 times:
+//! below `|x| = 2` it does have to form `1 - erf`, which costs 7.7 bits at
+//! `x = 2` and leaves its float64 up to some 8000 ulps out there, hence its
+//! wider slack; above 2, where it matters, it reads the `erfc` branch directly
+//! and forms no difference at all. The routines they replace misround
+//! 127,576,760 (`erff`, 2.97%) and 19,954,784 (`erfcf`, 0.465%).
 //!
 //! These claims are checked exhaustively rather than sampled, by the ignored
 //! tests at the bottom of this file; the ordinary tests re-check a spread of
@@ -585,8 +585,9 @@ fn erf_parts<const FMA: bool>(a: f64) -> (f64, f64) {
     (low, high)
 }
 
-/// `erf` in float64, accurate enough that rounding to float32 is the correctly
-/// rounded result on all but 68 of the 2^32 inputs.
+/// `erf` in float64, within some 40 ulps of the exact value: narrowed, the
+/// float32 nearest it but beside a float32 halfway point, which
+/// [`checked_block_kernel!`] settles.
 #[inline(always)]
 fn erf_core<const FMA: bool>(xd: f64) -> f64 {
     let a = xd.abs().clamp(0.0, ERF_LIMIT);
@@ -601,9 +602,10 @@ fn erf_core<const FMA: bool>(xd: f64) -> f64 {
     y.copysign(xd)
 }
 
+/// `erf` of a float32, in float64.
 #[inline(always)]
-fn erf_one<const FMA: bool>(x: f32) -> f32 {
-    erf_core::<FMA>(x as f64) as f32
+fn erf_wide<const FMA: bool>(x: f32) -> f64 {
+    erf_core::<FMA>(x as f64)
 }
 
 /// `1 + erf(v)`, kept accurate on the `v < 0` tail where it goes to zero.
@@ -642,9 +644,10 @@ fn erfc_core<const FMA: bool>(xd: f64) -> f64 {
     one_plus_erf::<FMA>(-xd)
 }
 
+/// `erfc` of a float32, in float64.
 #[inline(always)]
-fn erfc_one<const FMA: bool>(x: f32) -> f32 {
-    erfc_core::<FMA>(x as f64) as f32
+fn erfc_wide<const FMA: bool>(x: f32) -> f64 {
+    erfc_core::<FMA>(x as f64)
 }
 
 /// Exact GELU: `0.5 * x * (1 + erf(x/sqrt 2))`, in float64 throughout.
@@ -2100,23 +2103,28 @@ macro_rules! block_kernel_param {
 /// over every float32 input confirms.
 const HALFWAY_SLACK: u64 = 1 << 10;
 
+/// [`HALFWAY_SLACK`] for `erfc`, which forms `1 - erf` below 2 and lies up to
+/// some 8000 float64 ulps from the exact value just below it.
+const ERFC_SLACK: u64 = 1 << 15;
+
 /// What a lane [`near_halfway`] marks holds until its second pass: a NaN no
 /// kernel makes.
 const UNSURE: f32 = f32::from_bits(0x7fc0_dead);
 
-/// Whether `y`, within [`HALFWAY_SLACK`] float64 ulps of an exact value, may
-/// round to another float32 than that value does: within the slack of a
-/// float32 halfway point -- for a normal float32 the 29 bits narrowing drops
-/// near `0x1000_0000`, and below the normal range `y` in least subnormals
-/// with a fraction near a half.
+/// Whether `y`, within `SLACK` float64 ulps of an exact value, may round to
+/// another float32 than that value does: within the slack of a float32
+/// halfway point -- for a normal float32 the 29 bits narrowing drops near
+/// `0x1000_0000`, and below the normal range `y` in least subnormals with a
+/// fraction near a half, within four times the slack relative to `y`.
 #[inline(always)]
-fn near_halfway(y: f64) -> bool {
+fn near_halfway<const SLACK: u64>(y: f64) -> bool {
     let magnitude = y.abs();
     let dropped = y.to_bits() & 0x1fff_ffff;
-    let normal = dropped.wrapping_sub((1 << 28) - HALFWAY_SLACK) <= 2 * HALFWAY_SLACK;
-    let units = magnitude * 2f64.powi(149);
+    let normal = dropped.wrapping_sub((1 << 28) - SLACK) <= 2 * SLACK;
+    let units =
+        magnitude * const { (1u64 << 63) as f64 * (1u64 << 63) as f64 * (1u64 << 23) as f64 };
     let fraction = units - units.floor();
-    let subnormal = (fraction - 0.5).abs() <= units * 2f64.powi(-40);
+    let subnormal = (fraction - 0.5).abs() <= units * const { SLACK as f64 / (1u64 << 50) as f64 };
     if magnitude < f64::from(f32::MIN_POSITIVE) {
         subnormal
     } else {
@@ -2183,13 +2191,16 @@ fn resettle_param(
 /// that only a block holding one makes.
 macro_rules! checked_block_kernel {
     ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr) => {
+        checked_block_kernel!($block, $wide, $avx512, $avx2, $exact, HALFWAY_SLACK);
+    };
+    ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr, $slack:expr) => {
         #[inline(always)]
         fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>]) {
             debug_assert_eq!(input.len(), out.len());
             let mut unsure = false;
             for (o, &x) in out.iter_mut().zip(input.iter()) {
                 let y = $wide::<FMA>(x);
-                let near = near_halfway(y);
+                let near = near_halfway::<{ $slack }>(y);
                 unsure |= near;
                 o.write(if near { UNSURE } else { y as f32 });
             }
@@ -2221,7 +2232,7 @@ macro_rules! checked_block_kernel_param {
             let mut unsure = false;
             for (o, &x) in out.iter_mut().zip(input.iter()) {
                 let y = $wide::<FMA>(x, a, b);
-                let near = near_halfway(y);
+                let near = near_halfway::<HALFWAY_SLACK>(y);
                 unsure |= near;
                 o.write(if near { UNSURE } else { y as f32 });
             }
@@ -2422,8 +2433,17 @@ checked_block_kernel!(
     tanh_block_avx2,
     |x| activation_value_f32(x, Activation::Tanh)
 );
-block_kernel!(erf_block, erf_one, erf_block_avx512, erf_block_avx2);
-block_kernel!(erfc_block, erfc_one, erfc_block_avx512, erfc_block_avx2);
+checked_block_kernel!(erf_block, erf_wide, erf_block_avx512, erf_block_avx2, |x| {
+    activation_value_f32(x, Activation::Erf)
+});
+checked_block_kernel!(
+    erfc_block,
+    erfc_wide,
+    erfc_block_avx512,
+    erfc_block_avx2,
+    |x| activation_value_f32(x, Activation::Erfc),
+    ERFC_SLACK
+);
 checked_block_kernel!(log_block, log_wide, log_block_avx512, log_block_avx2, |x| {
     activation_value_f32(x, Activation::Ln)
 });
@@ -3861,7 +3881,8 @@ mod tests {
                 threshold: SOFTPLUS_THRESHOLD,
             },
             Op::NegLogSigmoid => return -activation_value_f32(x, Activation::LogSigmoid),
-            Op::Erf => return libm::erf(xd) as f32,
+            Op::Erf => Activation::Erf,
+            Op::Erfc => Activation::Erfc,
             // Both GELU references are written cancellation-free, matching
             // the kernels. `1 + erf(u)` is `erfc(-u)`, and
             // `0.5*(1 + tanh(v))` is the logistic `1/(1 + exp(-2v))`. Spelling
@@ -3874,7 +3895,6 @@ mod tests {
                 let inner = 0.7978845608028654 * (xd + 0.044715 * xd * xd * xd);
                 return (xd / (1.0 + (-2.0 * inner).exp())) as f32;
             }
-            Op::Erfc => return libm::erfc(xd) as f32,
             Op::Cbrt => return xd.cbrt() as f32,
             Op::Sin => return xd.sin() as f32,
             Op::Cos => return xd.cos() as f32,
@@ -3900,10 +3920,12 @@ mod tests {
     /// to within an ulp: the float32 nearest the exact value for the kernels
     /// that check for halfway points, and the float64 routine rounded once
     /// for `cbrt` and the trigonometric kernels.
-    fn bit_exact_ops() -> [Op; 23] {
+    fn bit_exact_ops() -> [Op; 25] {
         [
             Op::Cbrt,
             Op::Tanh,
+            Op::Erf,
+            Op::Erfc,
             Op::Exp,
             Op::Exp2,
             Op::Atanh,
@@ -4007,6 +4029,13 @@ mod tests {
                 0x0000_0005,
                 0x8000_007f,
                 0x00ab_cdef,
+                0x3fac_815a,
+                0x3fdf_ce8e,
+                0x3ffa_b509,
+                0x4000_4328,
+                0x4038_c50b,
+                0x4078_c9a0,
+                0x40ad_03f6,
             ]
             .into_iter()
             .flat_map(|bits| [f32::from_bits(bits), -f32::from_bits(bits)]),
@@ -4040,14 +4069,7 @@ mod tests {
     #[test]
     fn erf_and_gelu_stay_within_one_ulp() {
         let xs = sample_inputs();
-        for op in [
-            Op::Erf,
-            Op::Erfc,
-            Op::GeluErf,
-            Op::GeluTanh,
-            Op::Asin,
-            Op::Acos,
-        ] {
+        for op in [Op::GeluErf, Op::GeluTanh, Op::Asin, Op::Acos] {
             for backend in available() {
                 for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
                     let want = reference(op, x);
@@ -4500,31 +4522,6 @@ mod tests {
                 assert_eq!(
                     differing, 0,
                     "{op:?}/{backend:?}: {differing} of 2^32 differ, worst {worst} ulp"
-                );
-            }
-        }
-    }
-
-    /// `erf`'s claim is weaker than `tanh`'s and stated as a number: at most one
-    /// ulp, on at most a couple of hundred of the 4.3 billion inputs. The bound
-    /// is loose enough not to be a rounding-mode tripwire and tight enough that
-    /// a real regression -- `libm::erff` misrounds 127.6 million -- fails it.
-    #[test]
-    #[ignore = "sweeps all 2^32 float32 inputs per op; takes a few minutes"]
-    fn erf_is_almost_always_correctly_rounded_exhaustively() {
-        // Per-op bounds, each a few times the measured count: loose enough not
-        // to be a rounding-mode tripwire, tight enough that a regression to the
-        // routine being replaced (127.6M for `erff`, 20.0M for `erfcf`) fails.
-        // `erfc` misrounds more than `erf` because below |x| = 2 it does have to
-        // form `1 - erf`, which at x = 2 costs 7.7 bits.
-        let backends = available();
-        for (op, bound) in [(Op::Erf, 500u64), (Op::Erfc, 500_000)] {
-            for (backend, (worst, differing)) in backends.iter().zip(sweep(op, &backends)) {
-                println!("  {op:?}/{backend:?}: {differing} of 2^32 misrounded, worst {worst} ulp");
-                assert!(worst <= 1, "{op:?}/{backend:?}: worst error {worst} ulp");
-                assert!(
-                    differing <= bound,
-                    "{op:?}/{backend:?}: {differing} of 2^32 not correctly rounded"
                 );
             }
         }

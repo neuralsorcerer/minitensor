@@ -28,7 +28,10 @@ use std::mem::MaybeUninit;
 
 use super::divergence::{Put, Quotient, settled_total};
 use super::norm::{LIMBS, inverse_root};
-use super::wide::{Wide, atanh_twice, exp_neg, exp_wide, log_2_wide, log1p_wide, settled};
+use super::wide::{
+    Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide, log_2_wide,
+    log1p_wide, pi_wide, settled,
+};
 use super::{Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, LOG2_E, Pair, error_of, exp_pair, exp_split, expm1, ln_1p_pair,
@@ -79,6 +82,10 @@ pub(crate) enum Activation {
     Acosh,
     /// `atanh(x)`.
     Atanh,
+    /// `erf(x)`.
+    Erf,
+    /// `erfc(x) = 1 - erf(x)`.
+    Erfc,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -142,6 +149,8 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Asinh => asinh_value::<FMA>(x),
         Activation::Acosh => acosh_value::<FMA>(x),
         Activation::Atanh => atanh_value::<FMA>(x),
+        Activation::Erf => erf_value::<FMA>(x),
+        Activation::Erfc => erfc_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -779,6 +788,189 @@ fn atanh_value<const FMA: bool>(x: f64) -> Option<f64> {
     settle(Pair(0.5 * value.0, 0.5 * value.1), 2f64.powi(-94)).map(|v| v.copysign(x))
 }
 
+/// `$name::<FMA>` as one copy for each build of its callers rather than one
+/// at each call site, the fused one compiled with the fused multiply-add as
+/// theirs are -- [`exp_split`]'s arrangement -- for a long path that inlined
+/// would be copied into every loop that takes it.
+macro_rules! one_copy {
+    ($(#[$doc:meta])* fn $name:ident = $inner:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        $(#[$doc])*
+        #[inline(always)]
+        fn $name<const FMA: bool>($($arg: $ty),*) -> $ret {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "fma")]
+                #[inline(never)]
+                fn fused($($arg: $ty),*) -> $ret {
+                    $inner::<true>($($arg),*)
+                }
+                #[inline(never)]
+                fn plain($($arg: $ty),*) -> $ret {
+                    $inner::<false>($($arg),*)
+                }
+                if FMA {
+                    // SAFETY: a build with `FMA` runs only where the CPU has
+                    // the fused multiply-add; see [`exp_split`].
+                    unsafe { fused($($arg),*) }
+                } else {
+                    plain($($arg),*)
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                #[inline(never)]
+                fn any<const FMA: bool>($($arg: $ty),*) -> $ret {
+                    $inner::<FMA>($($arg),*)
+                }
+                any::<FMA>($($arg),*)
+            }
+        }
+    };
+}
+
+/// `2 / √π` as a pair, within 2^-108 of itself.
+const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);
+
+/// `1 / √π` as a pair, within 2^-108 of itself.
+const FRAC_1_SQRT_PI: Pair = Pair(0.564_189_583_547_756_3, 7.667_729_806_582_94e-18);
+
+/// Where `erf` and `erfc` turn from the series to the continued fraction:
+/// below it the series takes at most 65 terms, past it the fraction at most
+/// 98 steps.
+const ERF_SPLIT: f64 = 3.0;
+
+/// `Σ q^n / (2n + 1)!!` for a pair `q` from zero to 18: every term positive
+/// and `q / (2n + 1)` of the one before, to where one past `2q`, after which
+/// each is under half the one before, falls below 2^-106 of the sum. Each
+/// term is within `2n` roundings of its own and the sum within as many more,
+/// some 2^-96.4 of it in all.
+#[inline(always)]
+fn erf_sum<const FMA: bool>(q: Pair) -> Pair {
+    let (mut term, mut sum) = (Pair(1.0, 0.0), Pair(1.0, 0.0));
+    let mut k = 3.0;
+    loop {
+        term = term.mul::<FMA>(q).div::<FMA>(Pair(k, 0.0));
+        sum = sum.add(term);
+        if k > 2.0 * q.0 && term.0 <= sum.0 * 2f64.powi(-106) {
+            return sum;
+        }
+        k += 2.0;
+    }
+}
+
+/// `1 / (y + 1/2 / (y + 1 / (y + 3/2 / ...)))`, which is `erfc(y) e^y² √π`,
+/// for a pair `y` of 3 or more: the fraction to depth `20 + 700 / y^2`, at
+/// most 98, from the bottom up. Measured against the whole fraction from 3 to
+/// 27.5 that leaves out under 2^-106.4 of it, and every step's division and
+/// addition are of positive numbers, which keep the roundings to some
+/// 2^-97 of it.
+#[inline(always)]
+fn erfc_fraction<const FMA: bool>(y: Pair) -> Pair {
+    let mut k = (20.0 + 700.0 / (y.0 * y.0)).ceil();
+    let mut v = y;
+    while k >= 1.0 {
+        v = y.add(Pair(0.5 * k, 0.0).div::<FMA>(v));
+        k -= 1.0;
+    }
+    Pair(1.0, 0.0).div::<FMA>(v)
+}
+
+/// `erf(m)` for `m` from 2^-500 to 3 and its square, `2/√π m e^-m² Σ
+/// (2m²)^n / (2n + 1)!!`: within some 2^-96 of itself.
+#[inline(always)]
+fn erf_below<const FMA: bool>(m: f64, square: Pair) -> Pair {
+    let sum = erf_sum::<FMA>(Pair(2.0 * square.0, 2.0 * square.1));
+    let decay = exp_pair::<FMA>(square.neg());
+    FRAC_2_SQRT_PI
+        .mul::<FMA>(Pair(m, 0.0))
+        .mul::<FMA>(decay)
+        .mul::<FMA>(sum)
+}
+
+/// `erfc(m)` for `m` from 3 to 6 and its square, `e^-m² / √π` times the
+/// fraction: within some 2^-96 of itself.
+#[inline(always)]
+fn erfc_above<const FMA: bool>(m: f64, square: Pair) -> Pair {
+    let decay = exp_pair::<FMA>(square.neg());
+    FRAC_1_SQRT_PI
+        .mul::<FMA>(decay)
+        .mul::<FMA>(erfc_fraction::<FMA>(Pair(m, 0.0)))
+}
+
+one_copy! {
+    /// `erf(x)` as a pair with the sign of `x`, settled: below 2^-500 in
+    /// size `2/√π x`, its `x^3` term below 2^-1000 of it, scaled up and
+    /// settled into the subnormals; below 3 the series; then `1 - erfc`; and
+    /// from 6 one, `erfc` below 2^-55. A NaN and a zero are themselves.
+    fn erf_value = erf_settled(x: f64) -> Option<f64>
+}
+
+/// See [`erf_value`].
+#[inline(always)]
+fn erf_settled<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() || m == 0.0 {
+        return Some(x);
+    }
+    if m >= 6.0 {
+        return Some(1f64.copysign(x));
+    }
+    if m < 2f64.powi(-500) {
+        let p = FRAC_2_SQRT_PI.mul::<FMA>(Pair(m * 2f64.powi(600), 0.0));
+        return settle_scaled(p, -600, 2f64.powi(-100)).map(|v| v.copysign(x));
+    }
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    let value = if m < ERF_SPLIT {
+        erf_below::<FMA>(m, square)
+    } else {
+        Pair(1.0, 0.0).add(erfc_above::<FMA>(m, square).neg())
+    };
+    settle(value, 2f64.powi(-93)).map(|v| v.copysign(x))
+}
+
+one_copy! {
+    /// `erfc(x)` as a pair, settled: below zero `1 + erf(|x|)` and `2 -
+    /// erfc(|x|)`, neither cancelling, and from -6 two; above it `1 - erf(x)`
+    /// below 3, its bound grown by `erf / erfc`, at most 2^15.6 there, and
+    /// past 3 `e^-x² / √π` times the fraction as `p 2^n`, which the
+    /// subnormals take as they should; and from 27.4 zero, below 2^-1075. A
+    /// NaN is itself.
+    fn erfc_value = erfc_settled(x: f64) -> Option<f64>
+}
+
+/// See [`erfc_value`].
+#[inline(always)]
+fn erfc_settled<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() {
+        return Some(x);
+    }
+    if x >= 27.4 {
+        return Some(0.0);
+    }
+    if x <= -6.0 {
+        return Some(2.0);
+    }
+    let m = x.abs();
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    if m < ERF_SPLIT {
+        let e = erf_below::<FMA>(m, square);
+        if x < 0.0 {
+            return settle(Pair(1.0, 0.0).add(e), 2f64.powi(-93));
+        }
+        let c = Pair(1.0, 0.0).add(e.neg());
+        return settle(c, 2f64.powi(-93) * (e.0 / c.0));
+    }
+    if x < 0.0 {
+        let c = erfc_above::<FMA>(m, square);
+        return settle(Pair(2.0, 0.0).add(c.neg()), 2f64.powi(-93));
+    }
+    let (p, n) = exp_split::<FMA>(square.neg());
+    let tail = FRAC_1_SQRT_PI
+        .mul::<FMA>(p)
+        .mul::<FMA>(erfc_fraction::<FMA>(Pair(m, 0.0)));
+    settle_scaled(tail, n, 2f64.powi(-93))
+}
+
 /// `w = 2^k (1 + u)` for a positive `w`, `u` from zero to under one.
 fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
     let k = w.top() - 1;
@@ -1009,7 +1201,36 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             exact_inverse_hyperbolic(m, kind, round).copysign(x)
         }
         Activation::Atanh => exact_atanh(m, round).copysign(x),
+        // `erf(x)` as `±erf(m)`, and `erfc(x)` as `1 ∓ erf(m)`, as wide as
+        // the cancellation takes.
+        Activation::Erf | Activation::Erfc => {
+            let (factor, ones): (f64, &[([f64; 4], i32)]) = if kind == Activation::Erf {
+                (1f64.copysign(x), &[])
+            } else {
+                (-(1f64.copysign(x)), &[one])
+            };
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                put(&erf_wide(m, l), &[(factor, 0)], &[(1.0, 0)]);
+            };
+            settled_total(ones, (&[], &[]), &wides, 1.0, round)
+        }
     }
+}
+
+/// `erf(m)` for an `m` above zero to `l` limbs, `2/√π m e^-m² Σ (2m²)^n /
+/// (2n + 1)!!`: within a relative 2^-(64 l - 90) of itself for `m` up to
+/// 27.4, after some 3000 roundings each below 2^-64(l - 1) of its result,
+/// and the exponential's and the constant's.
+fn erf_wide(m: f64, l: usize) -> Wide {
+    let square = Wide::of(m).times(&Wide::of(m), l + 1);
+    let mut twice = square.clone();
+    twice.e += 1;
+    let mut value = exp_neg(&square, m * m, l)
+        .times(&gauss_sum_wide(&twice, 2.0 * m * m, l), l)
+        .times(&Wide::of(m), l)
+        .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
+    value.e += 1;
+    value
 }
 
 /// `log(w)` in whole numbers for `w = m + sqrt(m^2 + 1)`, `asinh(m)`, or
@@ -1260,6 +1481,8 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Sinh | Activation::Cosh => hyperbolic_slope::<FMA>(x, g, kind),
         Activation::Asinh | Activation::Acosh => root_slope::<FMA>(x, g, kind),
         Activation::Atanh => atanh_slope::<FMA>(x, g),
+        Activation::Erf => erf_slope::<FMA>(x, g),
+        Activation::Erfc => erf_slope::<FMA>(x, -g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -1699,6 +1922,29 @@ fn atanh_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     settle(Pair(g, 0.0).div::<FMA>(divisor), 2f64.powi(-99))
 }
 
+one_copy! {
+    /// `g erf'(x) = g 2/√π e^-x²`, `x²` exact as a pair, settled as `p 2^n`;
+    /// a zero of `g`'s sign past 38.3 in size and at an infinity, the slope
+    /// times the largest float below 2^-1075 there, and past 31.6, where the
+    /// square passes what [`exp_split`] takes, the whole numbers.
+    fn erf_slope = erf_slope_settled(x: f64, g: f64) -> Option<f64>
+}
+
+/// See [`erf_slope`].
+#[inline(always)]
+fn erf_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    let m = x.abs();
+    if m > 38.3 {
+        return Some(g * 0.0);
+    }
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    if square.0 > 1000.0 {
+        return None;
+    }
+    let (p, n) = exp_split::<FMA>(square.neg());
+    times_scaled::<FMA>(FRAC_2_SQRT_PI.mul::<FMA>(p), n, g, 2f64.powi(-96))
+}
+
 /// A polynomial in `u` with float coefficients: for each power from zero,
 /// its coefficient as a sum of exact products of three floats.
 type Poly = [Vec<[f64; 3]>];
@@ -1881,6 +2127,19 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Atanh => {
             let divisor = [([1.0, 1.0, 1.0, 1.0], 0), ([-m, m, 1.0, 1.0], 0)];
             Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+        }
+        // `±g 2/√π e^-m²`, the exponential and the constant as wide as it
+        // takes, the products' errors twice the parts'.
+        Activation::Erf | Activation::Erfc => {
+            let g = if kind == Activation::Erf { g } else { -g };
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let square = Wide::of(m).times(&Wide::of(m), l + 1);
+                let mut slope = exp_neg(&square, m * m, l)
+                    .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
+                slope.e += 1;
+                put(&slope, &[(g, 0)], &[(4.0 * g.abs(), 0)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
         }
     }
 }

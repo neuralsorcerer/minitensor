@@ -15,7 +15,6 @@ use crate::{
     error::{MinitensorError, Result},
     tensor::{DataType, Tensor, TensorData},
 };
-use libm::{erf, erfc};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
@@ -477,21 +476,27 @@ pub(crate) fn log10_f64(tensor: &Tensor) -> Result<TensorData> {
 
 vector_f32!(
     /// Vectorized -- see `ops::simd::transcendental`. Replaces `libm::erff`, which
-    /// it beats on both counts: 9.1x faster, and 68 of the 2^32 float32 inputs
-    /// misrounded by one ulp against `erff`'s 127.6 million.
+    /// it beats on both counts: 9.1x faster, and each value the float32 nearest
+    /// the exact one, where `erff` misrounds 127.6 million of the 2^32.
     erf_f32,
     erf
 );
 
-float_unary_kernel!(erf_f64, as_f64_slice, f64, Float64, "f64", erf);
+/// `erf(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn erf_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Erf)
+}
 
 // erfc is not `1 - erf(x)`: for large x that subtraction cancels away every
 // significant digit. The vectorized kernel does not form that subtraction --
-// above |x| = 2 it reads the erfc branch of `erf_parts` directly -- so it keeps
-// them for the same reason libm's dedicated routine does.
+// above |x| = 2 it reads the erfc branch of `erf_parts` directly -- and each
+// value is the float32 nearest the exact one.
 vector_f32!(erfc_f32, erfc);
 
-float_unary_kernel!(erfc_f64, as_f64_slice, f64, Float64, "f64", erfc);
+/// `erfc(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn erfc_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Erfc)
+}
 
 vector_f32!(
     /// Vectorized; the float32 nearest `e^x - 1` for every input.
