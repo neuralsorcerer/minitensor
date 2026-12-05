@@ -482,43 +482,51 @@ pub fn evenly_spaced_data(
             |near| (near.value, near.settled),
             |index| evenly_spaced_point(start, end, index, intervals),
         ),
-        DataType::Int32 => {
-            let narrow = |point: i64| point.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-            build(
-                steps,
-                dtype,
-                device,
-                spacing,
-                |near| {
-                    let (point, settled) = nearest_integer(near.value, near.exact);
-                    (narrow(point), near.settled & settled)
-                },
-                |index| narrow(point_integer(start, end, index, intervals)),
-            )
-        }
-        DataType::Int64 => build(
-            steps,
-            dtype,
-            device,
-            spacing,
-            |near| {
-                let (point, settled) = nearest_integer(near.value, near.exact);
-                (point, near.settled & settled)
-            },
-            |index| point_integer(start, end, index, intervals),
-        ),
-        DataType::Bool => {
-            // Whether each point is nonzero: its float64 rounding is, or for
-            // one that rounds to zero, its exact numerator -- from the float64
-            // points, rather than a build of the fill of its own.
+        DataType::Int32 | DataType::Int64 | DataType::Bool => {
+            // From the float64 points, rather than a build of the fill of
+            // each dtype's own: the nearest integer to a point is its float64
+            // rounding's, below 2^51 and unless that is a half-integer --
+            // every half-integer is a float64 there, so none lies between the
+            // point and its rounding but the rounding itself -- and otherwise
+            // from the exact numerator; and a point is nonzero where its
+            // rounding is, or, where that is zero, its exact numerator.
             let wide = evenly_spaced_data(start, end, steps, DataType::Float64, device);
             let points = wide.as_f64_slice().unwrap_or(&[]);
-            let nonzero = (points.iter().enumerate())
-                .map(|(index, &point)| point != 0.0 || point_nonzero(start, end, index, intervals))
-                .collect();
-            TensorData::from_vec(nonzero, dtype, device)
+            let integer = |index: usize| match nearest_integer(points[index], false) {
+                (point, true) => point,
+                _ => point_integer(start, end, index, intervals),
+            };
+            match dtype {
+                DataType::Int64 => from_points(points.len(), dtype, device, integer),
+                DataType::Int32 => from_points(points.len(), dtype, device, |index| {
+                    integer(index).clamp(i32::MIN.into(), i32::MAX.into()) as i32
+                }),
+                _ => from_points(points.len(), dtype, device, |index| {
+                    points[index] != 0.0 || point_nonzero(start, end, index, intervals)
+                }),
+            }
         }
     }
+}
+
+/// `len` elements, `each(index)` each, across the pool: a dtype taken from
+/// the float64 points.
+fn from_points<U: Copy + Send + 'static>(
+    len: usize,
+    dtype: DataType,
+    device: Device,
+    each: impl Fn(usize) -> U + Sync,
+) -> TensorData {
+    let chunk_of = |first: usize, chunk: &mut [MaybeUninit<U>]| {
+        for (offset, slot) in chunk.iter_mut().enumerate() {
+            slot.write(each(first + offset));
+        }
+    };
+    // SAFETY: the chunks tile the buffer and each writes every one of its
+    // elements, so all `len` are initialized.
+    let data: Vec<U> =
+        unsafe { build_vec::<U, _>(len, |spare| par_out_chunks(spare, PAR_CHUNK, &chunk_of)) };
+    TensorData::from_vec(data, dtype, device)
 }
 
 /// What the points of one `arange` share, when float64 arithmetic settles
@@ -739,16 +747,13 @@ pub fn stepped_data(
             |near| truncated_integer(near.value, near.exact),
             |index| stepped_integer(start, step, index),
         ),
-        DataType::Bool => build(
-            count,
-            dtype,
-            device,
-            stepping,
-            // A sum of multiples of the least subnormal rounds to zero only
-            // when it is zero.
-            |near| (near.value != 0.0, true),
-            |index| stepped_point(start, step, index) != 0.0,
-        ),
+        DataType::Bool => {
+            // From the float64 values: a sum of multiples of the least
+            // subnormal rounds to zero only when it is zero.
+            let wide = stepped_data(start, step, count, DataType::Float64, device);
+            let values = wide.as_f64_slice().unwrap_or(&[]);
+            from_points(values.len(), dtype, device, |index| values[index] != 0.0)
+        }
     }
 }
 
