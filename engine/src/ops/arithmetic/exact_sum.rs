@@ -4222,8 +4222,9 @@ pub(crate) fn column_variances<I: Element, T: Output>(
     out
 }
 
-/// One part of a pass of [`column_variances`], in the widest build the CPU
-/// runs; see [`column_part`].
+/// One part of a pass of [`column_variances`], compiled with fused
+/// multiply-adds where the CPU has them; see [`column_part`]. A CPU without
+/// them runs the baseline build, to the same bits.
 fn column_pass<I: Element, T: Output>(
     slab: &[I],
     inner: usize,
@@ -4243,16 +4244,6 @@ fn column_pass<I: Element, T: Output>(
         ) -> Vec<Carried> {
             column_part::<I, PLAIN, true>(slab, inner, rows, columns, centres)
         }
-        #[target_feature(enable = "avx")]
-        fn with_avx<I: Element, const PLAIN: bool>(
-            slab: &[I],
-            inner: usize,
-            rows: std::ops::Range<usize>,
-            columns: std::ops::Range<usize>,
-            centres: Option<&[f64]>,
-        ) -> Vec<Carried> {
-            column_part::<I, PLAIN, false>(slab, inner, rows, columns, centres)
-        }
         if fused() {
             // SAFETY: avx2 and fma were detected on this CPU.
             return unsafe {
@@ -4260,16 +4251,6 @@ fn column_pass<I: Element, T: Output>(
                     with_fma::<I, true>(slab, inner, rows, columns, centres)
                 } else {
                     with_fma::<I, false>(slab, inner, rows, columns, centres)
-                }
-            };
-        }
-        if crate::ops::simd::simd_capabilities().avx {
-            // SAFETY: avx was detected on this CPU.
-            return unsafe {
-                if T::PLAIN {
-                    with_avx::<I, true>(slab, inner, rows, columns, centres)
-                } else {
-                    with_avx::<I, false>(slab, inner, rows, columns, centres)
                 }
             };
         }
