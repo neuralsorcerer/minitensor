@@ -261,7 +261,7 @@ pub(crate) fn logaddexp_f64(
 }
 
 pub(crate) fn tanh_f32(tensor: &Tensor) -> Result<TensorData> {
-    // Vectorized, and bit-for-bit what `tanh_promoted_f32` produced -- see
+    // Vectorized, each value the float32 nearest the exact one -- see
     // `ops::simd::transcendental`.
     // SAFETY: one `F32Kernel` method call; see `map_f32_kernel`.
     unsafe { map_f32_kernel(tensor, |kernel, src, dst| kernel.tanh(src, dst)) }

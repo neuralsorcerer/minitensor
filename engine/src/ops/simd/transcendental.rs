@@ -194,49 +194,52 @@
 //!
 //! # Accuracy
 //!
-//! `tanh` is **bit-identical to the previous `(x as f64).tanh() as f32` on all
-//! 2^32 float32 inputs**, on every dispatch path (AVX-512, AVX2+FMA, portable).
-//! So the accuracy argument recorded in `ops::activation::hyperbolic` -- worst
-//! relative error 5.9e-08 -- carries over unchanged.
-//! Its polynomial degree was picked against that same sweep: one term shorter
-//! still matches everywhere, two terms shorter breaks 43 inputs, so degree 12
-//! is the first with a whole term of margin.
+//! Each kernel computes in float64 and narrows once. A float32 ulp is `2^29`
+//! float64 ulps, so the few float64 ulps the arithmetic is out by vanish in
+//! the narrowing -- everywhere but beside a halfway point between two float32
+//! values. Where the exact value lies within that error of one, the float64
+//! may land on its other side, or on the halfway point itself, and narrowing
+//! then rounds the wrong way. Even the float64 *nearest* the exact value does
+//! that wherever it is the halfway point: `exp2(-150)` is exactly half the
+//! least subnormal, and `silu(x)` is `x / 2` and a vanishing amount more at a
+//! subnormal `x`, where `x / 2` is a halfway point whenever `x` is an odd
+//! multiple of the least subnormal.
 //!
-//! `expm1`, `sinh` and `cosh` are bit-identical on all 2^32 inputs too.
-//! `expm1` and `sinh` replaced promoted scalars, so that preserves what they
-//! already returned; `cosh` replaced glibc's `coshf`, which misrounds
-//! 22,628,918 of the 2^32 inputs (0.527%), so there it is an accuracy gain as
-//! well as a speedup.
+//! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
+//! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sigmoid`, `silu`,
+//! `mish`, `softplus` and `-logsigmoid` look at each float64 before narrowing
+//! it. One within [`HALFWAY_SLACK`] float64 ulps of a float32 halfway point
+//! marks its lane, and a block with a marked lane redoes just those lanes
+//! through `activation_value_f32`, which rounds the exact value to float32
+//! directly. The look is a mask and a compare per lane, and the redo is rare:
+//! the slack spans `2^11` of the `2^29` float64 values between two float32
+//! ones, so about one input in `2^18`. `silu` and both GELUs take inputs
+//! below `2^-125` straight past the halfway point instead, as `x / 2` moved
+//! one float64 ulp toward `+inf`. Each of these kernels is the float32 nearest
+//! the exact value on all 2^32 inputs, on every dispatch path (AVX-512,
+//! AVX2+FMA, portable).
 //!
-//! `sin`, `cos` and `tan` are bit-identical on all 2^32 inputs as well, the
-//! fallback pass included -- the handover at 2^20 is not visible in the output.
+//! Before the check each narrowed its float64 as it came, which rounds twice.
+//! A sweep of every input against exact values found `sigmoid` 4 out, `mish`
+//! 1 and `log10` 2, where their own float64 arithmetic was an ulp out beside
+//! a halfway point, and `silu` millions: every subnormal halfway point. The
+//! routines the kernels replaced were further out still:
+//! `coshf` misrounds 22,628,918 of the 2^32 inputs (0.527%), `f32::ln`
+//! 416,909, `log2f` 313,550, `log10f` 29,787,059 (0.693%, up to two ulp) and
+//! `exp2f` 168,364, and `f32::asinh` and `f32::acosh` form `2x` in float32,
+//! which is infinity for every `x > f32::MAX/2`, so both answered infinity
+//! where the true value is about 88.7.
 //!
-//! `log` is bit-identical too, where the `f32::ln` it replaces misrounds
-//! 416,909 of the 2^32 inputs (0.0097%). `log1p` misses exactly one input by
-//! one ulp.
+//! `tanh`'s polynomial degree was picked against an exhaustive sweep: one
+//! term shorter still matched everywhere, two terms shorter broke 43 inputs,
+//! so degree 12 is the first with a whole term of margin. `asinh` had been the
+//! slowest routine in this crate by a wide margin, 8.1ms over a million
+//! float32 where the `log` kernel it is now built from costs 0.324, and
+//! `atanh` the one float32 function left on a scalar loop.
 //!
-//! `log2` is bit-identical as well. It is the same kernel scaled by `1/ln 2`
-//! before the single rounding, which is why it can be: the scale happens in
-//! float64, so nothing rounds twice. `log2f`, which it replaces, misrounds
-//! 313,550. `log10` is the same construction and misses **2** of the 2^32 by
-//! one ulp -- `ln(x) * (1/ln 10)` and float64 `log10` differ in the last
-//! float64 bit often enough that twice it survives the narrowing. Against
-//! `log10f`'s 29,787,059 misroundings (0.693%, up to two ulp) that is an
-//! accuracy gain of seven orders of magnitude, and it is also 4.7x faster.
-//!
-//! `asinh` and `acosh` are bit-identical too, and they replace routines that
-//! are not merely imprecise but wrong at the top of the range: `f32::asinh`
-//! and `f32::acosh` both form `2x` in float32, which is infinity for every
-//! `x > f32::MAX/2`, so both answer infinity where the true value is about
-//! 88.7. Against the float64 reference `asinhf` differs on 98,197,734 of the
-//! 2^32 inputs and `acoshf` on 25,756,405, each with a worst case of a billion
-//! ulp -- that is the overflow, not a rounding. `asinh` was also the slowest
-//! routine in this crate by a wide margin, 8.1ms over a million float32 where
-//! the `log` kernel it is now built from costs 0.324.
-//!
-//! `atanh` is bit-identical too. It replaced a promoted scalar, so that keeps
-//! what it returned, at vector speed: it had been the one float32 function
-//! left on a scalar loop.
+//! `sin`, `cos` and `tan` are bit-identical to the float64 routine narrowed
+//! once on all 2^32 inputs, the fallback pass included -- the handover at
+//! 2^20 is not visible in the output.
 //!
 //! `erf` and `erfc` are within one ulp of the correctly rounded result
 //! everywhere, and are *the* correctly rounded result on all but 68 and 131,334
@@ -247,9 +250,10 @@
 //! 7.7 bits at `x = 2`; above 2, where it matters, it reads the `erfc` branch
 //! directly and forms no difference at all.
 //!
-//! Both claims are checked exhaustively rather than sampled, by the ignored
+//! These claims are checked exhaustively rather than sampled, by the ignored
 //! tests at the bottom of this file; the ordinary tests re-check a spread of
-//! ranges, every branch boundary and every special value on each run.
+//! ranges, every branch boundary, the known halfway cases and every special
+//! value on each run.
 //!
 //! # Measured
 //!
@@ -314,10 +318,10 @@
 //!
 //! # Not covered
 //!
-//! The float64 kernels here all still call `libm`; above a few hundred
-//! elements the float64 transcendentals go to the installed provider instead
-//! (see `ops::provider`). `tanh` is the one that costs something for it, and it
-//! is not covered here for a reason that is not the one it looks like.
+//! Float64 inputs do not come here: their transcendentals are computed in
+//! pairs of float64 and settled to the float64 nearest the exact value (see
+//! `exact_sum::activation_values`). The lanes here could not do that job, and
+//! not for the reason it looks like.
 //!
 //! It is not the polynomial. Extending `expm1_poly` from `r^12` to `r^14`
 //! takes the worst case from 6 ulp to 4 and stops. Give the same
@@ -331,21 +335,16 @@
 //!
 //! What makes that form right *here* is the rounding that follows it. One
 //! float32 ulp is `2^29` float64 ulps, so three of the latter vanish in the
-//! conversion -- which is why the exhaustive sweep above can report these
-//! kernels bit-identical to the promoted reference on all 2^32 inputs while
-//! the float64 arithmetic underneath is three ulp out. That headroom is what
-//! these kernels spend, and a float64 output has none to spend.
-//!
-//! The bar there is not libm either: against a 200-bit reference the glibc
-//! call this module leaves in place reaches 2 ulp. A float64 `tanh` faithful
-//! to 1 ulp wants a segmented table with a polynomial per segment, which is a
-//! different piece of work from anything in this file.
+//! conversion everywhere but within three of a float32 halfway point, where
+//! the check above takes over. That headroom is what these kernels spend, and
+//! a float64 output has none to spend.
 //!
 //! `erfc` needs relative accuracy out where `erf` has saturated: it takes the
 //! high branch's `erfc` itself, never `1 - erf`, and that branch's
 //! exponential to float64's own accuracy.
 
 use crate::ops::activation::slope_zeros;
+use crate::ops::arithmetic::exact_sum::{Activation, activation_value_f32};
 use std::mem::MaybeUninit;
 
 const LOG2E: f64 = std::f64::consts::LOG2_E;
@@ -453,8 +452,8 @@ fn tanh_core<const FMA: bool>(xd: f64) -> f64 {
 }
 
 #[inline(always)]
-fn tanh_one<const FMA: bool>(x: f32) -> f32 {
-    tanh_core::<FMA>(x as f64) as f32
+fn tanh_wide<const FMA: bool>(x: f32) -> f64 {
+    tanh_core::<FMA>(x as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +657,8 @@ fn gelu_erf_one<const FMA: bool>(x: f32) -> f32 {
     // `-inf * 0`. A NaN `x` fails the comparison and carries through.
     if cdf == 0.0 {
         0.0f64.copysign(xd) as f32
+    } else if xd.abs() < TINY_HALF {
+        half_above(xd) as f32
     } else {
         (0.5 * xd * cdf) as f32
     }
@@ -692,6 +693,8 @@ fn gelu_tanh_one<const FMA: bool>(x: f32) -> f32 {
     // the comparison and carries through the other way.
     if inner < -GELU_TANH_LIMIT {
         0.0f64.copysign(xd) as f32
+    } else if xd.abs() < TINY_HALF {
+        half_above(xd) as f32
     } else {
         (xd * (e / (e + 1.0))) as f32
     }
@@ -806,8 +809,8 @@ fn exp_core<const FMA: bool>(xd: f64) -> f64 {
 
 /// `exp` for one float32.
 #[inline(always)]
-fn exp_one<const FMA: bool>(x: f32) -> f32 {
-    exp_core::<FMA>(x as f64) as f32
+fn exp_wide<const FMA: bool>(x: f32) -> f64 {
+    exp_core::<FMA>(x as f64)
 }
 
 /// `exp(x - shift)` in float64 for each float32 of `input`, the pass
@@ -882,23 +885,20 @@ fn exp_diff_wide_avx2(input: &[f32], shift: &[f32], out: &mut [f64]) {
 }
 
 /// `base^x` as `exp(x * ln base)` for one float32, the mirror of
-/// [`log_scaled_one`].
+/// [`log_scaled_wide`]: a power of a scalar base, given its logarithm.
 ///
 /// `exp2` computed this as scalar `exp2f`, on the stated grounds that
 /// `exp(x * ln 2)` "rounds the exponent before using it". That is true in
 /// float32 and false here: the product is formed in float64, where `ln 2` has
-/// 29 more bits than the float32 result needs, so the only rounding is the
-/// narrowing every kernel in this file does once.
+/// 29 more bits than the float32 result needs. `exp2` has its own kernel now,
+/// [`exp2_wide`], which also catches the values beside a float32 halfway
+/// point -- `2^-150` is one, half the least subnormal, and goes to zero, the
+/// even neighbour, where the product's rounding lands a hair above it.
 ///
 /// The clamp inside `exp_core` is on the product, so it bites at
-/// `|x| > 110/ln 2 = 158.7` -- past float32 `exp2`'s own range in both
-/// directions (`2^128` is already infinity and `2^-150` already zero), so
-/// nothing representable reaches it.
-///
-/// Swept over every float32 input, one rounded otherwise than `2^x` does:
-/// `x = -150`, whose power is the halfway point between zero and the least
-/// subnormal and goes to zero, the even one, where the product's rounding
-/// lands a hair above it. A select puts it back.
+/// `|x ln base| > 110` -- past float32's range in both directions (`e^110` is
+/// already infinity there and `e^-110` already zero), so nothing
+/// representable reaches it.
 ///
 /// It is kept separate from `exp_shifted_wide_block` rather than merged into
 /// an `a*x - b` form: `softmax` spends about half its time in the shifted
@@ -906,12 +906,13 @@ fn exp_diff_wide_avx2(input: &[f32], shift: &[f32], out: &mut [f64]) {
 /// away.
 #[inline(always)]
 fn exp_scaled_one<const FMA: bool>(x: f32, ln_base: f64, _unused: f64) -> f32 {
-    let y = exp_core::<FMA>(x as f64 * ln_base) as f32;
-    if x == -150.0 && ln_base == std::f64::consts::LN_2 {
-        0.0
-    } else {
-        y
-    }
+    exp_core::<FMA>(x as f64 * ln_base) as f32
+}
+
+/// `2^x`, [`exp_scaled_one`] at `log 2`, in float64.
+#[inline(always)]
+fn exp2_wide<const FMA: bool>(x: f32) -> f64 {
+    exp_core::<FMA>(x as f64 * std::f64::consts::LN_2)
 }
 
 /// `expm1` in float64.
@@ -947,8 +948,8 @@ fn cosh_core<const FMA: bool>(xd: f64) -> f64 {
 }
 
 #[inline(always)]
-fn expm1_one<const FMA: bool>(x: f32) -> f32 {
-    expm1_core::<FMA>(x as f64) as f32
+fn expm1_wide<const FMA: bool>(x: f32) -> f64 {
+    expm1_core::<FMA>(x as f64)
 }
 
 /// `positive · x` above zero and `negative · expm1(x)` elsewhere, in
@@ -961,13 +962,13 @@ fn scaled_expm1_one<const FMA: bool>(x: f32, positive: f64, negative: f64) -> f3
 }
 
 #[inline(always)]
-fn sinh_one<const FMA: bool>(x: f32) -> f32 {
-    sinh_core::<FMA>(x as f64) as f32
+fn sinh_wide<const FMA: bool>(x: f32) -> f64 {
+    sinh_core::<FMA>(x as f64)
 }
 
 #[inline(always)]
-fn cosh_one<const FMA: bool>(x: f32) -> f32 {
-    cosh_core::<FMA>(x as f64) as f32
+fn cosh_wide<const FMA: bool>(x: f32) -> f64 {
+    cosh_core::<FMA>(x as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,14 +1032,14 @@ pub(crate) fn log_core<const FMA: bool, const CORRECT: bool>(u: f64, c: f64) -> 
 }
 
 #[inline(always)]
-fn log_one<const FMA: bool>(x: f32) -> f32 {
-    log_core::<FMA, false>(x as f64, 0.0) as f32
+fn log_wide<const FMA: bool>(x: f32) -> f64 {
+    log_core::<FMA, false>(x as f64, 0.0)
 }
 
 /// `acosh(x)`, as `log(x + sqrt((x - 1)(x + 1)))`.
 ///
 /// Its argument is at least one, so nothing cancels the way it does for
-/// [`asinh_one`] and the plain logarithm is enough. `(x-1)(x+1)` rather than
+/// [`asinh_wide`] and the plain logarithm is enough. `(x-1)(x+1)` rather than
 /// `x*x - 1` because the difference is what vanishes at the domain edge, and
 /// `x - 1` is exact there by Sterbenz.
 ///
@@ -1058,10 +1059,10 @@ fn log_one<const FMA: bool>(x: f32) -> f32 {
 /// `f32::acosh` forms `2x` in float32, which is infinity for every
 /// `x > f32::MAX/2`, and answers infinity where `acosh(f32::MAX)` is 89.4.
 #[inline(always)]
-fn acosh_one<const FMA: bool>(x: f32) -> f32 {
+fn acosh_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
-    let y = log_core::<FMA, false>(xd + ((xd - 1.0) * (xd + 1.0)).sqrt(), 0.0) as f32;
-    if x >= 1.0 { y } else { f32::NAN }
+    let y = log_core::<FMA, false>(xd + ((xd - 1.0) * (xd + 1.0)).sqrt(), 0.0);
+    if x >= 1.0 { y } else { f64::NAN }
 }
 
 /// `asinh(x)`, as `sign(x) * log1p(|x| + x^2/(1 + sqrt(1 + x^2)))`.
@@ -1087,17 +1088,17 @@ fn acosh_one<const FMA: bool>(x: f32) -> f32 {
 /// so only a genuine infinity reaches `inf/inf`. `asinh` of every non-finite
 /// input is that input, so the fixup is to hand back `x` itself.
 #[inline(always)]
-fn asinh_one<const FMA: bool>(x: f32) -> f32 {
+fn asinh_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let a = xd.abs();
     let t = a * a;
     let w = a + t / (1.0 + (1.0 + t).sqrt());
     let u = 1.0 + w;
-    // The exact residual of the sum, as in `log1p_one`: `u - 1` is exact by
+    // The exact residual of the sum, as in `log1p_wide`: `u - 1` is exact by
     // Sterbenz while `w <= 1`, which is the range where it matters.
     let c = w - (u - 1.0);
-    let y = log_core::<FMA, true>(u, c).copysign(xd) as f32;
-    if x.is_finite() { y } else { x }
+    let y = log_core::<FMA, true>(u, c).copysign(xd);
+    if x.is_finite() { y } else { xd }
 }
 
 /// `atanh(x)`, as `sign(x) * log1p(2|x| / (1 - |x|)) / 2`.
@@ -1109,20 +1110,20 @@ fn asinh_one<const FMA: bool>(x: f32) -> f32 {
 /// For a float32 magnitude `m` both `1 - m` and `2m` are exact in float64, so
 /// the only roundings ahead of the logarithm are the division and the `1 + w`
 /// inside `log1p`, whose residual `log_core` carries -- the same construction
-/// as [`log1p_one`], and the reason there is no separate small-argument form.
+/// as [`log1p_wide`], and the reason there is no separate small-argument form.
 ///
 /// The domain edges need no fixup. `|x| = 1` makes `w` infinite and the answer
 /// `+-inf`; `|x| > 1` makes `w < -2`, so `u < 0` and `log_core` answers NaN; an
 /// infinite `x` is `inf / -inf`, which is NaN; and NaN stays NaN. Odd, so the
 /// sign goes on at the end, which also keeps `atanh(-0.0) = -0.0`.
 #[inline(always)]
-fn atanh_one<const FMA: bool>(x: f32) -> f32 {
+fn atanh_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let m = xd.abs();
     let w = 2.0 * m / (1.0 - m);
     let u = 1.0 + w;
     let c = w - (u - 1.0);
-    ((0.5 * log_core::<FMA, true>(u, c)).copysign(xd)) as f32
+    (0.5 * log_core::<FMA, true>(u, c)).copysign(xd)
 }
 
 /// `log(x) / ln(base)`, for the fixed-base logarithms.
@@ -1140,14 +1141,14 @@ fn atanh_one<const FMA: bool>(x: f32) -> f32 {
 /// divides, and as a parameter rather than a const generic so one instantiation
 /// serves both bases.
 #[inline(always)]
-fn log_scaled_one<const FMA: bool>(x: f32, inv_ln_base: f64, _unused: f64) -> f32 {
+fn log_scaled_wide<const FMA: bool>(x: f32, inv_ln_base: f64, _unused: f64) -> f64 {
     // `log_core` answers -inf, +inf and NaN for the arguments that have no
     // logarithm, and a positive scale carries all three through unchanged.
-    (log_core::<FMA, false>(x as f64, 0.0) * inv_ln_base) as f32
+    log_core::<FMA, false>(x as f64, 0.0) * inv_ln_base
 }
 
 #[inline(always)]
-fn log1p_one<const FMA: bool>(x: f32) -> f32 {
+fn log1p_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let u = 1.0 + xd;
     // The exact residual of the sum: `u - 1` is exact by Sterbenz for the
@@ -1159,7 +1160,7 @@ fn log1p_one<const FMA: bool>(x: f32) -> f32 {
     // argument; the arithmetic loses that at `x = -0.0`, where `c` is `-0.0`
     // and `-0.0/1.0` gets added into a `+0.0`. Same repair as `tanh` and
     // `expm1`, and a no-op for every other input.
-    (log_core::<FMA, true>(u, c) as f32).copysign(x)
+    log_core::<FMA, true>(u, c).copysign(xd)
 }
 
 /// Lower clamp on `beta * x` inside softplus. `exp(-300)` is 5e-131 and the
@@ -1181,7 +1182,7 @@ const SOFTPLUS_LIMIT: f64 = 300.0;
 /// an infinite one is a setting, and the default -- 800 came back as -0
 /// and 1e30 as infinity.
 #[inline(always)]
-fn softplus_one<const FMA: bool>(x: f32, beta: f64, threshold: f64) -> f32 {
+fn softplus_wide<const FMA: bool>(x: f32, beta: f64, threshold: f64) -> f64 {
     let xd = x as f64;
     let v = beta * xd;
     let decay = -v.abs();
@@ -1205,11 +1206,7 @@ fn softplus_one<const FMA: bool>(x: f32, beta: f64, threshold: f64) -> f32 {
     let soft = (rising + log_core::<FMA, true>(u, c)) * (1.0 / beta);
     // Above the threshold softplus is `x` to within float32; NaN fails the
     // comparison and comes through the computed side, which is NaN too.
-    if v > threshold {
-        xd as f32
-    } else {
-        soft as f32
-    }
+    if v > threshold { xd } else { soft }
 }
 
 /// `-log(sigmoid(x))`, which is `softplus(-x)`.
@@ -1225,8 +1222,8 @@ fn softplus_one<const FMA: bool>(x: f32, beta: f64, threshold: f64) -> f32 {
 /// optimisation but a necessity -- `exp(-x)` for a large negative `x`
 /// overflows even float64, and the linear branch is what the shift protects.
 #[inline(always)]
-fn neg_log_sigmoid_one<const FMA: bool>(x: f32) -> f32 {
-    softplus_one::<FMA>(-x, 1.0, SOFTPLUS_THRESHOLD)
+fn neg_log_sigmoid_wide<const FMA: bool>(x: f32) -> f64 {
+    softplus_wide::<FMA>(-x, 1.0, SOFTPLUS_THRESHOLD)
 }
 
 /// The threshold above which `softplus(z)` is `z` to within float32.
@@ -1261,7 +1258,7 @@ fn log_add_exp_parts<const FMA: bool>(a: f64, b: f64, ln_base: f64, log_base_e: 
     let d = if a == b { 0.0 } else { low - high };
     let w = exp_core::<FMA>(d * ln_base);
     let u = 1.0 + w;
-    // Exact by Sterbenz, as in `log1p_one`: `w` is at most one.
+    // Exact by Sterbenz, as in `log1p_wide`: `w` is at most one.
     let c = w - (u - 1.0);
     let rest = log_core::<FMA, true>(u, c) * log_base_e;
     (high + rest, rest)
@@ -1423,8 +1420,8 @@ fn logistic_parts<const FMA: bool>(xd: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn sigmoid_one<const FMA: bool>(x: f32) -> f32 {
-    logistic_parts::<FMA>(x as f64).0 as f32
+fn sigmoid_wide<const FMA: bool>(x: f32) -> f64 {
+    logistic_parts::<FMA>(x as f64).0
 }
 
 /// `x * sigmoid(x)`.
@@ -1434,16 +1431,18 @@ fn sigmoid_one<const FMA: bool>(x: f32) -> f32 {
 /// -3.72e-42 is perfectly representable. `e/(e+1)` never forms that reciprocal
 /// and gets the tail right.
 #[inline(always)]
-fn silu_one<const FMA: bool>(x: f32) -> f32 {
+fn silu_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let (s, _) = logistic_parts::<FMA>(xd);
     // Below the clamp the product has underflowed float32 anyway, so the answer
     // is a zero of `x`'s sign -- which is also the limit at `x = -inf`, where
     // the product would be `-inf * 0`.
     if xd < -LOGISTIC_LIMIT {
-        0.0f64.copysign(xd) as f32
+        0.0f64.copysign(xd)
+    } else if xd.abs() < TINY_HALF {
+        half_above(xd)
     } else {
-        (xd * s) as f32
+        xd * s
     }
 }
 
@@ -1555,18 +1554,18 @@ fn mish_parts<const FMA: bool>(xd: f64) -> (f64, f64) {
 /// -104, where -7.1e-44 is representable. In float64 `e` keeps its digits all
 /// the way down to where the product underflows float32.
 #[inline(always)]
-fn mish_one<const FMA: bool>(x: f32) -> f32 {
+fn mish_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let (_, n) = mish_parts::<FMA>(xd);
     // Below the clamp the product has underflowed float32, so the answer is a
     // zero of `x`'s sign -- the limit at `-inf` too, where it would be
     // `-inf * 0`. Above it the factor is 1. NaN fails both tests and stays NaN.
     if xd > MISH_UPPER {
-        x
+        xd
     } else if xd < -LOGISTIC_LIMIT {
-        0.0f64.copysign(xd) as f32
+        0.0f64.copysign(xd)
     } else {
-        (xd * (n / (n + 2.0))) as f32
+        xd * (n / (n + 2.0))
     }
 }
 
@@ -2096,6 +2095,167 @@ macro_rules! block_kernel_param {
     };
 }
 
+/// Slack about a float32 halfway point, in float64 ulps: each checked
+/// kernel's float64 value lies within it of the exact value, which the sweep
+/// over every float32 input confirms.
+const HALFWAY_SLACK: u64 = 1 << 10;
+
+/// What a lane [`near_halfway`] marks holds until its second pass: a NaN no
+/// kernel makes.
+const UNSURE: f32 = f32::from_bits(0x7fc0_dead);
+
+/// Whether `y`, within [`HALFWAY_SLACK`] float64 ulps of an exact value, may
+/// round to another float32 than that value does: within the slack of a
+/// float32 halfway point -- for a normal float32 the 29 bits narrowing drops
+/// near `0x1000_0000`, and below the normal range `y` in least subnormals
+/// with a fraction near a half.
+#[inline(always)]
+fn near_halfway(y: f64) -> bool {
+    let magnitude = y.abs();
+    let dropped = y.to_bits() & 0x1fff_ffff;
+    let normal = dropped.wrapping_sub((1 << 28) - HALFWAY_SLACK) <= 2 * HALFWAY_SLACK;
+    let units = magnitude * 2f64.powi(149);
+    let fraction = units - units.floor();
+    let subnormal = (fraction - 0.5).abs() <= units * 2f64.powi(-40);
+    if magnitude < f64::from(f32::MIN_POSITIVE) {
+        subnormal
+    } else {
+        normal && magnitude <= f64::MAX
+    }
+}
+
+/// Below this `x / 2` is no normal float32: `silu` and the GELUs, `x / 2`
+/// and more by some `x^2 / 4`, round there as [`half_above`] does.
+const TINY_HALF: f64 = 2.0 * f32::MIN_POSITIVE as f64;
+
+/// `x / 2` moved one float64 step towards `+inf`, narrowed and widened: the
+/// float32 nearest a value above `x / 2` by less than any float32 gap there,
+/// a tie that `x / 2` alone would leave to the even neighbour. A zero is
+/// itself.
+#[inline(always)]
+fn half_above(x: f64) -> f64 {
+    let half = 0.5 * x;
+    let bits = half.to_bits();
+    let step = f64::from_bits(if half > 0.0 {
+        bits + 1
+    } else {
+        bits.wrapping_sub(1)
+    });
+    let moved = if half == 0.0 { half } else { step };
+    f64::from(moved as f32)
+}
+
+/// Each lane [`checked_block_kernel!`] marked, from `exact`.
+#[cold]
+#[inline(never)]
+fn resettle(input: &[f32], out: &mut [MaybeUninit<f32>], exact: fn(f32) -> f32) {
+    for (slot, &x) in out.iter_mut().zip(input) {
+        // SAFETY: the first pass wrote every element.
+        if unsafe { slot.assume_init() }.to_bits() == UNSURE.to_bits() {
+            slot.write(exact(x));
+        }
+    }
+}
+
+/// [`resettle`] for a kernel that takes two runtime scalars.
+#[cold]
+#[inline(never)]
+fn resettle_param(
+    input: &[f32],
+    out: &mut [MaybeUninit<f32>],
+    a: f64,
+    b: f64,
+    exact: fn(f32, f64, f64) -> f32,
+) {
+    for (slot, &x) in out.iter_mut().zip(input) {
+        // SAFETY: the first pass wrote every element.
+        if unsafe { slot.assume_init() }.to_bits() == UNSURE.to_bits() {
+            slot.write(exact(x, a, b));
+        }
+    }
+}
+
+/// [`block_kernel!`] for a kernel whose float64 value, within
+/// [`HALFWAY_SLACK`] ulps of the exact one, is narrowed once: a lane whose
+/// value lies near a float32 halfway point, where the narrowing may go the
+/// other way from the exact value, is marked in the vectorized pass and
+/// taken from `$exact`, the float32 nearest the exact value, in a second pass
+/// that only a block holding one makes.
+macro_rules! checked_block_kernel {
+    ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr) => {
+        #[inline(always)]
+        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>]) {
+            debug_assert_eq!(input.len(), out.len());
+            let mut unsure = false;
+            for (o, &x) in out.iter_mut().zip(input.iter()) {
+                let y = $wide::<FMA>(x);
+                let near = near_halfway(y);
+                unsure |= near;
+                o.write(if near { UNSURE } else { y as f32 });
+            }
+            if unsure {
+                resettle(input, out, $exact);
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>]) {
+            $block::<true>(input, out)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>]) {
+            $block::<true>(input, out)
+        }
+    };
+}
+
+/// [`checked_block_kernel!`] for a kernel that takes two runtime scalars.
+macro_rules! checked_block_kernel_param {
+    ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr) => {
+        #[inline(always)]
+        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
+            debug_assert_eq!(input.len(), out.len());
+            let mut unsure = false;
+            for (o, &x) in out.iter_mut().zip(input.iter()) {
+                let y = $wide::<FMA>(x, a, b);
+                let near = near_halfway(y);
+                unsure |= near;
+                o.write(if near { UNSURE } else { y as f32 });
+            }
+            if unsure {
+                resettle_param(input, out, a, b, $exact);
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
+            $block::<true>(input, out, a, b)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
+            $block::<true>(input, out, a, b)
+        }
+    };
+}
+
+/// The float32 nearest `log2(x)` or `log10(x)`, [`log_scaled_wide`]'s two
+/// bases; any other the kernel's own narrowing.
+fn log_scaled_exact(x: f32, inv_ln_base: f64, _unused: f64) -> f32 {
+    if inv_ln_base == std::f64::consts::LOG2_E {
+        activation_value_f32(x, Activation::Log2)
+    } else if inv_ln_base == std::f64::consts::LOG10_E {
+        activation_value_f32(x, Activation::Log10)
+    } else {
+        log_scaled_wide::<false>(x, inv_ln_base, 0.0) as f32
+    }
+}
+
 /// [`block_kernel_param!`] with the rare-case second pass of
 /// [`block_kernel2_fallback!`], for a kernel that takes a runtime scalar and
 /// still cannot express every input.
@@ -2255,13 +2415,39 @@ macro_rules! dispatch2 {
     }};
 }
 
-block_kernel!(tanh_block, tanh_one, tanh_block_avx512, tanh_block_avx2);
+checked_block_kernel!(
+    tanh_block,
+    tanh_wide,
+    tanh_block_avx512,
+    tanh_block_avx2,
+    |x| activation_value_f32(x, Activation::Tanh)
+);
 block_kernel!(erf_block, erf_one, erf_block_avx512, erf_block_avx2);
 block_kernel!(erfc_block, erfc_one, erfc_block_avx512, erfc_block_avx2);
-block_kernel!(log_block, log_one, log_block_avx512, log_block_avx2);
-block_kernel!(log1p_block, log1p_one, log1p_block_avx512, log1p_block_avx2);
-block_kernel!(asinh_block, asinh_one, asinh_block_avx512, asinh_block_avx2);
-block_kernel!(atanh_block, atanh_one, atanh_block_avx512, atanh_block_avx2);
+checked_block_kernel!(log_block, log_wide, log_block_avx512, log_block_avx2, |x| {
+    activation_value_f32(x, Activation::Ln)
+});
+checked_block_kernel!(
+    log1p_block,
+    log1p_wide,
+    log1p_block_avx512,
+    log1p_block_avx2,
+    |x| activation_value_f32(x, Activation::Ln1p)
+);
+checked_block_kernel!(
+    asinh_block,
+    asinh_wide,
+    asinh_block_avx512,
+    asinh_block_avx2,
+    |x| activation_value_f32(x, Activation::Asinh)
+);
+checked_block_kernel!(
+    atanh_block,
+    atanh_wide,
+    atanh_block_avx512,
+    atanh_block_avx2,
+    |x| activation_value_f32(x, Activation::Atanh)
+);
 block_kernel!(cbrt_block, cbrt_one, cbrt_block_avx512, cbrt_block_avx2);
 block_kernel_param_fallback!(
     pow_const_block,
@@ -2303,15 +2489,34 @@ log_add_exp_kernel!(
     logaddexp2_block_avx512,
     logaddexp2_block_avx2
 );
-block_kernel!(acosh_block, acosh_one, acosh_block_avx512, acosh_block_avx2);
-block_kernel!(
-    sigmoid_block,
-    sigmoid_one,
-    sigmoid_block_avx512,
-    sigmoid_block_avx2
+checked_block_kernel!(
+    acosh_block,
+    acosh_wide,
+    acosh_block_avx512,
+    acosh_block_avx2,
+    |x| activation_value_f32(x, Activation::Acosh)
 );
-block_kernel!(silu_block, silu_one, silu_block_avx512, silu_block_avx2);
-block_kernel!(mish_block, mish_one, mish_block_avx512, mish_block_avx2);
+checked_block_kernel!(
+    sigmoid_block,
+    sigmoid_wide,
+    sigmoid_block_avx512,
+    sigmoid_block_avx2,
+    |x| activation_value_f32(x, Activation::Sigmoid)
+);
+checked_block_kernel!(
+    silu_block,
+    silu_wide,
+    silu_block_avx512,
+    silu_block_avx2,
+    |x| activation_value_f32(x, Activation::Silu)
+);
+checked_block_kernel!(
+    mish_block,
+    mish_wide,
+    mish_block_avx512,
+    mish_block_avx2,
+    |x| activation_value_f32(x, Activation::Mish)
+);
 trig_block_kernel!(
     sin_block,
     sin_one,
@@ -2333,17 +2538,19 @@ trig_block_kernel!(
     tan_block_avx512,
     tan_block_avx2
 );
-block_kernel_param!(
+checked_block_kernel_param!(
     softplus_block,
-    softplus_one,
+    softplus_wide,
     softplus_block_avx512,
-    softplus_block_avx2
+    softplus_block_avx2,
+    |x, beta, threshold| activation_value_f32(x, Activation::Softplus { beta, threshold })
 );
-block_kernel_param!(
+checked_block_kernel_param!(
     log_scaled_block,
-    log_scaled_one,
+    log_scaled_wide,
     log_scaled_block_avx512,
-    log_scaled_block_avx2
+    log_scaled_block_avx2,
+    log_scaled_exact
 );
 block_kernel_param!(
     exp_scaled_block,
@@ -2351,25 +2558,53 @@ block_kernel_param!(
     exp_scaled_block_avx512,
     exp_scaled_block_avx2
 );
-block_kernel!(exp_block, exp_one, exp_block_avx512, exp_block_avx2);
+checked_block_kernel!(
+    exp2_block,
+    exp2_wide,
+    exp2_block_avx512,
+    exp2_block_avx2,
+    |x| activation_value_f32(x, Activation::Exp2)
+);
+checked_block_kernel!(exp_block, exp_wide, exp_block_avx512, exp_block_avx2, |x| {
+    activation_value_f32(x, Activation::Exp)
+});
 block_kernel!(atan_block, atan_one, atan_block_avx512, atan_block_avx2);
 block_kernel!(asin_block, asin_one, asin_block_avx512, asin_block_avx2);
 block_kernel!(acos_block, acos_one, acos_block_avx512, acos_block_avx2);
-block_kernel!(
+checked_block_kernel!(
     neg_log_sigmoid_block,
-    neg_log_sigmoid_one,
+    neg_log_sigmoid_wide,
     neg_log_sigmoid_block_avx512,
-    neg_log_sigmoid_block_avx2
+    neg_log_sigmoid_block_avx2,
+    |x| -activation_value_f32(x, Activation::LogSigmoid)
 );
-block_kernel!(expm1_block, expm1_one, expm1_block_avx512, expm1_block_avx2);
+checked_block_kernel!(
+    expm1_block,
+    expm1_wide,
+    expm1_block_avx512,
+    expm1_block_avx2,
+    |x| activation_value_f32(x, Activation::Expm1)
+);
 block_kernel_param!(
     scaled_expm1_block,
     scaled_expm1_one,
     scaled_expm1_block_avx512,
     scaled_expm1_block_avx2
 );
-block_kernel!(sinh_block, sinh_one, sinh_block_avx512, sinh_block_avx2);
-block_kernel!(cosh_block, cosh_one, cosh_block_avx512, cosh_block_avx2);
+checked_block_kernel!(
+    sinh_block,
+    sinh_wide,
+    sinh_block_avx512,
+    sinh_block_avx2,
+    |x| activation_value_f32(x, Activation::Sinh)
+);
+checked_block_kernel!(
+    cosh_block,
+    cosh_wide,
+    cosh_block_avx512,
+    cosh_block_avx2,
+    |x| activation_value_f32(x, Activation::Cosh)
+);
 block_kernel!(
     gelu_erf_block,
     gelu_erf_one,
@@ -2878,6 +3113,20 @@ impl F32Kernel {
         )
     }
 
+    /// Write `2^input[i]`, the float32 nearest each exact power, into every
+    /// element of `out`.
+    #[inline]
+    pub(crate) fn exp2(self, input: &[f32], out: &mut [MaybeUninit<f32>]) {
+        dispatch!(
+            self,
+            input,
+            out,
+            exp2_block,
+            exp2_block_avx512,
+            exp2_block_avx2
+        )
+    }
+
     /// Write `log(input[i]) * inv_ln_base` into every element of `out`.
     ///
     /// `inv_ln_base` is `1/ln(base)`: `LOG2_E` for `log2`, `LOG10_E` for
@@ -3266,6 +3515,8 @@ mod tests {
         Atan,
         Asin,
         Acos,
+        Softplus,
+        NegLogSigmoid,
     }
 
     fn apply(op: Op, backend: Backend, input: &[f32], out: &mut [MaybeUninit<f32>]) {
@@ -3284,7 +3535,7 @@ mod tests {
             Op::Cbrt => k.cbrt(input, out),
             Op::Asinh => k.asinh(input, out),
             Op::Atanh => k.atanh(input, out),
-            Op::Exp2 => k.exp_scaled(input, out, std::f64::consts::LN_2),
+            Op::Exp2 => k.exp2(input, out),
             Op::Log => k.log(input, out),
             Op::Log2 => k.log_scaled(input, out, std::f64::consts::LOG2_E),
             Op::Log10 => k.log_scaled(input, out, std::f64::consts::LOG10_E),
@@ -3298,6 +3549,8 @@ mod tests {
             Op::Atan => k.atan(input, out),
             Op::Asin => k.asin(input, out),
             Op::Acos => k.acos(input, out),
+            Op::Softplus => k.softplus(input, out, 1.0, SOFTPLUS_THRESHOLD),
+            Op::NegLogSigmoid => k.neg_log_sigmoid(input, out),
         }
     }
 
@@ -3475,12 +3728,9 @@ mod tests {
     }
 
     /// `-log(sigmoid(x))` is `softplus(-x)`, and the kernel has to agree with
-    /// that on every backend and with a float64 evaluation of it.
-    ///
-    /// The reference is `softplus(-x)` written the cancellation-free way,
-    /// `max(z, 0) + log1p(exp(-|z|))`. Spelling it as plain
-    /// `log1p(exp(-x))` would make the *reference* the broken side: at
-    /// `x = -800` that overflows to infinity, where the answer is 800.
+    /// that on every backend: the float32 nearest its exact value. Spelled as
+    /// plain `log1p(exp(-x))` it would overflow at `x = -800`, where the
+    /// answer is 800.
     #[test]
     fn neg_log_sigmoid_matches_a_float64_reference_on_every_backend() {
         let inputs: Vec<f32> = vec![
@@ -3522,19 +3772,14 @@ mod tests {
                 .collect();
 
             for (&x, &have) in inputs.iter().zip(got.iter()) {
-                let z = -(x as f64);
-                let want = (z.max(0.0) + (-z.abs()).exp().ln_1p()) as f32;
+                let want = -activation_value_f32(x, Activation::LogSigmoid);
                 if want.is_nan() {
                     assert!(have.is_nan(), "{x} on {backend:?}");
                     continue;
                 }
-                if !want.is_finite() {
-                    assert_eq!(have, want, "-log(sigmoid({x})) on {backend:?}");
-                    continue;
-                }
-                let tolerance = (want.abs() * 4.0 * f32::EPSILON).max(f32::MIN_POSITIVE);
-                assert!(
-                    (have - want).abs() <= tolerance,
+                assert_eq!(
+                    have.to_bits(),
+                    want.to_bits(),
                     "-log(sigmoid({x})) on {backend:?}: {have} against {want}"
                 );
             }
@@ -3583,57 +3828,62 @@ mod tests {
         assert!((200.0f32).exp().is_infinite(), "the premise of the shift");
     }
 
-    /// The float64 routine each kernel is measured against, rounded once.
+    /// What each kernel is measured against: the float32 nearest the exact
+    /// value for the kernels that check for float32 halfway points, and the
+    /// float64 routine rounded once for the rest.
     fn reference(op: Op, x: f32) -> f32 {
-        // GELU and SiLU are `x` times a factor that vanishes as `x -> -inf`;
-        // the limit there is a negative zero, not the `-inf * 0` the formulas
-        // below would form.
-        if x == f32::NEG_INFINITY && matches!(op, Op::GeluErf | Op::GeluTanh | Op::Silu | Op::Mish)
-        {
+        // GELU is `x` times a factor that vanishes as `x -> -inf`; the limit
+        // there is a negative zero, not the `-inf * 0` the formulas below
+        // would form.
+        if x == f32::NEG_INFINITY && matches!(op, Op::GeluErf | Op::GeluTanh) {
             return -0.0;
         }
         let xd = x as f64;
-        match op {
-            Op::Tanh => xd.tanh() as f32,
-            Op::Erf => libm::erf(xd) as f32,
+        let kind = match op {
+            Op::Tanh => Activation::Tanh,
+            Op::Exp => Activation::Exp,
+            Op::Exp2 => Activation::Exp2,
+            Op::Expm1 => Activation::Expm1,
+            Op::Sinh => Activation::Sinh,
+            Op::Cosh => Activation::Cosh,
+            Op::Log => Activation::Ln,
+            Op::Log2 => Activation::Log2,
+            Op::Log10 => Activation::Log10,
+            Op::Log1p => Activation::Ln1p,
+            Op::Asinh => Activation::Asinh,
+            Op::Acosh => Activation::Acosh,
+            Op::Atanh => Activation::Atanh,
+            Op::Sigmoid => Activation::Sigmoid,
+            Op::Silu => Activation::Silu,
+            Op::Mish => Activation::Mish,
+            Op::Softplus => Activation::Softplus {
+                beta: 1.0,
+                threshold: SOFTPLUS_THRESHOLD,
+            },
+            Op::NegLogSigmoid => return -activation_value_f32(x, Activation::LogSigmoid),
+            Op::Erf => return libm::erf(xd) as f32,
             // Both GELU references are written cancellation-free, matching
             // the kernels. `1 + erf(u)` is `erfc(-u)`, and
             // `0.5*(1 + tanh(v))` is the logistic `1/(1 + exp(-2v))`. Spelling
             // them the naive way would make the *reference* the inaccurate
             // side of the comparison in the negative tail.
-            Op::GeluErf => (0.5 * xd * libm::erfc(-xd * std::f64::consts::FRAC_1_SQRT_2)) as f32,
+            Op::GeluErf => {
+                return (0.5 * xd * libm::erfc(-xd * std::f64::consts::FRAC_1_SQRT_2)) as f32;
+            }
             Op::GeluTanh => {
                 let inner = 0.7978845608028654 * (xd + 0.044715 * xd * xd * xd);
-                (xd / (1.0 + (-2.0 * inner).exp())) as f32
+                return (xd / (1.0 + (-2.0 * inner).exp())) as f32;
             }
-            Op::Expm1 => xd.exp_m1() as f32,
-            Op::Sinh => xd.sinh() as f32,
-            Op::Cosh => xd.cosh() as f32,
-            Op::Erfc => libm::erfc(xd) as f32,
-            Op::Exp => xd.exp() as f32,
-            Op::Acosh => xd.acosh() as f32,
-            Op::Cbrt => xd.cbrt() as f32,
-            Op::Asinh => xd.asinh() as f32,
-            Op::Atanh => xd.atanh() as f32,
-            Op::Exp2 => xd.exp2() as f32,
-            Op::Log => xd.ln() as f32,
-            Op::Log2 => xd.log2() as f32,
-            Op::Log10 => xd.log10() as f32,
-            Op::Log1p => xd.ln_1p() as f32,
-            // Written the stable way: `1/(1 + exp(-x))` overflows for large
-            // negative x, which is the bug these kernels fix.
-            Op::Sigmoid => stable_logistic(xd) as f32,
-            Op::Silu => (xd * stable_logistic(xd)) as f32,
-            // `tanh(log1p(e))` straight from its definition, in float64: no
-            // shortcut the kernel takes is shared with the reference.
-            Op::Mish => (xd * xd.exp().ln_1p().tanh()) as f32,
-            Op::Sin => xd.sin() as f32,
-            Op::Cos => xd.cos() as f32,
-            Op::Tan => xd.tan() as f32,
-            Op::Atan => xd.atan() as f32,
-            Op::Asin => xd.asin() as f32,
-            Op::Acos => xd.acos() as f32,
-        }
+            Op::Erfc => return libm::erfc(xd) as f32,
+            Op::Cbrt => return xd.cbrt() as f32,
+            Op::Sin => return xd.sin() as f32,
+            Op::Cos => return xd.cos() as f32,
+            Op::Tan => return xd.tan() as f32,
+            Op::Atan => return xd.atan() as f32,
+            Op::Asin => return xd.asin() as f32,
+            Op::Acos => return xd.acos() as f32,
+        };
+        activation_value_f32(x, kind)
     }
 
     /// `1/(1 + exp(-x))`, branching on the sign so neither side overflows.
@@ -3646,22 +3896,31 @@ mod tests {
         }
     }
 
-    /// The ops that come out bit-identical to the correctly-rounded float64
-    /// value, rather than merely within an ulp of it. `cosh` is in this set
-    /// even though it replaced glibc's `coshf` rather than a promoted scalar:
-    /// it is exact anyway, which makes it an accuracy gain (`coshf` misrounds
-    /// 22,628,918 of the 2^32 inputs).
-    fn bit_exact_ops() -> [Op; 13] {
+    /// The ops whose every output [`reference`] pins bit for bit, rather than
+    /// to within an ulp: the float32 nearest the exact value for the kernels
+    /// that check for halfway points, and the float64 routine rounded once
+    /// for `cbrt` and the trigonometric kernels.
+    fn bit_exact_ops() -> [Op; 23] {
         [
             Op::Cbrt,
             Op::Tanh,
             Op::Exp,
+            Op::Exp2,
             Op::Atanh,
             Op::Expm1,
             Op::Sinh,
             Op::Cosh,
             Op::Log,
             Op::Log2,
+            Op::Log10,
+            Op::Log1p,
+            Op::Asinh,
+            Op::Acosh,
+            Op::Sigmoid,
+            Op::Silu,
+            Op::Mish,
+            Op::Softplus,
+            Op::NegLogSigmoid,
             Op::Sin,
             Op::Cos,
             Op::Tan,
@@ -3711,19 +3970,59 @@ mod tests {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ]);
+        // Inputs whose exact value lies within about a float64 ulp of a
+        // float32 halfway point for some kernel here, or on one: narrowing a
+        // float64 rounds those the wrong way unless the kernel catches them.
+        xs.extend(
+            [
+                0xb76b_0000u32,
+                0xb773_0000,
+                0xb777_0000,
+                0xb781_8000,
+                0x3400_0000,
+                0x34c0_0000,
+                0xb3a0_0000,
+                0x4117_8feb,
+                0x4c5d_65a5,
+                0x4d60_4ebe,
+                0x0a4d_4ce8,
+                0x2f14_9212,
+                0x45bd_edc8,
+                0x6105_67e4,
+                0x62a6_c1dd,
+                0x3540_0003,
+                0x3710_001b,
+                0x3efd_81ad,
+                0x3b42_9d37,
+                0xb52d_1f9a,
+                0xbcf3_a937,
+                0xc316_0000,
+                0x3a12_85ff,
+                0x3a6f_7750,
+                0x4bdd_65a5,
+                0x4ce0_4ebe,
+                0x6558_90d3,
+                0x39ea_41d0,
+                0x0000_0003,
+                0x0000_0005,
+                0x8000_007f,
+                0x00ab_cdef,
+            ]
+            .into_iter()
+            .flat_map(|bits| [f32::from_bits(bits), -f32::from_bits(bits)]),
+        );
         xs
     }
 
-    /// `tanh`'s contract is the strong one: the same bits as the scalar
-    /// promotion it replaced. The exhaustive sweep lives below; this covers
-    /// each regime and every boundary on an ordinary test run.
+    /// The exhaustive sweep lives below; this covers each regime, every
+    /// boundary and the known halfway cases on an ordinary test run.
     #[test]
-    fn bit_exact_ops_match_their_promoted_reference() {
+    fn bit_exact_ops_match_their_reference() {
         let xs = sample_inputs();
         for op in bit_exact_ops() {
+            let wants: Vec<f32> = xs.iter().map(|&x| reference(op, x)).collect();
             for backend in available() {
-                for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
-                    let want = reference(op, x);
+                for ((&x, got), &want) in xs.iter().zip(run(op, backend, &xs)).zip(&wants) {
                     if want.is_nan() {
                         assert!(got.is_nan(), "{op:?}/{backend:?}: {x:e}");
                         continue;
@@ -3746,19 +4045,8 @@ mod tests {
             Op::Erfc,
             Op::GeluErf,
             Op::GeluTanh,
-            Op::Log10,
-            Op::Log1p,
-            Op::Sigmoid,
-            Op::Silu,
-            Op::Mish,
-            Op::Sin,
-            Op::Cos,
-            Op::Tan,
-            Op::Atan,
             Op::Asin,
             Op::Acos,
-            Op::Asinh,
-            Op::Acosh,
         ] {
             for backend in available() {
                 for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
@@ -3942,15 +4230,20 @@ mod tests {
 
     /// Walk the whole float32 domain through every backend.
     ///
-    /// Ignored by default: about a minute per kernel on four cores. Run with
+    /// Ignored by default: a few minutes per kernel on four cores, most of it
+    /// in the references. Run with
     ///
     /// ```text
     /// cargo test -p engine --release --lib -- --ignored exhaustively
     /// ```
-    fn sweep(op: Op, backend: Backend) -> (i64, u64) {
+    ///
+    /// Returns, per backend, the worst distance in ulps and how many inputs
+    /// differ from the reference, which is taken once per input.
+    fn sweep(op: Op, backends: &[Backend]) -> Vec<(i64, u64)> {
         use rayon::prelude::*;
         const BLOCK: u64 = 8192;
         const BLOCKS: u64 = (1u64 << 32) / BLOCK;
+        let none = vec![(0i64, 0u64); backends.len()];
         (0..BLOCKS)
             .into_par_iter()
             .map(|b| {
@@ -3958,37 +4251,36 @@ mod tests {
                 let xs: Vec<f32> = (0..BLOCK)
                     .map(|k| f32::from_bits((base + k) as u32))
                     .collect();
-                let mut out = vec![MaybeUninit::uninit(); xs.len()];
-                apply(op, backend, &xs, &mut out);
-                xs.iter()
-                    .zip(out)
-                    .fold((0i64, 0u64), |(worst, n), (&x, o)| {
-                        // SAFETY: `apply` initialized every element.
-                        let got = unsafe { o.assume_init() };
-                        let want = reference(op, x);
-                        if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
-                            (worst, n)
-                        } else {
-                            (worst.max(ulps_apart(got, want)), n + 1)
-                        }
+                let wants: Vec<f32> = xs.iter().map(|&x| reference(op, x)).collect();
+                backends
+                    .iter()
+                    .map(|&backend| {
+                        run(op, backend, &xs).into_iter().zip(&wants).fold(
+                            (0i64, 0u64),
+                            |(worst, n), (got, &want)| {
+                                if got.to_bits() == want.to_bits()
+                                    || (got.is_nan() && want.is_nan())
+                                {
+                                    (worst, n)
+                                } else {
+                                    (worst.max(ulps_apart(got, want)), n + 1)
+                                }
+                            },
+                        )
                     })
+                    .collect()
             })
-            .reduce(|| (0, 0), |a, b| (a.0.max(b.0), a.1 + b.1))
+            .reduce(
+                || none.clone(),
+                |a, b| {
+                    a.iter()
+                        .zip(&b)
+                        .map(|(a, b)| (a.0.max(b.0), a.1 + b.1))
+                        .collect()
+                },
+            )
     }
 
-    /// `log10` and `exp2` claim one ulp rather than bit-exactness, and the
-    /// claim is stated as a number.
-    ///
-    /// Neither can be bit-exact the way `log2` turned out to be: the kernels
-    /// form `ln(x) * (1/ln 10)` and `exp(x * ln 2)` in float64 where the
-    /// reference calls float64 `log10` and `exp2` directly, and the two differ
-    /// in the last float64 bit often enough that twice and once respectively
-    /// it survives the narrowing to float32. The bound is loose enough not to
-    /// be a rounding-mode tripwire, and the comparison against the scalar
-    /// routine each replaced is the one that matters -- `log10f` misrounds
-    /// 29,787,059 by up to two ulp and `exp2f` 168,364 -- so both are large
-    /// accuracy gains as well as speedups, and the test asserts that rather
-    /// than remembering it.
     /// `atan2` takes two operands, so there is no sweeping all of its domain:
     /// 2^64 pairs is out of reach. This sweeps *one* operand exhaustively
     /// against the other held at each value that makes the quotient
@@ -4197,60 +4489,14 @@ mod tests {
 
     #[test]
     #[ignore = "sweeps all 2^32 float32 inputs per op; takes a few minutes"]
-    fn scaled_kernels_are_almost_always_the_promoted_reference_exhaustively() {
-        for (op, scalar) in [
-            (Op::Log10, f32::log10 as fn(f32) -> f32),
-            (Op::Exp2, f32::exp2 as fn(f32) -> f32),
-        ] {
-            let (scalar_worst, scalar_differing) = sweep_scalar(op, scalar);
-            println!(
-                "  {op:?}/scalar (replaced): {scalar_differing} of 2^32 differ, worst {scalar_worst} ulp"
-            );
-            for backend in available() {
-                let (worst, differing) = sweep(op, backend);
-                println!("  {op:?}/{backend:?}: {differing} of 2^32 differ, worst {worst} ulp");
-                assert!(
-                    worst <= 1,
-                    "{op:?}/{backend:?}: worst {worst} ulp, {differing} differ"
-                );
-                // The point of the kernel is that it is not *less* accurate
-                // than the scalar routine it took over from.
-                assert!(
-                    differing <= scalar_differing,
-                    "{op:?}/{backend:?}: {differing} differ against the replaced \
-                     routine's {scalar_differing}"
-                );
-            }
-        }
-    }
-
-    /// [`sweep`] for the scalar routine a kernel replaced, so its accuracy is a
-    /// measured baseline rather than a remembered one.
-    fn sweep_scalar(op: Op, scalar: fn(f32) -> f32) -> (i64, u64) {
-        use rayon::prelude::*;
-        (0..(1u64 << 32) / 8192)
-            .into_par_iter()
-            .map(|b| {
-                (0..8192).fold((0i64, 0u64), |(worst, n), k| {
-                    let x = f32::from_bits((b * 8192 + k) as u32);
-                    let (got, want) = (scalar(x), reference(op, x));
-                    if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
-                        (worst, n)
-                    } else {
-                        (worst.max(ulps_apart(got, want)), n + 1)
-                    }
-                })
-            })
-            .reduce(|| (0, 0), |a, b| (a.0.max(b.0), a.1 + b.1))
-    }
-
-    #[test]
-    #[ignore = "sweeps all 2^32 float32 inputs per op; takes a few minutes"]
-    fn bit_exact_ops_match_their_promoted_reference_exhaustively() {
+    fn bit_exact_ops_match_their_reference_exhaustively() {
+        let backends = available();
         for op in bit_exact_ops() {
-            for backend in available() {
-                let (worst, differing) = sweep(op, backend);
+            let found = sweep(op, &backends);
+            for (backend, &(worst, differing)) in backends.iter().zip(&found) {
                 println!("  {op:?}/{backend:?}: {differing} of 2^32 differ, worst {worst} ulp");
+            }
+            for (backend, &(worst, differing)) in backends.iter().zip(&found) {
                 assert_eq!(
                     differing, 0,
                     "{op:?}/{backend:?}: {differing} of 2^32 differ, worst {worst} ulp"
@@ -4271,25 +4517,9 @@ mod tests {
         // routine being replaced (127.6M for `erff`, 20.0M for `erfcf`) fails.
         // `erfc` misrounds more than `erf` because below |x| = 2 it does have to
         // form `1 - erf`, which at x = 2 costs 7.7 bits.
-        //
-        // `asinh` and `acosh` match their promoted reference everywhere but a
-        // pair of magnitudes, 4.190058e18 and 2.749153e28 and their negatives,
-        // and only on some hosts: the reference is the platform's float64
-        // routine, and it rounded these the kernel's way on one machine and
-        // the other way on another. Both values lie within 1.3e-16 of the
-        // midpoint between two float32 values -- finer than float64 resolves
-        // -- and at 200 bits the kernel is right on the first and the
-        // reference on the second. Neither side can be correctly rounded there
-        // without more than float64, so the claim is the count.
-        for (op, bound) in [
-            (Op::Erf, 500u64),
-            (Op::Erfc, 500_000),
-            (Op::Log1p, 100),
-            (Op::Asinh, 16),
-            (Op::Acosh, 16),
-        ] {
-            for backend in available() {
-                let (worst, differing) = sweep(op, backend);
+        let backends = available();
+        for (op, bound) in [(Op::Erf, 500u64), (Op::Erfc, 500_000)] {
+            for (backend, (worst, differing)) in backends.iter().zip(sweep(op, &backends)) {
                 println!("  {op:?}/{backend:?}: {differing} of 2^32 misrounded, worst {worst} ulp");
                 assert!(worst <= 1, "{op:?}/{backend:?}: worst error {worst} ulp");
                 assert!(
@@ -4432,28 +4662,28 @@ mod tests {
     }
 
     /// `softplus` at a `beta` other than one, where the kernel multiplies by
-    /// the reciprocal of `beta` rather than dividing by it: still within an
-    /// ulp of the float64 definition, on every backend.
+    /// the reciprocal of `beta` rather than dividing by it: still the float32
+    /// nearest the exact value, on every backend.
     #[test]
-    fn softplus_with_a_beta_stays_within_one_ulp() {
+    fn softplus_with_a_beta_is_the_nearest_float32() {
         let xs: Vec<f32> = sample_inputs()
             .into_iter()
             .filter(|v| v.is_finite() && v.abs() < 1e6)
             .collect();
         for beta in [0.5f64, 2.0, 3.0, 10.0, 0.1] {
+            let kind = Activation::Softplus {
+                beta,
+                threshold: SOFTPLUS_THRESHOLD,
+            };
+            let wants: Vec<f32> = xs.iter().map(|&x| activation_value_f32(x, kind)).collect();
             for backend in available() {
                 let mut out = vec![MaybeUninit::uninit(); xs.len()];
                 F32Kernel(backend).softplus(&xs, &mut out, beta, SOFTPLUS_THRESHOLD);
-                for (&x, got) in xs.iter().zip(out) {
+                for ((&x, got), want) in xs.iter().zip(out).zip(&wants) {
                     let got = unsafe { got.assume_init() };
-                    let z = beta * x as f64;
-                    let want = if z > SOFTPLUS_THRESHOLD {
-                        x
-                    } else {
-                        ((z.max(0.0) + (-z.abs()).exp().ln_1p()) / beta) as f32
-                    };
-                    assert!(
-                        ulps_apart(got, want) <= 1,
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
                         "beta {beta}/{backend:?}: softplus({x:e}) gave {got:e}, want {want:e}"
                     );
                 }

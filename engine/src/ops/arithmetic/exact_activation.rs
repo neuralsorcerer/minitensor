@@ -26,11 +26,9 @@
 
 use std::mem::MaybeUninit;
 
-use super::divergence::{Put, settled_total};
+use super::divergence::{Put, Quotient, settled_total};
 use super::norm::{LIMBS, inverse_root};
-use super::wide::{
-    Wide, atanh_twice, exp_neg, exp_wide, log_2_wide, log1p_wide, quotient, settled,
-};
+use super::wide::{Wide, atanh_twice, exp_neg, exp_wide, log_2_wide, log1p_wide, settled};
 use super::{Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, LOG2_E, Pair, error_of, exp_pair, exp_split, expm1, ln_1p_pair,
@@ -113,33 +111,78 @@ fn fill_fma(input: &[f64], out: &mut [MaybeUninit<f64>], kind: Activation) {
     fill::<true>(input, out, kind)
 }
 
-/// Each value of `input` into `out`: from its pair where the bound settles
-/// it, and in whole numbers where it does not.
+/// Each value of `input` into `out`; see [`value`].
 #[inline(always)]
 fn fill<const FMA: bool>(input: &[f64], out: &mut [MaybeUninit<f64>], kind: Activation) {
     for (slot, &x) in out.iter_mut().zip(input) {
-        let settled = match kind {
-            Activation::Sigmoid => sigmoid_pair::<FMA>(x),
-            Activation::Tanh => tanh_pair::<FMA>(x),
-            Activation::Silu => silu_pair::<FMA>(x),
-            Activation::Softplus { beta, threshold } => softplus_pair::<FMA>(x, beta, threshold),
-            Activation::LogSigmoid => log_sigmoid_pair::<FMA>(x),
-            Activation::Elu { alpha, scale } => elu_pair::<FMA>(x, alpha, scale),
-            Activation::Mish => mish_pair::<FMA>(x),
-            Activation::Tanhshrink => tanhshrink_pair::<FMA>(x),
-            Activation::Exp => exp_value::<FMA>(x),
-            Activation::Expm1 => expm1_value::<FMA>(x),
-            Activation::Ln | Activation::Log2 | Activation::Log10 => log_value::<FMA>(x, kind),
-            Activation::Ln1p => ln1p_value::<FMA>(x),
-            Activation::Exp2 => exp2_value::<FMA>(x),
-            Activation::Sinh => sinh_value::<FMA>(x),
-            Activation::Cosh => cosh_value::<FMA>(x),
-            Activation::Asinh => asinh_value::<FMA>(x),
-            Activation::Acosh => acosh_value::<FMA>(x),
-            Activation::Atanh => atanh_value::<FMA>(x),
-        };
-        slot.write(settled.unwrap_or_else(|| exact(x, kind)));
+        slot.write(value::<FMA>(x, kind));
     }
+}
+
+/// `kind` of `x`, the float64 nearest the exact value: from its pair where
+/// the bound settles it, and in whole numbers where it does not.
+#[inline(always)]
+fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
+    let settled = match kind {
+        Activation::Sigmoid => sigmoid_pair::<FMA>(x),
+        Activation::Tanh => tanh_pair::<FMA>(x),
+        Activation::Silu => silu_pair::<FMA>(x),
+        Activation::Softplus { beta, threshold } => softplus_pair::<FMA>(x, beta, threshold),
+        Activation::LogSigmoid => log_sigmoid_pair::<FMA>(x),
+        Activation::Elu { alpha, scale } => elu_pair::<FMA>(x, alpha, scale),
+        Activation::Mish => mish_pair::<FMA>(x),
+        Activation::Tanhshrink => tanhshrink_pair::<FMA>(x),
+        Activation::Exp => exp_value::<FMA>(x),
+        Activation::Expm1 => expm1_value::<FMA>(x),
+        Activation::Ln | Activation::Log2 | Activation::Log10 => log_value::<FMA>(x, kind),
+        Activation::Ln1p => ln1p_value::<FMA>(x),
+        Activation::Exp2 => exp2_value::<FMA>(x),
+        Activation::Sinh => sinh_value::<FMA>(x),
+        Activation::Cosh => cosh_value::<FMA>(x),
+        Activation::Asinh => asinh_value::<FMA>(x),
+        Activation::Acosh => acosh_value::<FMA>(x),
+        Activation::Atanh => atanh_value::<FMA>(x),
+    };
+    settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
+}
+
+/// `kind` of a float32 `x`, the float32 nearest the exact value: the float64
+/// nearest it, narrowed, which is that float32 unless the float64 lies
+/// halfway between two float32s, the exact value on either side of it; and
+/// there the whole numbers' rounding to float32 itself. For the float32
+/// kernels' rare values a float64 does not settle.
+#[cold]
+#[inline(never)]
+pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
+    let x = f64::from(x);
+    let wide = value::<false>(x, kind);
+    if halfway_f32(wide) {
+        return exact(x, kind, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
+/// Whether a float64 lies exactly halfway between two float32s, its own
+/// float32 rounding a tie; in magnitudes, where the next float32 up and down
+/// are one step of the bits either way. The step past the largest float32 is
+/// to `2^128`, halfway to which rounding overflows.
+fn halfway_f32(v: f64) -> bool {
+    let m = v.abs();
+    if !m.is_finite() || m == 0.0 {
+        return false;
+    }
+    let nearest = (m as f32).min(f32::MAX);
+    let below = if f64::from(nearest) > m {
+        f32::from_bits(nearest.to_bits() - 1)
+    } else {
+        nearest
+    };
+    let above = if below == f32::MAX {
+        2f64.powi(128)
+    } else {
+        f64::from(f32::from_bits(below.to_bits() + 1))
+    };
+    (f64::from(below) + above) * 0.5 == m
 }
 
 /// The value nearest `p`, where everything within a relative `share` of it,
@@ -778,6 +821,26 @@ fn squared(parts: &[(f64, i32)], factor: f64) -> Vec<([f64; 4], i32)> {
     terms
 }
 
+/// A total over a divisor rounded to the float64 nearest it.
+fn nearest_f64(numerator: Total, divisor: Total) -> f64 {
+    numerator.quotient::<f64>(divisor)
+}
+
+/// A total over a divisor rounded to the float32 nearest it, widened.
+fn nearest_f32(numerator: Total, divisor: Total) -> f64 {
+    f64::from(numerator.quotient::<f32>(divisor))
+}
+
+/// The sum of exact products `numerator` over that of `divisor`, rounded by
+/// `round`; a numerator of exactly zero is `+0`.
+fn ratio(numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)], round: Quotient) -> f64 {
+    let numerator = Total::of_scaled(numerator);
+    if numerator.positive == numerator.negative {
+        return 0.0;
+    }
+    round(numerator, Total::of_scaled(divisor))
+}
+
 /// `kind` of `x` in whole numbers. Each but `softplus`, `logsigmoid` and the
 /// logarithms is a quotient that moves one way with `u = e^-|x|`, or
 /// `e^-2|x|` for `tanh` and `tanhshrink`, and is taken exactly at both ends
@@ -788,11 +851,11 @@ fn squared(parts: &[(f64, i32)], factor: f64) -> Vec<([f64; 4], i32)> {
 /// finite but for `elu`'s.
 #[cold]
 #[inline(never)]
-fn exact(x: f64, kind: Activation) -> f64 {
+fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
     let m = x.abs();
     let one = ([1.0, 1.0, 1.0, 1.0], 0);
     let over = |numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)]| -> f64 {
-        quotient(numerator, divisor, 1.0)
+        ratio(numerator, divisor, round)
     };
     let over_one_plus = |numerator: Vec<([f64; 4], i32)>, parts: &[(f64, i32)]| -> f64 {
         let mut divisor = times(parts, 1.0);
@@ -840,9 +903,7 @@ fn exact(x: f64, kind: Activation) -> f64 {
                 let tail = log1p_wide(&exp_neg(&y, s.abs(), l), l);
                 put(&tail, &[(1.0, 0)], &[(1.0, 0)]);
             };
-            settled_total(&rising, (&[], &[]), &wides, beta, |n, d| {
-                n.quotient::<f64>(d)
-            })
+            settled_total(&rising, (&[], &[]), &wides, beta, round)
         }
         Activation::LogSigmoid => {
             let falling = if x < 0.0 {
@@ -857,14 +918,12 @@ fn exact(x: f64, kind: Activation) -> f64 {
                     &[(1.0, 0)],
                 );
             };
-            settled_total(&falling, (&[], &[]), &wides, 1.0, |n, d| {
-                n.quotient::<f64>(d)
-            })
+            settled_total(&falling, (&[], &[]), &wides, 1.0, round)
         }
         Activation::Elu { alpha, scale } => {
             if x > 0.0 {
                 let terms = [([scale.0, x, 1.0, 1.0], 0), ([scale.1, x, 1.0, 1.0], 0)];
-                return Total::of_scaled(&terms).rounded::<f64>();
+                return ratio(&terms, &[one], round);
             }
             // `k (u - 1)`, each product of the constants' parts and `u`'s
             // exact, and at `-inf` `-k`.
@@ -876,7 +935,7 @@ fn exact(x: f64, kind: Activation) -> f64 {
             ];
             let minus_k: Vec<_> = (k.iter()).map(|&(s, a)| ([-s, a, 1.0, 1.0], 0)).collect();
             if x == f64::NEG_INFINITY {
-                return Total::of_scaled(&minus_k).rounded::<f64>();
+                return ratio(&minus_k, &[one], round);
             }
             of_u(m, &|parts| {
                 let mut terms = minus_k.clone();
@@ -887,7 +946,7 @@ fn exact(x: f64, kind: Activation) -> f64 {
                             .map(|&(part, power)| ([s, a, part, 1.0], power)),
                     );
                 }
-                Total::of_scaled(&terms).rounded::<f64>()
+                ratio(&terms, &[one], round)
             })
         }
         Activation::Mish => of_u(m, &|parts| {
@@ -919,16 +978,14 @@ fn exact(x: f64, kind: Activation) -> f64 {
             over_one_plus(numerator, parts).copysign(x)
         }),
         // `u`, and `1 / u` for a positive `x`.
-        Activation::Exp if x < 0.0 => {
-            of_u(m, &|parts| Total::of_scaled(&times(parts, 1.0)).rounded())
-        }
+        Activation::Exp if x < 0.0 => of_u(m, &|parts| ratio(&times(parts, 1.0), &[one], round)),
         Activation::Exp => of_u(m, &|parts| over(&[one], &times(parts, 1.0))),
         Activation::Expm1 => of_u(m, &|parts| {
             if x < 0.0 {
                 // `u - 1`
                 let mut terms = times(parts, 1.0);
                 terms.push(([-1.0, 1.0, 1.0, 1.0], 0));
-                Total::of_scaled(&terms).rounded()
+                ratio(&terms, &[one], round)
             } else {
                 // `(1 - u) / u`
                 let mut numerator = times(parts, -1.0);
@@ -936,9 +993,11 @@ fn exact(x: f64, kind: Activation) -> f64 {
                 over(&numerator, &times(parts, 1.0))
             }
         }),
-        Activation::Ln | Activation::Log2 | Activation::Log10 => exact_log(&|_| Wide::of(x), kind),
-        Activation::Ln1p => exact_ln1p(x),
-        Activation::Exp2 => exact_exp2(x),
+        Activation::Ln | Activation::Log2 | Activation::Log10 => {
+            exact_log(&|_| Wide::of(x), kind, round)
+        }
+        Activation::Ln1p => exact_ln1p(x, round),
+        Activation::Exp2 => exact_exp2(x, round),
         // `(1 - u^2) / 2u` and `(1 + u^2) / 2u`, falling with `u`.
         Activation::Sinh | Activation::Cosh => of_u(m, &|parts| {
             let sign = if kind == Activation::Sinh { -1.0 } else { 1.0 };
@@ -946,8 +1005,10 @@ fn exact(x: f64, kind: Activation) -> f64 {
             numerator.push(one);
             over(&numerator, &times(parts, 2.0)).copysign(if sign < 0.0 { x } else { 1.0 })
         }),
-        Activation::Asinh | Activation::Acosh => exact_inverse_hyperbolic(m, kind).copysign(x),
-        Activation::Atanh => exact_atanh(m).copysign(x),
+        Activation::Asinh | Activation::Acosh => {
+            exact_inverse_hyperbolic(m, kind, round).copysign(x)
+        }
+        Activation::Atanh => exact_atanh(m, round).copysign(x),
     }
 }
 
@@ -956,8 +1017,7 @@ fn exact(x: f64, kind: Activation) -> f64 {
 /// many limbs as it takes, `w = 2^k (1 + u)` at each, and `k log 2 +
 /// log1p(u)`; what `w` may lack, a relative 2^-(64 l - 66), is that much of
 /// the logarithm, beside the rest's own. See [`settled_total`].
-fn exact_inverse_hyperbolic(m: f64, kind: Activation) -> f64 {
-    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+fn exact_inverse_hyperbolic(m: f64, kind: Activation, round: Quotient) -> f64 {
     let one = if kind == Activation::Asinh { 1.0 } else { -1.0 };
     let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
@@ -969,13 +1029,12 @@ fn exact_inverse_hyperbolic(m: f64, kind: Activation) -> f64 {
         put(&log1p_wide(&u, l), &[(1.0, 0)], &[(1.0, 0)]);
         put(&Wide::of(1.0), &[], &[(1.0, 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 
 /// `atanh(m)` in whole numbers, `(log(1 + m) - log(1 - m)) / 2`, both
 /// arguments exact as pairs. See [`exact_log`].
-fn exact_atanh(m: f64) -> f64 {
-    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+fn exact_atanh(m: f64, round: Quotient) -> f64 {
     let ends = [two_sum(1.0, m), two_sum(1.0, -m)];
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
         let split = ends.map(|(sum, rest)| split_log(&Wide::pair(Pair(sum, rest), 0, l + 1), l));
@@ -984,7 +1043,7 @@ fn exact_atanh(m: f64) -> f64 {
         put(&log1p_wide(&split[0].1, l), &[(0.5, 0)], &[(0.5, 0)]);
         put(&log1p_wide(&split[1].1, l), &[(-0.5, 0)], &[(0.5, 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 
 /// `log(w)`, `log2(w)` or `log10(w)` in whole numbers for a positive `w`,
@@ -992,8 +1051,7 @@ fn exact_atanh(m: f64) -> f64 {
 /// to as many limbs as it takes, and for the others over `log 2` or `log 10`,
 /// their reciprocals by Newton's iteration and the products' errors twice
 /// the parts'. See [`settled_total`].
-fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
-    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation, round: Quotient) -> f64 {
     let (k, _) = split_log(&w(3), 3);
     let k = k as f64;
     match kind {
@@ -1008,13 +1066,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
                     &[(4.0, 0)],
                 );
             };
-            settled_total(
-                &[([k, 1.0, 1.0, 1.0], 0)],
-                (&[], &[]),
-                &wides,
-                1.0,
-                quotient,
-            )
+            settled_total(&[([k, 1.0, 1.0, 1.0], 0)], (&[], &[]), &wides, 1.0, round)
         }
         Activation::Log10 => {
             // `k log 2 / log 10 + log1p(u) / log 10`, `log 10 = 3 log 2 +
@@ -1038,7 +1090,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
                     &[(4.0, 0)],
                 );
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         _ => {
             let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
@@ -1047,7 +1099,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
             };
             let multiple = [([k, 1.0, 1.0, 1.0], 0)];
             let size = [([k.abs(), 1.0, 1.0, 1.0], 0)];
-            settled_total(&[], (&multiple, &size), &wides, 1.0, quotient)
+            settled_total(&[], (&multiple, &size), &wides, 1.0, round)
         }
     }
 }
@@ -1056,13 +1108,12 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
 /// one, `-2 atanh(|x| / (2 - |x|))` from -1/2 to zero, where `1 + x` would
 /// cancel what `x` holds, and otherwise the logarithm of `1 + x`, exact as a
 /// pair.
-fn exact_ln1p(x: f64) -> f64 {
-    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+fn exact_ln1p(x: f64, round: Quotient) -> f64 {
     if (0.0..=1.0).contains(&x) {
         let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
             put(&log1p_wide(&Wide::of(x), l), &[(1.0, 0)], &[(1.0, 0)]);
         };
-        return settled_total(&[], (&[], &[]), &wides, 1.0, quotient);
+        return settled_total(&[], (&[], &[]), &wides, 1.0, round);
     }
     if x > -0.5 && x < 0.0 {
         let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
@@ -1071,17 +1122,27 @@ fn exact_ln1p(x: f64) -> f64 {
             let z = m.times(&inverse_wide(&divisor, 1.0 / (2.0 + x), l), l);
             put(&atanh_twice(&z, l), &[(-1.0, 0)], &[(4.0, 0)]);
         };
-        return settled_total(&[], (&[], &[]), &wides, 1.0, quotient);
+        return settled_total(&[], (&[], &[]), &wides, 1.0, round);
     }
     let (sum, rest) = two_sum(1.0, x);
-    exact_log(&|l| Wide::pair(Pair(sum, rest), 0, l), Activation::Ln)
+    exact_log(
+        &|l| Wide::pair(Pair(sum, rest), 0, l),
+        Activation::Ln,
+        round,
+    )
 }
 
-/// `2^x` in whole numbers for an `x` that is not whole: `2^(n + 1) e^-y` for
-/// `n` the whole part of `x` and `y = (n + 1 - x) log 2`, `x - n` exact,
-/// which moves the value one way. See [`settled`].
-fn exact_exp2(x: f64) -> f64 {
+/// `2^x` in whole numbers: for a whole `x` the power itself, which no bound
+/// around it settles where it is a halfway point (`2^-150`, half the least
+/// float32 subnormal); otherwise `2^(n + 1) e^-y` for `n` the whole part of
+/// `x` and `y = (n + 1 - x) log 2`, `x - n` exact, which moves the value one
+/// way. See [`settled`].
+fn exact_exp2(x: f64, round: Quotient) -> f64 {
     let n = x.trunc();
+    let one = ([1.0, 1.0, 1.0, 1.0], 0);
+    if x == n {
+        return ratio(&[([1.0, 1.0, 1.0, 1.0], n as i32)], &[one], round);
+    }
     let f = x - n;
     let power = n as i32 + 1;
     settled(
@@ -1097,7 +1158,7 @@ fn exact_exp2(x: f64) -> f64 {
             let terms: Vec<_> = (parts.iter())
                 .map(|&(part, at)| ([part, 1.0, 1.0, 1.0], at + power))
                 .collect();
-            Total::of_scaled(&terms).rounded::<f64>()
+            ratio(&terms, &[one], round)
         },
     )
 }
@@ -1922,4 +1983,55 @@ fn enclosed(y: f64, wide: &dyn Fn(usize) -> Wide, numerator: &Poly, divisor: &Po
         }
     }
     unreachable!("the last level returns")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The halfway points between float32 neighbours, subnormal ones and the
+    /// one past the largest, where rounding overflows, among them.
+    #[test]
+    fn halfway_f32_finds_each_kind_of_halfway_point() {
+        let two = power_of_two;
+        for (v, halfway) in [
+            (1.0 + two(-24), true),
+            (1.0 + two(-23), false),
+            (1.0 + two(-24) + two(-52), false),
+            (two(-150), true),
+            (3.0 * two(-150), true),
+            (two(-149), false),
+            (f64::from(f32::MIN_POSITIVE) - two(-150), true),
+            (two(128) - two(103), true),
+            (f64::from(f32::MAX), false),
+            (two(128), false),
+            (0.0, false),
+            (f64::INFINITY, false),
+            (f64::NAN, false),
+        ] {
+            assert_eq!(halfway_f32(v), halfway, "{v:e}");
+            assert_eq!(halfway_f32(-v), halfway, "{:e}", -v);
+        }
+    }
+
+    /// `2^-150` is itself the halfway point between zero and the least
+    /// subnormal, so its rounding is to the even neighbour, zero; the powers
+    /// beside it are float32 values.
+    #[test]
+    fn exp2_rounds_its_halfway_power_to_even() {
+        assert_eq!(activation_value_f32(-150.0, Activation::Exp2).to_bits(), 0);
+        assert_eq!(
+            activation_value_f32(-149.0, Activation::Exp2),
+            f32::from_bits(1)
+        );
+        assert_eq!(activation_value_f32(-151.0, Activation::Exp2).to_bits(), 0);
+        assert_eq!(
+            activation_value_f32(-150.0 + 2f32.powi(-15), Activation::Exp2),
+            f32::from_bits(1)
+        );
+        assert_eq!(
+            exact(-150.0, Activation::Exp2, nearest_f64),
+            power_of_two(-150)
+        );
+    }
 }

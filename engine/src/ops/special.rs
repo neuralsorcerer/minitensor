@@ -166,15 +166,15 @@ unit_grad_kernel!(
 /// `exp(x * ln 2)` "rounds the exponent before using it". In float32 that is
 /// true. The kernel forms the product in float64, where `ln 2` carries 29 bits
 /// more than the float32 answer can hold, so the only rounding left is the
-/// narrowing at the end -- and the result is *more* accurate than the scalar
-/// it replaces, not less. Swept over all 2^32 float32 inputs against
-/// `(x as f64).exp2() as f32`: `exp2f` misses 168,364, the kernel misses one.
+/// narrowing at the end; and where the float64 lies beside a float32 halfway
+/// point, which that narrowing could take the wrong way, the kernel settles
+/// the value exactly. Each result is the float32 nearest `2^x` on all 2^32
+/// inputs, where `exp2f` misses 168,364.
 ///
-/// That one was `exp2(-150)`, the tie itself. `2^-150` is exactly half of
+/// `exp2(-150)` is such a point, the tie itself: `2^-150` is exactly half of
 /// `2^-149`, the smallest float32 subnormal, so the correctly rounded answer
-/// is zero by round-half-to-even; the float64 product lands a hair above the
-/// tie and rounded up to `2^-149`. The kernel now puts that input back to
-/// zero.
+/// is zero by round-half-to-even, where the float64 product lands a hair
+/// above the tie and would round up to `2^-149`.
 ///
 /// It is also about 3x faster.
 ///

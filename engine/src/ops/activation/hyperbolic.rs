@@ -389,12 +389,15 @@ macro_rules! vector_f32 {
 }
 
 // Every float32 routine in this file runs through `ops::simd::transcendental`,
-// which computes in float64 and rounds once: the accuracy promoting to float64
-// used to buy, at several times the speed, and in most cases bit-identical to
-// the correctly rounded result on all 2^32 inputs (the module docs there list
-// which, and by how much the scalar routines they replaced missed). Float64
-// has nothing wider to promote to, so its routines stay scalar, each written
-// against the ranges where the textbook identity loses digits.
+// which computes in float64 and narrows once, at several times the speed of
+// promoting to float64; most are the float32 nearest the exact value on all
+// 2^32 inputs, settling exactly the few whose float64 lies beside a float32
+// halfway point (the module docs there list which, and by how much the scalar
+// routines they replaced missed). Float64 has nothing wider to promote to: the
+// exponentials, logarithms and hyperbolics here take pairs of floats and whole
+// numbers instead, each value the float64 nearest the exact one, and the rest
+// stay scalar, written against the ranges where the textbook identity loses
+// digits.
 
 /// `e^x` of a float64 tensor, each value the float nearest the exact one.
 pub(crate) fn exp_f64(tensor: &Tensor) -> Result<TensorData> {
@@ -402,14 +405,14 @@ pub(crate) fn exp_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized; bit-identical to `(x as f64).exp() as f32` on all 2^32 inputs.
+    /// Vectorized; the float32 nearest `e^x` for every input.
     exp_f32,
     exp
 );
 
 vector_f32!(
-    /// Vectorized. Bit-identical to `(x as f64).ln() as f32` on all 2^32 float32
-    /// inputs, where the `f32::ln` it replaces misrounds 416,909 of them.
+    /// Vectorized; the float32 nearest `log(x)` for every input, where the
+    /// `f32::ln` it replaces misrounds 416,909 of the 2^32.
     log_f32,
     log
 );
@@ -441,10 +444,9 @@ vector_f32!(
 vector_f32!(
     /// Vectorized. `2^x` as `exp(x * ln 2)` with the product formed in float64 --
     /// see `ops::special::exp2` for why that is the accurate spelling and not the
-    /// naive one.
+    /// naive one -- and each value the float32 nearest the exact power.
     exp2_f32,
-    exp_scaled,
-    std::f64::consts::LN_2
+    exp2
 );
 
 vector_f32!(
@@ -492,7 +494,7 @@ vector_f32!(erfc_f32, erfc);
 float_unary_kernel!(erfc_f64, as_f64_slice, f64, Float64, "f64", erfc);
 
 vector_f32!(
-    /// Vectorized; bit-identical to the `expm1_promoted_f32` it replaces.
+    /// Vectorized; the float32 nearest `e^x - 1` for every input.
     expm1_f32,
     expm1
 );
@@ -621,7 +623,7 @@ mod atanh_tests {
 }
 
 vector_f32!(
-    /// Vectorized; bit-identical to the `sinh_promoted_f32` it replaces.
+    /// Vectorized; the float32 nearest `sinh(x)` for every input.
     sinh_f32,
     sinh
 );
@@ -667,7 +669,7 @@ pub(crate) fn acosh_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized, and correctly rounded like the float64 scalar it replaces.
+    /// Vectorized; the float32 nearest `atanh(x)` for every input.
     atanh_f32,
     atanh
 );
@@ -677,8 +679,9 @@ pub(crate) fn atanh_f64(tensor: &Tensor) -> Result<TensorData> {
     activation_f64(tensor, Activation::Atanh)
 }
 
-/// Vectorized. `log1p(exp(beta*x))/beta`, with the linear tail above
-/// `threshold` selected per block rather than per element.
+/// Vectorized. `log1p(exp(beta*x))/beta`, each value the float32 nearest the
+/// exact one, with the linear tail above `threshold` selected per block
+/// rather than per element.
 pub(crate) fn softplus_f32(tensor: &Tensor, beta: f32, threshold: f32) -> Result<TensorData> {
     let (beta, threshold) = (beta as f64, threshold as f64);
     // SAFETY: one `F32Kernel` method call; see `map_f32_kernel`.
