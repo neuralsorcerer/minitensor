@@ -34,7 +34,7 @@
 //! exact dot sums each product's 106 bits in limbs.
 
 use super::close::add_shifted;
-use super::rounded_once::{Exact, Target, product_error, rounded, two_sum};
+use super::rounded_once::{Exact, Target, power_of_two, product_error, rounded, two_sum};
 use crate::ops::util::{pairwise_fold, pairwise_fold_vectors};
 
 #[path = "exact_activation.rs"]
@@ -692,7 +692,7 @@ impl Carried {
             before != 0.0 && factor != 0.0 && after.abs() < 2f64.powi(-960)
         };
         let allowance = if low(total.sum, sum) || low(total.error, error) {
-            2f64.powi(-1069)
+            power_of_two(-1069)
         } else {
             0.0
         };
@@ -2867,14 +2867,14 @@ fn quotient_at<T: Output>(numerator: Carried, divisor: Carried, power: i32) -> O
     }
     // Half the least value of `T` at the power, which float64 holds there.
     let largest = (n1.abs() + n2.abs() + numerator.slack) / (d1.abs() * (1.0 - 2f64.powi(-29)));
-    let half = 2f64.powi(power - if T::PLAIN { 150 } else { 1075 });
+    let half = power_of_two(power - if T::PLAIN { 150 } else { 1075 });
     if largest < half {
         return Some(T::narrow(0.0 * (n1 / d1)));
     }
     if T::PLAIN {
         return quotient_settled::<T>(scaled_by(numerator, -power), divisor);
     }
-    let value = quotient_settled::<T>(numerator, divisor)?.widen() * 2f64.powi(-power);
+    let value = quotient_settled::<T>(numerator, divisor)?.widen() * power_of_two(-power);
     if value.is_finite() && value.abs() >= f64::MIN_POSITIVE {
         return Some(T::narrow(value));
     }
@@ -2895,12 +2895,12 @@ fn quotient_at<T: Output>(numerator: Carried, divisor: Carried, power: i32) -> O
     };
     let shifted = lifted.merge(scaled_by(magnitude, 52));
     let whole = quotient_settled::<f64>(shifted, magnitude)? - 2f64.powi(52);
-    Some(T::narrow(up * across * whole * 2f64.powi(-1074)))
+    Some(T::narrow(up * across * whole * power_of_two(-1074)))
 }
 
 /// `total` times `2^power`, exactly where its parts stay normal.
 fn scaled_by(total: Carried, power: i32) -> Carried {
-    let factor = 2f64.powi(power);
+    let factor = power_of_two(power);
     Carried {
         sum: total.sum * factor,
         error: total.error * factor,
@@ -8828,7 +8828,7 @@ mod tests {
             (f64::from_bits(1), f64::from_bits(1)),
             (f64::from_bits(3), f64::from_bits(4)),
             (2f64.powi(-1020), 2f64.powi(-1021)),
-            (2f64.powi(-1022), 2f64.powi(-1050)),
+            (2f64.powi(-1022), power_of_two(-1050)),
             (3.0, 4.0),
             (0.0, -0.0),
         ] {

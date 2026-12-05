@@ -7,6 +7,7 @@
 use super::*;
 use crate::error::MinitensorError;
 use crate::error::Result;
+use crate::ops::arithmetic::rounded_once::power_of_two;
 use crate::ops::map::par_out_chunks_gated;
 use crate::ops::util::{accurate_indexed_sum, broadcast_mask_index, pairwise_fold_vectors};
 use crate::tensor::DataType;
@@ -1122,7 +1123,7 @@ fn certified_row(row: &[f32], out: &mut [f32], top: f32, terms: &mut [f64], log:
                 continue;
             }
             let share = term * reciprocal;
-            let bound = share * (2f64.powi(-46) + excess) + 2f64.powi(-1070);
+            let bound = share * (2f64.powi(-46) + excess) + power_of_two(-1070);
             match certified(share, 0.0, bound) {
                 Some(narrow) => *cell = narrow,
                 None => return false,

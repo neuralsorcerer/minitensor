@@ -34,7 +34,7 @@
 use super::entropy::Shifted;
 use super::regression::in_range;
 use super::wide::{Wide, exp_wide, quotient, scaled_exp};
-use super::{Element, Output, Total, product_of, two_sum};
+use super::{Element, Output, Total, power_of_two, product_of, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu,
 };
@@ -425,7 +425,7 @@ fn value_slice<T: Element + Output, const FMA: bool>(
                     return false;
                 }
                 let share = plain[c] * reciprocal;
-                let bound = share * (2f64.powi(-46) + excess) + 2f64.powi(-1070);
+                let bound = share * (2f64.powi(-46) + excess) + power_of_two(-1070);
                 settle::<T>(share, 0.0, bound)
                     .map(|value| out[c] = value)
                     .is_none()
@@ -667,7 +667,7 @@ fn slice<T: Element + Output, const FMA: bool>(
                 };
                 if less > widest { less } else { widest }
             });
-        let tiny = n as f64 * 2f64.powi(-1072);
+        let tiny = n as f64 * power_of_two(-1072);
         for c in 0..n {
             let high = d[c].0;
             if high == f64::NEG_INFINITY {
@@ -787,7 +787,7 @@ fn slice<T: Element + Output, const FMA: bool>(
     // the scaled gradients' products may lose below float64's range.
     let relative = 2f64.powi(-95) + n as f64 * 2f64.powi(-103);
     let reach = far as f64 * 2f64.powi(-864);
-    let tiny = n as f64 * 2f64.powi(-1070);
+    let tiny = n as f64 * power_of_two(-1070);
     let spread = size * reciprocal.0 * (1.0 + 2f64.powi(-40));
     let least = if T::PLAIN { -151.0 } else { -1076.0 };
     cold.clear();
@@ -931,7 +931,7 @@ fn finish<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
     if !in_range(value) {
         return beneath::<T>(w, bound, power);
     }
-    let reach = reach * (1.0 + 2f64.powi(-50)) + 2f64.powi(-1073);
+    let reach = reach * (1.0 + 2f64.powi(-50)) + power_of_two(-1073);
     let (value, rest) = two_sum(value, rest);
     settle::<T>(value, rest, reach)
 }
@@ -969,7 +969,7 @@ pub(super) fn beneath_total<T: Output>(total: super::Carried, power: i32) -> Opt
     let moved = super::Carried {
         sum: scaled(total.sum, shift),
         error: scaled(total.error, shift),
-        slack: scaled(total.slack, shift) * (1.0 + 2f64.powi(-50)) + 2f64.powi(-1070),
+        slack: scaled(total.slack, shift) * (1.0 + 2f64.powi(-50)) + power_of_two(-1070),
     };
     let one = super::Carried {
         sum: 1.0,
@@ -1189,7 +1189,7 @@ fn log_slice<T: Element + Output, const FMA: bool>(
     terms.extend(g.iter().map(|&w| w * first * second));
     let (high, low) = carried_pair(terms);
     let slack = n as f64
-        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + 2f64.powi(-1070));
+        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + power_of_two(-1070));
     let exactly = || Total::of_wide(g.iter().copied()).unwrap_or_else(|_| unreachable!());
     let known = (high.abs() <= 2.0 * slack).then(exactly);
     let whole = match &known {
@@ -1358,7 +1358,7 @@ fn log_slice<T: Element + Output, const FMA: bool>(
         let bound = q.0.abs() * (3.0 * relative + reach)
             + 2f64.powi(-104) * (mine.abs() + q.0.abs())
             + 1.01 * scaled(p.0.abs() * slack, own)
-            + 2f64.powi(-1070);
+            + power_of_two(-1070);
         if let Some(value) = finish::<T>(w, bound, power) {
             out[c] = value;
             continue;
@@ -1909,7 +1909,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
         // a zero's sign: that of the value, or where `signed` of the slope
         // itself, which the value has.
         let settled = |value: f64, bound: f64, signed: bool| {
-            let bound = bound + 2f64.powi(-1070);
+            let bound = bound + power_of_two(-1070);
             let (narrow, clear) = T::settle_lanes(value, 0.0, bound);
             (clear && (narrow.widen() != 0.0 || value.abs() > bound || signed)).then_some(narrow)
         };
@@ -1958,7 +1958,11 @@ fn dense_row<T: Element + Output, const FMA: bool>(
                     whole * share - targets[c]
                 };
                 let value = slope * g * inverse;
-                let own = if floored(c) { floor } else { 2f64.powi(-1074) };
+                let own = if floored(c) {
+                    floor
+                } else {
+                    power_of_two(-1074)
+                };
                 let bound = (2f64.powi(-46) * (size * share + targets[c].abs())
                     + size * (share * excess + own))
                     * scale;
@@ -2097,7 +2101,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     let (high, low) = carried_pair(terms);
     let sum = Pair(high, low);
     let off = n as f64
-        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + 2f64.powi(-1070));
+        * (2f64.powi(-103) * terms.iter().map(|w| w.abs()).sum::<f64>() + power_of_two(-1070));
     let scale = scaled(g, power);
     // The largest logit, where every other target is a zero and the far
     // terms may outweigh the others' sum `R`: its slope `-t R / S` with `R` at
@@ -2137,7 +2141,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
             // `T p_c` alone, settled at its own power.
             let bound = q.0.abs() * (3.0 * relative + reach + 2f64.powi(-104))
                 + 1.01 * share.0.abs() * off
-                + 2f64.powi(-1070);
+                + power_of_two(-1070);
             let value = super::entropy::carried_at::<T>(q, bound, scale, (count, inverse), own);
             if let Some(value) = value {
                 out[c] = value;
@@ -2150,7 +2154,7 @@ fn dense_row<T: Element + Output, const FMA: bool>(
             + 2f64.powi(-104) * (q.0.abs() + terms[c].abs())
             + 1.01 * scaled(share.0.abs() * off, own)
             + below * (high.abs() + off)
-            + 2f64.powi(-1070);
+            + power_of_two(-1070);
         (scale.abs() < 2f64.powi(990))
             .then(|| super::entropy::carried::<T, FMA>(slope, bound, scale, (count, inverse)))
             .flatten()

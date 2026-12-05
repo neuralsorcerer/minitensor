@@ -29,7 +29,7 @@
 use super::regression::{divided, in_range, rounded};
 use super::softmax::SCALE;
 use super::wide::{Wide, exp_wide, scaled_exp};
-use super::{Carried, Element, Output, Total, two_sum};
+use super::{Carried, Element, Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_pair,
 };
@@ -1724,7 +1724,7 @@ fn smoothed_row(
                     * scale.abs()
                     + value.abs() * 2f64.powi(-51))
                     * (1.0 + 2f64.powi(-40))
-                    + k as f64 * 2f64.powi(-1070) * (whole.0 * scale).abs();
+                    + k as f64 * power_of_two(-1070) * (whole.0 * scale).abs();
                 match settle(value, bound) {
                     Some(value) => out[c] = value,
                     None => pending.push(c),

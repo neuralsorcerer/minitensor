@@ -30,7 +30,7 @@
 
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, log_2_wide, log1p_wide};
-use super::{Carried, Element, Exact, Output, Total, product_error, two_sum};
+use super::{Carried, Element, Exact, Output, Total, power_of_two, product_error, two_sum};
 use crate::ops::arithmetic::extended::{LN_2, Pair, ln_1p_pair};
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -474,7 +474,7 @@ pub(super) fn times(factor: f64, pair: Pair, bound: f64) -> Option<Carried> {
     if product.abs() < 2f64.powi(-900) {
         // Within a subnormal's rounding of the leading product, and the
         // trailing one 2^-52 of that.
-        let size = (product.abs() + 2f64.powi(-1074)) * (1.0 + 2f64.powi(-50));
+        let size = (product.abs() + power_of_two(-1074)) * (1.0 + 2f64.powi(-50));
         return Some(Carried {
             sum: 0.0,
             error: 0.0,

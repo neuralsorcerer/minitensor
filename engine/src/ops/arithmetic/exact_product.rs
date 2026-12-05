@@ -2365,7 +2365,8 @@ fn plain_power<T: Output>(x: f64, n: i64) -> Option<T> {
     }
     let value = if n < 0 { 1.0 / power } else { power };
     let size = value.abs();
-    if size > 2f64.powi(T::GREATEST + 2) || size < 2f64.powi(T::LEAST - 2) {
+    let bound = super::rounded_once::power_of_two;
+    if size > bound(T::GREATEST + 2) || size < bound(T::LEAST - 2) {
         return Some(T::narrow(value));
     }
     let bound = size * ((n.unsigned_abs() as f64 + 3.0) * 2f64.powi(-53));

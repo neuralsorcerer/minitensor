@@ -136,6 +136,24 @@ pub(crate) fn two_sum(x: f64, y: f64) -> (f64, f64) {
     (sum, (x - virtual_x) + (y - virtual_y))
 }
 
+/// `2^n` exactly, from its bits: from 2^-1074 to 2^1023, infinite above
+/// them, and zero below, where `2^n` is at most half the least subnormal,
+/// a tie going to zero. `powi` forms `2^-n` first for a negative `n`, which
+/// past 1023 is infinite, and so gives zero for all of the subnormals but
+/// the largest wherever its argument is not folded at compile time.
+#[inline(always)]
+pub(crate) const fn power_of_two(n: i32) -> f64 {
+    if n > 1023 {
+        f64::INFINITY
+    } else if n >= -1022 {
+        f64::from_bits(((n + 1023) as u64) << 52)
+    } else if n >= -1074 {
+        f64::from_bits(1 << (n + 1074))
+    } else {
+        0.0
+    }
+}
+
 /// The exact error of `product`, the float64 nearest `x * y`, from both
 /// operands split into halves whose products float64 holds exactly.
 #[inline(always)]
