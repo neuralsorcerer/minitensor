@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
-use crate::ops::arithmetic::exact_sum::{Activation, activation_values};
+use crate::ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE, activation_values};
 use crate::ops::arithmetic::extended::Pair;
 use crate::ops::simd::F32Kernel;
 use crate::ops::util::check_dim;
@@ -888,12 +888,6 @@ pub(crate) fn elu_f64(tensor: &Tensor, alpha: f64) -> Result<TensorData> {
     let (alpha, scale) = (Pair(alpha, 0.0), Pair(1.0, 0.0));
     activation_f64(tensor, Activation::Elu { alpha, scale })
 }
-
-/// SELU's constants, `1.6732632423543772848170429916717` and
-/// `1.0507009873554804934193349852946`, each as the float nearest it and the
-/// float nearest what that leaves: within 2^-109 of each.
-const SELU_ALPHA: Pair = Pair(1.673_263_242_354_377_2, 1.065_722_254_771_753_1e-16);
-const SELU_SCALE: Pair = Pair(1.050_700_987_355_480_5, 3.987_484_766_715_414_4e-17);
 
 pub(crate) fn selu_f32(tensor: &Tensor) -> Result<TensorData> {
     let (alpha, scale) = (SELU_ALPHA.0, SELU_SCALE.0);

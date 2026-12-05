@@ -171,6 +171,49 @@ _OURS = {
 _ALL = list(_EXACT)
 
 
+def _sech_squared(x: float) -> Fraction:
+    # `4v / (1 + v)^2` for `v = e^-2|x|`, which does not cancel as `1 - tanh^2`.
+    v = Fraction((-2 * abs(Decimal(x))).exp())
+    return 4 * v / (1 + v) ** 2
+
+
+def _softplus_slope(x: float, beta: float = 1.0, threshold: float = math.inf):
+    if beta * x > threshold:
+        return Fraction(1)
+    s = Decimal(beta) * Decimal(x)
+    return Fraction(1 / (1 + (-s).exp()))
+
+
+def _elu_slope(x: float, alpha=1.0, scale=1.0) -> Fraction:
+    if x > 0:
+        return Fraction(scale)
+    return Fraction(scale) * Fraction(alpha) * Fraction(Decimal(x).exp())
+
+
+def _mish_slope(x: float) -> Fraction:
+    w = Fraction(Decimal(x).exp())
+    t = Fraction(x)
+    top = w**4 + 4 * w**3 + (6 + 4 * t) * w**2 + (4 + 4 * t) * w
+    return top / (w**2 + 2 * w + 2) ** 2
+
+
+# Each activation's slope, exactly.
+_SLOPE = {
+    "sigmoid": lambda x: _sigmoid(x) * _sigmoid(-x),
+    "tanh": _sech_squared,
+    "silu": lambda x: _sigmoid(x) * (1 + Fraction(x) * _sigmoid(-x)),
+    "softplus": _softplus_slope,
+    "softplus_half": lambda x: _softplus_slope(x, 0.5, 10.0),
+    "softplus_three": lambda x: _softplus_slope(x, 3.0, 20.0),
+    "logsigmoid": lambda x: _sigmoid(-x),
+    "elu": _elu_slope,
+    "elu_third": lambda x: _elu_slope(x, 0.3),
+    "selu": lambda x: _elu_slope(x, _SELU[1], _SELU[0]),
+    "mish": _mish_slope,
+    "tanhshrink": lambda x: _tanh(x) ** 2,
+}
+
+
 def _check(name: str, values) -> None:
     x = np.asarray(values, dtype=np.float64)
     got = _OURS[name](mt.Tensor(x, dtype="float64")).numpy()
@@ -236,3 +279,52 @@ def test_ends_and_signed_zeros():
     assert u[0] == math.inf and u[1] == 0.0 and math.copysign(1, u[1]) == -1
     assert math.isnan(u[2])
     assert math.copysign(1, u[3]) == 1 and math.copysign(1, u[4]) == -1
+
+
+@pytest.mark.parametrize("name", _ALL)
+def test_gradients_are_the_nearest_floats(name):
+    # `g f'(x)` rounded once: the slope rounded and then its product left a
+    # third to two thirds of them an ulp or so off. About the zeros of
+    # `silu`'s and `mish`'s slopes too, where their terms cancel.
+    rng = np.random.default_rng(len(name) + 100)
+    near = np.array([-1.2784645427610738, -1.1923685239318882, -1.5, -1.0])
+    near = (near[:, None] + np.arange(-8, 9) * 2.0**-52).ravel()
+    x = np.concatenate(
+        [
+            rng.uniform(-40, 40, 500),
+            rng.standard_normal(300) * 3,
+            near,
+            [1e-300, -1e-300, 5e-324, -710.0, 710.0, -750.0, 30.0, -30.0],
+        ]
+    )
+    g = rng.standard_normal(x.size) * np.exp(rng.uniform(-20, 20, x.size))
+    X = mt.Tensor(x, dtype="float64", requires_grad=True)
+    _OURS[name](X).backward(mt.Tensor(g, dtype="float64"))
+    got = X.grad.numpy()
+    with localcontext() as context:
+        context.prec = 80
+        exact = [Fraction(float(b)) * _SLOPE[name](float(a)) for a, b in zip(x, g)]
+    for a, b, h, e in zip(x, g, got, exact):
+        w = _nearest(e)
+        assert h == w, (name, a, b, h, w)
+        if e != 0:
+            assert math.copysign(1, h) == math.copysign(1, w), (name, a, b, h)
+
+
+@pytest.mark.parametrize("name", ["sigmoid", "tanh", "silu", "mish", "tanhshrink"])
+def test_gradients_at_the_ends(name):
+    x = mt.Tensor([math.inf, -math.inf, 0.0, 2.0], dtype="float64", requires_grad=True)
+    g = mt.Tensor([1.0, 1.0, math.inf, -math.inf], dtype="float64")
+    _OURS[name](x).backward(g)
+    got = x.grad.numpy()
+    limits = {"sigmoid": (0, 0), "tanh": (0, 0), "silu": (1, 0)}
+    limits.update({"mish": (1, 0), "tanhshrink": (1, 1)})
+    assert (got[0], got[1]) == limits[name]
+    # An infinite incoming gradient takes the slope's sign, and is NaN
+    # against a slope of exactly zero: `tanhshrink`'s at zero.
+    if name == "tanhshrink":
+        assert math.isnan(got[2])
+    else:
+        assert got[2] == math.inf
+    # Every slope at 2 is positive.
+    assert got[3] == -math.inf

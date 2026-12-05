@@ -12,7 +12,8 @@ use super::*;
 use crate::{
     error::{MinitensorError, Result},
     ops::activation::{slope_zeros, units::UnitParams},
-    ops::util::stable_sigmoid_f64,
+    ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE, activation_slopes},
+    ops::arithmetic::extended::Pair,
     tensor::{DataType, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
@@ -26,6 +27,47 @@ fn single(input_id: TensorId, grad: Tensor) -> FxHashMap<TensorId, Tensor> {
     gradients.insert(input_id, grad);
     gradients
 }
+/// `g f'(x)` of a float64 activation `kind`, each the float64 nearest the
+/// exact product; see [`activation_slopes`].
+fn activation_grad_f64(saved: &Tensor, grad_output: &Tensor, kind: Activation) -> Result<Tensor> {
+    if grad_output.numel() != saved.numel() {
+        return Err(MinitensorError::shape_mismatch(
+            grad_output.shape().dims().to_vec(),
+            saved.shape().dims().to_vec(),
+        ));
+    }
+    let (Some(x), Some(g)) = (
+        saved.data().as_f64_slice(),
+        grad_output.data().as_f64_slice(),
+    ) else {
+        return Err(MinitensorError::type_mismatch(
+            format!("{:?}", saved.dtype()),
+            format!("{:?}", grad_output.dtype()),
+        ));
+    };
+    Ok(Tensor::new(
+        Arc::new(TensorData::from_vec::<f64>(
+            activation_slopes(x, g, kind),
+            DataType::Float64,
+            saved.device(),
+        )),
+        saved.shape().clone(),
+        DataType::Float64,
+        saved.device(),
+        false,
+    ))
+}
+
+/// The units whose float64 slope [`activation_slopes`] rounds once.
+fn exact_unit(name: &str) -> Option<Activation> {
+    match name {
+        "mish" => Some(Activation::Mish),
+        "logsigmoid" => Some(Activation::LogSigmoid),
+        "tanhshrink" => Some(Activation::Tanhshrink),
+        _ => None,
+    }
+}
+
 impl GradientFunction for SoftplusBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx softplus(x) = sigmoid(beta * x); above the threshold the forward
@@ -35,6 +77,11 @@ impl GradientFunction for SoftplusBackward {
         // through its own slope, as the forward does. In float64 throughout,
         // the forward's threshold test included.
         let (beta, threshold) = (self.beta, self.threshold);
+        if self.input.dtype() == DataType::Float64 {
+            let kind = Activation::Softplus { beta, threshold };
+            let grad = activation_grad_f64(&self.input, grad_output, kind)?;
+            return Ok(single(self.input_id, grad));
+        }
         let grad = unary_chain_grad_f64(&self.input, grad_output, "Softplus", &move |x| {
             let scaled = beta * x;
             if scaled > threshold {
@@ -196,6 +243,12 @@ impl GradientFunction for EluBackward {
         // the input: as `elu(x) + alpha` it was a difference of two numbers
         // near -alpha, zero from x = -38 in float64 where e^x is not.
         let alpha = self.alpha;
+        if self.input.dtype() == DataType::Float64 {
+            let (alpha, scale) = (Pair(alpha, 0.0), Pair(1.0, 0.0));
+            let grad =
+                activation_grad_f64(&self.input, grad_output, Activation::Elu { alpha, scale })?;
+            return Ok(single(self.input_id, grad));
+        }
         let grad = unary_chain_grad_f64(&self.input, grad_output, "ELU", &move |x| {
             if x > 0.0 { 1.0 } else { alpha * x.exp() }
         })?;
@@ -211,18 +264,22 @@ pub struct SeluBackward {
     pub input_id: TensorId,
     pub input: Tensor,
 }
-/// SELU's fixed constants (Klambauer et al., 2017).
-const SELU_SCALE_F64: f64 = 1.050_700_987_355_480_5;
-const SELU_ALPHA_F64: f64 = 1.673_263_242_354_377_2;
 impl GradientFunction for SeluBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // As with ELU, of the input: for x <= 0, selu(x) = scale alpha
         // (e^x - 1), so d/dx = scale alpha e^x.
+        if self.input.dtype() == DataType::Float64 {
+            let (alpha, scale) = (SELU_ALPHA, SELU_SCALE);
+            let grad =
+                activation_grad_f64(&self.input, grad_output, Activation::Elu { alpha, scale })?;
+            return Ok(single(self.input_id, grad));
+        }
+        let (alpha, scale) = (SELU_ALPHA.0, SELU_SCALE.0);
         let grad = unary_chain_grad_f64(&self.input, grad_output, "SELU", &|x| {
             if x > 0.0 {
-                SELU_SCALE_F64
+                scale
             } else {
-                SELU_SCALE_F64 * SELU_ALPHA_F64 * x.exp()
+                scale * alpha * x.exp()
             }
         })?;
         Ok(single(self.input_id, grad))
@@ -293,20 +350,7 @@ impl GradientFunction for SiluBackward {
             )?;
             return Ok(single(self.input_id, grad));
         }
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "SiLU", &|x: f64| {
-            // The limits, where the formula would form `inf * 0`.
-            if x.is_infinite() {
-                return if x > 0.0 { 1.0 } else { 0.0 };
-            }
-            // About its zero, near -1.2785, `1 + x s(-x)` cancels; there the
-            // slope is its series (see `ops::activation::slope_zeros`). Else
-            // `s(-x)` is formed itself: `1 - s` would keep only the bits of
-            // `s` past one's, none of them past x = 37.
-            if let Some(slope) = slope_zeros::SILU.near(x) {
-                return slope;
-            }
-            stable_sigmoid_f64(x) * (1.0 + x * stable_sigmoid_f64(-x))
-        })?;
+        let grad = activation_grad_f64(&self.input, grad_output, Activation::Silu)?;
         Ok(single(self.input_id, grad))
     }
 
@@ -339,6 +383,12 @@ where
     W: Fn(f64, f64, UnitParams<f64>) -> f64 + Copy + Send + Sync,
 {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        if self.input.dtype() == DataType::Float64
+            && let Some(kind) = exact_unit(self.name)
+        {
+            let grad = activation_grad_f64(&self.input, grad_output, kind)?;
+            return Ok(single(self.input_id, grad));
+        }
         let narrow_params = [self.params[0] as f32, self.params[1] as f32];
         let wide_params = self.params;
         let (narrow, wide) = (self.narrow, self.wide);
@@ -727,10 +777,7 @@ impl GradientFunction for TanhBackward {
             )?;
             return Ok(single(self.input_id, grad));
         }
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "tanh", &|x| {
-            let t = (-2.0 * x.abs()).exp();
-            4.0 * t / ((1.0 + t) * (1.0 + t))
-        })?;
+        let grad = activation_grad_f64(&self.input, grad_output, Activation::Tanh)?;
         Ok(single(self.input_id, grad))
     }
 
@@ -757,10 +804,7 @@ impl GradientFunction for SigmoidBackward {
             )?;
             return Ok(single(self.input_id, grad));
         }
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "sigmoid", &|x| {
-            let t = (-x.abs()).exp();
-            t / ((1.0 + t) * (1.0 + t))
-        })?;
+        let grad = activation_grad_f64(&self.input, grad_output, Activation::Sigmoid)?;
         Ok(single(self.input_id, grad))
     }
 
