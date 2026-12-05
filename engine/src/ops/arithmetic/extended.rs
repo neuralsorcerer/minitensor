@@ -262,17 +262,18 @@ impl Pair {
 /// `expm1(x - (64 n + j) log 2 / 64)`.
 ///
 /// The reduced argument, at most `log 2 / 128` in size, is formed as a pair
-/// -- the leading product of the step exact, and the rest a small float --
+/// -- both products of the step's parts exact, the step within 2^-116 of
+/// `log 2 / 64` and taken at most 2^16.1 times --
 /// and its series is pairs to the fifth term and float64 past it, to the
 /// eleventh, where the next is below 2^-110 of the whole. `x` is finite and
-/// at most 708 in size, so `2^n` is a normal float.
+/// at most 1000 in size; to 708, `2^n` is a normal float.
 #[inline(always)]
 fn exp_parts<const FMA: bool>(x: Pair) -> (f64, usize, Pair) {
     let steps = (x.0 * (64.0 * LOG2_E.0)).round();
-    let lead = steps * LN_2_64.0;
+    let (lead, tail) = (steps * LN_2_64.0, steps * LN_2_64.1);
     let r = x
         .add(Pair(-lead, -error_of::<FMA>(steps, LN_2_64.0, lead)))
-        .add(Pair(-steps * LN_2_64.1, 0.0));
+        .add(Pair(-tail, -error_of::<FMA>(steps, LN_2_64.1, tail)));
     let n = (steps / 64.0).floor();
     let j = (steps - 64.0 * n) as usize;
     let mut q = Pair(series_tail(r.0), 0.0);
@@ -309,9 +310,16 @@ fn two_to(n: f64) -> f64 {
 /// `exp(x)` as a pair, for `x` from -708 to 708.
 #[inline(always)]
 pub(crate) fn exp<const FMA: bool>(x: Pair) -> Pair {
+    let (p, n) = split::<FMA>(x);
+    p.scaled(two_to(n))
+}
+
+/// `exp(x) = p 2^n`, `p` a pair within a 128th of `[1, 2)` and `n` whole.
+#[inline(always)]
+fn split<const FMA: bool>(x: Pair) -> (Pair, f64) {
     let (n, j, e) = exp_parts::<FMA>(x);
     let power = POWERS[j % 64];
-    power.add(power.mul::<FMA>(e)).scaled(two_to(n))
+    (power.add(power.mul::<FMA>(e)), n)
 }
 
 /// A float64 kept as `m 2^e`, `|m|` in `[1/2, 1)` and the exponent apart: for
@@ -371,37 +379,51 @@ impl Scaled {
     }
 }
 
-/// `exp` of a pair at most 708 in size, as a pair: one copy for each build of
-/// its callers, the fused one compiled with the fused multiply-add as theirs
-/// are, rather than one at each of their call sites.
+/// `exp` of a pair at most 708 in size, as a pair, from [`exp_split`].
 #[inline(always)]
 pub(crate) fn exp_pair<const FMA: bool>(x: Pair) -> Pair {
+    let (p, n) = exp_split::<FMA>(x);
+    p.scaled(two_to(f64::from(n)))
+}
+
+/// `exp(x) = p 2^n` for a pair `x` at most 1000 in size: `p` within a 128th
+/// of `[1, 2)`, to every bit a pair holds there, and `n` whole -- so that
+/// where `e^x` lies below float64's normal range, whose pairs keep fewer
+/// bits, or past its largest float, `p` keeps them all. The reduction's
+/// step, `log 2 / 64` within 2^-116 of itself, is taken at most 2^16.1
+/// times. One copy for each build of its callers, the fused one compiled
+/// with the fused multiply-add as theirs are, rather than one at each of
+/// their call sites.
+#[inline(always)]
+pub(crate) fn exp_split<const FMA: bool>(x: Pair) -> (Pair, i32) {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "fma")]
         #[inline(never)]
-        fn fused(x: Pair) -> Pair {
-            exp::<true>(x)
+        fn fused(x: Pair) -> (Pair, f64) {
+            split::<true>(x)
         }
         #[inline(never)]
-        fn plain(x: Pair) -> Pair {
-            exp::<false>(x)
+        fn plain(x: Pair) -> (Pair, f64) {
+            split::<false>(x)
         }
-        if FMA {
+        let (p, n) = if FMA {
             // SAFETY: a build with `FMA` runs only where the CPU has the fused
             // multiply-add; see [`fused`].
             unsafe { fused(x) }
         } else {
             plain(x)
-        }
+        };
+        (p, n as i32)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         #[inline(never)]
-        fn any<const FMA: bool>(x: Pair) -> Pair {
-            exp::<FMA>(x)
+        fn any<const FMA: bool>(x: Pair) -> (Pair, f64) {
+            split::<FMA>(x)
         }
-        any::<FMA>(x)
+        let (p, n) = any::<FMA>(x);
+        (p, n as i32)
     }
 }
 

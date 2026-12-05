@@ -29,7 +29,11 @@ fn single(input_id: TensorId, grad: Tensor) -> FxHashMap<TensorId, Tensor> {
 }
 /// `g f'(x)` of a float64 activation `kind`, each the float64 nearest the
 /// exact product; see [`activation_slopes`].
-fn activation_grad_f64(saved: &Tensor, grad_output: &Tensor, kind: Activation) -> Result<Tensor> {
+pub(crate) fn activation_grad_f64(
+    saved: &Tensor,
+    grad_output: &Tensor,
+    kind: Activation,
+) -> Result<Tensor> {
     if grad_output.numel() != saved.numel() {
         return Err(MinitensorError::shape_mismatch(
             grad_output.shape().dims().to_vec(),
@@ -64,6 +68,7 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "mish" => Some(Activation::Mish),
         "logsigmoid" => Some(Activation::LogSigmoid),
         "tanhshrink" => Some(Activation::Tanhshrink),
+        "exp2" => Some(Activation::Exp2),
         _ => None,
     }
 }

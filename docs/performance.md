@@ -107,12 +107,13 @@ are noise. Read the 4K column as the cost of calling an op, not the cost of the
 op.
 
 The table is float32. In float64 the engine has no wider type to compute in
-and round from, so its transcendentals are scalar calls; above 512 elements
-those NumPy computes at least as accurately -- the hyperbolic functions and
-their inverses, `expm1`, `log1p`, `log2` and `log10` -- go to its vectorized
-ufuncs on views of the engine's buffers, split across the engine's thread
-count, which puts them 1.4-6.2x ahead of the engine's loop at a million
-elements. `exp`, `exp2`, `log`, `cbrt`, `tan`, the inverse circular
+and round from. Its exponentials, logarithms, `sinh`, `cosh` and `tanh` carry
+each value as a pair of floats and round it once, to the float nearest the
+exact value; the rest of its transcendentals are scalar calls, and above 512
+elements those NumPy computes at least as accurately -- the inverse
+hyperbolic functions -- go to its vectorized ufuncs on views of the engine's
+buffers, split across the engine's thread count, which puts them ahead of
+the engine's loop at a million elements. `cbrt`, `tan`, the inverse circular
 functions, `atan2` and `pow` stay with the engine, whose own are the more
 accurate. `minitensor._core.dispatch.delegated_ufuncs()` lists those that
 go, and `benchmarks/README.md` has the measurements.

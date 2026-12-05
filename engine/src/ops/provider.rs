@@ -101,27 +101,19 @@ impl<T> Gemm<'_, T> {
 /// exact, so a provider's answer is the engine's to the bit; they are offered
 /// because the engine's is a scalar `libm` call.
 ///
-/// `tanh` is not offered: the engine's is the float nearest each exact
-/// value, which no faster library's is. `exp`, `exp2`, `log`, `cbrt`, `tan`,
-/// the inverse circular functions, `atan2` and `pow` were offered too, and
-/// are not now: against values
-/// formed at forty digits, NumPy's vectorized loops for them on an AVX-512
-/// machine missed the nearest float at up to 10% of inputs, and by up to
-/// 0.78 ulps, where the engine's own miss at under 0.2%, by at most 0.54.
+/// `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `log10`, `sinh`, `cosh`
+/// and `tanh` are not offered: the engine's value of each is the float
+/// nearest the exact one. Nor are `cbrt`, `tan`, the inverse circular
+/// functions, `atan2` and `pow`, against values formed at forty digits the
+/// more accurate in the engine's own loop.
 ///
 /// Float64 only. Every float32 kernel in `ops::simd::transcendental` computes
 /// in float64 and rounds once, which makes it correctly rounded on every
 /// input; no library that answers faster answers as well.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ufunc {
-    Sinh,
-    Cosh,
     Asinh,
     Atanh,
-    Expm1,
-    Log1p,
-    Log2,
-    Log10,
     Acosh,
     Remainder,
     Fmod,
@@ -131,14 +123,8 @@ impl Ufunc {
     /// The NumPy ufunc of the same function.
     pub fn numpy_name(self) -> &'static str {
         match self {
-            Ufunc::Sinh => "sinh",
-            Ufunc::Cosh => "cosh",
             Ufunc::Asinh => "arcsinh",
             Ufunc::Atanh => "arctanh",
-            Ufunc::Expm1 => "expm1",
-            Ufunc::Log1p => "log1p",
-            Ufunc::Log2 => "log2",
-            Ufunc::Log10 => "log10",
             Ufunc::Acosh => "arccosh",
             Ufunc::Remainder => "remainder",
             Ufunc::Fmod => "fmod",

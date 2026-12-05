@@ -549,7 +549,7 @@ fn an_element_wise_function_is_offered_whole_and_its_answer_used() {
     let _serial = begin();
     ufunc_offers().lock().unwrap().clear();
     let handled = tensor_f64(ramp_f64(HANDLED_LEN), vec![HANDLED_LEN]);
-    let out = engine::ops::activation::sinh(&handled).unwrap();
+    let out = engine::ops::activation::asinh(&handled).unwrap();
     assert!(
         out.data()
             .as_f64_slice()
@@ -559,13 +559,21 @@ fn an_element_wise_function_is_offered_whole_and_its_answer_used() {
     );
 
     let declined = tensor_f64(ramp_f64(HANDLED_LEN + 1), vec![HANDLED_LEN + 1]);
-    let out = engine::ops::activation::sinh(&declined).unwrap();
-    let want: Vec<f64> = ramp_f64(HANDLED_LEN + 1).iter().map(|v| v.sinh()).collect();
+    let out = engine::ops::activation::asinh(&declined).unwrap();
+    // The engine's own values, from the seven the ramp repeats.
+    let seven = engine::ops::activation::asinh(&tensor_f64(ramp_f64(7), vec![7])).unwrap();
+    let seven = seven.data().as_f64_slice().unwrap();
+    assert!(seven.iter().all(|&v| v != f64::from(SENTINEL)));
+    let want: Vec<f64> = (0..HANDLED_LEN + 1).map(|i| seven[i % 7]).collect();
     assert_eq!(out.data().as_f64_slice().unwrap(), &want[..]);
 
     assert_eq!(
         *ufunc_offers().lock().unwrap(),
-        vec![(Ufunc::Sinh, HANDLED_LEN), (Ufunc::Sinh, HANDLED_LEN + 1)]
+        vec![
+            (Ufunc::Asinh, HANDLED_LEN),
+            (Ufunc::Asinh, HANDLED_LEN + 1),
+            (Ufunc::Asinh, 7)
+        ]
     );
 }
 

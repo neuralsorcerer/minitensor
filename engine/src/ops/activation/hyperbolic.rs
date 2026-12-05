@@ -410,7 +410,10 @@ macro_rules! vector_f32 {
 // has nothing wider to promote to, so its routines stay scalar, each written
 // against the ranges where the textbook identity loses digits.
 
-float_unary_kernel!(exp_f64, as_f64_slice, f64, Float64, "f64", f64::exp);
+/// `e^x` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn exp_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Exp)
+}
 
 vector_f32!(
     /// Vectorized; bit-identical to `(x as f64).exp() as f32` on all 2^32 inputs.
@@ -425,7 +428,10 @@ vector_f32!(
     log
 );
 
-float_unary_kernel!(log_f64, as_f64_slice, f64, Float64, "f64", f64::ln);
+/// `log(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn log_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Ln)
+}
 
 vector_f32!(
     /// Vectorized. The kernel handles `x <= -1` itself: `1 + x` is zero or
@@ -434,15 +440,10 @@ vector_f32!(
     log1p
 );
 
-float_unary_kernel!(log1p_f64, as_f64_slice, f64, Float64, "f64", |val: f64| {
-    if val == -1.0 {
-        f64::NEG_INFINITY
-    } else if val < -1.0 {
-        f64::NAN
-    } else {
-        val.ln_1p()
-    }
-}, offer Log1p);
+/// `log(1 + x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn log1p_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Ln1p)
+}
 
 vector_f32!(
     /// Vectorized. The real cube root as `exp(log|x| / 3)` with the sign put
@@ -469,7 +470,10 @@ vector_f32!(
     std::f64::consts::LOG2_E
 );
 
-float_unary_kernel!(log2_f64, as_f64_slice, f64, Float64, "f64", f64::log2, offer Log2);
+/// `log2(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn log2_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Log2)
+}
 
 vector_f32!(
     /// `log` scaled by `1/ln 10`; see `log2_f32`.
@@ -478,7 +482,10 @@ vector_f32!(
     std::f64::consts::LOG10_E
 );
 
-float_unary_kernel!(log10_f64, as_f64_slice, f64, Float64, "f64", f64::log10, offer Log10);
+/// `log10(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn log10_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Log10)
+}
 
 vector_f32!(
     /// Vectorized -- see `ops::simd::transcendental`. Replaces `libm::erff`, which
@@ -504,7 +511,10 @@ vector_f32!(
     expm1
 );
 
-float_unary_kernel!(expm1_f64, as_f64_slice, f64, Float64, "f64", f64::exp_m1, offer Expm1);
+/// `e^x - 1` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn expm1_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Expm1)
+}
 
 vector_f32!(
     /// Vectorized; bit-identical to `(x as f64).sin() as f32` on all 2^32 inputs.
@@ -627,7 +637,10 @@ vector_f32!(
     sinh
 );
 
-float_unary_kernel!(sinh_f64, as_f64_slice, f64, Float64, "f64", f64::sinh, offer Sinh);
+/// `sinh(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn sinh_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Sinh)
+}
 
 vector_f32!(
     /// Vectorized. Unlike its neighbours this replaces glibc's `coshf` rather
@@ -637,7 +650,10 @@ vector_f32!(
     cosh
 );
 
-float_unary_kernel!(cosh_f64, as_f64_slice, f64, Float64, "f64", f64::cosh, offer Cosh);
+/// `cosh(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn cosh_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Cosh)
+}
 
 /// Above this the `x^2` in the exact form would overflow long before it
 /// mattered: `asinh(a) - ln(2a)` is under `1/(4a^2)`, which at `2^28` is 3e-18

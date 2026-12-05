@@ -178,19 +178,24 @@ unit_grad_kernel!(
 ///
 /// It is also about 3x faster.
 ///
-/// Float64 has no wider type to borrow such a kernel from and takes `libm`'s
-/// base-2 exponential, within an ulp.
+/// Float64's values are each the float nearest the exact one, from a pair of
+/// floats where a bound on it settles that and in whole numbers where it
+/// does not.
 pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, exp2(&widened));
     }
-    if tensor.dtype() == DataType::Float32 {
-        let values = crate::ops::activation::exp2_f32(tensor)?;
-        return unary_unit_from_data_called(tensor, "exp2", values, EXP2_D, [0.0; 2]);
-    }
-    unary_unit_called(tensor, "exp2", EXP2, EXP2_D, [0.0; 2])
+    let values = match tensor.dtype() {
+        DataType::Float32 => crate::ops::activation::exp2_f32(tensor)?,
+        DataType::Float64 => crate::ops::activation::activation_f64(
+            tensor,
+            crate::ops::arithmetic::exact_sum::Activation::Exp2,
+        )?,
+        _ => return unary_unit_called(tensor, "exp2", EXP2, EXP2_D, [0.0; 2]),
+    };
+    unary_unit_from_data_called(tensor, "exp2", values, EXP2_D, [0.0; 2])
 }
 
 // --- logit -----------------------------------------------------------------

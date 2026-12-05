@@ -4,29 +4,37 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The float64 activations, each value the float nearest its exact one.
+//! The float64 activations, and the exponentials, logarithms, `sinh` and
+//! `cosh`, each value the float nearest its exact one.
 //!
-//! Each is a function of `u = e^-|x|`, or of `e^-2|x|` for `tanh`: taken from
-//! pairs of floats -- the exponential, `expm1` and `log1p` within about
-//! 2^-100 of themselves -- and settled by a bound on them, and where the
-//! bound does not say which float is nearest, from `u` to as many limbs as it
-//! takes. Through the platform's `tanh` and float64 formulas, one `tanh` in
-//! four was an ulp from the nearest float, four `sigmoid`s and `silu`s in ten
-//! one or two, a third of `mish`'s up to three and half of `selu`'s up to
-//! two, and `tanhshrink` up to eleven.
+//! Each is a function of `u = e^-|x|`, or of `e^-2|x|` for `tanh`, or a
+//! logarithm: taken from pairs of floats -- the exponential, `expm1` and
+//! `log1p` within about 2^-98 of themselves -- and settled by a bound on
+//! them, and where the bound does not say which float is nearest, from `u`
+//! or the logarithm to as many limbs as it takes. Past 600, where `u`'s pair
+//! would keep fewer bits among the subnormals, `u` is a pair and a power of
+//! two kept apart. Through the platform's `tanh` and float64 formulas, one
+//! `tanh` in four was an ulp from the nearest float, four `sigmoid`s and
+//! `silu`s in ten one or two, a third of `mish`'s up to three and half of
+//! `selu`'s up to two, and `tanhshrink` up to eleven; and of the platform's
+//! own, a tenth of `sinh`'s up to 1.4 ulps and a seventh of `log10`'s.
 //!
 //! So is each slope times its incoming gradient, `g f'(x)`, as a quotient of
-//! polynomials in `u` with `g` and `x` among the coefficients: rounded once
-//! where the slope rounded and then its product, which left a third to two
-//! thirds of them an ulp or so off.
+//! polynomials in `u` with `g` and `x` among the coefficients, or `g` over a
+//! logarithm's argument: rounded once where the slope rounded and then its
+//! product, which left a third to two thirds of them an ulp or so off.
 
 use std::mem::MaybeUninit;
 
 use super::divergence::{Put, settled_total};
 use super::norm::LIMBS;
-use super::wide::{Wide, exp_neg, exp_wide, log1p_wide, quotient, settled};
-use super::{Output, Total, two_sum};
-use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, expm1, ln_1p_pair};
+use super::wide::{
+    Wide, atanh_twice, exp_neg, exp_wide, log_2_wide, log1p_wide, quotient, settled,
+};
+use super::{Output, Total, power_of_two, two_sum};
+use crate::ops::arithmetic::extended::{
+    LN_2, LOG2_E, Pair, error_of, exp_pair, exp_split, expm1, ln_1p_pair,
+};
 
 /// An activation [`activation_values`] takes.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -49,6 +57,24 @@ pub(crate) enum Activation {
     Mish,
     /// `x - tanh(x)`.
     Tanhshrink,
+    /// `e^x`.
+    Exp,
+    /// `e^x - 1`.
+    Expm1,
+    /// `log(x)`.
+    Ln,
+    /// `log(1 + x)`.
+    Ln1p,
+    /// `log2(x)`.
+    Log2,
+    /// `log10(x)`.
+    Log10,
+    /// `2^x`.
+    Exp2,
+    /// `sinh(x)`.
+    Sinh,
+    /// `cosh(x)`.
+    Cosh,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -95,6 +121,13 @@ fn fill<const FMA: bool>(input: &[f64], out: &mut [MaybeUninit<f64>], kind: Acti
             Activation::Elu { alpha, scale } => elu_pair::<FMA>(x, alpha, scale),
             Activation::Mish => mish_pair::<FMA>(x),
             Activation::Tanhshrink => tanhshrink_pair::<FMA>(x),
+            Activation::Exp => exp_value::<FMA>(x),
+            Activation::Expm1 => expm1_value::<FMA>(x),
+            Activation::Ln | Activation::Log2 | Activation::Log10 => log_value::<FMA>(x, kind),
+            Activation::Ln1p => ln1p_value::<FMA>(x),
+            Activation::Exp2 => exp2_value::<FMA>(x),
+            Activation::Sinh => sinh_value::<FMA>(x),
+            Activation::Cosh => cosh_value::<FMA>(x),
         };
         slot.write(settled.unwrap_or_else(|| exact(x, kind)));
     }
@@ -105,13 +138,66 @@ fn fill<const FMA: bool>(input: &[f64], out: &mut [MaybeUninit<f64>], kind: Acti
 #[inline(always)]
 fn settle(p: Pair, share: f64) -> Option<f64> {
     let (value, rest) = two_sum(p.0, p.1);
-    <f64 as Output>::settle(value, rest, value.abs() * share + 2f64.powi(-1068))
+    <f64 as Output>::settle(value, rest, value.abs() * share + power_of_two(-1068))
 }
 
 /// `e^-|x|` as a pair, for `|x|` at most 708.
 #[inline(always)]
 fn decay<const FMA: bool>(x: f64) -> Pair {
     exp_pair::<FMA>(Pair(-x.abs(), 0.0))
+}
+
+/// Past 600 in size, where `u = e^-|x|` is below 2^-865: a pair keeps fewer of
+/// its bits from 671.7, where its second part is subnormal, so the values and
+/// slopes there take `u` as [`exp_split`]'s `p 2^n` -- and `1 + u` as one,
+/// what that leaves within 2^-860 of each.
+const TAIL: f64 = 600.0;
+
+/// `p 2^n` settled, where everything within a relative `share` of `p` rounds
+/// alike: a normal `p 2^n`, or one past the largest float, as `p` rounds,
+/// times `2^n` in two halves -- exact, or as infinite as the whole is -- and
+/// a subnormal one to the subnormals' grid (see [`settle_subnormal`]).
+#[inline(always)]
+fn settle_scaled(p: Pair, n: i32, share: f64) -> Option<f64> {
+    let half = n / 2;
+    let scale = |v: f64| v * power_of_two(half) * power_of_two(n - half);
+    if scale(p.0).abs() < f64::MIN_POSITIVE {
+        return settle_subnormal(p, n - half, half, share);
+    }
+    let scaled = scale(settle(p, share)?);
+    (scaled.abs() >= f64::MIN_POSITIVE).then_some(scaled)
+}
+
+/// The subnormal nearest `p 2^(a + b)`, everything within a relative `share`
+/// of `p` rounding alike: `q = p 2^(a + b + 1074)`, exact while `p`'s parts
+/// are normal, to the nearest whole number of least subnormals, where `q`
+/// and its bound stay short of the halfway points either side -- `q`'s
+/// fraction exact, and its second part added within 2^-54.
+#[cold]
+#[inline(never)]
+fn settle_subnormal(p: Pair, a: i32, b: i32, share: f64) -> Option<f64> {
+    if !(p.0.abs() > 2f64.powi(-900) && p.0.abs() < 2f64.powi(900)) {
+        return None;
+    }
+    let shift = a + b + 1074;
+    let half = shift / 2;
+    let scale = |v: f64| v * power_of_two(half) * power_of_two(shift - half);
+    let q = Pair(scale(p.0), scale(p.1));
+    let whole = q.0.round_ties_even();
+    let off = (q.0 - whole) + q.1;
+    if off.abs() + q.0.abs() * share + 2f64.powi(-53) >= 0.5 {
+        return None;
+    }
+    Some(f64::from_bits(whole.abs() as u64).copysign(p.0))
+}
+
+/// `g p 2^n` settled, as [`settle_scaled`]; a zero `g` a zero of their signs.
+#[inline(always)]
+fn times_scaled<const FMA: bool>(p: Pair, n: i32, g: f64, share: f64) -> Option<f64> {
+    if g == 0.0 {
+        return Some(g * p.0);
+    }
+    settle_scaled(p.mul::<FMA>(Pair(g, 0.0)), n, share)
 }
 
 /// `σ(x)` as a pair, `(x < 0 ? u : 1) / (1 + u)` for `u = e^-|x|`, settled;
@@ -171,8 +257,10 @@ fn silu_pair<const FMA: bool>(x: f64) -> Option<f64> {
     if x <= -760.0 {
         return Some(-0.0);
     }
-    if x <= -700.0 {
-        return None;
+    if x < -TAIL {
+        // `x u`.
+        let (p, n) = exp_split::<FMA>(Pair(x, 0.0));
+        return settle_scaled(p.mul::<FMA>(Pair(x, 0.0)), n, 2f64.powi(-96));
     }
     let u = decay::<FMA>(x);
     let top = if x < 0.0 { u } else { Pair(1.0, 0.0) };
@@ -191,18 +279,24 @@ fn softplus_pair<const FMA: bool>(x: f64, beta: f64, threshold: f64) -> Option<f
         return Some(x);
     }
     if s <= -2980.0 {
-        return Some(0.0);
+        // `β`'s sign.
+        return Some(0.0 / beta);
     }
     // A product whose error a split would lose, or that underflowed.
     let split = if s == 0.0 {
         x == 0.0
     } else {
-        s.abs() > 2f64.powi(-960) && beta < 2f64.powi(990) && x.abs() < 2f64.powi(990)
+        s.abs() > 2f64.powi(-960) && beta.abs() < 2f64.powi(990) && x.abs() < 2f64.powi(990)
     };
-    if s < -708.0 || !split {
+    if s < -1000.0 || !split {
         return None;
     }
     let s = Pair(s, error_of::<FMA>(beta, x, s));
+    if s.0 < -TAIL {
+        // `e^s / β`.
+        let (p, n) = exp_split::<FMA>(s);
+        return settle_scaled(p.div::<FMA>(Pair(beta, 0.0)), n, 2f64.powi(-95));
+    }
     let above = s.0 > 0.0;
     let tail = ln_1p_pair::<FMA>(exp_pair::<FMA>(if above { s.neg() } else { s }));
     let top = if above { s.add(tail) } else { tail };
@@ -288,8 +382,10 @@ fn mish_pair<const FMA: bool>(x: f64) -> Option<f64> {
     if x <= -760.0 {
         return Some(-0.0);
     }
-    if x <= -700.0 {
-        return None;
+    if x < -TAIL {
+        // `x u`, `r` within `u / 2` of `u`.
+        let (p, n) = exp_split::<FMA>(Pair(x, 0.0));
+        return settle_scaled(p.mul::<FMA>(Pair(x, 0.0)), n, 2f64.powi(-96));
     }
     let u = decay::<FMA>(x);
     let twice = Pair(2.0 * u.0, 2.0 * u.1);
@@ -347,7 +443,219 @@ fn tanhshrink_pair<const FMA: bool>(x: f64) -> Option<f64> {
         )
     };
     let (value, rest) = two_sum(value.0, value.1);
-    <f64 as Output>::settle(value, rest, bound + 2f64.powi(-1068)).map(|value| value.copysign(x))
+    <f64 as Output>::settle(value, rest, bound + power_of_two(-1068)).map(|value| value.copysign(x))
+}
+
+/// `1 / log 10` as a pair.
+const LOG10_E: Pair = Pair(std::f64::consts::LOG10_E, 1.098_319_650_216_765e-17);
+
+/// `e^x` as `p 2^n`, settled (see [`settle_scaled`]): infinite past 709.79,
+/// where `e^x` passes the largest float by more than half its gap, and zero
+/// below -745.14, `e^x` below 2^-1075; subnormal values from the whole
+/// numbers. A NaN is itself.
+#[inline(always)]
+fn exp_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() {
+        return Some(x);
+    }
+    if x > 709.79 {
+        return Some(f64::INFINITY);
+    }
+    if x < -745.14 {
+        return Some(0.0);
+    }
+    let (p, n) = exp_split::<FMA>(Pair(x, 0.0));
+    settle_scaled(p, n, 2f64.powi(-96))
+}
+
+/// `e^x - 1` as a pair, settled: `x` itself below 2^-54 in size, `x^2 / 2`
+/// below a quarter of its gap; minus one below -708, `e^x` below 2^-1021;
+/// and past 708 as `e^x`, which the one is far below half an ulp of.
+#[inline(always)]
+fn expm1_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() || x.abs() < 2f64.powi(-54) {
+        return Some(x);
+    }
+    if x < -708.0 {
+        return Some(-1.0);
+    }
+    if x > 708.0 {
+        return exp_value::<FMA>(x);
+    }
+    // Within 2^-94: past `log 2 / 128`, `e^x - 1` keeps the pair's error of
+    // `e^x` near one, some 2^-105, at up to 2^7.5 times its size.
+    settle(expm1::<FMA>(Pair(x, 0.0)), 2f64.powi(-94))
+}
+
+/// `x = m 2^k` for `m` from 1/sqrt(2) to sqrt(2), a positive finite `x`.
+#[inline(always)]
+fn split_near_one(x: f64) -> (f64, i32) {
+    let (x, shift) = if x < f64::MIN_POSITIVE {
+        (x * 2f64.powi(54), -54)
+    } else {
+        (x, 0)
+    };
+    let bits = x.to_bits();
+    let k = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let m = f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52));
+    if m > std::f64::consts::SQRT_2 {
+        (m * 0.5, k + 1 + shift)
+    } else {
+        (m, k + shift)
+    }
+}
+
+/// `log(x)`, `log2(x)` or `log10(x)` as a pair, `k log 2 + log1p(m - 1)` for
+/// `x = m 2^k`, `m` near one, scaled for the base, settled: the bound measured
+/// against the parts' sizes, which cancel by at most half. NaN below zero, an
+/// infinity at zero and at infinity, zero at one, and `log2` of a power of
+/// two its exponent.
+#[inline(always)]
+fn log_value<const FMA: bool>(x: f64, kind: Activation) -> Option<f64> {
+    if x.is_nan() || x < 0.0 {
+        return Some(f64::NAN);
+    }
+    if x == 0.0 || x.is_infinite() {
+        return Some(if x == 0.0 { f64::NEG_INFINITY } else { x });
+    }
+    let (m, k) = split_near_one(x);
+    if m == 1.0 {
+        // A power of two: zero at one, and its exponent for `log2`.
+        if k == 0 {
+            return Some(0.0);
+        }
+        if kind == Activation::Log2 {
+            return Some(f64::from(k));
+        }
+    }
+    let tail = ln_1p_pair::<FMA>(Pair(m - 1.0, 0.0));
+    let (value, size) = if kind == Activation::Log2 {
+        let tail = tail.mul::<FMA>(LOG2_E);
+        (
+            Pair(f64::from(k), 0.0).add(tail),
+            f64::from(k).abs() + tail.0.abs(),
+        )
+    } else {
+        let whole = Pair(f64::from(k), 0.0).mul::<FMA>(LN_2).add(tail);
+        let size = f64::from(k).abs() * LN_2.0 + tail.0.abs();
+        if kind == Activation::Log10 {
+            (whole.mul::<FMA>(LOG10_E), size * LOG10_E.0)
+        } else {
+            (whole, size)
+        }
+    };
+    let (value, rest) = two_sum(value.0, value.1);
+    <f64 as Output>::settle(value, rest, size * 2f64.powi(-94))
+}
+
+/// `log(1 + x)` as a pair, settled: `x` itself below 2^-54 in size, NaN
+/// below -1 and minus infinity at it; past 2^1000 the whole numbers.
+#[inline(always)]
+fn ln1p_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() || x.abs() < 2f64.powi(-54) || x == f64::INFINITY {
+        return Some(x);
+    }
+    if x <= -1.0 {
+        return Some(if x == -1.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::NAN
+        });
+    }
+    if x > 2f64.powi(1000) {
+        return None;
+    }
+    settle(ln_1p_pair::<FMA>(Pair(x, 0.0)), 2f64.powi(-94))
+}
+
+/// `2^x` as `e^(f log 2) 2^n`, `n` the whole part of `x` and `f = x - n`
+/// exactly, settled (see [`settle_scaled`]): a whole `x` its power, infinite
+/// from 1024, and zero at and below -1075, where `2^x` is at most half the
+/// least subnormal and a tie goes to zero; subnormal values from the whole
+/// numbers.
+#[inline(always)]
+fn exp2_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() {
+        return Some(x);
+    }
+    if x >= 1024.0 {
+        return Some(f64::INFINITY);
+    }
+    if x <= -1075.0 {
+        return Some(0.0);
+    }
+    let n = x.trunc();
+    if x == n {
+        return Some(power_of_two(n as i32));
+    }
+    let f = Pair(x - n, 0.0).mul::<FMA>(LN_2);
+    settle_scaled(exp_pair::<FMA>(f), n as i32, 2f64.powi(-96))
+}
+
+/// `sinh(x)` as a pair, `(E + E / (E + 1)) / 2` for `E = expm1(|x|)` with the
+/// sign of `x`, settled: `x` itself below 2^-27 in size, `x^3 / 6` below a
+/// quarter of its gap; past 40 `e^|x| / 2` as `p 2^n`, `e^-2|x|` below
+/// 2^-115 of it; and infinite past 710.48.
+#[inline(always)]
+fn sinh_value<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() || m < 2f64.powi(-27) {
+        return Some(x);
+    }
+    if m > 710.48 {
+        return Some(f64::INFINITY.copysign(x));
+    }
+    if m > 40.0 {
+        let (p, n) = exp_split::<FMA>(Pair(m, 0.0));
+        return settle_scaled(p, n - 1, 2f64.powi(-96)).map(|v| v.copysign(x));
+    }
+    let e = expm1::<FMA>(Pair(m, 0.0));
+    let s = e.add(e.div::<FMA>(e.add(Pair(1.0, 0.0))));
+    settle(Pair(0.5 * s.0, 0.5 * s.1), 2f64.powi(-94)).map(|v| v.copysign(x))
+}
+
+/// `cosh(x)` as a pair, `(e + 1 / e) / 2` for `e = e^|x|`, settled: one below
+/// 2^-26 in size, `x^2 / 2` below 2^-53; past 40 `e^|x| / 2` as `p 2^n`; and
+/// infinite past 710.48.
+#[inline(always)]
+fn cosh_value<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() {
+        return Some(m);
+    }
+    if m < 2f64.powi(-26) {
+        return Some(1.0);
+    }
+    if m > 710.48 {
+        return Some(f64::INFINITY);
+    }
+    if m > 40.0 {
+        let (p, n) = exp_split::<FMA>(Pair(m, 0.0));
+        return settle_scaled(p, n - 1, 2f64.powi(-96));
+    }
+    let e = exp_pair::<FMA>(Pair(m, 0.0));
+    let c = e.add(Pair(1.0, 0.0).div::<FMA>(e));
+    settle(Pair(0.5 * c.0, 0.5 * c.1), 2f64.powi(-95))
+}
+
+/// `w = 2^k (1 + u)` for a positive `w`, `u` from zero to under one.
+fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
+    let k = w.top() - 1;
+    let mut m = w.clone();
+    m.e -= k;
+    (k, m.plus(&Wide::of(1.0), true, l + 1))
+}
+
+/// `1 / d` to `l` limbs for a positive `d` near `estimate`: Newton's
+/// iteration from that, which squares its error at each step, as
+/// [`log1p_wide`] takes its reciprocal.
+fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
+    let (two, mut inverse) = (Wide::of(2.0), Wide::of(estimate));
+    for _ in 0..(64 * l).ilog2() + 2 {
+        let product = d.times(&inverse, l);
+        inverse = inverse.times(&two.plus(&product, true, l), l);
+    }
+    inverse
 }
 
 /// What a value is at a number's parts, `(part, power)` each: here `u`'s, at
@@ -372,13 +680,14 @@ fn squared(parts: &[(f64, i32)], factor: f64) -> Vec<([f64; 4], i32)> {
     terms
 }
 
-/// `kind` of `x` in whole numbers. Each but `softplus` and `logsigmoid` is a
-/// quotient that moves one way with `u = e^-|x|`, or `e^-2|x|` for `tanh` and
-/// `tanhshrink`, and is taken exactly at both ends of what `u` to as many
-/// limbs as it takes may lack, the exact value lying between them; those two
-/// add `log1p(u)` to an exact part, at both ends of what it may lack. Past
-/// 2980, where `u` is below 2^-4299, 2^-4300 stands in for it, which moves
-/// the value the same way. `x` is not zero, and finite but for `elu`'s.
+/// `kind` of `x` in whole numbers. Each but `softplus`, `logsigmoid` and the
+/// logarithms is a quotient that moves one way with `u = e^-|x|`, or
+/// `e^-2|x|` for `tanh` and `tanhshrink`, and is taken exactly at both ends
+/// of what `u` to as many limbs as it takes may lack, the exact value lying
+/// between them; those add a logarithm to an exact part, at both ends of
+/// what it may lack. Past 2980, where `u` is below 2^-4299, 2^-4300 stands
+/// in for it, which moves the value the same way. `x` is not zero, and
+/// finite but for `elu`'s.
 #[cold]
 #[inline(never)]
 fn exact(x: f64, kind: Activation) -> f64 {
@@ -511,7 +820,150 @@ fn exact(x: f64, kind: Activation) -> f64 {
             numerator.push(([-1.0, 1.0, 1.0, 1.0], 0));
             over_one_plus(numerator, parts).copysign(x)
         }),
+        // `u`, and `1 / u` for a positive `x`.
+        Activation::Exp if x < 0.0 => {
+            of_u(m, &|parts| Total::of_scaled(&times(parts, 1.0)).rounded())
+        }
+        Activation::Exp => of_u(m, &|parts| over(&[one], &times(parts, 1.0))),
+        Activation::Expm1 => of_u(m, &|parts| {
+            if x < 0.0 {
+                // `u - 1`
+                let mut terms = times(parts, 1.0);
+                terms.push(([-1.0, 1.0, 1.0, 1.0], 0));
+                Total::of_scaled(&terms).rounded()
+            } else {
+                // `(1 - u) / u`
+                let mut numerator = times(parts, -1.0);
+                numerator.push(one);
+                over(&numerator, &times(parts, 1.0))
+            }
+        }),
+        Activation::Ln | Activation::Log2 | Activation::Log10 => exact_log(&|_| Wide::of(x), kind),
+        Activation::Ln1p => exact_ln1p(x),
+        Activation::Exp2 => exact_exp2(x),
+        // `(1 - u^2) / 2u` and `(1 + u^2) / 2u`, falling with `u`.
+        Activation::Sinh | Activation::Cosh => of_u(m, &|parts| {
+            let sign = if kind == Activation::Sinh { -1.0 } else { 1.0 };
+            let mut numerator = squared(parts, sign);
+            numerator.push(one);
+            over(&numerator, &times(parts, 2.0)).copysign(if sign < 0.0 { x } else { 1.0 })
+        }),
     }
+}
+
+/// `log(w)`, `log2(w)` or `log10(w)` in whole numbers for a positive `w`,
+/// `w(l)` to `l` limbs: `k log 2 + log1p(u)` for `w = 2^k (1 + u)`, `log1p(u)`
+/// to as many limbs as it takes, and for the others over `log 2` or `log 10`,
+/// their reciprocals by Newton's iteration and the products' errors twice
+/// the parts'. See [`settled_total`].
+fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation) -> f64 {
+    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+    let (k, _) = split_log(&w(3), 3);
+    let k = k as f64;
+    match kind {
+        Activation::Log2 => {
+            // `k + log1p(u) / log 2`
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let (_, u) = split_log(&w(l), l);
+                let inverse = inverse_wide(&log_2_wide(l), LOG2_E.0, l);
+                put(
+                    &log1p_wide(&u, l).times(&inverse, l),
+                    &[(1.0, 0)],
+                    &[(4.0, 0)],
+                );
+            };
+            settled_total(
+                &[([k, 1.0, 1.0, 1.0], 0)],
+                (&[], &[]),
+                &wides,
+                1.0,
+                quotient,
+            )
+        }
+        Activation::Log10 => {
+            // `k log 2 / log 10 + log1p(u) / log 10`, `log 10 = 3 log 2 +
+            // log1p(1/4)`.
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let (_, u) = split_log(&w(l), l);
+                let ln10 = (log_2_wide(l).times(&Wide::of(3.0), l)).plus(
+                    &log1p_wide(&Wide::of(0.25), l),
+                    false,
+                    l,
+                );
+                let inverse = inverse_wide(&ln10, LOG10_E.0, l);
+                put(
+                    &log_2_wide(l).times(&inverse, l),
+                    &[(k, 0)],
+                    &[(4.0 * k.abs(), 0)],
+                );
+                put(
+                    &log1p_wide(&u, l).times(&inverse, l),
+                    &[(1.0, 0)],
+                    &[(4.0, 0)],
+                );
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, quotient)
+        }
+        _ => {
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let (_, u) = split_log(&w(l), l);
+                put(&log1p_wide(&u, l), &[(1.0, 0)], &[(1.0, 0)]);
+            };
+            let multiple = [([k, 1.0, 1.0, 1.0], 0)];
+            let size = [([k.abs(), 1.0, 1.0, 1.0], 0)];
+            settled_total(&[], (&multiple, &size), &wides, 1.0, quotient)
+        }
+    }
+}
+
+/// `log(1 + x)` in whole numbers for an `x` above -1: `log1p(x)` itself to
+/// one, `-2 atanh(|x| / (2 - |x|))` from -1/2 to zero, where `1 + x` would
+/// cancel what `x` holds, and otherwise the logarithm of `1 + x`, exact as a
+/// pair.
+fn exact_ln1p(x: f64) -> f64 {
+    let quotient: super::divergence::Quotient = |n, d| n.quotient::<f64>(d);
+    if (0.0..=1.0).contains(&x) {
+        let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            put(&log1p_wide(&Wide::of(x), l), &[(1.0, 0)], &[(1.0, 0)]);
+        };
+        return settled_total(&[], (&[], &[]), &wides, 1.0, quotient);
+    }
+    if x > -0.5 && x < 0.0 {
+        let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let m = Wide::of(-x);
+            let divisor = Wide::of(2.0).plus(&m, true, l);
+            let z = m.times(&inverse_wide(&divisor, 1.0 / (2.0 + x), l), l);
+            put(&atanh_twice(&z, l), &[(-1.0, 0)], &[(4.0, 0)]);
+        };
+        return settled_total(&[], (&[], &[]), &wides, 1.0, quotient);
+    }
+    let (sum, rest) = two_sum(1.0, x);
+    exact_log(&|l| Wide::pair(Pair(sum, rest), 0, l), Activation::Ln)
+}
+
+/// `2^x` in whole numbers for an `x` that is not whole: `2^(n + 1) e^-y` for
+/// `n` the whole part of `x` and `y = (n + 1 - x) log 2`, `x - n` exact,
+/// which moves the value one way. See [`settled`].
+fn exact_exp2(x: f64) -> f64 {
+    let n = x.trunc();
+    let f = x - n;
+    let power = n as i32 + 1;
+    settled(
+        |l| {
+            let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
+            exp_neg(
+                &rest.times(&log_2_wide(l + 1), l + 1),
+                (1.0 - f) * LN_2.0,
+                l,
+            )
+        },
+        |parts| {
+            let terms: Vec<_> = (parts.iter())
+                .map(|&(part, at)| ([part, 1.0, 1.0, 1.0], at + power))
+                .collect();
+            Total::of_scaled(&terms).rounded::<f64>()
+        },
+    )
 }
 
 /// `g f'(x)` for each value and its incoming gradient, `f` the activation
@@ -573,12 +1025,12 @@ fn slopes<const FMA: bool>(
     }
 }
 
-/// Whether `f'(x)` is exactly zero: `tanhshrink` at zero, and `elu` at and
-/// below zero for a zero `k`. Every other slope of a float `x` is not zero,
-/// though it may round to one.
+/// Whether `f'(x)` is exactly zero: `tanhshrink`'s and `cosh`'s at zero, and
+/// `elu`'s at and below zero for a zero `k`. Every other slope of a float `x`
+/// is not zero, though it may round to one.
 fn slope_is_zero(x: f64, kind: Activation) -> bool {
     match kind {
-        Activation::Tanhshrink => x == 0.0,
+        Activation::Tanhshrink | Activation::Cosh => x == 0.0,
         Activation::Elu { alpha, scale } => {
             if x > 0.0 {
                 scale.0 == 0.0
@@ -602,8 +1054,22 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Elu { alpha, scale } => elu_slope::<FMA>(x, g, alpha, scale),
         Activation::Mish => mish_slope::<FMA>(x, g),
         Activation::Tanhshrink => tanhshrink_slope::<FMA>(x, g),
+        Activation::Exp | Activation::Expm1 => exp_slope::<FMA>(x, g),
+        // `g / x`, one division, rounded once.
+        Activation::Ln => Some(g / x),
+        Activation::Ln1p => ln1p_slope::<FMA>(x, g),
+        Activation::Log2 | Activation::Log10 => log_base_slope::<FMA>(x, g, kind),
+        Activation::Exp2 => exp2_slope::<FMA>(x, g),
+        Activation::Sinh | Activation::Cosh => hyperbolic_slope::<FMA>(x, g, kind),
     };
-    settled.unwrap_or_else(|| exact_slope(x, g, kind))
+    settled.unwrap_or_else(|| {
+        if g == 0.0 {
+            // A finite slope here: a zero with the signs of `g` and of the
+            // slope, which whole numbers keep where it rounds to zero.
+            return g * exact_slope(x, 1.0, kind).signum();
+        }
+        exact_slope(x, g, kind)
+    })
 }
 
 /// `g p`, settled, for a pair `p` within a relative `share` of the slope.
@@ -615,14 +1081,26 @@ fn times_settled<const FMA: bool>(p: Pair, g: f64, share: f64) -> Option<f64> {
     settle(p.mul::<FMA>(Pair(g, 0.0)), share)
 }
 
+/// `g c e^-y` for `y` past [`TAIL`], where the slope is `c e^-y` within
+/// `3 e^-y` of itself, settled as [`times_scaled`]; past 1000, where `e^-y`
+/// is below 2^-1442, the whole numbers.
+#[inline(always)]
+fn far_slope<const FMA: bool>(y: f64, c: Pair, g: f64) -> Option<f64> {
+    if y > 1000.0 {
+        return None;
+    }
+    let (p, n) = exp_split::<FMA>(Pair(-y, 0.0));
+    times_scaled::<FMA>(p.mul::<FMA>(c), n, g, 2f64.powi(-94))
+}
+
 /// `σ'(x) = u / (1 + u)^2`.
 #[inline(always)]
 fn sigmoid_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
         return Some(g * 0.0);
     }
-    if x.abs() > 708.0 {
-        return None;
+    if x.abs() > TAIL {
+        return far_slope::<FMA>(x.abs(), Pair(1.0, 0.0), g);
     }
     let u = decay::<FMA>(x);
     let d = Pair(1.0, 0.0).add(u);
@@ -635,8 +1113,8 @@ fn tanh_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
         return Some(g * 0.0);
     }
-    if x.abs() > 354.0 {
-        return None;
+    if 2.0 * x.abs() > TAIL {
+        return far_slope::<FMA>(2.0 * x.abs(), Pair(4.0, 0.0), g);
     }
     let v = exp_pair::<FMA>(Pair(-2.0 * x.abs(), 0.0));
     let d = Pair(1.0, 0.0).add(v);
@@ -653,8 +1131,14 @@ fn silu_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
         return Some(if x > 0.0 { g } else { g * 0.0 });
     }
-    if x.abs() > 700.0 {
-        return None;
+    if x >= 45.0 {
+        // Within `x u`, below 2^-59, of one.
+        return Some(g);
+    }
+    if x < -TAIL {
+        // `u (1 + x)`.
+        let (sum, rest) = two_sum(1.0, x);
+        return far_slope::<FMA>(-x, Pair(sum, rest), g);
     }
     let u = decay::<FMA>(x);
     let d = Pair(1.0, 0.0).add(u);
@@ -673,7 +1157,7 @@ fn silu_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     let product = slope.mul::<FMA>(Pair(g, 0.0));
     let (value, rest) = two_sum(product.0, product.1);
     let bound = (size / (d.0 * d.0)) * g.abs() * 2f64.powi(-94) + value.abs() * 2f64.powi(-100);
-    <f64 as Output>::settle(value, rest, bound + 2f64.powi(-1068))
+    <f64 as Output>::settle(value, rest, bound + power_of_two(-1068))
 }
 
 /// `softplus'(x) = σ(β x)` for the exact `β x`, and one past the threshold.
@@ -686,15 +1170,23 @@ fn softplus_slope<const FMA: bool>(x: f64, g: f64, beta: f64, threshold: f64) ->
     if x == f64::NEG_INFINITY {
         return Some(g * 0.0);
     }
+    if s >= 40.0 {
+        // `σ` within `e^-s`, below 2^-57, of one.
+        return Some(g);
+    }
     let split = if s == 0.0 {
         x == 0.0
     } else {
-        s.abs() > 2f64.powi(-960) && beta < 2f64.powi(990) && x.abs() < 2f64.powi(990)
+        s.abs() > 2f64.powi(-960) && beta.abs() < 2f64.powi(990) && x.abs() < 2f64.powi(990)
     };
-    if s.abs() > 708.0 || !split {
+    if s < -1000.0 || !split {
         return None;
     }
     let s = Pair(s, error_of::<FMA>(beta, x, s));
+    if s.0 < -TAIL {
+        let (p, n) = exp_split::<FMA>(s);
+        return times_scaled::<FMA>(p, n, g, 2f64.powi(-95));
+    }
     let above = s.0 > 0.0;
     let u = exp_pair::<FMA>(if above { s.neg() } else { s });
     let top = if above { Pair(1.0, 0.0) } else { u };
@@ -707,8 +1199,12 @@ fn log_sigmoid_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
         return Some(if x < 0.0 { g } else { g * 0.0 });
     }
-    if x.abs() > 708.0 {
-        return None;
+    if x <= -40.0 {
+        // `σ(-x)` within `e^x`, below 2^-57, of one.
+        return Some(g);
+    }
+    if x > TAIL {
+        return far_slope::<FMA>(x, Pair(1.0, 0.0), g);
     }
     let u = decay::<FMA>(x);
     let top = if x < 0.0 { Pair(1.0, 0.0) } else { u };
@@ -738,10 +1234,13 @@ fn elu_slope<const FMA: bool>(x: f64, g: f64, alpha: Pair, scale: Pair) -> Optio
     // A `k` its leading parts' product does not hold, which `g` may bring
     // back, goes to the whole numbers.
     let split = lead.abs() > 2f64.powi(-960) && lead.abs() < 2f64.powi(990);
-    if x < -708.0 || !split {
+    if !split {
         return None;
     }
     let k = scale.mul::<FMA>(alpha);
+    if x < -TAIL {
+        return far_slope::<FMA>(-x, k, g);
+    }
     times_settled::<FMA>(k.mul::<FMA>(decay::<FMA>(x)), g, 2f64.powi(-94))
 }
 
@@ -754,8 +1253,14 @@ fn mish_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
         return Some(if x > 0.0 { g } else { g * 0.0 });
     }
-    if x.abs() > 700.0 {
-        return None;
+    if x >= 30.0 {
+        // Within `4x u^2`, below 2^-79, of one.
+        return Some(g);
+    }
+    if x < -TAIL {
+        // `u (1 + x)`, within `3u` of it.
+        let (sum, rest) = two_sum(1.0, x);
+        return far_slope::<FMA>(-x, Pair(sum, rest), g);
     }
     let u = decay::<FMA>(x);
     let square = u.mul::<FMA>(u);
@@ -803,7 +1308,7 @@ fn mish_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     let product = slope.mul::<FMA>(Pair(g, 0.0));
     let (value, rest) = two_sum(product.0, product.1);
     let bound = size / divisor.0 * g.abs() * 2f64.powi(-94) + value.abs() * 2f64.powi(-100);
-    <f64 as Output>::settle(value, rest, bound + 2f64.powi(-1068))
+    <f64 as Output>::settle(value, rest, bound + power_of_two(-1068))
 }
 
 /// `tanhshrink'(x) = tanh(x)^2`.
@@ -828,13 +1333,131 @@ fn tanhshrink_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     times_settled::<FMA>(t.mul::<FMA>(t), g, 2f64.powi(-93))
 }
 
+/// `g e^x`, the slope of `exp` and of `expm1`, as `g p 2^n` (see
+/// [`times_scaled`]): `g e^x` is a float for some `g` well past where `e^x`
+/// is not.
+#[inline(always)]
+fn exp_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    if x.is_infinite() {
+        return Some(if x > 0.0 { g * x } else { g * 0.0 });
+    }
+    if x.abs() > 1000.0 {
+        return None;
+    }
+    let (p, n) = exp_split::<FMA>(Pair(x, 0.0));
+    times_scaled::<FMA>(p, n, g, 2f64.powi(-95))
+}
+
+/// `g / (1 + x)`, `1 + x` an exact pair: one division where it is a float.
+#[inline(always)]
+fn ln1p_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    let (sum, rest) = two_sum(1.0, x);
+    if rest == 0.0 || !sum.is_finite() || g == 0.0 {
+        return Some(g / sum);
+    }
+    if !(g.abs() > 2f64.powi(-960) && g.abs() < 2f64.powi(990)) {
+        return None;
+    }
+    settle(Pair(g, 0.0).div::<FMA>(Pair(sum, rest)), 2f64.powi(-100))
+}
+
+/// `g / (x log b)` for `log2` and `log10`, `1 / log b` a pair.
+#[inline(always)]
+fn log_base_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
+    if x == 0.0 || x.is_infinite() || g == 0.0 {
+        return Some(g / x);
+    }
+    let within = |v: f64| v.abs() > 2f64.powi(-900) && v.abs() < 2f64.powi(900);
+    if !(within(g) && within(x)) {
+        return None;
+    }
+    let inverse = if kind == Activation::Log2 {
+        LOG2_E
+    } else {
+        LOG10_E
+    };
+    settle(
+        Pair(g, 0.0).mul::<FMA>(inverse).div::<FMA>(Pair(x, 0.0)),
+        2f64.powi(-98),
+    )
+}
+
+/// `g 2^x log 2` as `g e^(f log 2) log 2 2^n`, `n` the whole part of `x` and
+/// `f = x - n` exactly (see [`times_scaled`]).
+#[inline(always)]
+fn exp2_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    if x.is_infinite() {
+        return Some(if x > 0.0 { g * x } else { g * 0.0 });
+    }
+    if x.abs() > 1400.0 {
+        return None;
+    }
+    let n = x.trunc();
+    let power = Pair(x - n, 0.0).mul::<FMA>(LN_2);
+    let slope = exp_pair::<FMA>(power).mul::<FMA>(LN_2);
+    times_scaled::<FMA>(slope, n as i32, g, 2f64.powi(-94))
+}
+
+/// `g cosh(x)` for `sinh` and `g sinh(x)` for `cosh`, from `e^|x|`: below
+/// 2^-27 in size, `g` itself for `sinh`, `cosh(x)` within 2^-55 of one and
+/// `g` moved by less than a quarter of its gap, and `g (x + x^3 / 6)` for
+/// `cosh`; past 40 `g e^|x| / 2` with `x`'s sign for `cosh`; at an infinite
+/// `x`, `g` times the slope's infinity.
+#[inline(always)]
+fn hyperbolic_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
+    let m = x.abs();
+    if m.is_infinite() {
+        return Some(if kind == Activation::Sinh {
+            g * m
+        } else {
+            g * x
+        });
+    }
+    if m > 40.0 {
+        // `e^|x| / 2`, `e^-2|x|` below 2^-115 of it, as `p 2^n`.
+        if m > 1000.0 {
+            return None;
+        }
+        let (p, n) = exp_split::<FMA>(Pair(m, 0.0));
+        let p = if kind == Activation::Cosh && x < 0.0 {
+            p.neg()
+        } else {
+            p
+        };
+        return times_scaled::<FMA>(p, n - 1, g, 2f64.powi(-95));
+    }
+    let slope = if kind == Activation::Sinh {
+        if m < 2f64.powi(-27) {
+            return Some(g);
+        }
+        let e = exp_pair::<FMA>(Pair(m, 0.0));
+        let c = e.add(Pair(1.0, 0.0).div::<FMA>(e));
+        Pair(0.5 * c.0, 0.5 * c.1)
+    } else {
+        if x == 0.0 {
+            return Some(g * x);
+        }
+        let s = if m < 2f64.powi(-27) {
+            Pair(m, 0.0).add(Pair(m * m * m / 6.0, 0.0))
+        } else {
+            let e = expm1::<FMA>(Pair(m, 0.0));
+            let s = e.add(e.div::<FMA>(e.add(Pair(1.0, 0.0))));
+            Pair(0.5 * s.0, 0.5 * s.1)
+        };
+        if x < 0.0 { s.neg() } else { s }
+    };
+    times_settled::<FMA>(slope, g, 2f64.powi(-94))
+}
+
 /// A polynomial in `u` with float coefficients: for each power from zero,
 /// its coefficient as a sum of exact products of three floats.
 type Poly = [Vec<[f64; 3]>];
 
 /// `kind`'s slope times `g` in whole numbers: each is `N(u) / D(u)` for
 /// polynomials in `u = e^-|x|` -- `e^-2|x|` for `tanh`, `e^-|β x|` for
-/// `softplus` -- whose coefficients take `g` and `x` in. See [`enclosed`].
+/// `softplus` -- whose coefficients take `g` and `x` in (see [`enclosed`]),
+/// or for the logarithms and `exp2` a quotient or product of exact parts
+/// and numbers taken to as many limbs as it takes.
 #[cold]
 #[inline(never)]
 fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
@@ -927,6 +1550,73 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             let at = |l: usize| exp_wide((2.0 * m, 0.0), l);
             let numerator = vec![c(g, 1.0), c(-2.0, g), c(g, 1.0)];
             enclosed(2.0 * m, &at, &numerator, &one_plus_squared)
+        }
+        // `g u`, or `g / u` for a positive `x`.
+        Activation::Exp | Activation::Expm1 if x < 0.0 => {
+            enclosed(m, &at_m, &[vec![], c(g, 1.0)], &[c(1.0, 1.0)])
+        }
+        Activation::Exp | Activation::Expm1 => {
+            enclosed(m, &at_m, &[c(g, 1.0)], &[vec![], c(1.0, 1.0)])
+        }
+        Activation::Ln => g / x,
+        Activation::Ln1p => {
+            let (sum, rest) = two_sum(1.0, x);
+            let divisor = [([sum, 1.0, 1.0, 1.0], 0), ([rest, 1.0, 1.0, 1.0], 0)];
+            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+        }
+        Activation::Log2 | Activation::Log10 => {
+            // `g (1 / log b)` over `x`.
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let (base, estimate) = if kind == Activation::Log2 {
+                    (log_2_wide(l), LOG2_E.0)
+                } else {
+                    let ln10 = (log_2_wide(l).times(&Wide::of(3.0), l)).plus(
+                        &log1p_wide(&Wide::of(0.25), l),
+                        false,
+                        l,
+                    );
+                    (ln10, LOG10_E.0)
+                };
+                put(
+                    &inverse_wide(&base, estimate, l),
+                    &[(g, 0)],
+                    &[(4.0 * g.abs(), 0)],
+                );
+            };
+            settled_total(&[], (&[], &[]), &wides, x, |n, d| n.quotient::<f64>(d))
+        }
+        Activation::Exp2 => {
+            // `g log 2 2^(n + 1) e^-y`, `y = (n + 1 - x) log 2`.
+            let n = x.trunc();
+            let f = x - n;
+            let power = n as i32 + 1;
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
+                let u = exp_neg(
+                    &rest.times(&log_2_wide(l + 1), l + 1),
+                    (1.0 - f) * LN_2.0,
+                    l,
+                );
+                let slope = u.times(&log_2_wide(l), l);
+                put(&slope, &[(g, power)], &[(4.0 * g.abs(), power)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, |n, d| n.quotient::<f64>(d))
+        }
+        // `g (1 + u^2) / 2u` for `sinh`'s slope, and `g (1 - u^2) / 2u` with
+        // `x`'s sign for `cosh`'s.
+        Activation::Sinh | Activation::Cosh => {
+            let g = if kind == Activation::Cosh && x < 0.0 {
+                -g
+            } else {
+                g
+            };
+            let square = if kind == Activation::Sinh { g } else { -g };
+            enclosed(
+                m,
+                &at_m,
+                &[c(g, 1.0), vec![], c(square, 1.0)],
+                &[vec![], c(2.0, 1.0)],
+            )
         }
     }
 }

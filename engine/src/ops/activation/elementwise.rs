@@ -60,7 +60,7 @@ pub fn exp(tensor: &Tensor) -> Result<Tensor> {
     if output.requires_grad() {
         let grad_fn = Arc::new(ExpBackward {
             input_id: tensor.id(),
-            output: output.clone().detach(),
+            input: tensor.clone().detach(),
         });
 
         let mut output_with_grad = output;

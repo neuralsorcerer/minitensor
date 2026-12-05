@@ -333,26 +333,18 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 ///
 /// ```text
 ///   float64    engine         NumPy
-///   sinh        10%  1.42     0.8%  0.67
-///   cosh       0.7%  0.95     0.6%  0.63
 ///   asinh       13%  1.27     0.4%  0.63
 ///   atanh       19%  1.27     0.0%  0.50
 ///   acosh       16%  1.97     1.0%  0.73
-///   expm1      4.7%  0.72     0.1%  0.51
-///   log1p      4.6%  0.73     0.3%  0.57
-///   log2       0.2%  0.52     0.0%  0.51
-///   log10       14%  1.58     0.2%  0.56
 /// ```
 ///
-/// `tanh` crossed too, on its worst error, until the engine's became the
-/// float nearest every value. These stay, where delegated they ran 1.8-7.9x
-/// faster at a million elements but less accurately:
+/// `sinh`, `cosh`, `tanh`, `expm1`, `log1p`, `log2` and `log10` crossed too,
+/// until the engine's became the float nearest every value, as `exp`, `exp2`
+/// and `log` are. These stay, where delegated they ran 1.8-7.9x faster at a
+/// million elements but less accurately:
 ///
 /// ```text
 ///   float64    engine         NumPy
-///   exp        0.1%  0.50     4.9%  0.64
-///   exp2       0.1%  0.50     5.3%  0.63
-///   log        0.0%  0.50     0.2%  0.57
 ///   cbrt       0.0%  0.50     0.7%  0.53
 ///   tan        0.1%  0.54     0.2%  0.54
 ///   arcsin     0.1%  0.50     8.8%  0.76
@@ -370,14 +362,8 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 ///
 /// ```text
 ///   float64     1e3   1e5   1e6
-///   sinh       0.17  0.34  0.34
-///   cosh       0.22  0.41  0.48
 ///   asinh      0.21  0.49  0.53
 ///   atanh      0.30  0.50  0.51
-///   log1p      0.23  0.53  0.56
-///   log10      0.21  0.52  0.53
-///   expm1      0.38  0.76  0.80
-///   log2       0.36  0.88  0.94
 /// ```
 ///
 /// and over 1e4 and 1e6:
@@ -400,21 +386,15 @@ static UFUNCS: [PyOnceLock<Py<PyAny>>; UFUNC_ORDER.len()] =
 /// were beating one NumPy thread, which [`apply_ufunc`] answers by giving
 /// NumPy the same four.
 ///
-/// Delegated, a million elements of the nine transcendentals take 1.4-6.2x
-/// less time than the engine's loop, and `remainder` and `fmod` about the
-/// same; when all twenty-two crossed, the slowest to gain at 512 elements,
-/// the threshold, still ran 1.45x faster than the engine.
+/// Delegated, a million elements of the three transcendentals take less time
+/// than the engine's loop, and `remainder` and `fmod` about the same; when
+/// twenty-two functions crossed, the slowest to gain at 512 elements, the
+/// threshold, still ran 1.45x faster than the engine.
 ///
 /// No float32 function crosses: see [`Ufunc`] for why.
-const UFUNC_ORDER: [Ufunc; 11] = [
-    Ufunc::Sinh,
-    Ufunc::Cosh,
+const UFUNC_ORDER: [Ufunc; 5] = [
     Ufunc::Asinh,
     Ufunc::Atanh,
-    Ufunc::Expm1,
-    Ufunc::Log1p,
-    Ufunc::Log2,
-    Ufunc::Log10,
     Ufunc::Acosh,
     Ufunc::Remainder,
     Ufunc::Fmod,

@@ -7,6 +7,7 @@
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
+    ops::arithmetic::exact_sum::Activation,
     ops::binary_math::{FloatBinaryKernel, float_binary_tensor},
     ops::map::{binary_map, outputs_per_task, par_out_chunks, par_out_chunks2, ternary_map},
     ops::util::create_scalar_tensor,
@@ -262,21 +263,37 @@ impl GradientFunction for CumsumBackward {
 
 // Gradient functions for activation functions
 
-/// Gradient function for exponential
+/// `g f'(x)` of the saved input: for float64 each the float nearest the
+/// exact product, `f` the function `kind` (see [`activation_grad_f64`]), and
+/// otherwise `local`'s derivative in float64, its product with `g` rounded
+/// to the dtype.
+fn transcendental_grad(
+    input: &Tensor,
+    grad_output: &Tensor,
+    kind: Activation,
+    op: &str,
+    local: &(dyn Fn(f64) -> f64 + Sync),
+) -> Result<Tensor> {
+    if input.dtype() == DataType::Float64 {
+        activation_grad_f64(input, grad_output, kind)
+    } else {
+        unary_chain_grad_f64(input, grad_output, op, local)
+    }
+}
+
+/// Gradient function for exponential: `g e^x`, of the input, which keeps
+/// the product from rounding twice through the rounded output.
 pub struct ExpBackward {
     pub input_id: TensorId,
-    pub output: Tensor,
+    pub input: Tensor,
 }
 
 impl GradientFunction for ExpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Exp, "exp", &f64::exp)?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx(exp(x)) = exp(x) * grad_output
-        let grad = arithmetic::mul(&self.output, grad_output)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
@@ -355,10 +372,8 @@ impl GradientFunction for LogBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(1);
 
-        // d/dx(log(x)) = 1/x * grad_output
-        let one = create_scalar_tensor(1.0, self.input.dtype(), self.input.device())?;
-        let inv = arithmetic::div(&one, &self.input.detach())?;
-        let grad = arithmetic::mul(&inv, grad_output)?;
+        // d/dx log(x) = 1/x: `g / x`, one division, rounded once.
+        let grad = arithmetic::div(grad_output, &self.input.detach())?;
         gradients.insert(self.input_id, grad);
 
         Ok(gradients)
@@ -380,9 +395,11 @@ impl GradientFunction for Log1pBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(1);
 
-        let one = create_scalar_tensor(1.0, self.input.dtype(), self.input.device())?;
-        let denom = arithmetic::add(&one, &self.input.detach())?;
-        let grad = arithmetic::div(grad_output, &denom)?;
+        // `g / (1 + x)`, with `1 + x` never rounded on its own.
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Ln1p, "log1p", &|x| {
+                1.0 / (1.0 + x)
+            })?;
         gradients.insert(self.input_id, grad);
 
         Ok(gradients)
@@ -404,7 +421,13 @@ impl GradientFunction for Expm1Backward {
         // d/dx expm1(x) = e^x, taken of the input: as `expm1(x) + 1` of the
         // rounded output it was a difference of two numbers near -1, zero
         // from x = -38 in float64 where e^x is not.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "expm1", &f64::exp)?;
+        let grad = transcendental_grad(
+            &self.input,
+            grad_output,
+            Activation::Expm1,
+            "expm1",
+            &f64::exp,
+        )?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -579,9 +602,14 @@ impl GradientFunction for SinhBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(1);
 
-        // d/dx(sinh(x)) = cosh(x) * grad_output
-        let cosh_x = self.input.cosh()?;
-        let grad = arithmetic::mul(&cosh_x, grad_output)?;
+        // d/dx sinh(x) = cosh(x), its product with `g` rounded once.
+        let grad = transcendental_grad(
+            &self.input,
+            grad_output,
+            Activation::Sinh,
+            "sinh",
+            &f64::cosh,
+        )?;
         gradients.insert(self.input_id, grad);
 
         Ok(gradients)
@@ -603,9 +631,14 @@ impl GradientFunction for CoshBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(1);
 
-        // d/dx(cosh(x)) = sinh(x) * grad_output
-        let sinh_x = self.input.sinh()?;
-        let grad = arithmetic::mul(&sinh_x, grad_output)?;
+        // d/dx cosh(x) = sinh(x), its product with `g` rounded once.
+        let grad = transcendental_grad(
+            &self.input,
+            grad_output,
+            Activation::Cosh,
+            "cosh",
+            &f64::sinh,
+        )?;
         gradients.insert(self.input_id, grad);
 
         Ok(gradients)
@@ -707,7 +740,12 @@ impl GradientFunction for LogBaseBackward {
         gradients.reserve(1);
 
         let ln_base = self.ln_base;
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "log_base", &move |x| {
+        let kind = if ln_base == std::f64::consts::LN_2 {
+            Activation::Log2
+        } else {
+            Activation::Log10
+        };
+        let grad = transcendental_grad(&self.input, grad_output, kind, "log_base", &move |x| {
             1.0 / (x * ln_base)
         })?;
         gradients.insert(self.input_id, grad);

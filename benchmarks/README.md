@@ -126,23 +126,24 @@ native, and the code carries no special case.
 
 ### Float64 transcendentals
 
-The engine's float64 arms of the transcendentals are scalar calls, one
-element at a time; NumPy's are vectorized loops. Above 512 elements those of
-NumPy's that are at least as accurate -- `tanh`, `sinh`, `cosh`, their
-inverses, `expm1`, `log1p`, `log2` and `log10` -- take over, on views of the
-engine's buffers, a large input split across the same number of threads the
-engine's own loop would have used, each releasing the interpreter lock while
-its chunk runs. `_core.dispatch.delegated_ufuncs()` lists them, and
+The engine's float64 exponentials, logarithms, `sinh`, `cosh` and `tanh`
+carry each value as a pair of floats and round it once, to the float nearest
+the exact value, at 13–34 ms a million elements on this container; they stay
+with the engine. Its other float64 transcendentals are scalar calls, one
+element at a time, where NumPy's are vectorized loops. Above 512 elements
+those of NumPy's that are at least as accurate -- `asinh`, `atanh` and
+`acosh` -- take over, on views of the engine's buffers, a large input split
+across the same number of threads the engine's own loop would have used,
+each releasing the interpreter lock while its chunk runs.
+`_core.dispatch.delegated_ufuncs()` lists them, and
 `bindings/src/provider.rs` has the accuracy of each against values formed at
-forty digits. Engine time over delegated time at a million elements is
-1.4–6.2× for these, and about 1× for `remainder` and `fmod`, which cross
-too and are exact.
+forty digits. `remainder` and `fmod` cross too, at about 1× at a million
+elements, and are exact.
 
-`exp`, `exp2`, `log`, `cbrt`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2`
-and `power` crossed too, and were 1.8–7.9× faster for it at a million
-elements, and do not now: NumPy's loops for them on an AVX-512 machine
-missed the nearest float at up to a tenth of inputs and by up to 0.78 ulps,
-where the engine's miss at under 0.2% and by at most 0.54. Nothing in
+`cbrt`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2` and `power` crossed
+too, and were 1.8–7.9× faster for it at a million elements, and do not now:
+NumPy's loops for them on an AVX-512 machine missed the nearest float more
+often than the engine's own, by up to 0.78 ulps against at most 0.54. Nothing in
 float32 crosses: every float32 kernel in `ops::simd::transcendental`
 computes in float64 and rounds once, which makes it correctly rounded except
 where the true value lies closer to a float32 midpoint than float64 can tell
@@ -316,17 +317,17 @@ what says the measurement was of the binary path and not of the machine.
 ## What still loses
 
 Of the kernels in the tables above, at 16M elements there is **nothing** that
-NumPy computes faster. Float64 `tanh` was the exception until it was
-delegated, and why it was delegated rather than rewritten is worth keeping:
-`ops::simd::transcendental`'s float32 kernels compute in float64 and round
-once, and a float64 *output* cannot borrow that trick. It is not the
-polynomial: extending the module's `expm1` series moves the worst case from 6
-ulp to 4 and stops there, and the `tanh(x) = u/(u+2), u = expm1(2x)` form fed
-an `expm1` from libm still reaches 3 ulp. The error is in the form -- `u`
-cancels against `+2` for negative `x`, and the recombination cancels again --
-and matching NumPy's 1 ulp means NumPy's algorithm, a segmented table with a
-polynomial per segment. Borrowing the one already loaded is cheaper than
-writing it.
+NumPy computes faster. Float64 `tanh` was the exception for a while, and was
+delegated before it was rewritten: `ops::simd::transcendental`'s float32
+kernels compute in float64 and round once, and a float64 *output* cannot
+borrow that trick. It was not the polynomial: extending the module's `expm1`
+series moved the worst case from 6 ulp to 4 and stopped there, and the
+`tanh(x) = u/(u+2), u = expm1(2x)` form fed an `expm1` from libm still
+reached 3 ulp. The error was in the form -- `u` cancels against `+2` for
+negative `x`, and the recombination cancels again. Carried as a pair of
+floats, the same form keeps what the cancellations take, and each value now
+rounds once to the float nearest it, as the float64 exponentials,
+logarithms, `sinh` and `cosh` do.
 
 ### Where the size of the call decides it
 
