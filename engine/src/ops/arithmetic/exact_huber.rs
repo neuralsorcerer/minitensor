@@ -215,7 +215,7 @@ fn exact_parts(
     }
     let products = (0..x.len())
         .flat_map(|index| numerator_products([x[index], -y[index], -low(index)], huber.delta));
-    let divisor = Total::of_products([(huber.divisor(), count as f64); 2].into_iter())?;
+    let divisor = Total::of_products([(huber.divisor(), count as f64); 2])?;
     Ok((Total::of_products(products)?, divisor))
 }
 

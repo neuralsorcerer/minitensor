@@ -4703,7 +4703,7 @@ pub(crate) fn squared_difference<T: Output>(a: f64, b: f64) -> T {
         return T::narrow(head * head);
     }
     let exact = || {
-        Total::of_products([(head, head), (head, tail), (head, tail), (tail, tail)].into_iter())
+        Total::of_products([(head, head), (head, tail), (head, tail), (tail, tail)])
             .map_or_else(T::narrow, |total| total.rounded())
     };
     let square = head * head;
@@ -4807,20 +4807,17 @@ pub(crate) fn integer_squared_differences<T: Output>(
                 // which the remainder does not move.
                 return squared_difference(a, high);
             }
-            Total::of_products(
-                [
-                    (a, a),
-                    (high, high),
-                    (low, low),
-                    (a, -high),
-                    (a, -high),
-                    (a, -low),
-                    (a, -low),
-                    (high, low),
-                    (high, low),
-                ]
-                .into_iter(),
-            )
+            Total::of_products([
+                (a, a),
+                (high, high),
+                (low, low),
+                (a, -high),
+                (a, -high),
+                (a, -low),
+                (a, -low),
+                (high, low),
+                (high, low),
+            ])
             .map_or_else(T::narrow, |total| total.rounded())
         })
         .collect()
@@ -5525,7 +5522,7 @@ fn exact_distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool, shif
     }
     // `|a - b + s|`, each difference's sign taken exactly.
     let values = pairs.flat_map(move |(a, b)| {
-        let sign = match Total::of_wide([a, -b, shift].into_iter()) {
+        let sign = match Total::of_wide([a, -b, shift]) {
             Ok(total) => {
                 let (negative, limbs, _) = total.difference();
                 if negative && limbs.iter().any(|&limb| limb != 0) {
@@ -6778,7 +6775,7 @@ pub(crate) fn addcdiv_lane_narrow<T: Output>(
 #[inline(never)]
 fn exact_addcdiv<T: Output>(input: f64, first: f64, second: f64, value: f64, formula: f64) -> T {
     let pairs = [(input, second), (value, first)];
-    let numerator = Total::of_products(pairs.into_iter()).expect("finite");
+    let numerator = Total::of_products(pairs).expect("finite");
     if numerator.positive == numerator.negative {
         return T::narrow(if formula == 0.0 { formula } else { 0.0 });
     }
@@ -6844,8 +6841,7 @@ pub(crate) fn difference_of_products_f64(a: f64, b: f64, c: f64, d: f64) -> f64 
 #[cold]
 #[inline(never)]
 fn exact_difference(a: f64, b: f64, c: f64, d: f64) -> f64 {
-    Total::of_products([(a, b), (-c, d)].into_iter())
-        .map_or_else(|special| special, |total| total.rounded())
+    Total::of_products([(a, b), (-c, d)]).map_or_else(|special| special, |total| total.rounded())
 }
 
 /// The running sums along one axis of `input`, laid out
@@ -7590,6 +7586,40 @@ struct Total {
 /// subnormal's.
 const LEAST: i32 = -1074;
 
+/// A run of values, each handed in turn to the function given.
+type Values<'a, V> = dyn FnMut(&mut dyn FnMut(V)) + 'a;
+
+/// What a sum's values that are not finite make of it.
+#[derive(Default)]
+struct Special {
+    nan: bool,
+    up: bool,
+    down: bool,
+}
+
+impl Special {
+    /// Notes a value that is not finite.
+    fn note(&mut self, value: f64) {
+        self.nan |= value.is_nan();
+        self.up |= value == f64::INFINITY;
+        self.down |= value == f64::NEG_INFINITY;
+    }
+
+    /// The sum's value where one was noted: NaN for a NaN or infinities of
+    /// both signs, and otherwise the infinity.
+    fn answer(&self) -> Option<f64> {
+        if self.nan || (self.up && self.down) {
+            Some(f64::NAN)
+        } else if self.up {
+            Some(f64::INFINITY)
+        } else if self.down {
+            Some(f64::NEG_INFINITY)
+        } else {
+            None
+        }
+    }
+}
+
 impl Total {
     /// Nothing yet, in `limbs` limbs from `2^least`.
     fn empty(least: i32, limbs: usize) -> Self {
@@ -7609,27 +7639,28 @@ impl Total {
     }
 
     /// [`Total::of`] for values already in float64, each exact.
+    #[inline]
+    fn of_wide(values: impl IntoIterator<Item = f64>) -> Result<Self, f64> {
+        let mut values = values.into_iter();
+        Self::of_each(&mut |add: &mut dyn FnMut(f64)| values.by_ref().for_each(add))
+    }
+
+    /// [`Total::of_wide`] in one pass, built once for every kind of
+    /// iterator, which hands each value to `add` in turn: each finite value
+    /// added as it comes, and a NaN or an infinity noted, the answer then in
+    /// the total's place.
     #[cold]
     #[inline(never)]
-    fn of_wide(values: impl Iterator<Item = f64> + Clone) -> Result<Self, f64> {
-        let (mut nan, mut up, mut down) = (false, false, false);
-        for value in values.clone() {
-            nan |= value.is_nan();
-            up |= value == f64::INFINITY;
-            down |= value == f64::NEG_INFINITY;
-        }
-        if nan || (up && down) {
-            return Err(f64::NAN);
-        }
-        if up || down {
-            return Err(if up { f64::INFINITY } else { f64::NEG_INFINITY });
-        }
+    fn of_each(values: &mut Values<'_, f64>) -> Result<Self, f64> {
+        let mut special = Special::default();
         // Every finite float64 lies below 2^1024, which is bit 2098 here; the
         // carries of up to 2^64 values take 64 bits more.
         let limbs = (2098 + 64) / 64 + 2;
         let mut total = Self::empty(LEAST, limbs);
-        for value in values {
-            let exact = Exact::float(value).expect("finite");
+        values(&mut |value| {
+            let Some(exact) = Exact::float(value) else {
+                return special.note(value);
+            };
             if exact.magnitude != 0 {
                 let limbs = if exact.negative {
                     &mut total.negative
@@ -7642,8 +7673,8 @@ impl Total {
                     (exact.exponent - LEAST) as usize,
                 );
             }
-        }
-        Ok(total)
+        });
+        special.answer().map_or(Ok(total), Err)
     }
 
     /// A sum that is the magnitude `limbs`, from `2^least` up.
@@ -7660,45 +7691,38 @@ impl Total {
     /// an operand is not finite: a product with a NaN or of an infinity and
     /// a zero, or infinite products of both signs, make NaN, and infinite
     /// products of one sign that infinity.
+    #[inline]
+    fn of_products(pairs: impl IntoIterator<Item = (f64, f64)>) -> Result<Self, f64> {
+        let mut pairs = pairs.into_iter();
+        Self::of_each_product(&mut |add: &mut dyn FnMut((f64, f64))| pairs.by_ref().for_each(add))
+    }
+
+    /// [`Total::of_products`] in one pass, built once for every kind of
+    /// iterator, as [`Total::of_each`] is.
     #[cold]
     #[inline(never)]
-    fn of_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> Result<Self, f64> {
-        let (mut nan, mut up, mut down) = (false, false, false);
-        for (x, y) in pairs.clone() {
-            if !(x.is_finite() && y.is_finite()) {
-                let product = x * y;
-                nan |= product.is_nan();
-                up |= product == f64::INFINITY;
-                down |= product == f64::NEG_INFINITY;
-            }
-        }
-        if nan || (up && down) {
-            return Err(f64::NAN);
-        }
-        if up || down {
-            return Err(if up { f64::INFINITY } else { f64::NEG_INFINITY });
-        }
+    fn of_each_product(pairs: &mut Values<'_, (f64, f64)>) -> Result<Self, f64> {
+        let mut special = Special::default();
         // Every product of two finite float64s is a whole multiple of
         // `2^-2148` below `2^2048`, bit 4196 here; the carries of up to 2^64
         // products take 64 bits more.
         let least = 2 * LEAST;
         let mut total = Self::empty(least, (4196 + 64) / 64 + 2);
-        for (x, y) in pairs {
-            let (x, y) = (
-                Exact::float(x).expect("finite"),
-                Exact::float(y).expect("finite"),
-            );
-            let magnitude = u128::from(x.magnitude) * u128::from(y.magnitude);
+        pairs(&mut |(x, y)| {
+            let (Some(a), Some(b)) = (Exact::float(x), Exact::float(y)) else {
+                return special.note(x * y);
+            };
+            let magnitude = u128::from(a.magnitude) * u128::from(b.magnitude);
             if magnitude != 0 {
-                let limbs = if x.negative != y.negative {
+                let limbs = if a.negative != b.negative {
                     &mut total.negative
                 } else {
                     &mut total.positive
                 };
-                add_shifted(limbs, magnitude, (x.exponent + y.exponent - least) as usize);
+                add_shifted(limbs, magnitude, (a.exponent + b.exponent - least) as usize);
             }
-        }
-        Ok(total)
+        });
+        special.answer().map_or(Ok(total), Err)
     }
 
     /// The exact sum of the products of `terms`, three finite factors each.
@@ -8394,9 +8418,9 @@ mod tests {
                 // An exact zero total is `+0`, whatever the sign of its zeros.
                 continue;
             }
-            let quotient: f64 = Total::of_wide([sign * n].into_iter())
+            let quotient: f64 = Total::of_wide([sign * n])
                 .unwrap()
-                .quotient(Total::of_wide([d].into_iter()).unwrap());
+                .quotient(Total::of_wide([d]).unwrap());
             assert_eq!(quotient.to_bits(), (sign * n / d).to_bits(), "{n} / {d}");
         }
         let total = |values: &[f64]| Total::of_wide(values.iter().copied()).unwrap();
@@ -8507,7 +8531,7 @@ mod tests {
             // Whole numbers below 2^53 and their sums of squares below it
             // too, whose float64 root `sqrt` rounds once.
             let n = (next() >> (11 + next() % 52)) as f64;
-            let root: f64 = Total::of_wide([n].into_iter()).unwrap().square_root();
+            let root: f64 = Total::of_wide([n]).unwrap().square_root();
             assert_eq!(root.to_bits(), n.sqrt().to_bits(), "{n}");
             let values: Vec<f64> = (0..1 + next() % 8)
                 .map(|_| (next() >> 40) as f64 * if next() % 2 == 1 { -1.0 } else { 1.0 })
@@ -8608,8 +8632,8 @@ mod tests {
             // An exact zero takes the sign float arithmetic gives the
             // expression; a value that rounds to zero keeps its own.
             let signed = |want: f64, pairs: [(f64, f64); 2]| {
-                let zero = Total::of_products(pairs.into_iter())
-                    .is_ok_and(|total| total.positive == total.negative);
+                let zero =
+                    Total::of_products(pairs).is_ok_and(|total| total.positive == total.negative);
                 if zero {
                     pairs[0].0 * pairs[0].1 + pairs[1].0 * pairs[1].1
                 } else {
@@ -8624,7 +8648,7 @@ mod tests {
             );
             let (a, b, c, d) = (a as f32, b as f32, c as f32, d as f32);
             let pairs = [(f64::from(a), f64::from(b)), (-f64::from(c), f64::from(d))];
-            let want: f32 = Total::of_products(pairs.into_iter())
+            let want: f32 = Total::of_products(pairs)
                 .map_or_else(|special| special as f32, |total| total.rounded());
             let want = signed(f64::from(want), pairs) as f32;
             let got = difference_of_products_f32(a, b, c, d);
@@ -8719,7 +8743,7 @@ mod tests {
                     (-top, 2.0 * half),
                     (-half, half),
                 ];
-                let (negative, _, _) = Total::of_products(pairs.into_iter()).unwrap().difference();
+                let (negative, _, _) = Total::of_products(pairs).unwrap().difference();
                 assert!(!negative, "hypot({x:e}, {y:e}) overflowed");
                 return;
             }
@@ -8759,7 +8783,7 @@ mod tests {
                     (-top, 2.0 * half),
                     (-half, half),
                 ];
-                let (negative, _, _) = Total::of_products(pairs.into_iter()).unwrap().difference();
+                let (negative, _, _) = Total::of_products(pairs).unwrap().difference();
                 assert!(!negative, "hypot({x:e}, {y:e}) overflowed");
                 return;
             }

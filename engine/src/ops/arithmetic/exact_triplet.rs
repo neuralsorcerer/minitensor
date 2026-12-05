@@ -858,7 +858,7 @@ mod tests {
     }
 
     fn total(value: u64) -> Total {
-        Total::of_wide([value as f64].into_iter()).expect("finite")
+        Total::of_wide([value as f64]).expect("finite")
     }
 
     #[test]

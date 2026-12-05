@@ -621,7 +621,7 @@ impl Roots {
         let differences: Vec<_> = (others.iter().zip(&self.squares))
             .map(|(other, square)| {
                 square.as_ref()?;
-                let total = Total::of_wide([x[k], -other.row[k], other.shift].into_iter());
+                let total = Total::of_wide([x[k], -other.row[k], other.shift]);
                 let (negative, limbs, least) = total.expect("finite parts").difference();
                 limbs
                     .iter()
