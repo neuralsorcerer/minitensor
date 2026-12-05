@@ -17,29 +17,6 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Where `softplus(z)` becomes `z` to within float64.
-///
-/// Not the float32 threshold. Above `z` the term dropped is
-/// `log1p(exp(-z))`, and how much that matters depends on the resolution of
-/// the `z` it is being dropped from: at 20 it is a thousandth of a float32
-/// ulp and 580,000 float64 ulps. The scalar rearrangement this replaces used
-/// the float32 figure for both, so `logsigmoid(-25.0)` in float64 came back
-/// as exactly -25.0 where the value is -25.000000000013838. At 40 the term is
-/// six ten-thousandths of a float64 ulp, and `exp(40)` is nowhere near the
-/// overflow the threshold exists to avoid.
-const SOFTPLUS_THRESHOLD_F64: f64 = 40.0;
-
-/// `-log(sigmoid(x))` for one float64, which is `softplus(-x)`.
-#[inline]
-pub(crate) fn neg_log_sigmoid_f64(x: f64) -> f64 {
-    let z = -x;
-    if z > SOFTPLUS_THRESHOLD_F64 {
-        z
-    } else {
-        z.exp().ln_1p()
-    }
-}
-
 /// Whether reading the axes in `order` leaves the elements in the same linear
 /// order they are already in -- in which case the reordering is a relabelling
 /// and not a copy.

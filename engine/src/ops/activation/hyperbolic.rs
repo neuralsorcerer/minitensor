@@ -7,6 +7,7 @@
 use super::*;
 use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
 use crate::ops::arithmetic::exact_sum::{Activation, activation_values};
+use crate::ops::arithmetic::extended::Pair;
 use crate::ops::simd::F32Kernel;
 use crate::ops::util::check_dim;
 use crate::{
@@ -350,35 +351,6 @@ macro_rules! float_unary_kernel {
                 offered.unwrap_or_else(|| {
                     unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, $f)
                 }),
-                DataType::$dtype,
-                tensor.device(),
-            ))
-        }
-    };
-}
-
-/// Same as [`float_unary_kernel!`] but for activations that take extra runtime
-/// parameters (e.g. `alpha`, `beta`). The generated function exposes the
-/// parameters after `output_data`, and the mapping closure captures them from
-/// scope. Only usable when a single closure covers the whole tensor — kernels
-/// that select between closures once (like `gelu`'s `approximate` branch) must
-/// stay hand-written so the branch is not pushed into the per-element loop.
-macro_rules! float_unary_kernel_param {
-    ($name:ident, $accessor:ident, $ty:ty, $dtype:ident, $tyname:literal,
-     ($($pname:ident : $pty:ty),* $(,)?), $f:expr) => {
-        pub(crate) fn $name(
-            tensor: &Tensor,
-            $($pname: $pty),*
-        ) -> Result<TensorData> {
-            let input_data = tensor.data().$accessor().ok_or_else(|| {
-                MinitensorError::internal_error(concat!(
-                    "Failed to get ",
-                    $tyname,
-                    " slice from input tensor"
-                ))
-            })?;
-            Ok(TensorData::from_vec::<$ty>(
-                unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, $f),
                 DataType::$dtype,
                 tensor.device(),
             ))
@@ -806,41 +778,12 @@ pub(crate) fn softplus_f32(tensor: &Tensor, beta: f32, threshold: f32) -> Result
     }
 }
 
-float_unary_kernel_param!(
-    softplus_f64,
-    as_f64_slice,
-    f64,
-    Float64,
-    "f64",
-    (beta: f64, threshold: f64),
-    |val: f64| {
-        let scaled = beta * val;
-        if scaled > threshold {
-            val
-        } else {
-            // `max(v, 0) + log1p(exp(-|v|))`, whose exponential cannot
-            // overflow; as `log1p(exp(v))` it was infinite past 709.
-            let rising = if scaled > 0.0 { scaled } else { 0.0 };
-            let decay = (-scaled.abs()).exp();
-            let soft = rising + decay.ln_1p();
-            // The rounding of `beta * x`, which the exponential turns into
-            // `|beta * x|` ulps of the tail -- 29 at `beta = 0.7` -- taken
-            // back out through softplus's slope, the logistic. Zero for a
-            // `beta` of one, or of any power of two.
-            let rounding = if scaled.abs() < 1e300 {
-                crate::ops::simd::product_error::<false>(beta, val, scaled)
-            } else {
-                0.0
-            };
-            let slope = if scaled > 0.0 {
-                1.0 / (1.0 + decay)
-            } else {
-                decay / (1.0 + decay)
-            };
-            (soft + rounding * slope) / beta
-        }
-    }
-);
+/// `log(1 + e^(beta x)) / beta` in float64, and `x` itself where `beta x`
+/// passes `threshold`: each value the float nearest the exact one, `beta x`
+/// taken exactly; see [`activation_values`].
+pub(crate) fn softplus_f64(tensor: &Tensor, beta: f64, threshold: f64) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Softplus { beta, threshold })
+}
 
 pub(crate) fn gelu_f32(tensor: &Tensor, approximate: bool) -> Result<TensorData> {
     // Both variants are vectorized (`ops::simd::transcendental`); the
@@ -939,36 +882,32 @@ pub(crate) fn elu_f32(tensor: &Tensor, alpha: f64) -> Result<TensorData> {
     scaled_expm1_unit_f32(tensor, 1.0, alpha)
 }
 
-float_unary_kernel_param!(
-    elu_f64,
-    as_f64_slice,
-    f64,
-    Float64,
-    "f64",
-    (alpha: f64),
-    |x: f64| {
-        // `exp_m1`, not `exp() - 1`: near zero the subtraction cancels every
-        // digit, and `elu(-1e-8)` in float32 came out as exactly 0.
-        if x > 0.0 { x } else { alpha * x.exp_m1() }
-    }
-);
-
-pub(crate) fn selu_f32(tensor: &Tensor) -> Result<TensorData> {
-    const ALPHA: f64 = 1.673_263_242_354_377_2;
-    const SCALE: f64 = 1.050_700_987_355_480_5;
-    scaled_expm1_unit_f32(tensor, SCALE, SCALE * ALPHA)
+/// `x` above zero and `alpha (e^x - 1)` at and below it, in float64, each
+/// value the float nearest the exact one; see [`activation_values`].
+pub(crate) fn elu_f64(tensor: &Tensor, alpha: f64) -> Result<TensorData> {
+    let (alpha, scale) = (Pair(alpha, 0.0), Pair(1.0, 0.0));
+    activation_f64(tensor, Activation::Elu { alpha, scale })
 }
 
-float_unary_kernel!(selu_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
-    const ALPHA: f64 = 1.673_263_242_354_377_2;
-    const SCALE: f64 = 1.050_700_987_355_480_5;
-    if x > 0.0 {
-        SCALE * x
-    } else {
-        // `exp_m1`, as for `elu`.
-        SCALE * ALPHA * x.exp_m1()
-    }
-});
+/// SELU's constants, `1.6732632423543772848170429916717` and
+/// `1.0507009873554804934193349852946`, each as the float nearest it and the
+/// float nearest what that leaves: within 2^-109 of each.
+const SELU_ALPHA: Pair = Pair(1.673_263_242_354_377_2, 1.065_722_254_771_753_1e-16);
+const SELU_SCALE: Pair = Pair(1.050_700_987_355_480_5, 3.987_484_766_715_414_4e-17);
+
+pub(crate) fn selu_f32(tensor: &Tensor) -> Result<TensorData> {
+    let (alpha, scale) = (SELU_ALPHA.0, SELU_SCALE.0);
+    scaled_expm1_unit_f32(tensor, scale, scale * alpha)
+}
+
+/// `scale x` above zero and `scale alpha (e^x - 1)` at and below it, in
+/// float64, each value the float nearest the exact one for the constants to
+/// some 106 bits, not their float64 roundings, which left half the values an
+/// ulp off; see [`activation_values`].
+pub(crate) fn selu_f64(tensor: &Tensor) -> Result<TensorData> {
+    let (alpha, scale) = (SELU_ALPHA, SELU_SCALE);
+    activation_f64(tensor, Activation::Elu { alpha, scale })
+}
 
 vector_f32!(
     /// Vectorized. Also fixes the negative tail: the scalar form was
@@ -990,11 +929,17 @@ vector_f32!(
 /// the subnormals, and a negative zero at `-inf`, the limit; see
 /// [`activation_values`].
 pub(crate) fn silu_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Silu)
+}
+
+/// `kind` of a float64 tensor, each value the float nearest the exact one;
+/// see [`activation_values`].
+pub(crate) fn activation_f64(tensor: &Tensor, kind: Activation) -> Result<TensorData> {
     let input = tensor.data().as_f64_slice().ok_or_else(|| {
         MinitensorError::internal_error("Failed to get f64 slice from input tensor")
     })?;
     Ok(TensorData::from_vec::<f64>(
-        activation_values(input, Activation::Silu),
+        activation_values(input, kind),
         DataType::Float64,
         tensor.device(),
     ))

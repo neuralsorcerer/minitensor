@@ -19,8 +19,8 @@ use super::*;
 use crate::{
     autograd::{ActivationUnitBackward, with_grad_fn},
     error::{MinitensorError, Result},
-    ops::map::{EXPENSIVE_PAR_THRESHOLD, unary_map, unary_map_threshold},
-    ops::util::neg_log_sigmoid_f64,
+    ops::arithmetic::exact_sum::Activation,
+    ops::map::unary_map,
     tensor::{DataType, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -381,30 +381,6 @@ unit_grad_kernel!(
     }
 );
 
-/// `x * tanh(softplus(x))` in float64. Smooth, non-monotonic, and
-/// self-regularising: it keeps a small negative tail instead of clipping it to
-/// zero.
-///
-/// `tanh(log(1 + e))` is `n / (n + 2)` with `n = e * (e + 2)` and
-/// `e = exp(x)`, so the whole unit is one exponential rather than an
-/// exponential, a `ln_1p` and a `tanh` -- the three of them cost over ten
-/// times what the rest of a pass does. The ratio has no cancellation: both
-/// terms are positive. Past `x = 20` the factor is 1 to within float64
-/// rounding, and `n` would be on its way to overflowing.
-#[inline(always)]
-fn mish_wide(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else if x.is_infinite() {
-        // `-inf * 0` at the bottom; the limit is 0.
-        -0.0
-    } else {
-        let e = x.exp();
-        let n = e * (e + 2.0);
-        x * (n / (n + 2.0))
-    }
-}
-
 /// `tanh(sp) + x * sech^2(sp) * sigmoid(x)`, where `sp = softplus(x)` and
 /// `d(sp)/dx = sigmoid(x)`. Through the same `n = e * (e + 2)` the value uses:
 /// `tanh(sp) = n / (n + 2)`, `sech^2(sp) = 4 (n + 1) / (n + 2)^2` and
@@ -598,12 +574,21 @@ plain_unit!(
     HARDSWISH_D,
     "`x * hardsigmoid(x)`: `silu` with the exponential replaced by three straight lines."
 );
-plain_unit!(
-    tanhshrink,
-    TANHSHRINK,
-    TANHSHRINK_D,
-    "`x - tanh(x)`, what `tanh` leaves behind."
-);
+/// `x - tanh(x)`, what `tanh` leaves behind.
+///
+/// Written out rather than declared with `plain_unit!` so that float64 values
+/// come from [`activation_f64`], each the float nearest the exact one; the
+/// gradient is the unit one, attached the way every other unit attaches it.
+pub fn tanhshrink(tensor: &Tensor) -> Result<Tensor> {
+    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
+        return crate::ops::util::narrowed(tensor, tanhshrink(&widened));
+    }
+    let output_data = match tensor.dtype() {
+        DataType::Float64 => activation_f64(tensor, Activation::Tanhshrink)?,
+        _ => unit_forward_data(tensor, "tanhshrink", TANHSHRINK.0, TANHSHRINK.1, [0.0; 2])?,
+    };
+    unary_unit_from_data!(tensor, "tanhshrink", output_data, TANHSHRINK_D, [0.0; 2])
+}
 /// `x * tanh(softplus(x))`: smooth, non-monotonic, and keeps a small negative
 /// tail.
 ///
@@ -616,16 +601,7 @@ pub fn mish(tensor: &Tensor) -> Result<Tensor> {
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => mish_f32(tensor)?,
-        DataType::Float64 => {
-            let input = tensor.data().as_f64_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f64 slice from input tensor")
-            })?;
-            TensorData::from_vec::<f64>(
-                unary_map(input, mish_wide),
-                DataType::Float64,
-                tensor.device(),
-            )
-        }
+        DataType::Float64 => activation_f64(tensor, Activation::Mish)?,
         other => {
             return Err(MinitensorError::invalid_operation(format!(
                 "mish is only supported for floating point tensors, got {other}"
@@ -662,18 +638,7 @@ pub fn logsigmoid(tensor: &Tensor) -> Result<Tensor> {
                 }
             })?
         },
-        DataType::Float64 => {
-            let input = tensor.data().as_f64_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f64 slice from input tensor")
-            })?;
-            TensorData::from_vec::<f64>(
-                unary_map_threshold(input, EXPENSIVE_PAR_THRESHOLD, |x: f64| {
-                    -neg_log_sigmoid_f64(x)
-                }),
-                DataType::Float64,
-                tensor.device(),
-            )
-        }
+        DataType::Float64 => activation_f64(tensor, Activation::LogSigmoid)?,
         other => {
             return Err(MinitensorError::invalid_operation(format!(
                 "logsigmoid is only supported for floating point tensors, got {other}"

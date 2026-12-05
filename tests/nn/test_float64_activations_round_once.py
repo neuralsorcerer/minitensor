@@ -4,12 +4,13 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""float64 `sigmoid`, `tanh` and `silu`, against exact values.
+"""The float64 activations, against exact values.
 
-Through the platform's `tanh` and a float64 formula, a quarter of `tanh`'s
-values and four in ten of `sigmoid`'s and `silu`'s were an ulp or two from the
-float nearest the exact one. Each is now that float, out to the subnormals
-and the ends where it is one, zero or `x` itself.
+Through the platform's `tanh` and float64 formulas, a quarter of `tanh`'s
+values and four in ten of `sigmoid`'s and `silu`'s were an ulp or two from
+the float nearest the exact one, a third of `mish`'s and half of `selu`'s up
+to three, and `tanhshrink` up to eleven. Each is now that float, out to the
+subnormals and the ends where it is a limit or `x` itself.
 """
 
 from __future__ import annotations
@@ -78,12 +79,96 @@ def _silu(x: float) -> Fraction:
     return Fraction(x) * _sigmoid(x)
 
 
-_EXACT = {"sigmoid": _sigmoid, "tanh": _tanh, "silu": _silu}
+def _log1p(z: Decimal) -> Decimal:
+    """`log(1 + z)`, by its series where `z` is small enough that `1 + z`
+    would round its digits away."""
+
+    if abs(z) >= Decimal(10) ** -20:
+        return (1 + z).ln()
+    term, total, n = z, z, 1
+    while term != 0 and abs(term) > abs(total) * Decimal(10) ** -90:
+        n += 1
+        term = -term * z * (n - 1) / n
+        total += term
+    return total
+
+
+def _softplus(x: float, beta: float = 1.0, threshold: float = math.inf) -> Fraction:
+    if beta * x > threshold:
+        return Fraction(x)
+    s = Decimal(beta) * Decimal(x)
+    if s > 0:
+        value = s + _log1p((-s).exp())
+    else:
+        value = _log1p(s.exp())
+    return Fraction(value) / Fraction(beta)
+
+
+def _logsigmoid(x: float) -> Fraction:
+    return -_softplus(-x, 1.0, float("inf"))
+
+
+# SELU's constants, to the digits that define them.
+_SELU = (
+    Fraction(Decimal("1.0507009873554804934193349852946")),
+    Fraction(Decimal("1.6732632423543772848170429916717")),
+)
+
+
+def _elu(x: float, alpha: float = 1.0, scale: float = 1.0) -> Fraction:
+    if x > 0:
+        return Fraction(scale) * Fraction(x)
+    return Fraction(scale) * Fraction(alpha) * Fraction(_expm1(Decimal(x)))
+
+
+def _mish(x: float) -> Fraction:
+    w = Fraction(Decimal(x).exp())
+    n = w * (w + 2)
+    return Fraction(x) * n / (n + 2)
+
+
+def _tanhshrink(x: float) -> Fraction:
+    if abs(x) > 400:
+        # `x - 1 + 2 / (e^2x + 1)`: a positive part far below any gap, which
+        # breaks a tie at `x - 1` upwards.
+        sign = 1 if x > 0 else -1
+        return sign * (Fraction(abs(x)) - 1 + Fraction(1, 10**400))
+    if abs(x) < 1e-5:
+        # The series, exactly: the subtraction would leave the terms' error.
+        t = Fraction(x)
+        return t**3 / 3 - 2 * t**5 / 15 + 17 * t**7 / 315 - 62 * t**9 / 2835
+    return Fraction(x) - _tanh(x)
+
+
+_EXACT = {
+    "sigmoid": _sigmoid,
+    "tanh": _tanh,
+    "silu": _silu,
+    "softplus": _softplus,
+    "softplus_half": lambda x: _softplus(x, 0.5, 10.0),
+    "softplus_three": lambda x: _softplus(x, 3.0, 20.0),
+    "logsigmoid": _logsigmoid,
+    "elu": _elu,
+    "elu_third": lambda x: _elu(x, 0.3),
+    "selu": lambda x: _elu(x, _SELU[1], _SELU[0]),
+    "mish": _mish,
+    "tanhshrink": _tanhshrink,
+}
 _OURS = {
     "sigmoid": lambda t: t.sigmoid(),
     "tanh": lambda t: t.tanh(),
     "silu": F.silu,
+    "softplus": F.softplus,
+    "softplus_half": lambda t: F.softplus(t, beta=0.5, threshold=10.0),
+    "softplus_three": lambda t: F.softplus(t, beta=3.0, threshold=20.0),
+    "logsigmoid": F.logsigmoid,
+    "elu": F.elu,
+    "elu_third": lambda t: F.elu(t, alpha=0.3),
+    "selu": F.selu,
+    "mish": F.mish,
+    "tanhshrink": F.tanhshrink,
 }
+_ALL = list(_EXACT)
 
 
 def _check(name: str, values) -> None:
@@ -96,14 +181,14 @@ def _check(name: str, values) -> None:
         assert g == w and math.copysign(1, g) == math.copysign(1, w), (name, a, g, w)
 
 
-@pytest.mark.parametrize("name", ["sigmoid", "tanh", "silu"])
+@pytest.mark.parametrize("name", _ALL)
 def test_random_values_are_the_nearest_floats(name):
     rng = np.random.default_rng(len(name))
     _check(name, rng.uniform(-40, 40, 3000))
     _check(name, rng.standard_normal(2000) * 3)
 
 
-@pytest.mark.parametrize("name", ["sigmoid", "tanh", "silu"])
+@pytest.mark.parametrize("name", _ALL)
 def test_small_values(name):
     rng = np.random.default_rng(7)
     _check(name, rng.choice([-1.0, 1.0], 400) * 2.0 ** rng.uniform(-60, -1, 400))
@@ -113,10 +198,12 @@ def test_small_values(name):
 def test_sigmoid_and_silu_into_the_subnormals():
     rng = np.random.default_rng(11)
     tail = rng.uniform(-765, -690, 600)
-    _check("sigmoid", tail)
-    _check("silu", tail)
+    for name in ["sigmoid", "silu", "mish", "softplus", "elu_third", "selu"]:
+        _check(name, tail)
     _check("sigmoid", [-708.0, -708.5, -744.0, -745.0, -745.1, -745.2, -746.0])
     _check("silu", [-700.0, -740.0, -745.0, -750.0, -752.0, -755.0, -760.0])
+    _check("logsigmoid", rng.uniform(690, 760, 300))
+    _check("softplus_half", rng.uniform(-1500, -1380, 200))
 
 
 @pytest.mark.parametrize(
@@ -125,6 +212,13 @@ def test_sigmoid_and_silu_into_the_subnormals():
         ("sigmoid", [37.4, 37.43, 37.5, 38.0, 700.0, -36.7, -37.5]),
         ("tanh", [19.0, 19.06, 19.07, 19.5, 30.0, -19.06, -19.5]),
         ("silu", [38.0, 38.12, 38.2, 39.0, 600.0, -38.0, -39.0]),
+        ("softplus", [19.9, 20.0, 20.1, -36.0, -700.0, -709.0, -2980.0, -3000.0]),
+        ("softplus_three", [6.6, 6.67, 6.7, 236.0, 237.0, -240.0, -993.0]),
+        ("logsigmoid", [-36.0, -708.9, -709.0, -800.0, 36.0, 745.0, 745.3]),
+        ("elu", [-36.0, -37.5, -708.0, -709.5, -800.0, 1e300]),
+        ("selu", [-36.0, -37.5, -708.0, -709.5, -800.0, 1e300, 1.0]),
+        ("mish", [19.0, 19.9, 20.0, -700.0, -760.0, -36.0]),
+        ("tanhshrink", [19.0, 19.5, 2.0**53, 2.0**53 + 2, 2.0**54, -19.5, 1e-110]),
     ],
 )
 def test_where_the_value_meets_its_limit(name, points):
