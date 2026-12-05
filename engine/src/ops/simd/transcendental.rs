@@ -895,13 +895,23 @@ fn exp_diff_wide_avx2(input: &[f32], shift: &[f32], out: &mut [f64]) {
 /// directions (`2^128` is already infinity and `2^-150` already zero), so
 /// nothing representable reaches it.
 ///
+/// Swept over every float32 input, one rounded otherwise than `2^x` does:
+/// `x = -150`, whose power is the halfway point between zero and the least
+/// subnormal and goes to zero, the even one, where the product's rounding
+/// lands a hair above it. A select puts it back.
+///
 /// It is kept separate from `exp_shifted_wide_block` rather than merged into
 /// an `a*x - b` form: `softmax` spends about half its time in the shifted
 /// one, and a runtime multiply by 1.0 is not a constant the compiler can fold
 /// away.
 #[inline(always)]
 fn exp_scaled_one<const FMA: bool>(x: f32, ln_base: f64, _unused: f64) -> f32 {
-    exp_core::<FMA>(x as f64 * ln_base) as f32
+    let y = exp_core::<FMA>(x as f64 * ln_base) as f32;
+    if x == -150.0 && ln_base == std::f64::consts::LN_2 {
+        0.0
+    } else {
+        y
+    }
 }
 
 /// `expm1` in float64.

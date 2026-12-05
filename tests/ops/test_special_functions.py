@@ -411,10 +411,10 @@ def test_exp2_of_an_integer_is_that_power_exactly():
 
 
 def test_exp2_at_the_ends_of_the_range():
-    # Past float32's range in both directions, and at the one input where this
-    # and a correctly rounded `exp2` disagree: `2^-150` is exactly half of the
-    # smallest subnormal, so the correct answer is 0 by round-half-to-even and
-    # the kernel's float64 product lands a hair above the tie.
+    # Past float32's range in both directions, and at the one input where the
+    # kernel's float64 product alone would round otherwise: `2^-150` is exactly
+    # half of the smallest subnormal, so the correct answer is 0 by
+    # round-half-to-even, where the product lands a hair above the tie.
     ends = np.array(
         [128.0, 129.0, 1e30, np.inf, -np.inf, -200.0, -1e30], dtype=np.float32
     )
@@ -425,8 +425,9 @@ def test_exp2_at_the_ends_of_the_range():
     np.testing.assert_array_equal(mt.exp2(mt.from_numpy(ends)).numpy(), want)
     assert np.isnan(mt.exp2(mt.from_numpy(np.array([np.nan], "float32"))).numpy()[0])
 
-    at_the_tie = mt.exp2(mt.from_numpy(np.array([-150.0], "float32"))).numpy()[0]
-    assert at_the_tie in (0.0, np.float32(2.0) ** -149)
+    at_the_tie = mt.exp2(mt.from_numpy(np.array([-150.0, 150.0], "float32"))).numpy()
+    assert at_the_tie[0] == 0.0 and not np.signbit(at_the_tie[0])
+    assert at_the_tie[1] == np.inf
 
 
 @pytest.mark.parametrize("size", [1, 7, 8, 1023, 100_000])

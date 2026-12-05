@@ -170,11 +170,11 @@ unit_grad_kernel!(
 /// it replaces, not less. Swept over all 2^32 float32 inputs against
 /// `(x as f64).exp2() as f32`: `exp2f` misses 168,364, the kernel misses one.
 ///
-/// That one is `exp2(-150)`, and it is the tie itself. `2^-150` is exactly
-/// half of `2^-149`, the smallest float32 subnormal, so the correctly rounded
-/// answer is zero by round-half-to-even; the float64 product lands a hair
-/// above the tie and rounds up to `2^-149` instead. Both are the same distance
-/// from an answer that underflowed either way.
+/// That one was `exp2(-150)`, the tie itself. `2^-150` is exactly half of
+/// `2^-149`, the smallest float32 subnormal, so the correctly rounded answer
+/// is zero by round-half-to-even; the float64 product lands a hair above the
+/// tie and rounded up to `2^-149`. The kernel now puts that input back to
+/// zero.
 ///
 /// It is also about 3x faster.
 ///
