@@ -341,8 +341,9 @@
 //! to 1 ulp wants a segmented table with a polynomial per segment, which is a
 //! different piece of work from anything in this file.
 //!
-//! `erfc` is untouched: it needs relative accuracy out where `erf` has
-//! saturated, so it wants the high branch extended rather than reused.
+//! `erfc` needs relative accuracy out where `erf` has saturated: it takes the
+//! high branch's `erfc` itself, never `1 - erf`, and that branch's
+//! exponential to float64's own accuracy.
 
 use crate::ops::activation::slope_zeros;
 use std::mem::MaybeUninit;
@@ -523,20 +524,6 @@ const B12: f64 = -44.66697822274648;
 const B13: f64 = 22.563581018752625;
 const B14: f64 = -5.130091355864232;
 
-/// `exp(r) - 1 = r * (E1 + r*(E2 + ...))` for `|r| <= ln2/2`.
-///
-/// Only degree 7, far shorter than [`expm1_poly`], because this one is used
-/// solely inside erf's high branch where its error reaches the result damped
-/// by `erfc/erf <= 0.0047`. Degree 6 already suffices; 7 is the usual spare
-/// term.
-const E1: f64 = 1.0;
-const E2: f64 = 0.5;
-const E3: f64 = 0.16666666666666666;
-const E4: f64 = 0.041666666666666664;
-const E5: f64 = 0.008333333333333333;
-const E6: f64 = 0.001388888888888889;
-const E7: f64 = 0.0001984126984126984;
-
 /// The two branch values `erf` and `erfc` are assembled from, for the clamped
 /// `a = |x|`: `erf(a)` on `[0,2]` and `erfc(a)` on `(2,6]`.
 ///
@@ -587,14 +574,11 @@ fn erf_parts<const FMA: bool>(a: f64) -> (f64, f64) {
     let f3 = fma_or::<FMA>(u2, B14, e6);
     let pb = fma_or::<FMA>(u8, fma_or::<FMA>(u4, f3, f2), fma_or::<FMA>(u4, f1, f0));
 
+    // `exp(-t)` to float64's own accuracy: `erfc` and GELU's tail take it
+    // whole, undamped by any `1 - erfc`, and a seventh-degree series that
+    // left a relative 2^-28 misrounded one float32 `erfc` in two hundred.
     let (two_pow_n, r) = reduce_exp::<FMA>(-t);
-    let mut s = fma_or::<FMA>(r, E7, E6);
-    s = fma_or::<FMA>(r, s, E5);
-    s = fma_or::<FMA>(r, s, E4);
-    s = fma_or::<FMA>(r, s, E3);
-    s = fma_or::<FMA>(r, s, E2);
-    s = fma_or::<FMA>(r, s, E1);
-    let exp_neg_t = two_pow_n * fma_or::<FMA>(r, s, 1.0);
+    let exp_neg_t = two_pow_n * (1.0 + expm1_poly::<FMA>(r));
     // `high` is erfc(a), not erf(a): the subtraction from 1 is left to the
     // caller so that callers who want the small quantity never do it.
     let high = exp_neg_t * pb;
