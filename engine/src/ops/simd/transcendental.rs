@@ -207,8 +207,8 @@
 //!
 //! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
 //! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sigmoid`, `silu`,
-//! `mish`, `softplus`, `-logsigmoid`, `erf`, `erfc` and the exact GELU look
-//! at each float64 before narrowing it. One within [`HALFWAY_SLACK`] float64
+//! `mish`, `softplus`, `-logsigmoid`, `erf`, `erfc` and both GELUs look at
+//! each float64 before narrowing it. One within [`HALFWAY_SLACK`] float64
 //! ulps of a float32 halfway point -- for `erfc` and GELU, [`ERFC_SLACK`] --
 //! marks its lane, and a block with a marked lane redoes just those lanes
 //! through `activation_value_f32`, which rounds the exact value to float32
@@ -251,7 +251,9 @@
 //! 127,576,760 (`erff`, 2.97%) and 19,954,784 (`erfcf`, 0.465%). The exact
 //! GELU, `x erfc(-x / √2) / 2` from the same `erfc`, narrowed as it came
 //! rounded 13 inputs the wrong way, all but one below zero, where its
-//! float64 lies up to some 3900 ulps out.
+//! float64 lies up to some 3900 ulps out. The tanh form's float64 lies
+//! within 80 ulps of its exact value, its two constants rounded to floats
+//! among them, and was never out; it takes the check all the same.
 //!
 //! These claims are checked exhaustively rather than sampled, by the ignored
 //! tests at the bottom of this file; the ordinary tests re-check a spread of
@@ -676,8 +678,9 @@ fn gelu_erf_wide<const FMA: bool>(x: f32) -> f64 {
 /// `1 + tanh(v) ~ 1e-87`, and the `x` that produces it is about -14.
 const GELU_TANH_LIMIT: f64 = 100.0;
 
-/// Tanh-approximation GELU:
-/// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`.
+/// Tanh-approximation GELU in float64,
+/// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, within 80 ulps of
+/// its exact value: its constants are the floats nearest them.
 ///
 /// Written as `x * e/(e+1)` with `e = exp(2v)`, which is the same function
 /// with the cancellation taken out: `1 + tanh(v)` collapses to zero for
@@ -685,7 +688,7 @@ const GELU_TANH_LIMIT: f64 = 100.0;
 /// intact. The old scalar path computed `1 + tanhf(v)` in float32 and returned
 /// exactly 0 from about `x = -5.5` down.
 #[inline(always)]
-fn gelu_tanh_one<const FMA: bool>(x: f32) -> f32 {
+fn gelu_tanh_wide<const FMA: bool>(x: f32) -> f64 {
     const COEFF: f64 = 0.7978845608028654; // sqrt(2/pi)
     const CUBIC: f64 = 0.044715;
     let xd = x as f64;
@@ -698,11 +701,11 @@ fn gelu_tanh_one<const FMA: bool>(x: f32) -> f32 {
     // limit, 0, rather than the `-inf * 0` the product would make. NaN fails
     // the comparison and carries through the other way.
     if inner < -GELU_TANH_LIMIT {
-        0.0f64.copysign(xd) as f32
+        0.0f64.copysign(xd)
     } else if xd.abs() < TINY_HALF {
-        half_above(xd) as f32
+        half_above(xd)
     } else {
-        (xd * (e / (e + 1.0))) as f32
+        xd * (e / (e + 1.0))
     }
 }
 
@@ -2637,11 +2640,12 @@ checked_block_kernel!(
     |x| activation_value_f32(x, Activation::Gelu),
     ERFC_SLACK
 );
-block_kernel!(
+checked_block_kernel!(
     gelu_tanh_block,
-    gelu_tanh_one,
+    gelu_tanh_wide,
     gelu_tanh_block_avx512,
-    gelu_tanh_block_avx2
+    gelu_tanh_block_avx2,
+    |x| activation_value_f32(x, Activation::GeluTanh)
 );
 block_kernel2!(
     tanh_backward_block,
@@ -3858,12 +3862,6 @@ mod tests {
     /// value for the kernels that check for float32 halfway points, and the
     /// float64 routine rounded once for the rest.
     fn reference(op: Op, x: f32) -> f32 {
-        // The tanh GELU is `x` times a factor that vanishes as `x -> -inf`;
-        // the limit there is a negative zero, not the `-inf * 0` its formula
-        // below would form.
-        if x == f32::NEG_INFINITY && matches!(op, Op::GeluTanh) {
-            return -0.0;
-        }
         let xd = x as f64;
         let kind = match op {
             Op::Tanh => Activation::Tanh,
@@ -3890,15 +3888,7 @@ mod tests {
             Op::Erf => Activation::Erf,
             Op::Erfc => Activation::Erfc,
             Op::GeluErf => Activation::Gelu,
-            // The tanh GELU reference is written cancellation-free, matching
-            // the kernel: `0.5*(1 + tanh(v))` is the logistic `1/(1 +
-            // exp(-2v))`. Spelling it the naive way would make the
-            // *reference* the inaccurate side of the comparison in the
-            // negative tail.
-            Op::GeluTanh => {
-                let inner = 0.7978845608028654 * (xd + 0.044715 * xd * xd * xd);
-                return (xd / (1.0 + (-2.0 * inner).exp())) as f32;
-            }
+            Op::GeluTanh => Activation::GeluTanh,
             Op::Cbrt => return xd.cbrt() as f32,
             Op::Sin => return xd.sin() as f32,
             Op::Cos => return xd.cos() as f32,
@@ -3924,13 +3914,14 @@ mod tests {
     /// to within an ulp: the float32 nearest the exact value for the kernels
     /// that check for halfway points, and the float64 routine rounded once
     /// for `cbrt` and the trigonometric kernels.
-    fn bit_exact_ops() -> [Op; 26] {
+    fn bit_exact_ops() -> [Op; 27] {
         [
             Op::Cbrt,
             Op::Tanh,
             Op::Erf,
             Op::Erfc,
             Op::GeluErf,
+            Op::GeluTanh,
             Op::Exp,
             Op::Exp2,
             Op::Atanh,
@@ -4086,9 +4077,9 @@ mod tests {
     }
 
     #[test]
-    fn tanh_gelu_and_the_arcsines_stay_within_one_ulp() {
+    fn the_arcsines_stay_within_one_ulp() {
         let xs = sample_inputs();
-        for op in [Op::GeluTanh, Op::Asin, Op::Acos] {
+        for op in [Op::Asin, Op::Acos] {
             for backend in available() {
                 for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
                     let want = reference(op, x);

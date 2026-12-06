@@ -184,7 +184,7 @@ def test_float64_specials():
     "scale", [1.0, -3.0, 1e300, 1e-300, 1.7976931348623157e308, -5e-324]
 )
 def test_float64_slopes_are_the_nearest_floats(scale):
-    xs = _inputs()
+    xs = _inputs() + [0.0, -0.0]
     t = mt.Tensor(np.array(xs, dtype=np.float64), dtype="float64", requires_grad=True)
     y = t.gelu(approximate="none")
     y.backward(mt.Tensor(np.full(len(xs), scale), dtype="float64"))

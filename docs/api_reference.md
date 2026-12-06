@@ -2917,10 +2917,12 @@ assert row_std.shape == (2, 3)
   formed from `erfc`'s continued fraction -- pairs of floats carried with
   their bounds, and whole numbers where a bound does not settle the value.
   As `x * erfc(-x / sqrt(2)) / 2` they were within a few ulps. The tanh
-  form's exponent is carried to twice a double's precision, since its
-  exponential would otherwise turn the rounding of its argument into `x^2`
-  ulps of the answer; it is within a few ulps in float64 down to where the
-  answer leaves the normal floats, and so is its gradient. A float32 `elu` or
+  form, `x / (1 + e^-2u)` for `u = sqrt(2/pi) (x + 0.044715 x^3)` with both
+  constants exact, is the nearest float the same way, and so is its float64
+  gradient, `s + 2x s (1 - s) u'` for `s` that logistic: `e^-2|u|` and `u`
+  as pairs of floats, and whole numbers where a bound does not settle the
+  value -- as about the slope's zero near -0.7525. With its argument carried
+  to twice a double's precision it was within a few ulps. A float32 `elu` or
   `selu` is scaled in float64 before its one narrowing, where scaling an
   `expm1` already rounded to float32 rounded twice.
 - Gradients are taken of the input, in float64, with no difference of
@@ -2935,7 +2937,10 @@ assert row_std.shape == (2, 3)
   `atan`'s, with no `x^2` to overflow past `1e154`. A float32 gradient --
   these, `softplus`'s, `softsign`'s and every unit's below -- is the float32
   nearest its exact value, the incoming gradient's product rounded once with
-  it; a float64 one is within a couple of ulps.
+  it. A float64 one is the float64 nearest the exact product, whatever the
+  incoming gradient's size, for `tanh`, `sigmoid`, `elu`, `selu`, `expm1`,
+  `atanh`, `acosh`, `asinh`, `softplus`, `logsigmoid`, `mish` and
+  `tanhshrink`; for `asin`, `acos` and `atan` it is within a couple of ulps.
 - `silu`'s, `gelu`'s (both forms) and `mish`'s slopes each cross zero a little
   below the origin, as a sum of two terms that cancel there: `s (1 + x s(-x))`
   near -1.2785 for `silu`, `Phi(x) + x phi(x)` near -0.7518 for `gelu`. Formed
@@ -2944,8 +2949,9 @@ assert row_std.shape == (2, 3)
   twenty ulps out -- and a float32 one was now and then an ulp out. Out to
   where the terms make an ulp of themselves more than three of the slope, each
   is now its Taylor series in `x - x0`, with the zero `x0` held to twice
-  float64's precision: a float32 slope is the float32 nearest the exact one,
-  and a float64 one within two ulps about its zero and a few further out.
+  float64's precision: a float32 slope is the float32 nearest the exact one.
+  A float64 slope is the float64 nearest the exact one everywhere, as a pair
+  of floats, and in whole numbers about the zero where the pair cannot say.
 - `hardshrink(input, lambd=0.5)` — zeroes the band `[-lambd, lambd]` and
   leaves the rest where it is; `softshrink(input, lambd=0.5)` zeroes the same
   band but subtracts `lambd` from the rest, so it stays continuous

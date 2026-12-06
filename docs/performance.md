@@ -110,7 +110,7 @@ The table is float32. In float64 the engine has no wider type to compute in
 and round from. Its exponentials, logarithms, hyperbolic functions and their
 inverses, `erf`, `erfc`, and the activations made of them -- `sigmoid`,
 `logsigmoid`, `silu`, `softplus`, `mish`, `elu`, `selu`, `tanhshrink` and
-the exact GELU -- carry each value as a pair of floats and round it once, to
+both forms of GELU -- carry each value as a pair of floats and round it once, to
 the float nearest the exact value; the rest of its transcendentals are scalar
 calls, `cbrt`, `tan`, the inverse circular functions, `atan2` and `pow` the
 more accurate for staying with the engine. Above 512 elements the exact
@@ -170,8 +170,8 @@ pool it averages 9.7-10.9 either way, and its 99th percentile fell from
 
 Accuracy did not pay for the speed. `tanh`, `exp`, `exp2`, `expm1`, `sinh`,
 `cosh`, `log`, `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`,
-`sigmoid`, `silu`, `mish`, `softplus`, `logsigmoid`, `erf`, `erfc` and the
-exact GELU are each the float32 nearest the exact value on **all 2^32
+`sigmoid`, `silu`, `mish`, `softplus`, `logsigmoid`, `erf`, `erfc` and both
+forms of GELU are each the float32 nearest the exact value on **all 2^32
 float32 inputs**, on every dispatch path, checked exhaustively: each computes
 in float64 and narrows once, and a lane whose float64 lies too near a float32
 halfway point for the narrowing to be sure of its side is taken again from

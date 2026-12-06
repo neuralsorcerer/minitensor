@@ -172,8 +172,8 @@ pub(crate) const GELU_ERF: SlopeZero<21> = SlopeZero {
     ],
 };
 
-/// The tanh form's slope, of `sqrt(2/pi) (x + 0.044715 x^3)` with both constants exact as
-/// [`crate::ops::gaussian::tanh_cdf`] carries them, zero near -0.7525.
+/// The tanh form's slope, of `sqrt(2/pi) (x + 0.044715 x^3)` with both
+/// constants exact, zero near -0.7525.
 pub(crate) const GELU_TANH: SlopeZero<23> = SlopeZero {
     root: Pair(-0.7524614220710163, 3.635560509207687e-17),
     span: (-0.45, 0.31),

@@ -11,7 +11,7 @@ use super::shape::{mask_select_into, zip_mask_into};
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
-    ops::activation::{slope_zeros, units::UnitParams},
+    ops::activation::units::UnitParams,
     ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE, activation_slopes},
     ops::arithmetic::extended::Pair,
     tensor::{DataType, Tensor, TensorData},
@@ -118,8 +118,6 @@ pub struct GeluBackward {
     pub input: Tensor,
     pub approximate: bool,
 }
-/// The cubic coefficient of GELU's tanh approximation.
-const GELU_CUBIC_F64: f64 = 0.044_715;
 /// The float32 GELU gradient, through the vectorized kernels.
 ///
 /// Shaped like the forward pass in `ops::activation`: one backend selection,
@@ -174,7 +172,6 @@ impl GradientFunction for GeluBackward {
         // Exact:  d/dx x*Phi(x) = Phi(x) + x*phi(x).
         // Tanh approximation: differentiate 0.5*x*(1 + tanh(c*(x + a*x^3))).
         let approximate = self.approximate;
-        let coeff64 = (2.0f64 / std::f64::consts::PI).sqrt();
 
         // float32 takes the vectorized kernels (`ops::simd::transcendental`),
         // which is a 7.5x saving on what was the most expensive gradient in the
@@ -185,41 +182,14 @@ impl GradientFunction for GeluBackward {
             let grad = gelu_backward_f32(&self.input, grad_output, approximate)?;
             return Ok(single(self.input_id, grad));
         }
-        // The exact form's: each `g gelu'(x)` the float nearest the exact
+        // Either form's: each `g gelu'(x)` the float nearest the exact
         // product.
-        if !approximate {
-            let grad = activation_grad_f64(&self.input, grad_output, Activation::Gelu)?;
-            return Ok(single(self.input_id, grad));
-        }
-
-        // The tanh form, in the same cancellation-free spelling as the
-        // float32 kernel and as the forward pass: `0.5*(1 + tanh(v))` is the
-        // logistic `s`, and `sech^2(v) = 1 - tanh(v)^2` is `4*s*(1 - s)`.
-        // Written the obvious way this gradient was 1% wrong at x = -10 and
-        // lost every digit past that.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "GELU", &move |x: f64| {
-            // The limits, where either formula would form `inf * 0`.
-            if x.is_infinite() {
-                return if x > 0.0 { 1.0 } else { 0.0 };
-            }
-            // About the slope's zero its two terms cancel; there it is its
-            // series instead (see `ops::activation::slope_zeros`).
-            if let Some(slope) = slope_zeros::GELU_TANH.near(x) {
-                return slope;
-            }
-            // Where the density leaves float64's normal range and the slope
-            // does not; see `ops::gaussian`.
-            if x < -20.0
-                && let Some((_, slope)) = crate::ops::gaussian::gelu_tanh_far(x)
-            {
-                return slope;
-            }
-            // `1 - s` is the form at `-x`, which keeps its digits where the
-            // subtraction would cancel them.
-            let s = crate::ops::gaussian::tanh_cdf(x);
-            let sech2 = 4.0 * s * crate::ops::gaussian::tanh_cdf(-x);
-            s + 0.5 * x * sech2 * coeff64 * (1.0 + 3.0 * GELU_CUBIC_F64 * x * x)
-        })?;
+        let kind = if approximate {
+            Activation::GeluTanh
+        } else {
+            Activation::Gelu
+        };
+        let grad = activation_grad_f64(&self.input, grad_output, kind)?;
         Ok(single(self.input_id, grad))
     }
 

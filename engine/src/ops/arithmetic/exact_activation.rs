@@ -88,6 +88,9 @@ pub(crate) enum Activation {
     Erfc,
     /// `x Φ(x)`, `Φ` the normal distribution's: GELU, its exact form.
     Gelu,
+    /// `x / (1 + e^-2u)` for `u = √(2/π) (x + 0.044715 x³)`: GELU, its tanh
+    /// form, `x (1 + tanh(u)) / 2`.
+    GeluTanh,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -154,6 +157,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Erf => erf_value::<FMA>(x),
         Activation::Erfc => erfc_value::<FMA>(x),
         Activation::Gelu => gelu_value::<FMA>(x),
+        Activation::GeluTanh => gelu_tanh_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -1068,6 +1072,64 @@ fn gelu_settled<const FMA: bool>(x: f64) -> Option<f64> {
     settle_scaled(tail, n, 2f64.powi(-93))
 }
 
+/// `√(2/π)` and `√(2/π) 0.044715` as pairs, within 2^-109.8 and 2^-110.2 of
+/// themselves: GELU's tanh form's `u = L x + C x³`; and `3 C` the same way,
+/// for its slope -- three times `C`'s first part does not hold in a float.
+const TANH_LINEAR: Pair = Pair(0.797_884_560_802_865_4, -4.984_654_404_555_46e-17);
+const TANH_CUBIC: Pair = Pair(0.035_677_408_136_300_125, -3.087_574_959_077_657_5e-19);
+const TANH_CUBIC_3: Pair = Pair(0.107_032_224_408_900_37, 6.012_621_416_183_931e-18);
+
+/// GELU's tanh form's `|u| = L m + C m³` for `m = |x|` and its square, exact
+/// as a pair: both terms positive, within some 2^-104 of itself.
+#[inline(always)]
+fn tanh_gelu_argument<const FMA: bool>(m: f64, square: Pair) -> Pair {
+    let cube = square.mul::<FMA>(Pair(m, 0.0));
+    TANH_LINEAR
+        .mul::<FMA>(Pair(m, 0.0))
+        .add(TANH_CUBIC.mul::<FMA>(cube))
+}
+
+one_copy! {
+    /// GELU's tanh form, `x / (1 + r)` above zero and `x r / (1 + r)` below
+    /// it as `p 2^n`, for `r = e^-2|u|`: `2|u|`, at most 753.6, within 2^-94.6
+    /// of itself, and so `r`. From 8 it is `x`, `r` below 2^-71, and from
+    /// -21.6 a negative zero, its size below 2^-1075. Below 2^-500 in size it
+    /// is `x / 2`, and `√(2/π) x² / 2` more, as [`gelu_value`] has it. A NaN
+    /// and a zero are themselves.
+    fn gelu_tanh_value = gelu_tanh_settled(x: f64) -> Option<f64>
+}
+
+/// See [`gelu_tanh_value`].
+#[inline(always)]
+fn gelu_tanh_settled<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() || x == 0.0 || x >= 8.0 {
+        return Some(x);
+    }
+    if x <= -21.6 {
+        return Some(-0.0);
+    }
+    let m = x.abs();
+    if m < 2f64.powi(-500) {
+        return settle_scaled(Pair(x * 2f64.powi(599), 0.0), -600, 2f64.powi(-100));
+    }
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    let v = tanh_gelu_argument::<FMA>(m, square);
+    let (p, n) = exp_split::<FMA>(Pair(-2.0 * v.0, -2.0 * v.1));
+    let (one, f) = (Pair(1.0, 0.0), power_of_two(n));
+    if x > 0.0 {
+        let r = Pair(p.0 * f, p.1 * f);
+        return settle(Pair(x, 0.0).div::<FMA>(one.add(r)), 2f64.powi(-92));
+    }
+    // Below 2^-199, `1 + r` is one within as much.
+    let divisor = if n > -200 {
+        one.add(Pair(p.0 * f, p.1 * f))
+    } else {
+        one
+    };
+    let value = Pair(x, 0.0).mul::<FMA>(p).div::<FMA>(divisor);
+    settle_scaled(value, n, 2f64.powi(-92))
+}
+
 /// `w = 2^k (1 + u)` for a positive `w`, `u` from zero to under one.
 fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
     let k = w.top() - 1;
@@ -1333,7 +1395,39 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(&[([x, 0.5, 1.0, 1.0], 0)], (&[], &[]), &wides, 1.0, round)
         }
+        // `x / (1 + r)` and `x r / (1 + r)` for `r = e^-2|u|`, `2|u|` to as
+        // many limbs as it takes.
+        Activation::GeluTanh => settled(
+            |l| exp_neg(&tanh_gelu_twice_wide(m, l), tanh_gelu_twice(m), l),
+            |parts: &[(f64, i32)]| {
+                let numerator = if x < 0.0 {
+                    times(parts, x)
+                } else {
+                    vec![([x, 1.0, 1.0, 1.0], 0)]
+                };
+                over_one_plus(numerator, parts)
+            },
+        ),
     }
+}
+
+/// Twice GELU's tanh form's `|u|`, `2 √(2/π) (m + 0.044715 m³)` for `m =
+/// |x|`, in floats, within a few ulps.
+fn tanh_gelu_twice(m: f64) -> f64 {
+    2.0 * (TANH_LINEAR.0 * m + TANH_CUBIC.0 * (m * m * m))
+}
+
+/// [`tanh_gelu_twice`] to `l` limbs: `4 / √(2π)` from π's, and `0.044715`
+/// the quotient of whole numbers it is, within a relative 2^-(64 l - 8).
+fn tanh_gelu_twice_wide(m: f64, l: usize) -> Wide {
+    let x = Wide::of(m);
+    let cube = x.times(&x, l + 1).times(&x, l + 1);
+    let cubic = cube.times(&Wide::of(44715.0), l + 1).over(1_000_000, l + 1);
+    let mut two_pi = pi_wide(l + 1);
+    two_pi.e += 1;
+    let mut root = inverse_sqrt_wide(&two_pi, FRAC_1_SQRT_2PI.0, l + 1);
+    root.e += 2;
+    root.times(&x.plus(&cubic, false, l + 1), l)
 }
 
 /// `e^-m²/2 Σ m^2n / (2n + 1)!! / √(2π)`, GELU's `R`, for an `m` above zero
@@ -1622,6 +1716,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Erf => erf_slope::<FMA>(x, g),
         Activation::Erfc => erf_slope::<FMA>(x, -g),
         Activation::Gelu => gelu_slope::<FMA>(x, g),
+        Activation::GeluTanh => gelu_tanh_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -2090,8 +2185,9 @@ one_copy! {
     /// above zero `1 + x φ(x) - erfc(y) / 2`, and below zero `φ(x) (x + F /
     /// √2)` as `p 2^n`, for `F` the fraction at `y = |x| / √2`, near `1 / y`,
     /// which cancels a seventeenth at most. From 9 the slope is one within
-    /// 2^-56.6, and `g` itself; and below -54 a zero of the sign of `-g`,
-    /// the slope times the largest float below 2^-1075 there.
+    /// 2^-56.6, and `g` itself; below -54 a zero of the sign of `-g`, the
+    /// slope times the largest float below 2^-1075 there; and at zero one
+    /// half exactly, `g / 2` rounded once.
     fn gelu_slope = gelu_slope_settled(x: f64, g: f64) -> Option<f64>
 }
 
@@ -2100,6 +2196,10 @@ one_copy! {
 fn gelu_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x >= 9.0 {
         return Some(g);
+    }
+    if x == 0.0 {
+        // A slope of exactly one half: `g / 2` rounded once, a tie to even.
+        return Some(0.5 * g);
     }
     if x <= -54.0 {
         return Some(g * -0.0);
@@ -2132,6 +2232,58 @@ fn gelu_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
         .mul::<FMA>(p.mul::<FMA>(p))
         .mul::<FMA>(bracket);
     times_scaled::<FMA>(slope, 2 * n, g, 2f64.powi(-92))
+}
+
+one_copy! {
+    /// `g gelu'(x)` in GELU's tanh form, `s + 2x s (1 - s) u'` for `s = 1 /
+    /// (1 + e^-2u)` and `u' = √(2/π) (1 + 0.134145 x²)`: `1 / (1 + r) + 2x u'
+    /// r / (1 + r)²` above zero, and `r / (1 + r) (1 + 2x u' / (1 + r))` below
+    /// it as `q 2^2n`, for `r = e^-2|u|` the square of `e^-|u| = p 2^n`, which
+    /// [`exp_split`] takes where `2|u|` passes it. `|u|`, at most 740, puts
+    /// 2^-93.5 on `r`; below zero the bracket cancels about the slope's zero
+    /// near -0.7525, and its bound grows by the ratio of its terms to it.
+    /// From 8 the slope is one within 2^-64, and `g` itself; below -27.2 a
+    /// zero of the sign of `-g`, the slope times the largest float below
+    /// 2^-1075 there; and at zero one half exactly, `g / 2` rounded once.
+    fn gelu_tanh_slope = gelu_tanh_slope_settled(x: f64, g: f64) -> Option<f64>
+}
+
+/// See [`gelu_tanh_slope`].
+#[inline(always)]
+fn gelu_tanh_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    if x >= 8.0 {
+        return Some(g);
+    }
+    if x == 0.0 {
+        // A slope of exactly one half: `g / 2` rounded once, a tie to even.
+        return Some(0.5 * g);
+    }
+    if x <= -27.2 {
+        return Some(g * -0.0);
+    }
+    let m = x.abs();
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    let v = tanh_gelu_argument::<FMA>(m, square);
+    let rise = TANH_LINEAR.add(TANH_CUBIC_3.mul::<FMA>(square));
+    let (p, n) = exp_split::<FMA>(v.neg());
+    let (one, q) = (Pair(1.0, 0.0), p.mul::<FMA>(p));
+    let r = if n > -100 {
+        let f = power_of_two(2 * n);
+        Pair(q.0 * f, q.1 * f)
+    } else {
+        // Below 2^-199, `1 + r` is one within as much.
+        Pair(0.0, 0.0)
+    };
+    let divisor = one.add(r);
+    let term = Pair(2.0 * x, 0.0).mul::<FMA>(rise).div::<FMA>(divisor);
+    if x > 0.0 {
+        let slope = one.add(term.mul::<FMA>(r)).div::<FMA>(divisor);
+        return times_settled::<FMA>(slope, g, 2f64.powi(-91));
+    }
+    let bracket = one.add(term);
+    let ratio = (1.0 + term.0.abs()) / bracket.0.abs();
+    let slope = q.div::<FMA>(divisor).mul::<FMA>(bracket);
+    times_scaled::<FMA>(slope, 2 * n, g, 2f64.powi(-91) * ratio)
 }
 
 /// A polynomial in `u` with float coefficients: for each power from zero,
@@ -2345,6 +2497,41 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 nearest_f64,
             )
         }
+        // `g s + 2 g x u' s (1 - s)`, `s` as `1 / (1 + r)` above zero and `r
+        // / (1 + r)` below it, as wide as the cancellation about the slope's
+        // zero takes.
+        Activation::GeluTanh => {
+            let twice = tanh_gelu_twice(m);
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let r = exp_neg(&tanh_gelu_twice_wide(m, l + 1), twice, l + 1);
+                let divisor = Wide::of(1.0).plus(&r, false, l + 1);
+                let inverse = inverse_wide(&divisor, 1.0 / (1.0 + (-twice).exp()), l + 1);
+                let s = if x > 0.0 {
+                    inverse.clone()
+                } else {
+                    r.times(&inverse, l + 1)
+                };
+                // `x u' r / (1 + r)²` for `u' = 2 / √(2π) (1 + 0.134145 x²)`.
+                let mut two_pi = pi_wide(l + 1);
+                two_pi.e += 1;
+                let mut root = inverse_sqrt_wide(&two_pi, FRAC_1_SQRT_2PI.0, l + 1);
+                root.e += 1;
+                let x_wide = Wide::of(m);
+                let square = x_wide.times(&x_wide, l + 1);
+                let share = square
+                    .times(&Wide::of(134_145.0), l + 1)
+                    .over(1_000_000, l + 1);
+                let rise = root.times(&Wide::of(1.0).plus(&share, false, l + 1), l + 1);
+                let tail = rise
+                    .times(&x_wide, l + 1)
+                    .times(&r, l + 1)
+                    .times(&inverse, l + 1)
+                    .times(&inverse, l);
+                put(&s, &[(g, 0)], &[(g.abs(), 0)]);
+                put(&tail, &[(g * 1f64.copysign(x), 1)], &[(g.abs(), 2)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+        }
     }
 }
 
@@ -2545,7 +2732,7 @@ mod tests {
             beta: 1.0,
             threshold: f64::INFINITY,
         };
-        let cases: [(Activation, &[f64]); 23] = [
+        let cases: [(Activation, &[f64]); 24] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -2574,6 +2761,10 @@ mod tests {
             (
                 Activation::Gelu,
                 &[0.3, -2.0, 5.0, -5.0, -30.0, -0.7517915246935645, -46.0],
+            ),
+            (
+                Activation::GeluTanh,
+                &[0.3, -2.0, 5.0, -5.0, -20.0, -0.7524614220710163, -26.0],
             ),
         ];
         let gradients = [

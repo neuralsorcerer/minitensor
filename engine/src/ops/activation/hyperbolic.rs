@@ -723,43 +723,14 @@ pub(crate) fn gelu_f32(tensor: &Tensor, approximate: bool) -> Result<TensorData>
 }
 
 pub(crate) fn gelu_f64(tensor: &Tensor, approximate: bool) -> Result<TensorData> {
-    // The exact form, `x Φ(x)`: each value the float nearest the exact one;
-    // see `activation_values`.
-    if !approximate {
-        return activation_f64(tensor, Activation::Gelu);
-    }
-    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
-        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
-    })?;
-
-    // Written cancellation-free, as the float32 kernel is: GELU is `x` times
-    // a factor that decays to zero as `x -> -inf`, and forming that factor as
-    // `1 + tanh` destroys it just where `x` is largest. `0.5*(1 + tanh(v))` is
-    // the logistic `1/(1 + exp(-2v))`, an exact expression, not an
-    // approximation.
-    //
-    // The factor also takes back the rounding of its own argument, which the
-    // exponential turns into a relative error growing with `x^2`: 294 ulps at
-    // `-20`. See `ops::gaussian`.
-    let out = unary_map_threshold(input_data, EXPENSIVE_PAR_THRESHOLD, |x: f64| {
-        // At `-inf` the quotient is `-inf / inf`; the limit is 0.
-        if x == f64::NEG_INFINITY {
-            return -0.0;
-        }
-        // Where `tanh_cdf(x)` leaves float64's normal range; `u` is below
-        // -350 only below -20.
-        if x < -20.0
-            && let Some((y, _)) = crate::ops::gaussian::gelu_tanh_far(x)
-        {
-            return y;
-        }
-        x * crate::ops::gaussian::tanh_cdf(x)
-    });
-    Ok(TensorData::from_vec(
-        out,
-        DataType::Float64,
-        tensor.device(),
-    ))
+    // Either form, `x Φ(x)` or `x / (1 + e^-2u)`: each value the float
+    // nearest the exact one; see `activation_values`.
+    let kind = if approximate {
+        Activation::GeluTanh
+    } else {
+        Activation::Gelu
+    };
+    activation_f64(tensor, kind)
 }
 
 /// `positive_scale * x` above zero and `negative_scale * expm1(x)` below,
