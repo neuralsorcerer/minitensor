@@ -637,7 +637,6 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         let grad_fn = Arc::new(PowBackward {
             base: base.detach(),
             exponent: exponent.detach(),
-            output: output.clone().detach(),
             input_ids: [base.id(), exponent.id()],
             base_requires_grad: base.requires_grad(),
             exp_requires_grad: exponent.requires_grad(),

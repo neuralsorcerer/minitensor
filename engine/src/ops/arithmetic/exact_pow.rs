@@ -84,25 +84,35 @@ fn invalid(x: f64) -> f64 {
 /// normal and `x` stays a float's `2^k`-th power exactly where it was.
 const LIFT: i32 = 960;
 
-/// `x ** y` for a positive, finite `x` other than one and a finite `y` that
-/// is not whole, where it is rational -- for `y = n / 2^k`, `n` odd, `2^(e n
-/// / 2^k)` for `x = 2^e` and `2^k` dividing `e`, or a float's `2^k`-th power
-/// to `k` five, that float to the whole power `n` -- rounded to `T`. None
-/// where it is irrational.
-fn exact_power<T: Output>(x: f64, y: f64) -> Option<T> {
+/// `x^(1 / 2^k)` where it is rational: a power of two, by its exponent, or
+/// a float.
+enum Root {
+    Two(i64),
+    Float(f64),
+}
+
+/// For `y = n / 2^k`, `n` odd or `k` zero, `|y|` below 2^63, the root
+/// `x^(1 / 2^k)` of a positive, finite `x` where it is rational, with `n`
+/// and `k`: `2^(e / 2^k)` for `x = 2^e` and `2^k` dividing `e`, or a
+/// float's `2^k`-th power to `k` five, that float. None where it is
+/// irrational -- and so is `x^y`, and `x^(y - 1)`, `(y - 1) 2^k` being `n -
+/// 2^k`.
+fn rational_root(x: f64, y: f64) -> Option<(Root, i64, u32)> {
     let bits = y.to_bits();
     let field = ((bits >> 52) & 0x7ff) as i32;
-    if field == 0 {
-        // A subnormal `y` has some 1000 bits past its point.
+    // A subnormal `y` has some 1000 bits past its point; an infinite or NaN
+    // one is no fraction.
+    if field == 0 || field == 0x7ff || y.abs() >= 2f64.powi(63) {
         return None;
     }
     let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
     let zeros = significand.trailing_zeros();
-    let k = 1075 - field - zeros as i32;
-    if k <= 0 {
-        return None;
-    }
-    let n = (significand >> zeros) as i64 * if y < 0.0 { -1 } else { 1 };
+    let k = (1075 - field - zeros as i32).max(0) as u32;
+    let n = if k == 0 {
+        y as i64
+    } else {
+        (significand >> zeros) as i64 * if y < 0.0 { -1 } else { 1 }
+    };
     let (lifted, lift) = if x < 2f64.powi(-900) {
         (x * power_of_two(LIFT), LIFT)
     } else {
@@ -110,14 +120,10 @@ fn exact_power<T: Output>(x: f64, y: f64) -> Option<T> {
     };
     let x_bits = lifted.to_bits();
     if x_bits & ((1 << 52) - 1) == 0 {
-        // A power of two, `2^e`: `e y` whole where `2^k` divides `e`, and
-        // with `e` at most 1074 in size, `k` is then below eleven.
+        // A power of two, `2^e`, `e` at most 1074 in size: `2^k` divides it
+        // only below `k = 11`, but where `e` is zero, at `x = 1`.
         let e = i64::from(((x_bits >> 52) & 0x7ff) as i32 - 1023 - lift);
-        if k > 10 || e % (1 << k) != 0 {
-            return None;
-        }
-        let power = (e >> k) * n;
-        return Some(T::narrow(power_of_two(power.clamp(-1100, 1100) as i32)));
+        return (k < 11 && e % (1 << k) == 0).then_some((Root::Two(e >> k), n, k));
     }
     if k > 5 {
         return None;
@@ -131,7 +137,19 @@ fn exact_power<T: Output>(x: f64, y: f64) -> Option<T> {
         }
         root = next;
     }
-    Some(integer_power_of::<T>(root * power_of_two(-(lift >> k)), n))
+    Some((Root::Float(root * power_of_two(-(lift >> k))), n, k))
+}
+
+/// `x ** y` for a positive, finite `x` other than one and a finite `y` that
+/// is not whole, or is past 2^63, where it is rational: a power of two, or
+/// a float to the whole power `n` (see [`rational_root`]), rounded to `T`.
+/// None where it is irrational.
+fn exact_power<T: Output>(x: f64, y: f64) -> Option<T> {
+    let (root, n, _) = rational_root(x, y)?;
+    Some(match root {
+        Root::Two(e) => T::narrow(power_of_two(e.saturating_mul(n).clamp(-1100, 1100) as i32)),
+        Root::Float(root) => integer_power_of::<T>(root, n),
+    })
 }
 
 one_copy! {
@@ -182,17 +200,12 @@ pub(super) fn pow_settled<const FMA: bool>(x: f64, y: f64) -> Option<f64> {
     settle_scaled(p, n, share)
 }
 
-/// `x ** y` to `l` limbs for a positive, finite `x` other than one and a
-/// finite `y` with `|y log x|` at most 746: `e^t`, `t = y log x`, with
-/// `log x = k log 2 ± 2 atanh(|m - 1| / (m + 1))` for `x = m 2^k`, `m` near
-/// one, the larger part first where the two differ in sign -- `k log 2`
-/// where `k` is not zero, at least `log 2` against at most half of it. Below
-/// zero `e^t` is [`exp_neg`]'s, and above it `2^j e^(t - j log 2)` by
-/// [`exp_series`], `j` one short of `t / log 2`, so that the series' argument
-/// lies from `log 2` to `log 4`. Each of its few hundred steps is rounded
-/// within 2^-(64 l - 64) of its result, and `t`, at most 2^10, carries them
-/// into the power's relative error.
-fn power_wide(x: f64, y: f64, l: usize) -> Wide {
+/// `|log x|` to `l` limbs, and whether `log x` is below zero, for a
+/// positive, finite `x` other than one: `k log 2 ± 2 atanh(|m - 1| / (m +
+/// 1))` for `x = m 2^k`, `m` near one, the larger part first where the two
+/// differ in sign -- `k log 2` where `k` is not zero, at least `log 2`
+/// against at most half of it.
+fn log_wide(x: f64, l: usize) -> (Wide, bool) {
     let (m, k) = split_near_one(x);
     let ratio = Wide::of((m - 1.0).abs()).times(
         &inverse_wide(
@@ -203,22 +216,34 @@ fn power_wide(x: f64, y: f64, l: usize) -> Wide {
         l,
     );
     let tail = atanh_twice(&ratio, l);
+    if k == 0 {
+        return (tail, m < 1.0);
+    }
     let whole = log_2_wide(l).times(&Wide::of(f64::from(k.unsigned_abs())), l);
-    let (log, below) = if k == 0 {
-        (tail, m < 1.0)
-    } else {
-        (whole.plus(&tail, (k < 0) != (m < 1.0), l), k < 0)
-    };
-    let t = log.times(&Wide::of(y.abs()), l);
-    let approx = (f64::from(k) * std::f64::consts::LN_2 + (m - 1.0).ln_1p()).abs() * y.abs();
-    if below != (y < 0.0) {
-        return exp_neg(&t, approx, l);
+    (whole.plus(&tail, (k < 0) != (m < 1.0), l), k < 0)
+}
+
+/// `x ** y` to `l` limbs for a positive, finite `x` other than one and a
+/// pair `y`, `|y log x|` at most 2980, with `|log x|` and whether it is below
+/// zero, from [`log_wide`]: `e^t`, `t = y log x`, below zero [`exp_neg`]'s,
+/// and above it `2^j e^(t - j log 2)` by [`exp_series`], `j` one short of
+/// `t / log 2`, so that the series' argument lies from `log 2` to `log 4`.
+/// Each of its few hundred steps is rounded within 2^-(64 l - 64) of its
+/// result, and `t`, at most 2^12, carries them into the power's relative
+/// error.
+fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
+    let (log, below) = log_wide(x, l);
+    let size = if y.0 < 0.0 { y.neg() } else { y };
+    let t = log.times(&Wide::pair(size, 0, l), l);
+    let approx = (y.0 * x.ln()).abs();
+    if below != (y.0 < 0.0) {
+        return (exp_neg(&t, approx, l), log, below);
     }
     let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
     let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
     let mut power = exp_series(&r, l);
     power.e += j as i64;
-    power
+    (power, log, below)
 }
 
 /// `x ** y` rounded to `T` by `round`, for a positive, finite `x` other than
@@ -231,7 +256,297 @@ pub(super) fn exact_pow<T: Output>(x: f64, y: f64, round: Quotient) -> f64 {
         return value.widen();
     }
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
-        put(&power_wide(x, y, l + 1), &[(1.0, 0)], &[(1.0, 0)]);
+        put(
+            &power_wide(x, Pair(y, 0.0), l + 1).0,
+            &[(1.0, 0)],
+            &[(1.0, 0)],
+        );
     };
     settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
+/// `x = f 2^s`, `|f|` from one to two, for a finite nonzero `x`: `f`
+/// exactly, the power taken in two halves so that neither leaves the range.
+fn scale_apart(x: f64) -> (f64, i32) {
+    let (lifted, shift) = if x.abs() < f64::MIN_POSITIVE {
+        (x * 2f64.powi(54), -54)
+    } else {
+        (x, 0)
+    };
+    let s = ((lifted.to_bits() >> 52) & 0x7ff) as i32 - 1023 + shift;
+    (x * power_of_two(-(s / 2)) * power_of_two(s / 2 - s), s)
+}
+
+/// `g e b^(e - 1)`, the slope of `b ** e` in `b` times `g`, where it does not
+/// follow from `|b|^(e - 1)`: zero times `g` at a zero `e`, where `b^0` is the
+/// constant one, and where `b^(e - 1)` is zero; elsewhere `e b^(e - 1)` times
+/// `g`, `b^(e - 1)` from IEEE's table at a NaN, a zero or an infinite operand
+/// and at `b = ±1`, and NaN for a negative `b` to a power that is not whole.
+/// `e - 1` is taken exactly, odd where `e` is even, past 2^53 too. None for
+/// a finite `b` other than zero and `±1` and a finite nonzero `e`, whole
+/// where `b` is negative.
+fn base_slope_special(b: f64, e: f64, g: f64) -> Option<f64> {
+    if e == 0.0 {
+        return Some(0.0 * g);
+    }
+    if e.is_nan() || b.is_nan() {
+        // `NaN^0` is one; any other power of a NaN, and a NaN power, the NaN.
+        return Some(if e == 1.0 { g } else { (b + e) * g });
+    }
+    let whole = e.is_finite() && (e.abs() >= 2f64.powi(52) || e == e.trunc());
+    let even = whole && (e.abs() >= 2f64.powi(53) || 0.5 * e == (0.5 * e).trunc());
+    let m = b.abs();
+    let power = if m == 1.0 {
+        if b > 0.0 || e.is_infinite() || (whole && !even) {
+            1.0
+        } else if whole {
+            -1.0
+        } else {
+            invalid(b)
+        }
+    } else if e.is_infinite() {
+        if (m > 1.0) == (e > 0.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else if m == 0.0 || m.is_infinite() {
+        if e == 1.0 {
+            1.0
+        } else {
+            let large = (m > 1.0) == (e > 1.0);
+            let value = if large { f64::INFINITY } else { 0.0 };
+            if b.is_sign_negative() && even {
+                -value
+            } else {
+                value
+            }
+        }
+    } else if b < 0.0 && !whole {
+        invalid(b)
+    } else {
+        return None;
+    };
+    Some(if power == 0.0 { 0.0 * g } else { e * power * g })
+}
+
+/// `g b^e log b`, the slope of `b ** e` in `e` times `g`, where it does not
+/// follow from `e^(e log b)`: zero times `g` at `b = 1`, NaN beside a NaN,
+/// zero times `g` where `b^e` is zero -- flat there, as `0^e` is for `e`
+/// above zero -- and otherwise `b^e` times `log b` times `g`, `log b` NaN
+/// below zero and infinite at zero and at infinity. None for a positive
+/// finite `b` other than one and a finite `e`.
+fn exponent_slope_special(b: f64, e: f64, g: f64) -> Option<f64> {
+    if b == 1.0 {
+        return Some(0.0 * g);
+    }
+    if b > 0.0 && b.is_finite() && e.is_finite() {
+        return None;
+    }
+    let power = super::pow_of(b, e);
+    if power == 0.0 {
+        return Some(0.0 * g);
+    }
+    let log = if b == 0.0 {
+        f64::NEG_INFINITY
+    } else if b > 0.0 {
+        // Infinite, or a positive finite `b` to an infinite power, whose
+        // slope is infinite: only the sign counts.
+        b.ln()
+    } else {
+        // Below zero, or NaN: the NaN an invalid operation makes, or `b`.
+        invalid(b)
+    };
+    Some(power * log * g)
+}
+
+one_copy! {
+    /// `e b^(e - 1)`, or with `of_exponent` `b^e log b`, for a positive,
+    /// finite `b` other than one and a finite `e`, as a pair `q`, a power of
+    /// two `n` and a relative bound on `q 2^n`: `e^t` for `t = (e - 1) log
+    /// b`, `e - 1` an exact pair, or `t = e log b`, as [`pow_pair`] takes
+    /// it, times `e` -- taken a power of two nearer one -- or times `log b`,
+    /// within 2^-100 of itself. None past 1000 in size, beyond
+    /// [`exp_split`].
+    fn slope_pair = slope_pair_inner(b: f64, e: f64, of_exponent: bool) -> Option<(Pair, i32, f64)>
+}
+
+/// See [`slope_pair`].
+#[inline(always)]
+fn slope_pair_inner<const FMA: bool>(
+    b: f64,
+    e: f64,
+    of_exponent: bool,
+) -> Option<(Pair, i32, f64)> {
+    let (m, k) = split_near_one(b);
+    let tail = ln_1p_pair::<FMA>(Pair(m - 1.0, 0.0));
+    let log = Pair(f64::from(k), 0.0).mul::<FMA>(LN_2).add(tail);
+    let size = f64::from(k).abs() * LN_2.0 + tail.0.abs();
+    let power = if of_exponent {
+        Pair(e, 0.0)
+    } else {
+        let (high, low) = two_sum(e, -1.0);
+        Pair(high, low)
+    };
+    if (log.0 * power.0).abs() > 1000.0 {
+        return None;
+    }
+    let (p, n) = exp_split::<FMA>(log.mul::<FMA>(power));
+    let share = (size * power.0.abs() + 1.0) * 2f64.powi(-96);
+    Some(if of_exponent {
+        (p.mul::<FMA>(log), n, share + 2f64.powi(-98))
+    } else {
+        let (f, s) = scale_apart(e);
+        (p.mul::<FMA>(Pair(f, 0.0)), n + s, share)
+    })
+}
+
+/// `g e b^(e - 1)` for a whole `e` from -1 to 3, `b` and `g` finite and
+/// nonzero, settled: `e b^(e - 1)` from `b`'s pair powers, `b` taken a power
+/// of two nearer one, within 2^-103 of itself; and where that does not
+/// settle, as exact products, or for a negative `e - 1` their quotient.
+fn whole_slope<const FMA: bool>(b: f64, e: f64, g: f64) -> f64 {
+    let (f, s) = scale_apart(b);
+    let n = e as i32 - 1;
+    let square = Pair(f, 0.0).mul::<FMA>(Pair(f, 0.0));
+    let power = match n.abs() {
+        0 => Pair(1.0, 0.0),
+        1 => Pair(f, 0.0),
+        _ => square,
+    };
+    let power = if n < 0 {
+        Pair(1.0, 0.0).div::<FMA>(power)
+    } else {
+        power
+    };
+    let q = power.mul::<FMA>(Pair(e, 0.0));
+    times_scaled::<FMA>(q, n * s, g, 2f64.powi(-100)).unwrap_or_else(|| {
+        // `b^|n|` as two factors, each `b` or one.
+        let [p, r] = [n.abs() > 0, n.abs() > 1].map(|take| if take { b } else { 1.0 });
+        let (top, bottom) = if n < 0 {
+            ([e, g, 1.0, 1.0], [p, r, 1.0, 1.0])
+        } else {
+            ([e, g, p, r], [1.0; 4])
+        };
+        Total::of_scaled(&[(top, 0)]).quotient::<f64>(Total::of_scaled(&[(bottom, 0)]))
+    })
+}
+
+/// `g e b^(e - 1)` or, with `of_exponent`, `g b^e log b`: the float nearest
+/// the exact product. IEEE's table and the conventions of
+/// [`base_slope_special`] and [`exponent_slope_special`]; small whole
+/// exponents by [`whole_slope`]; a negative `b` to a whole power as `|b|`,
+/// against `g` where `e - 1` is odd; then [`slope_pair`], settled, and
+/// where it does not settle, or `t` is past 1000, [`far_slope`].
+#[inline(always)]
+pub(super) fn slope_settled<const FMA: bool>(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    let small = !of_exponent && (-1.0..=3.0).contains(&e) && e == e.trunc() && e != 0.0;
+    if small && b.is_finite() && b != 0.0 && g.is_finite() && g != 0.0 {
+        return whole_slope::<FMA>(b, e, g);
+    }
+    let special = if of_exponent {
+        exponent_slope_special(b, e, g)
+    } else {
+        base_slope_special(b, e, g)
+    };
+    if let Some(value) = special {
+        return value;
+    }
+    let odd = !of_exponent && b < 0.0 && (e.abs() >= 2f64.powi(53) || 0.5 * e == (0.5 * e).trunc());
+    let (b, g) = (b.abs(), if odd { -g } else { g });
+    if !g.is_finite() || g == 0.0 {
+        // The product of `g` and a factor that is neither zero nor infinite.
+        let factor = if of_exponent { b - 1.0 } else { e };
+        return g * factor.signum();
+    }
+    match slope_pair::<FMA>(b, e, of_exponent) {
+        Some((q, n, share)) => {
+            times_scaled::<FMA>(q, n, g, share).unwrap_or_else(|| exact_slope(b, e, g, of_exponent))
+        }
+        None => far_slope(b, e, g, of_exponent),
+    }
+}
+
+/// [`slope_settled`] past 1000 in `t`'s size, beyond [`exp_split`]: the
+/// product's size, `t / log 2` and the logarithms of its other factors,
+/// says where it is infinite or zero; between, the whole numbers.
+#[cold]
+#[inline(never)]
+fn far_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    let log = b.ln();
+    let (t, factor) = if of_exponent {
+        (e * log, log)
+    } else {
+        ((e - 1.0) * log, e)
+    };
+    let size = t * std::f64::consts::LOG2_E + factor.abs().log2() + g.abs().log2();
+    let sign = factor.signum() * g.signum();
+    if size > 1030.0 {
+        return sign * f64::INFINITY;
+    }
+    if size < -1080.0 {
+        return sign * 0.0;
+    }
+    exact_slope(b, e, g, of_exponent)
+}
+
+/// `g e b^(e - 1)` exactly where `b^(e - 1)` is rational and the product may
+/// be a float or a halfway point between two: `b^(e - 1)` a power of two,
+/// or the root to a whole power `n - 2^k` from 0 to 34 (see
+/// [`rational_root`]). A larger power of a root with an odd part has more
+/// than 54 bits in its own, and a negative one is no dyadic fraction: neither
+/// is a float or a halfway point. `b` positive, `g` finite and nonzero.
+fn rational_slope(b: f64, e: f64, g: f64) -> Option<f64> {
+    let (root, n, k) = rational_root(b, e)?;
+    let n = n.checked_sub(1 << k)?;
+    let terms = match root {
+        Root::Two(power) => vec![(
+            [g, e, 1.0, 1.0],
+            power.saturating_mul(n).clamp(-5000, 5000) as i32,
+        )],
+        Root::Float(root) => {
+            if !(0..=34).contains(&n) {
+                return None;
+            }
+            let mut power = Wide::of(1.0);
+            for _ in 0..n {
+                power = power.times(&Wide::of(root), 40);
+            }
+            power
+                .parts(1.0, 0)
+                .map(|(part, place)| ([g, e, part, 1.0], place))
+                .collect()
+        }
+    };
+    Some(Total::of_scaled(&terms).quotient::<f64>(Total::of_scaled(&[([1.0; 4], 0)])))
+}
+
+/// `g e b^(e - 1)` or `g b^e log b` in whole numbers, for a positive, finite
+/// `b` other than one, a finite `e` and a finite nonzero `g`: exactly where
+/// [`rational_slope`] takes it, and otherwise [`power_wide`]'s power times
+/// `|e|` or `|log b|` to as many limbs as it takes -- irrational, and so never
+/// a float or a halfway point.
+#[cold]
+#[inline(never)]
+fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    if !of_exponent && let Some(value) = rational_slope(b, e, g) {
+        return value;
+    }
+    let power = if of_exponent {
+        Pair(e, 0.0)
+    } else {
+        let (high, low) = two_sum(e, -1.0);
+        Pair(high, low)
+    };
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (w, log, below) = power_wide(b, power, l + 1);
+        let (factor, negative) = if of_exponent {
+            (log, below)
+        } else {
+            (Wide::of(e.abs()), e < 0.0)
+        };
+        let g = if negative { -g } else { g };
+        put(&w.times(&factor, l + 1), &[(g, 0)], &[(g.abs(), 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
 }

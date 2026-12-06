@@ -2609,7 +2609,17 @@ assert row_std.shape == (2, 3)
   NaN. The C library's `pow` put a thousandth of float64 powers an ulp out.
   A float32 power is the float32 nearest the exact one, narrowed from
   float64 and taken from the exact power beside a float32 halfway point, an
-  integer beside a float32 included.
+  integer beside a float32 included. The gradients, `g y x^(y - 1)` in the
+  base and `g x^y log x` in the exponent, are each formed with `g` and
+  rounded once, the first exactly where `x^(y - 1)` is rational -- `x ** 2`'s
+  `2 x g` and `x ** 3`'s `3 x² g` among them, which may lie halfway between
+  two floats -- and both in whole numbers where pairs of floats cannot say;
+  a float32 gradient is taken in float64 and narrowed once. The slope in the
+  base is zero where the exponent is zero or `x^(y - 1)` is zero. The slope
+  in the exponent is zero at a base of one, and where the power is zero at a
+  zero, an infinite or a negative base or an infinite exponent; it is NaN at
+  a negative base otherwise. A positive finite base's power that underflows
+  keeps the slope in its exponent, which `g` may bring back into range.
 - `lerp(input, end, weight)` — `input + weight * (end - input)`, the point
   `weight` of the way from `input` to `end`. Each float element is the float
   nearest the exact value: both products are split exactly and the parts

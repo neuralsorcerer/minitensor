@@ -4,14 +4,16 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""`pow` against exact values, float64 and float32.
+"""`pow` and its gradients against exact values, float64 and float32.
 
 `x^y` for `y = n / 2^k` is rational where `x` is a `2^k`-th power, and is
 then a fraction, which may lie halfway between two floats; any other power
 of a positive `x` is `e^(y log x)` to sixty digits and again to a hundred
 and twenty, where the two ends of what that may lack round alike. IEEE's
-table answers at the zeros, infinities and NaNs. Each power must be the
-float nearest the exact one.
+table answers at the zeros, infinities and NaNs. The gradients `g y
+x^(y - 1)` and `g x^y log x` are taken the same way, the first a fraction
+where `x^(y - 1)` is rational. Each must be the float nearest the exact
+value.
 """
 
 from __future__ import annotations
@@ -89,7 +91,7 @@ def _root(n: int, k: int) -> int | None:
     return low if low**k == n else None
 
 
-def _rational(x: float, y: float) -> Fraction | None:
+def _rational(x: float, y: float | Fraction) -> Fraction | None:
     """`|x|^y` as a fraction where it is rational and its parts stay small."""
 
     m, e = abs(Fraction(x)), Fraction(y)
@@ -270,7 +272,10 @@ def test_float64_table():
 
 
 def _f32(value: float) -> float:
-    return float(np.float32(value))
+    """`value` narrowed to float32, an infinity past its largest."""
+
+    with np.errstate(over="ignore"):
+        return float(np.float32(value))
 
 
 def _pairs32() -> list[tuple[float, float]]:
@@ -332,3 +337,148 @@ def test_integer_base_beside_float32_exponent():
     for r, g in zip(rs, got.numpy()):
         want = _nearest32(Fraction(r) ** 3)
         assert _same(float(g), want), (r, float(g), want)
+
+
+def _decided(value_at, rounder=_nearest) -> float:
+    """The float nearest a value `value_at(digits)` gives to `digits` digits,
+    from where its two ends round alike."""
+
+    for digits in (60, 120):
+        with localcontext() as context:
+            context.prec = digits
+            context.Emax, context.Emin = 10**6, -(10**6)
+            value = Fraction(value_at())
+        slack = abs(value) / 10 ** (digits - 5)
+        low, high = rounder(value - slack), rounder(value + slack)
+        if low == high:
+            return low
+    raise AssertionError("undecided")
+
+
+def _base_slope(b: float, e: float, g: float) -> float:
+    """`g e b^(e - 1)` for a positive finite `b` and a finite `e`."""
+
+    step = Fraction(e) - 1
+    exact = _rational(b, step)
+    if exact is not None:
+        return _nearest(Fraction(g) * Fraction(e) * exact)
+    return _decided(
+        lambda: Decimal(g)
+        * Decimal(e)
+        * (Decimal(step.numerator) / Decimal(step.denominator) * Decimal(b).ln()).exp()
+    )
+
+
+def _exponent_slope(b: float, e: float, g: float) -> float:
+    """`g b^e log b` for a positive finite `b` other than one."""
+
+    return _decided(
+        lambda: Decimal(g) * (Decimal(e) * Decimal(b).ln()).exp() * Decimal(b).ln()
+    )
+
+
+def _slope_pairs() -> list[tuple[float, float]]:
+    rng = random.Random(20261214)
+    pairs = []
+    for _ in range(50):
+        pairs.append((rng.uniform(0.0, 10.0), rng.uniform(-20.0, 20.0)))
+    for _ in range(40):
+        x = math.exp(rng.uniform(-700.0, 700.0))
+        pairs.append((x, rng.uniform(-740.0, 705.0) / math.log(x)))
+    for _ in range(20):
+        x = 1.0 + rng.uniform(-1e-6, 1e-6)
+        pairs.append((x, rng.uniform(-700.0, 700.0) / math.log(x)))
+    for e in (-1.0, 2.0, 3.0, 4.0, -3.0):
+        pairs += [(rng.uniform(0.1, 9.0), e) for _ in range(6)]
+    # `2.5 r^3` for odd 17-bit `r` with 54 bits in `5 r^3`: halfway between
+    # two floats; and `3 b^2` for odd 26-bit `b`, the same.
+    pairs += [(float(r * r), 2.5) for r in range(121_645, 153_261, 4_000)]
+    pairs += [(float(b), 3.0) for b in range(54_800_001, 77_500_000, 3_000_000)]
+    return [(x, y) for x, y in pairs if x != 1.0]
+
+
+@pytest.mark.parametrize("scale", [1.0, -0.75, 1e300, 1e-300, 5e-324])
+def test_float64_gradients_are_the_nearest_floats(scale):
+    pairs = _slope_pairs()
+    x = mt.Tensor(np.array([p[0] for p in pairs]), dtype="float64", requires_grad=True)
+    y = mt.Tensor(np.array([p[1] for p in pairs]), dtype="float64", requires_grad=True)
+    mt.pow(x, y).backward(mt.Tensor(np.full(len(pairs), scale), dtype="float64"))
+    gx, gy = x.grad.numpy(), y.grad.numpy()
+    for (b, e), got_x, got_y in zip(pairs, gx, gy):
+        want_x, want_y = _base_slope(b, e, scale), _exponent_slope(b, e, scale)
+        assert _same(float(got_x), want_x), (b, e, scale, float(got_x), want_x)
+        assert _same(float(got_y), want_y), (b, e, scale, float(got_y), want_y)
+
+
+def test_float64_gradients_of_squares_and_halfway_products():
+    # `2 b g` for odd 27-bit `b` and `g`: 54 bits, halfway between two floats.
+    bs = [float((1 << 26) + 2 * k + 1) for k in range(12)]
+    gs = [float((1 << 26) + 6 * k + 3) for k in range(12)]
+    x = mt.Tensor(np.array(bs), dtype="float64", requires_grad=True)
+    (x**2).backward(mt.Tensor(np.array(gs), dtype="float64"))
+    for b, g, got in zip(bs, gs, x.grad.numpy()):
+        want = _nearest(2 * Fraction(b) * Fraction(g))
+        assert _same(float(got), want), (b, g, float(got), want)
+    # One shared exponent, and one shared base, rounded the same way.
+    rng = random.Random(9)
+    bs = [rng.uniform(0.1, 9.0) for _ in range(30)]
+    gs = [rng.uniform(-2.0, 2.0) for _ in range(30)]
+    for e in (3.0, -1.0, 2.2, 0.5):
+        x = mt.Tensor(np.array(bs), dtype="float64", requires_grad=True)
+        (x**e).backward(mt.Tensor(np.array(gs), dtype="float64"))
+        for b, g, got in zip(bs, gs, x.grad.numpy()):
+            want = _base_slope(b, e, g)
+            assert _same(float(got), want), (b, e, g, float(got), want)
+    es = [rng.uniform(-5.0, 5.0) for _ in range(30)]
+    y = mt.Tensor(np.array(es), dtype="float64", requires_grad=True)
+    mt.pow(mt.Tensor(2.5, dtype="float64"), y).backward(
+        mt.Tensor(np.array(gs), dtype="float64")
+    )
+    for e, g, got in zip(es, gs, y.grad.numpy()):
+        want = _exponent_slope(2.5, e, g)
+        assert _same(float(got), want), (e, g, float(got), want)
+
+
+def test_float64_gradients_at_the_edges():
+    inf, nan = math.inf, math.nan
+    # (base, exponent, gradient, its slope in the base, its slope in the
+    # exponent): flat at a zero power, NaN below zero, infinite where the
+    # power is vertical or infinite, and a negative base's whole power with
+    # the sign of `b^(e - 1)`.
+    cases = [
+        (0.0, 2.5, 1.0, 0.0, 0.0),
+        (0.0, 0.5, 1.0, inf, 0.0),
+        (0.0, -1.5, 2.0, -inf, -inf),
+        (-2.0, 3.0, 1.0, 12.0, nan),
+        (-2.0, 2.0, 1.0, -4.0, nan),
+        (-2.0, 2.5, 1.0, nan, nan),
+        (1.0, 7.5, 3.0, 22.5, 0.0),
+        (2.0, 0.0, 3.0, 0.0, _exponent_slope(2.0, 0.0, 3.0)),
+        (inf, 2.0, 1.0, inf, inf),
+        (inf, -2.0, 1.0, 0.0, 0.0),
+        (0.5, inf, 1.0, 0.0, 0.0),
+        (-1.0, 2.0**64, 1.0, -(2.0**64), nan),
+    ]
+    b = mt.Tensor(np.array([c[0] for c in cases]), dtype="float64", requires_grad=True)
+    e = mt.Tensor(np.array([c[1] for c in cases]), dtype="float64", requires_grad=True)
+    mt.pow(b, e).backward(mt.Tensor(np.array([c[2] for c in cases]), dtype="float64"))
+    for case, got_b, got_e in zip(cases, b.grad.numpy(), e.grad.numpy()):
+        assert _same(float(got_b), case[3]), (case, float(got_b))
+        assert _same(float(got_e), case[4]), (case, float(got_e))
+
+
+def test_float32_gradients_are_the_float64_ones_narrowed():
+    pairs = [(x, y) for x, y in _pairs32() if x > 0][:120]
+    xs = np.array([p[0] for p in pairs], dtype=np.float32)
+    ys = np.array([p[1] for p in pairs], dtype=np.float32)
+    x = mt.Tensor(xs, dtype="float32", requires_grad=True)
+    y = mt.Tensor(ys, dtype="float32", requires_grad=True)
+    mt.pow(x, y).backward(
+        mt.Tensor(np.full(len(pairs), np.float32(-1.5)), dtype="float32")
+    )
+    for b, e, got_x, got_y in zip(xs, ys, x.grad.numpy(), y.grad.numpy()):
+        want_x = _f32(_base_slope(float(b), float(e), -1.5))
+        assert _same(float(got_x), want_x), (b, e, float(got_x), want_x)
+        if b != 1:
+            want_y = _f32(_exponent_slope(float(b), float(e), -1.5))
+            assert _same(float(got_y), want_y), (b, e, float(got_y), want_y)

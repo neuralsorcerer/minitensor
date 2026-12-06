@@ -347,6 +347,36 @@ pub(crate) fn pow_value_f32(x: f32, y: f32) -> f32 {
     pow_rounded_f32(f64::from(x), f64::from(y))
 }
 
+/// `g` times the slope of `b ** e` in `b`, `g e b^(e - 1)`, the float
+/// nearest the exact product; zero times `g` where `e` is zero or `b^(e -
+/// 1)` is.
+pub(crate) fn pow_slope_base(b: f64, e: f64, g: f64) -> f64 {
+    pow_slope(b, e, g, false)
+}
+
+/// `g` times the slope of `b ** e` in `e`, `g b^e log b`, the float nearest
+/// the exact product; zero times `g` where `b^e` is zero.
+pub(crate) fn pow_slope_exponent(b: f64, e: f64, g: f64) -> f64 {
+    pow_slope(b, e, g, true)
+}
+
+/// See [`pow_slope_base`] and [`pow_slope_exponent`].
+fn pow_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { pow_slope_fma(b, e, g, of_exponent) };
+    }
+    slope_settled::<{ cfg!(target_arch = "aarch64") }>(b, e, g, of_exponent)
+}
+
+/// [`slope_settled`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn pow_slope_fma(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    slope_settled::<true>(b, e, g, of_exponent)
+}
+
 /// Whether a float64 lies exactly halfway between two float32s, its own
 /// float32 rounding a tie; in magnitudes, where the next float32 up and down
 /// are one step of the bits either way. The step past the largest float32 is
@@ -1037,7 +1067,7 @@ use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
 
 #[path = "exact_pow.rs"]
 mod power;
-use power::{exact_pow, pow_settled, pow_special};
+use power::{exact_pow, pow_settled, pow_special, slope_settled};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);

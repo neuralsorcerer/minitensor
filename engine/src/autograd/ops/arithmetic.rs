@@ -1359,58 +1359,33 @@ impl GradientFunction for ClampBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
-/// `e * b^(e-1) * g` for one exponent `e` shared by every base.
-///
-/// The small integer powers fold the way the forward `pow` folds them, with
-/// no `libm` call per element: `x**2` differentiates to `2 * b`, where
-/// `powf(b, 1)` is `b` exactly, and `x**3` to `3 * b * b`, the correctly
-/// rounded square, which `powf(b, 2)` misses by an ulp on about one input in
-/// a thousand.
-fn scalar_exponent_base_grad<T>(base: &[T], grad: &[T], e: T) -> Vec<T>
-where
-    T: num_traits::Float + Send + Sync,
-{
-    let one = T::one();
-    let power = e - one;
-    if e == T::zero() {
-        // `b^0` is 1 everywhere, so its slope is 0 everywhere, including at
-        // `b = 0` where `0 * b^-1` would read `0 * inf`.
-        vec![T::zero(); base.len()]
-    } else if power == one {
-        binary_map(base, grad, move |b: T, g: T| e * b * g)
-    } else if power == T::zero() {
-        binary_map(base, grad, move |_: T, g: T| e * g)
-    } else if power == one + one {
-        binary_map(base, grad, move |b: T, g: T| e * (b * b) * g)
-    } else {
-        binary_map(base, grad, move |b: T, g: T| pow_base_slope(b, e) * g)
+/// The slopes of `b ** e` times an incoming gradient `g`, in the element
+/// type: in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each
+/// the float nearest the exact product -- float64's own, a float32's taken
+/// in float64 and narrowed once. See `exact_sum::pow_slope_base` for the
+/// conventions at the zeros and infinities.
+trait PowSlopes: Copy + Send + Sync {
+    fn base_slope(b: Self, e: Self, g: Self) -> Self;
+    fn exponent_slope(b: Self, e: Self, g: Self) -> Self;
+}
+
+impl PowSlopes for f64 {
+    fn base_slope(b: f64, e: f64, g: f64) -> f64 {
+        crate::ops::arithmetic::exact_sum::pow_slope_base(b, e, g)
+    }
+
+    fn exponent_slope(b: f64, e: f64, g: f64) -> f64 {
+        crate::ops::arithmetic::exact_sum::pow_slope_exponent(b, e, g)
     }
 }
 
-/// `d/db b^e = e * b^(e-1)`, taken as 0 for `e = 0` -- `b^0` is the constant
-/// 1, though `0 * 0^-1` reads `0 * inf` = NaN at `b = 0` -- and wherever
-/// `b^(e-1)` is 0, which against an infinite `e` (`0^inf`, flat at 0) is
-/// `inf * 0` the same way.
-#[inline(always)]
-fn pow_base_slope<T: num_traits::Float>(b: T, e: T) -> T {
-    let power = b.powf(e - T::one());
-    if e == T::zero() || power == T::zero() {
-        T::zero()
-    } else {
-        e * power
+impl PowSlopes for f32 {
+    fn base_slope(b: f32, e: f32, g: f32) -> f32 {
+        f64::base_slope(b.into(), e.into(), g.into()) as f32
     }
-}
 
-/// `d/de b^e = b^e * ln(b)` given the power `o = b^e`, taken as 0 where the
-/// power is 0. At `b = 0` (with `e > 0`) the power is 0 for every nearby
-/// exponent, though `0 * ln(0)` reads `0 * -inf` = NaN; elsewhere a zero power
-/// is an underflow whose true slope is smaller still.
-#[inline(always)]
-fn pow_exponent_slope<T: num_traits::Float>(o: T, log_base: T) -> T {
-    if o == T::zero() {
-        T::zero()
-    } else {
-        o * log_base
+    fn exponent_slope(b: f32, e: f32, g: f32) -> f32 {
+        f64::exponent_slope(b.into(), e.into(), g.into()) as f32
     }
 }
 
@@ -1437,209 +1412,114 @@ pub enum PowBroadcast {
 pub struct PowBackward {
     pub base: Tensor,
     pub exponent: Tensor,
-    pub output: Tensor,
     pub input_ids: [TensorId; 2],
     pub base_requires_grad: bool,
     pub exp_requires_grad: bool,
     pub broadcast: PowBroadcast,
 }
+
+/// The two gradients of `pow` over one element type, for the operands that
+/// ask for them: a one-element operand's the sum of its terms, rounded once
+/// (see [`summed_terms`]). A shared zero exponent leaves every base a zero
+/// slope, `b^0` being the constant one.
+fn pow_grads<T>(
+    (base, exponent, grad): (&[T], &[T], &[T]),
+    broadcast: PowBroadcast,
+    [of_base, of_exponent]: [bool; 2],
+) -> [Option<Vec<T>>; 2]
+where
+    T: PowSlopes
+        + crate::ops::arithmetic::exact_sum::Element
+        + crate::ops::arithmetic::exact_sum::Output
+        + num_traits::Float,
+{
+    let base_grad = of_base.then(|| match broadcast {
+        PowBroadcast::None => ternary_map(base, exponent, grad, T::base_slope),
+        PowBroadcast::BaseScalar => {
+            let b = base[0];
+            vec![summed_terms(&binary_map(exponent, grad, |e: T, g: T| {
+                T::base_slope(b, e, g)
+            }))]
+        }
+        PowBroadcast::ExponentScalar if exponent[0] == T::zero() => vec![T::zero(); base.len()],
+        PowBroadcast::ExponentScalar => {
+            let e = exponent[0];
+            binary_map(base, grad, move |b: T, g: T| T::base_slope(b, e, g))
+        }
+    });
+    let exponent_grad = of_exponent.then(|| match broadcast {
+        PowBroadcast::None => ternary_map(base, exponent, grad, T::exponent_slope),
+        PowBroadcast::BaseScalar => {
+            let b = base[0];
+            binary_map(exponent, grad, move |e: T, g: T| T::exponent_slope(b, e, g))
+        }
+        PowBroadcast::ExponentScalar => {
+            let e = exponent[0];
+            vec![summed_terms(&binary_map(base, grad, |b: T, g: T| {
+                T::exponent_slope(b, e, g)
+            }))]
+        }
+    });
+    [base_grad, exponent_grad]
+}
+
 impl GradientFunction for PowBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
-
-        match self.output.dtype() {
+        let wanted = [self.base_requires_grad, self.exp_requires_grad];
+        let missing = || MinitensorError::internal_error("pow backward over mismatched dtypes");
+        let grads: [Option<TensorData>; 2] = match grad_output.dtype() {
             DataType::Float32 => {
-                let base_slice = self.base.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from base tensor")
-                })?;
-                let exp_slice = self.exponent.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from exponent tensor")
-                })?;
-                let out_slice = self.output.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from output tensor")
-                })?;
-                let grad_out = grad_output.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from grad_output")
-                })?;
-
-                if self.base_requires_grad {
-                    // d/db (b^e) = e * b^(e-1)
-                    let values: Vec<f32> = match self.broadcast {
-                        PowBroadcast::None => ternary_map(
-                            exp_slice,
-                            base_slice,
-                            grad_out,
-                            |e: f32, b: f32, g: f32| pow_base_slope(b, e) * g,
-                        ),
-                        PowBroadcast::BaseScalar => {
-                            // The scalar base receives the sum over every
-                            // output, rounded once; see `summed_terms`.
-                            let base_val = base_slice[0];
-                            let terms = binary_map(exp_slice, grad_out, |e: f32, g: f32| {
-                                pow_base_slope(base_val, e) * g
-                            });
-                            vec![summed_terms(&terms)]
-                        }
-                        PowBroadcast::ExponentScalar => {
-                            scalar_exponent_base_grad(base_slice, grad_out, exp_slice[0])
-                        }
-                    };
-                    let grad_data =
-                        TensorData::from_vec::<f32>(values, self.base.dtype(), self.base.device());
-
-                    let grad_tensor = Tensor::new(
-                        Arc::new(grad_data),
-                        self.base.shape().clone(),
-                        self.base.dtype(),
-                        self.base.device(),
-                        false,
-                    );
-                    accumulate_grad(&mut gradients, self.input_ids[0], grad_tensor)?;
-                }
-
-                if self.exp_requires_grad {
-                    // d/de (b^e) = b^e * ln(b)
-                    let values: Vec<f32> = match self.broadcast {
-                        PowBroadcast::None => ternary_map(
-                            out_slice,
-                            base_slice,
-                            grad_out,
-                            |o: f32, b: f32, g: f32| pow_exponent_slope(o, b.ln()) * g,
-                        ),
-                        PowBroadcast::BaseScalar => {
-                            let log_base = base_slice[0].ln();
-                            binary_map(out_slice, grad_out, move |o: f32, g: f32| {
-                                pow_exponent_slope(o, log_base) * g
-                            })
-                        }
-                        PowBroadcast::ExponentScalar => {
-                            // The scalar exponent receives the sum over every
-                            // output, rounded once; see `summed_terms`.
-                            let terms = ternary_map(
-                                out_slice,
-                                base_slice,
-                                grad_out,
-                                |o: f32, b: f32, g: f32| pow_exponent_slope(o, b.ln()) * g,
-                            );
-                            vec![summed_terms(&terms)]
-                        }
-                    };
-                    let grad_data = TensorData::from_vec::<f32>(
-                        values,
-                        self.exponent.dtype(),
-                        self.exponent.device(),
-                    );
-
-                    let grad_tensor = Tensor::new(
-                        Arc::new(grad_data),
-                        self.exponent.shape().clone(),
-                        self.exponent.dtype(),
-                        self.exponent.device(),
-                        false,
-                    );
-                    accumulate_grad(&mut gradients, self.input_ids[1], grad_tensor)?;
-                }
+                let (Some(b), Some(e), Some(g)) = (
+                    self.base.data().as_f32_slice(),
+                    self.exponent.data().as_f32_slice(),
+                    grad_output.data().as_f32_slice(),
+                ) else {
+                    return Err(missing());
+                };
+                pow_grads((b, e, g), self.broadcast, wanted).map(|values| {
+                    values.map(|v| {
+                        TensorData::from_vec::<f32>(v, DataType::Float32, grad_output.device())
+                    })
+                })
             }
             DataType::Float64 => {
-                let base_slice = self.base.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from base tensor")
-                })?;
-                let exp_slice = self.exponent.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from exponent tensor")
-                })?;
-                let out_slice = self.output.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from output tensor")
-                })?;
-                let grad_out = grad_output.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from grad_output")
-                })?;
-
-                if self.base_requires_grad {
-                    // d/db (b^e) = e * b^(e-1)
-                    let values: Vec<f64> = match self.broadcast {
-                        PowBroadcast::None => ternary_map(
-                            exp_slice,
-                            base_slice,
-                            grad_out,
-                            |e: f64, b: f64, g: f64| pow_base_slope(b, e) * g,
-                        ),
-                        PowBroadcast::BaseScalar => {
-                            // The scalar base receives the sum over every
-                            // output, rounded once; see `summed_terms`.
-                            let base_val = base_slice[0];
-                            let terms = binary_map(exp_slice, grad_out, |e: f64, g: f64| {
-                                pow_base_slope(base_val, e) * g
-                            });
-                            vec![summed_terms(&terms)]
-                        }
-                        PowBroadcast::ExponentScalar => {
-                            scalar_exponent_base_grad(base_slice, grad_out, exp_slice[0])
-                        }
-                    };
-                    let grad_data =
-                        TensorData::from_vec::<f64>(values, self.base.dtype(), self.base.device());
-
-                    let grad_tensor = Tensor::new(
-                        Arc::new(grad_data),
-                        self.base.shape().clone(),
-                        self.base.dtype(),
-                        self.base.device(),
-                        false,
-                    );
-                    accumulate_grad(&mut gradients, self.input_ids[0], grad_tensor)?;
-                }
-
-                if self.exp_requires_grad {
-                    // d/de (b^e) = b^e * ln(b)
-                    let values: Vec<f64> = match self.broadcast {
-                        PowBroadcast::None => ternary_map(
-                            out_slice,
-                            base_slice,
-                            grad_out,
-                            |o: f64, b: f64, g: f64| pow_exponent_slope(o, b.ln()) * g,
-                        ),
-                        PowBroadcast::BaseScalar => {
-                            let log_base = base_slice[0].ln();
-                            binary_map(out_slice, grad_out, move |o: f64, g: f64| {
-                                pow_exponent_slope(o, log_base) * g
-                            })
-                        }
-                        PowBroadcast::ExponentScalar => {
-                            // The scalar exponent receives the sum over every
-                            // output, rounded once; see `summed_terms`.
-                            let terms = ternary_map(
-                                out_slice,
-                                base_slice,
-                                grad_out,
-                                |o: f64, b: f64, g: f64| pow_exponent_slope(o, b.ln()) * g,
-                            );
-                            vec![summed_terms(&terms)]
-                        }
-                    };
-                    let grad_data = TensorData::from_vec::<f64>(
-                        values,
-                        self.exponent.dtype(),
-                        self.exponent.device(),
-                    );
-
-                    let grad_tensor = Tensor::new(
-                        Arc::new(grad_data),
-                        self.exponent.shape().clone(),
-                        self.exponent.dtype(),
-                        self.exponent.device(),
-                        false,
-                    );
-                    accumulate_grad(&mut gradients, self.input_ids[1], grad_tensor)?;
-                }
+                let (Some(b), Some(e), Some(g)) = (
+                    self.base.data().as_f64_slice(),
+                    self.exponent.data().as_f64_slice(),
+                    grad_output.data().as_f64_slice(),
+                ) else {
+                    return Err(missing());
+                };
+                pow_grads((b, e, g), self.broadcast, wanted).map(|values| {
+                    values.map(|v| {
+                        TensorData::from_vec::<f64>(v, DataType::Float64, grad_output.device())
+                    })
+                })
             }
             _ => {
                 return Err(MinitensorError::invalid_operation(
                     "Power backward only supported for floating point tensors",
                 ));
             }
+        };
+        for ((data, operand), id) in grads
+            .into_iter()
+            .zip([&self.base, &self.exponent])
+            .zip(self.input_ids)
+        {
+            if let Some(data) = data {
+                let grad = Tensor::new(
+                    Arc::new(data),
+                    operand.shape().clone(),
+                    operand.dtype(),
+                    operand.device(),
+                    false,
+                );
+                accumulate_grad(&mut gradients, id, grad)?;
+            }
         }
-
         Ok(gradients)
     }
 
