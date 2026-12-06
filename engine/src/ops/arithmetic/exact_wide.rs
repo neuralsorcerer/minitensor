@@ -121,6 +121,25 @@ impl Wide {
         Self::cut(a, base, l)
     }
 
+    /// Its whole part's last two bits, and what it has below one.
+    pub(super) fn whole_and_rest(&self) -> (u64, Self) {
+        if self.e >= 0 {
+            let last = self.m.first().map_or(0, |&limb| limb << self.e.min(2));
+            return (last & 3, Self::of(0.0));
+        }
+        let point = self.e.unsigned_abs();
+        let bit =
+            |at: u64| (self.m.get((at / 64) as usize)).map_or(0, |&limb| (limb >> (at % 64)) & 1);
+        let whole = bit(point) | (bit(point + 1) << 1);
+        let (limb, shift) = ((point / 64) as usize, point % 64);
+        let mut m: Vec<u64> = self.m.iter().take(limb + 1).copied().collect();
+        if let Some(last) = m.get_mut(limb) {
+            *last &= (1u64 << shift).wrapping_sub(1);
+        }
+        let l = m.len();
+        (whole, Self::cut(m, self.e, l))
+    }
+
     /// Its value times `sign 2^power` as exact floats and their powers of
     /// two: each limb's halves.
     pub(super) fn parts(&self, sign: f64, power: i64) -> impl Iterator<Item = (f64, i32)> + '_ {
@@ -231,6 +250,30 @@ pub(super) fn pi_wide(l: usize) -> Wide {
         sum.e += 1;
         known.borrow_mut().push((l, sum.clone()));
         sum
+    })
+}
+
+/// `2 / π` to `l` limbs: Newton's iteration for `π`'s reciprocal from a
+/// float, each step `y (2 - π y)` squaring its error. Taken once for each
+/// `l` on a thread and kept, as [`pi_wide`].
+pub(super) fn two_over_pi_wide(l: usize) -> Wide {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Vec<(usize, Wide)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    KNOWN.with(|known| {
+        if let Some((_, value)) = known.borrow().iter().find(|(limbs, _)| *limbs == l) {
+            return value.clone();
+        }
+        let (pi, two) = (pi_wide(l + 1), Wide::of(2.0));
+        let mut y = Wide::of(std::f64::consts::FRAC_1_PI);
+        for _ in 0..(64 * l).ilog2() + 2 {
+            y = y.times(&two.plus(&pi.times(&y, l + 1), true, l + 1), l + 1);
+        }
+        let mut value = Wide::cut(y.m, y.e, l);
+        value.e += 1;
+        known.borrow_mut().push((l, value.clone()));
+        value
     })
 }
 

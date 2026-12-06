@@ -2845,7 +2845,15 @@ assert row_std.shape == (2, 3)
   answer for a probability that has rounded to 0 or 1 and flattens the gradient
   there; without it those give infinities and anything outside `[0, 1]` gives
   NaN.
-- `sin`, `cos`, `tan`
+- `sin`, `cos`, `tan` — each float64 value is the float nearest the exact
+  one, and so is each float64 gradient, `g cos(x)`, `-g sin(x)` and
+  `g / cos²(x)`. `x` is reduced by `pi / 2` in three floats below 2^30 and
+  by `2 / pi` to as many bits as its size takes above, so that even the float
+  nearest a multiple of `pi / 2` of all, `6381956970095103 * 2**797`, keeps
+  every digit of its remainder; the series are pairs of floats settled by a
+  bound, and whole numbers where the bound cannot say. The platform's
+  routines they replace put 0.08% to 0.21% of values an ulp out. A float32
+  value, and a float32 gradient, is taken in float64 and narrowed once.
 - `asin`, `acos`, `atan`
 - `atan2(input, other)` — the angle of `(other, input)` from the positive
   x-axis, in `(-pi, pi]`. Unlike `atan(input / other)` it keeps the quadrant,

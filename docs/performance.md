@@ -108,14 +108,14 @@ op.
 
 The table is float32. In float64 the engine has no wider type to compute in
 and round from. Its exponentials, logarithms, hyperbolic functions and their
-inverses, `erf`, `erfc`, and the activations made of them -- `sigmoid`,
-`logsigmoid`, `silu`, `softplus`, `mish`, `elu`, `selu`, `tanhshrink` and
-both forms of GELU -- carry each value as a pair of floats and round it once, to
-the float nearest the exact value; the rest of its transcendentals are scalar
-calls, `cbrt`, `tan`, the inverse circular functions, `atan2` and `pow` the
-more accurate for staying with the engine. Above 512 elements the exact
-`remainder` and `fmod` go to NumPy's vectorized ufuncs on views of the
-engine's buffers, split across the engine's thread count.
+inverses, `sin`, `cos`, `tan`, `erf`, `erfc`, and the activations made of
+them -- `sigmoid`, `logsigmoid`, `silu`, `softplus`, `mish`, `elu`, `selu`,
+`tanhshrink` and both forms of GELU -- carry each value as a pair of floats
+and round it once, to the float nearest the exact value; the rest of its
+transcendentals are scalar calls, `cbrt`, the inverse circular functions,
+`atan2` and `pow` the more accurate for staying with the engine. Above 512
+elements the exact `remainder` and `fmod` go to NumPy's vectorized ufuncs on
+views of the engine's buffers, split across the engine's thread count.
 `minitensor._core.dispatch.delegated_ufuncs()` lists them, and
 `benchmarks/README.md` has the measurements.
 

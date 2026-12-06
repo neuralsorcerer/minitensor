@@ -429,7 +429,7 @@ pub fn tan(tensor: &Tensor) -> Result<Tensor> {
     if output.requires_grad() {
         let grad_fn = Arc::new(TanBackward {
             input_id: tensor.id(),
-            output: output.clone().detach(),
+            input: tensor.clone(),
         });
 
         let mut output_with_grad = output;

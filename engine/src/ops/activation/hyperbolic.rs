@@ -515,7 +515,10 @@ vector_f32!(
     sin
 );
 
-float_unary_kernel!(sin_f64, as_f64_slice, f64, Float64, "f64", f64::sin);
+/// `sin(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn sin_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Sin)
+}
 
 vector_f32!(
     /// Vectorized; bit-identical to `(x as f64).cos() as f32` on all 2^32 inputs.
@@ -523,7 +526,10 @@ vector_f32!(
     cos
 );
 
-float_unary_kernel!(cos_f64, as_f64_slice, f64, Float64, "f64", f64::cos);
+/// `cos(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn cos_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Cos)
+}
 
 vector_f32!(
     /// Vectorized; bit-identical to `(x as f64).tan() as f32` on all 2^32 inputs.
@@ -532,7 +538,10 @@ vector_f32!(
     tan
 );
 
-float_unary_kernel!(tan_f64, as_f64_slice, f64, Float64, "f64", f64::tan);
+/// `tan(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn tan_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Tan)
+}
 
 vector_f32!(
     /// Vectorized, sharing its reduction with `acos_f32`.

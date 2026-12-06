@@ -438,7 +438,7 @@ impl GradientFunction for Expm1Backward {
     }
 }
 
-/// Gradient function for sine
+/// Gradient function for sine: `g cos(x)`, of the input.
 pub struct SinBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -446,14 +446,10 @@ pub struct SinBackward {
 
 impl GradientFunction for SinBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad =
+            transcendental_grad(&self.input, grad_output, Activation::Sin, "sin", &f64::cos)?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx(sin(x)) = cos(x) * grad_output
-        let cos_x = self.input.cos()?;
-        let grad = arithmetic::mul(&cos_x, grad_output)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
@@ -462,7 +458,7 @@ impl GradientFunction for SinBackward {
     }
 }
 
-/// Gradient function for cosine
+/// Gradient function for cosine: `-g sin(x)`, of the input.
 pub struct CosBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -470,15 +466,11 @@ pub struct CosBackward {
 
 impl GradientFunction for CosBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad = transcendental_grad(&self.input, grad_output, Activation::Cos, "cos", &|x| {
+            -x.sin()
+        })?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx(cos(x)) = -sin(x) * grad_output
-        let sin_x = self.input.sin()?;
-        let mul = arithmetic::mul(&sin_x, grad_output)?;
-        let grad = arithmetic::neg(&mul)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
@@ -487,24 +479,21 @@ impl GradientFunction for CosBackward {
     }
 }
 
-/// Gradient function for tangent
+/// Gradient function for tangent: `g / cos²(x)`, of the input -- as `1 +
+/// tan²` of the rounded output it rounded twice more.
 pub struct TanBackward {
     pub input_id: TensorId,
-    pub output: Tensor,
+    pub input: Tensor,
 }
 
 impl GradientFunction for TanBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad = transcendental_grad(&self.input, grad_output, Activation::Tan, "tan", &|x| {
+            let secant = 1.0 / x.cos();
+            secant * secant
+        })?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx(tan(x)) = (1 + tan²(x)) * grad_output
-        let tan_sq = arithmetic::mul(&self.output, &self.output)?;
-        let one = create_scalar_tensor(1.0, self.output.dtype(), self.output.device())?;
-        let term = arithmetic::add(&one, &tan_sq)?;
-        let grad = arithmetic::mul(&term, grad_output)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
