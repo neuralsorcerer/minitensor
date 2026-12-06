@@ -202,7 +202,7 @@ fn moments<const FMA: bool>(values: &[f64], centred: bool) -> Option<((f64, f64,
     }
     let n = count as f64;
     let (centre, centre_rest, centre_bound) = if centred {
-        let sum = <f64 as Element>::block(values);
+        let sum = super::carried_with(values, false);
         let (value, rest, bound, ordinary) = sum.quotient_parts::<FMA>(n);
         if !ordinary && value != 0.0 {
             return None;
@@ -211,34 +211,45 @@ fn moments<const FMA: bool>(values: &[f64], centred: bool) -> Option<((f64, f64,
     } else {
         (0.0, 0.0, 0.0)
     };
-    // The sum of the squared deviations: each deviation a pair within
-    // `error` of the exact one, its square split, the large parts added by
-    // two-sums and the small ones in float64 with their magnitudes kept for
-    // the bound.
-    let (mut large, mut small, mut magnitude, mut drift) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for &x in values {
-        let (high, low, error) = deviation(x, centre, centre_rest, centre_bound);
-        let (square, square_error) = split::<FMA>(high, high);
-        let tail = square_error + (2.0 * high + low) * low;
-        let (sum, carry) = two_sum(large, square);
-        large = sum;
-        small += carry + tail;
-        magnitude += carry.abs() + tail.abs() + square_error.abs();
-        // A deviation within `error` of the pair moves its square by at most
-        // `error · (2 |pair| + error)`.
-        drift += error * (2.0 * (high.abs() + low.abs()) + error);
-    }
-    // Each float64 sum of `n` terms that are not negative falls short of the
-    // exact sum by at most `n + 4` units of its last place in all, the
-    // terms' own roundings included: the roundings of the small parts are
-    // bounded by twice that, and the drift grown by it.
-    let slack = generous(
-        magnitude * (n + 4.0) * 2f64.powi(-52) + drift * (1.0 + (n + 4.0) * 2f64.powi(-52)),
-    );
-    let total = Carried {
-        sum: large,
-        error: small,
-        slack,
+    // The sum of the squared deviations, a block at a time: each deviation
+    // a pair within `error` of the exact one, its square split, the large
+    // parts added by two-sums and the small ones in float64 with their
+    // magnitudes kept for the bound.
+    let block = |values: &[f64]| -> Carried {
+        let (mut large, mut small, mut magnitude, mut drift) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for &x in values {
+            let (high, low, error) = deviation(x, centre, centre_rest, centre_bound);
+            let (square, square_error) = split::<FMA>(high, high);
+            let tail = square_error + (2.0 * high + low) * low;
+            let (sum, carry) = two_sum(large, square);
+            large = sum;
+            small += carry + tail;
+            magnitude += carry.abs() + tail.abs() + square_error.abs();
+            // A deviation within `error` of the pair moves its square by at
+            // most `error · (2 |pair| + error)`.
+            drift += error * (2.0 * (high.abs() + low.abs()) + error);
+        }
+        // Each float64 sum of `m` terms that are not negative falls short
+        // of the exact sum by at most `m + 4` units of its last place in
+        // all, the terms' own roundings included: the roundings of the small
+        // parts are bounded by twice that, and the drift grown by it.
+        let m = values.len() as f64;
+        let slack = generous(
+            magnitude * (m + 4.0) * 2f64.powi(-52) + drift * (1.0 + (m + 4.0) * 2f64.powi(-52)),
+        );
+        Carried {
+            sum: large,
+            error: small,
+            slack,
+        }
+    };
+    // Blocks merged pairwise, so that the bound grows with the depth of the
+    // merges rather than with the square of the count.
+    let total = if count <= super::BLOCK {
+        block(values)
+    } else {
+        let blocks = values.chunks(super::BLOCK).map(block).collect();
+        crate::ops::util::pairwise_fold(blocks, Carried::default(), Carried::merge)
     };
     Some(((centre, centre_rest, centre_bound), total))
 }
