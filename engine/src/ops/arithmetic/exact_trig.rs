@@ -475,50 +475,167 @@ pub(super) fn arc_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Op
     times_settled::<FMA>(Pair(1.0, 0.0).div::<FMA>(root), g, 2f64.powi(-96))
 }
 
+/// `atan2(y, x)` where an operand is a zero or an infinity, IEEE's table,
+/// each a multiple of `π / 4` and the float nearest it, with the sign of
+/// `y`: a zero `y` makes zero towards a positive `x` or `+0` and `π`
+/// towards a negative one or `-0`; a zero `x` makes `π / 2`; an infinite
+/// `y` makes `π / 4`, `3π / 4` or `π / 2` as `x` is `+∞`, `-∞` or finite;
+/// and an infinite `x` beside a finite `y` zero or `π`.
+fn atan2_axes(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let angle = if y == 0.0 {
+        if x > 0.0 || (x == 0.0 && x.is_sign_positive()) {
+            0.0
+        } else {
+            PI
+        }
+    } else if y.is_infinite() {
+        if x == f64::INFINITY {
+            FRAC_PI_4
+        } else if x == f64::NEG_INFINITY {
+            // The float nearest `3π / 4`, a fifth of an ulp below it.
+            3.0 * FRAC_PI_4
+        } else {
+            FRAC_PI_2
+        }
+    } else if x == 0.0 {
+        FRAC_PI_2
+    } else if x > 0.0 {
+        0.0
+    } else {
+        PI
+    };
+    angle.copysign(y)
+}
+
+one_copy! {
+    /// The [`angle`] of `(m, n)` as a pair, or `π` less it `behind` the
+    /// y-axis, both taken a common power of two nearer one so that the
+    /// pair's products and quotient stay among the normal floats.
+    fn atan2_pair = atan2_pair_inner(m: f64, n: f64, behind: bool) -> Pair
+}
+
+/// See [`atan2_pair`].
+#[inline(always)]
+fn atan2_pair_inner<const FMA: bool>(m: f64, n: f64, behind: bool) -> Pair {
+    let (m, n) = if m.max(n) < 2f64.powi(-1000) {
+        (m * 2f64.powi(1000), n * 2f64.powi(1000))
+    } else {
+        (m, n)
+    };
+    let unit = power_of_two(1023 - (m.max(n).to_bits() >> 52) as i32);
+    let a = angle::<FMA>(Pair(m * unit, 0.0), Pair(n * unit, 0.0));
+    if behind {
+        Pair(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]).add(a.neg())
+    } else {
+        a
+    }
+}
+
+/// `atan2(y, x)`, the angle of `(x, y)`, settled: IEEE's table at the axes
+/// and the infinities, NaN for a NaN; and where `|y / x|` is below the
+/// normal floats, the quotient itself, rounded once, or `π` behind the
+/// y-axis -- the angle lies within the quotient's cube of it, below any gap
+/// there -- but where the quotient is the halfway point below its rounding,
+/// whose even neighbour lies away from the angle, the float beneath.
+/// Otherwise [`atan2_pair`], with the sign of `y`.
+#[inline(always)]
+pub(super) fn atan2_settled<const FMA: bool>(y: f64, x: f64) -> Option<f64> {
+    if y.is_nan() || x.is_nan() {
+        return Some(y + x);
+    }
+    let (m, n) = (y.abs(), x.abs());
+    if m == 0.0 || n == 0.0 || m.is_infinite() || n.is_infinite() {
+        return Some(atan2_axes(y, x));
+    }
+    let q = m / n;
+    if q < f64::MIN_POSITIVE {
+        let below = q != 0.0
+            && super::super::softmax::sign(&Total::of_scaled(&[
+                ([m, 1.0, 1.0, 1.0], 0),
+                ([-q, n, 1.0, 1.0], 0),
+                ([n, 1.0, 1.0, 1.0], -1075),
+            ]))
+            .is_none();
+        let angle = if x < 0.0 {
+            std::f64::consts::PI
+        } else if below {
+            f64::from_bits(q.to_bits() - 1)
+        } else {
+            q
+        };
+        return Some(angle.copysign(y));
+    }
+    settle(atan2_pair::<FMA>(m, n, x < 0.0), 2f64.powi(-96)).map(|v| v.copysign(y))
+}
+
+/// `g` times `atan2`'s slope in `y` at `(y, x)`, `g x / (x² + y²)`, or with
+/// `wrt_y` false its slope in `x`, `-g y / (x² + y²)`, settled: NaN beside a
+/// NaN and at the origin; at an infinity the slope's limit of zero times
+/// `g`; a zero numerator, `g` or an infinite `g` the numerator times `g`.
+/// Otherwise the operands taken a common power of two nearer one, the sum
+/// of squares a pair, and their quotient times `g`; a numerator too small
+/// to scale exactly, None.
+#[inline(always)]
+pub(super) fn atan2_slope_settled<const FMA: bool>(
+    y: f64,
+    x: f64,
+    g: f64,
+    wrt_y: bool,
+) -> Option<f64> {
+    let num = if wrt_y { x } else { -y };
+    if y.is_nan() || x.is_nan() || g.is_nan() {
+        return Some(f64::NAN);
+    }
+    if x.is_infinite() || y.is_infinite() {
+        return Some(0.0 * g);
+    }
+    if x == 0.0 && y == 0.0 {
+        return Some(f64::NAN);
+    }
+    if num == 0.0 || g == 0.0 || g.is_infinite() {
+        return Some(num * g);
+    }
+    // Taken 2^1000 up first where both are below 2^-1000, which the slope,
+    // a quotient of degree -1, gives back as 2^1000 of its own.
+    let (y, x, num, up) = if y.abs().max(x.abs()) < 2f64.powi(-1000) {
+        let up = 2f64.powi(1000);
+        (y * up, x * up, num * up, 1000)
+    } else {
+        (y, x, num, 0)
+    };
+    let k = (y.abs().max(x.abs()).to_bits() >> 52) as i32 - 1023;
+    let unit = power_of_two(-k);
+    let (y, x, n) = (y * unit, x * unit, num * unit);
+    if n.abs() < 2f64.powi(-1000) {
+        return None;
+    }
+    let square = |v: f64| Pair(v * v, error_of::<FMA>(v, v, v * v));
+    let w = Pair(n, 0.0).div::<FMA>(square(x).add(square(y)));
+    times_scaled::<FMA>(w, up - k, g, 2f64.powi(-100))
+}
+
 /// `atan`, `asin` or `acos` of `x` in whole numbers to `l` limbs, as `q π/2
 /// + s W`, `q` and `s` small whole numbers and `W` within a relative
 /// 2^-(64 l - 16) of itself; `atan`'s and `asin`'s for `|x|`, their sign
-/// left to the caller. `W` is the `atan` of the smaller of `t` and `1 / t`
-/// for `t` the angle's tangent, `|x|` or `|x| / √((1 - x)(1 + x))`, by
-/// Euler's series: `atan(t) = t / (1 + t²) Σ (2n)!! / (2n + 1)!! z^n` for
-/// `z = t² / (1 + t²)`, at most a half, every term positive. For `asin`
-/// and `acos` the factor in front is `|x| √((1 - x)(1 + x))`, and `z` is
-/// `x²` or `(1 - x)(1 + x)`.
+/// left to the caller. `atan`'s is [`angle_wide`] of `|x|` and one; for
+/// `asin` and `acos`, `W` is the `atan` of the smaller of `t` and `1 / t`
+/// for `t = |x| / √((1 - x)(1 + x))`, by [`euler`]: the factor in front is
+/// `|x| √((1 - x)(1 + x))`, and `z` is `x²` or `(1 - x)(1 + x)`.
 pub(super) fn arc_wide(x: f64, kind: Activation, l: usize) -> (f64, f64, Wide) {
-    let (m, one) = (x.abs(), Wide::of(1.0));
-    let wide = Wide::of(m);
-    let (front, z, far) = if kind == Activation::Atan {
-        let far = m > 1.0;
-        let t = if far {
-            inverse_wide(&wide, 1.0 / m, l)
-        } else {
-            wide
-        };
-        let square = t.times(&t, l);
-        let near = m.min(1.0 / m);
-        let inverse = inverse_wide(&one.plus(&square, false, l), 1.0 / (1.0 + near * near), l);
-        (t.times(&inverse, l), square.times(&inverse, l), far)
-    } else {
-        let square = one
-            .plus(&wide, true, l)
-            .times(&one.plus(&wide, false, l), l);
-        let estimate = 1.0 / ((1.0 - m) * (1.0 + m)).sqrt();
-        let root = square.times(&inverse_sqrt_wide(&square, estimate, l), l);
-        let far = m * m > 0.5;
-        let z = if far { square } else { wide.times(&wide, l) };
-        (wide.times(&root, l), z, far)
-    };
-    let (mut term, mut sum) = (one.clone(), one);
-    for n in 1u64.. {
-        term = term
-            .times(&z, l)
-            .times(&Wide::of((2 * n) as f64), l)
-            .over(2 * n + 1, l);
-        if term.top() < sum.top() - 64 * l as i64 - 16 {
-            break;
-        }
-        sum = sum.plus(&term, false, l);
+    let m = x.abs();
+    if kind == Activation::Atan {
+        return angle_wide(m, 1.0, l);
     }
+    let (wide, one) = (Wide::of(m), Wide::of(1.0));
+    let square = one
+        .plus(&wide, true, l)
+        .times(&one.plus(&wide, false, l), l);
+    let estimate = 1.0 / ((1.0 - m) * (1.0 + m)).sqrt();
+    let root = square.times(&inverse_sqrt_wide(&square, estimate, l), l);
+    let far = m * m > 0.5;
+    let z = if far { square } else { wide.times(&wide, l) };
+    let arc = euler(wide.times(&root, l), &z, l);
     // `acos(|x|)` is `π / 2` less `asin(|x|)`, and below zero `π` less that.
     let (q, s) = if far { (1.0, -1.0) } else { (0.0, 1.0) };
     let (q, s) = match (kind, x < 0.0) {
@@ -526,5 +643,50 @@ pub(super) fn arc_wide(x: f64, kind: Activation, l: usize) -> (f64, f64, Wide) {
         (Activation::Acos, true) => (1.0 + q, s),
         _ => (q, s),
     };
-    (q, s, front.times(&sum, l))
+    (q, s, arc)
+}
+
+/// `atan(m / n)` for positive finite floats, as [`arc_wide`]'s `q π/2 + s
+/// W`: `W` the `atan` of the smaller over the larger by [`euler`], with
+/// `m n / (m² + n²)` in front and `z` the smaller's square over `m² + n²`,
+/// at most a half; both taken a common power of two nearer one, so that
+/// neither square leaves the range, and `π / 2` less it where `m` is the
+/// larger.
+pub(super) fn angle_wide(m: f64, n: f64, l: usize) -> (f64, f64, Wide) {
+    let shift = i64::from(((m.max(n).to_bits() >> 52) as i32 - 1023).max(-1022));
+    let (mut a, mut b) = (Wide::of(m), Wide::of(n));
+    a.e -= shift;
+    b.e -= shift;
+    let (aa, bb) = (a.times(&a, l), b.times(&b, l));
+    let sum = aa.plus(&bb, false, l);
+    let unit = power_of_two(-shift as i32);
+    let estimate = 1.0 / ((m * unit) * (m * unit) + (n * unit) * (n * unit));
+    let inverse = inverse_wide(&sum, estimate, l);
+    let far = m > n;
+    let z = if far { bb } else { aa }.times(&inverse, l);
+    let arc = euler(a.times(&b, l).times(&inverse, l), &z, l);
+    if far {
+        (1.0, -1.0, arc)
+    } else {
+        (0.0, 1.0, arc)
+    }
+}
+
+/// `front Σ (2k)!! / (2k + 1)!! z^k` for `z` at most a half: every term
+/// positive and under half the one before, to where a term falls below the
+/// limbs kept -- Euler's series for `atan(t)`, `front = t / (1 + t²)` and
+/// `z = t² / (1 + t²)`.
+fn euler(front: Wide, z: &Wide, l: usize) -> Wide {
+    let (mut term, mut sum) = (Wide::of(1.0), Wide::of(1.0));
+    for k in 1u64.. {
+        term = term
+            .times(z, l)
+            .times(&Wide::of((2 * k) as f64), l)
+            .over(2 * k + 1, l);
+        if term.top() < sum.top() - 64 * l as i64 - 16 {
+            break;
+        }
+        sum = sum.plus(&term, false, l);
+    }
+    front.times(&sum, l)
 }

@@ -41,6 +41,7 @@ use crate::ops::util::{pairwise_fold, pairwise_fold_vectors};
 mod activation;
 pub(crate) use self::activation::{
     Activation, SELU_ALPHA, SELU_SCALE, activation_slopes, activation_value_f32, activation_values,
+    atan2_of, atan2_slope_x, atan2_slope_y, atan2_value_f32,
 };
 
 #[path = "exact_bce.rs"]

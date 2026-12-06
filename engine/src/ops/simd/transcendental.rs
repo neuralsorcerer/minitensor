@@ -351,7 +351,7 @@
 //! exponential to float64's own accuracy.
 
 use crate::ops::activation::slope_zeros;
-use crate::ops::arithmetic::exact_sum::{Activation, activation_value_f32};
+use crate::ops::arithmetic::exact_sum::{Activation, activation_value_f32, atan2_value_f32};
 use std::mem::MaybeUninit;
 
 const LOG2E: f64 = std::f64::consts::LOG2_E;
@@ -1780,7 +1780,7 @@ fn atan_wide<const FMA: bool>(x: f32) -> f64 {
     atan_core::<FMA>(x as f64)
 }
 
-/// [`atan_one`] in float64, so `atan2` can reuse it on a quotient.
+/// [`atan_wide`] of a float64, so `atan2` can reuse it on a quotient.
 #[inline(always)]
 fn atan_core<const FMA: bool>(xd: f64) -> f64 {
     let a = xd.abs();
@@ -1829,15 +1829,14 @@ fn atan_core<const FMA: bool>(xd: f64) -> f64 {
 /// test, which is what puts the answer in the right half and keeps
 /// `atan2(-0.0, -1.0)` at `-pi`.
 #[inline(always)]
-fn atan2_one<const FMA: bool>(y: f32, x: f32) -> f32 {
+fn atan2_wide<const FMA: bool>(y: f32, x: f32) -> f64 {
     let (yd, xd) = (y as f64, x as f64);
     let quadrant = atan_core::<FMA>(yd / xd);
-    let folded = if xd < 0.0 {
+    if xd < 0.0 {
         quadrant + std::f64::consts::PI.copysign(yd)
     } else {
         quadrant
-    };
-    folded as f32
+    }
 }
 
 /// The real cube root: a guess from the bits, then two Halley steps in
@@ -2355,6 +2354,55 @@ macro_rules! block_kernel2_fallback {
     };
 }
 
+/// [`block_kernel2_fallback!`] narrowed as [`checked_block_kernel!`]
+/// narrows: a pair the float64 `$wide` cannot express, or whose float64
+/// lies near a float32 halfway point, marked in the vectorized pass and
+/// taken from `$exact`, the float32 nearest the exact value, in a second
+/// pass that only a block holding one makes.
+macro_rules! checked_block_kernel2 {
+    ($block:ident, $wide:ident, $needs:ident, $exact:path, $avx512:ident, $avx2:ident) => {
+        #[inline(always)]
+        fn $block<const FMA: bool>(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
+            debug_assert_eq!(lhs.len(), out.len());
+            debug_assert_eq!(rhs.len(), out.len());
+            let mut unsure = false;
+            for ((o, &l), &r) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
+                let y = $wide::<FMA>(l, r);
+                let near = near_halfway::<HALFWAY_SLACK>(y) | $needs(l, r);
+                unsure |= near;
+                o.write(if near { UNSURE } else { y as f32 });
+            }
+            if unsure {
+                resettle2(lhs, rhs, out, $exact);
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f")]
+        fn $avx512(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
+            $block::<true>(lhs, rhs, out)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        fn $avx2(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
+            $block::<true>(lhs, rhs, out)
+        }
+    };
+}
+
+/// Each pair [`checked_block_kernel2!`] marked, from `exact`.
+#[cold]
+#[inline(never)]
+fn resettle2(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>], exact: fn(f32, f32) -> f32) {
+    for ((slot, &l), &r) in out.iter_mut().zip(lhs).zip(rhs) {
+        // SAFETY: the first pass wrote every element.
+        if unsafe { slot.assume_init() }.to_bits() == UNSURE.to_bits() {
+            slot.write(exact(l, r));
+        }
+    }
+}
+
 /// Dispatch for [`block_kernel2!`].
 macro_rules! dispatch2 {
     ($self:expr, $lhs:expr, $rhs:expr, $out:expr, $block:ident, $avx512:ident, $avx2:ident) => {{
@@ -2446,11 +2494,11 @@ block_kernel2_fallback!(
     pow_block_avx512,
     pow_block_avx2
 );
-block_kernel2_fallback!(
+checked_block_kernel2!(
     atan2_block,
-    atan2_one,
+    atan2_wide,
     atan2_needs_scalar,
-    f64::atan2,
+    atan2_value_f32,
     atan2_block_avx512,
     atan2_block_avx2
 );
@@ -4263,10 +4311,13 @@ mod tests {
     /// interesting -- the zeros and infinities the quotient cannot express,
     /// the powers that put the ratio at the kernel's branch boundaries, and
     /// both signs of each -- which is 2^32 pairs per fixed operand and covers
-    /// every branch the kernel has.
+    /// every branch the kernel has. Each must be the float32 nearest the
+    /// exact angle: where it is not the float64 routine's angle narrowed,
+    /// it is held to the exact one itself, which no float64 narrowed can
+    /// stand in for beside a float32 halfway point.
     #[test]
     #[ignore = "sweeps all 2^32 float32 values against each fixed operand; takes a while"]
-    fn atan2_is_within_one_ulp_of_the_promoted_reference_exhaustively() {
+    fn atan2_is_the_nearest_float32_exhaustively() {
         use rayon::prelude::*;
         const FIXED: [f32; 14] = [
             0.0,
@@ -4307,10 +4358,15 @@ mod tests {
                                 |(worst, n), ((&y, &x), o)| {
                                     // SAFETY: the kernel initialized every element.
                                     let got = unsafe { o.assume_init() };
-                                    let want = (y as f64).atan2(x as f64) as f32;
-                                    if got.to_bits() == want.to_bits()
-                                        || (got.is_nan() && want.is_nan())
-                                    {
+                                    let same = |want: f32| {
+                                        got.to_bits() == want.to_bits()
+                                            || (got.is_nan() && want.is_nan())
+                                    };
+                                    if same((y as f64).atan2(x as f64) as f32) {
+                                        return (worst, n);
+                                    }
+                                    let want = atan2_value_f32(y, x);
+                                    if same(want) {
                                         (worst, n)
                                     } else {
                                         (worst.max(ulps_apart(got, want)), n + 1)
@@ -4322,8 +4378,8 @@ mod tests {
                     println!(
                         "  {backend:?} {label} against {fixed:e}: {differing} of 2^32 differ, worst {worst} ulp"
                     );
-                    assert!(
-                        worst <= 1,
+                    assert_eq!(
+                        differing, 0,
                         "{backend:?} {label} against {fixed:e}: worst {worst} ulp"
                     );
                 }

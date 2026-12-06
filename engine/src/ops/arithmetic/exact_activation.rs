@@ -195,6 +195,107 @@ pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
     wide as f32
 }
 
+/// `atan2(y, x)` of two float64s, the float nearest the exact angle: from
+/// a pair where the bound settles it, and in whole numbers where it does
+/// not.
+pub(crate) fn atan2_of(y: f64, x: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { atan2_fma(y, x) };
+    }
+    atan2_at::<{ cfg!(target_arch = "aarch64") }>(y, x)
+}
+
+/// [`atan2_at`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn atan2_fma(y: f64, x: f64) -> f64 {
+    atan2_at::<true>(y, x)
+}
+
+/// See [`atan2_of`].
+#[inline(always)]
+fn atan2_at<const FMA: bool>(y: f64, x: f64) -> f64 {
+    atan2_settled::<FMA>(y, x).unwrap_or_else(|| exact_atan2(y, x, nearest_f64))
+}
+
+/// `atan2(y, x)` of two float32s, the float32 nearest the exact angle, as
+/// [`activation_value_f32`] narrows: for the float32 kernel's rare lanes.
+#[cold]
+#[inline(never)]
+pub(crate) fn atan2_value_f32(y: f32, x: f32) -> f32 {
+    let (y, x) = (f64::from(y), f64::from(x));
+    let wide = atan2_at::<false>(y, x);
+    if halfway_f32(wide) {
+        return exact_atan2(y, x, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
+/// `g` times `atan2`'s slope in `y` at `(y, x)`, `g x / (x² + y²)`, the float
+/// nearest the exact product.
+pub(crate) fn atan2_slope_y(y: f64, x: f64, g: f64) -> f64 {
+    atan2_slope(y, x, g, true)
+}
+
+/// `g` times `atan2`'s slope in `x` at `(y, x)`, `-g y / (x² + y²)`, the
+/// float nearest the exact product.
+pub(crate) fn atan2_slope_x(y: f64, x: f64, g: f64) -> f64 {
+    atan2_slope(y, x, g, false)
+}
+
+/// See [`atan2_slope_y`]: from a pair where the bound settles it, and as one
+/// exact quotient where it does not.
+fn atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        if let Some(slope) = unsafe { atan2_slope_fma(y, x, g, wrt_y) } {
+            return slope;
+        }
+        return exact_atan2_slope(y, x, g, wrt_y);
+    }
+    atan2_slope_settled::<{ cfg!(target_arch = "aarch64") }>(y, x, g, wrt_y)
+        .unwrap_or_else(|| exact_atan2_slope(y, x, g, wrt_y))
+}
+
+/// [`atan2_slope_settled`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn atan2_slope_fma(y: f64, x: f64, g: f64, wrt_y: bool) -> Option<f64> {
+    atan2_slope_settled::<true>(y, x, g, wrt_y)
+}
+
+/// `g x / (x² + y²)` or `-g y / (x² + y²)`, one quotient of exact totals.
+#[cold]
+#[inline(never)]
+fn exact_atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool) -> f64 {
+    let num = if wrt_y { x } else { -y };
+    Total::of_scaled(&[([g, num, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&[
+        ([x, x, 1.0, 1.0], 0),
+        ([y, y, 1.0, 1.0], 0),
+    ]))
+}
+
+/// `atan2(y, x)` in whole numbers for finite, nonzero operands:
+/// [`angle_wide`]'s `q π/2 + s W` for `(|y|, |x|)`, or behind the y-axis
+/// `π` less it, with the sign of `y`.
+#[cold]
+#[inline(never)]
+fn exact_atan2(y: f64, x: f64, round: Quotient) -> f64 {
+    let sign = 1f64.copysign(y);
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (q, s, arc) = angle_wide(y.abs(), x.abs(), l + 1);
+        let (q, s) = if x < 0.0 { (2.0 - q, -s) } else { (q, s) };
+        let mut half_pi = pi_wide(l + 1);
+        half_pi.e -= 1;
+        put(&half_pi, &[(sign * q, 0)], &[(q, 0)]);
+        put(&arc, &[(sign * s, 0)], &[(1.0, 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
 /// Whether a float64 lies exactly halfway between two float32s, its own
 /// float32 rounding a tie; in magnitudes, where the next float32 up and down
 /// are one step of the bits either way. The step past the largest float32 is
@@ -874,7 +975,10 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
-use trig::{arc_slope, arc_value, arc_wide, trig_slope, trig_value, trig_wide};
+use trig::{
+    angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, trig_slope,
+    trig_value, trig_wide,
+};
 
 #[path = "exact_cbrt.rs"]
 mod cube;

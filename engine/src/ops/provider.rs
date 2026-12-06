@@ -100,10 +100,10 @@ impl<T> Gemm<'_, T> {
 /// engine's to the bit, and they are offered because the engine's is a
 /// scalar `libm` call.
 ///
-/// `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, the
-/// hyperbolic and circular functions and their inverses are not offered: the
-/// engine's value of each is the float nearest the exact one. Nor are `atan2`
-/// and `pow`, against values formed at forty digits the more accurate in the
+/// `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `log10`, `cbrt`, `atan2`,
+/// the hyperbolic and circular functions and their inverses are not offered:
+/// the engine's value of each is the float nearest the exact one. Nor is
+/// `pow`, against values formed at forty digits the more accurate in the
 /// engine's own loop.
 ///
 /// Float64 only. Every float32 kernel in `ops::simd::transcendental` computes

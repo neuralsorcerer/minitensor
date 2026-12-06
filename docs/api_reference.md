@@ -2871,7 +2871,13 @@ assert row_std.shape == (2, 3)
   exact one, and a float32 gradient is taken in float64 and narrowed once.
 - `atan2(input, other)` — the angle of `(other, input)` from the positive
   x-axis, in `(-pi, pi]`. Unlike `atan(input / other)` it keeps the quadrant,
-  and it answers on the y-axis instead of dividing by zero.
+  and it answers on the y-axis instead of dividing by zero. Each float64
+  angle is the float nearest the exact one, the signed zeros and infinities
+  taking IEEE's values, and so is each float64 gradient,
+  `g other / (input² + other²)` and `-g input / (input² + other²)`, formed
+  with `g` and rounded once. A quotient below the normal floats is the
+  angle's own rounding but on the halfway point beneath it, where the angle
+  lies just below. A float32 angle is the float32 nearest the exact one.
 - `sinh`, `cosh`, `asinh`, `acosh`, `atanh`
 - `maximum`, `minimum`
 - `hypot(input, other)` — `sqrt(input**2 + other**2)` without forming either

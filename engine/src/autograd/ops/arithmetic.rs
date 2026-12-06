@@ -1028,6 +1028,9 @@ pub struct FloatBinaryBackward {
     /// infinite or NaN gradient included, as with `maximum`, where the
     /// product made it `0 · inf`, NaN.
     pub selecting: bool,
+    /// The incoming gradient times each partial, rounded once, for an op
+    /// that has them; its partials are then not formed apart.
+    pub chained: Option<crate::ops::binary_math::ChainedPartials>,
 }
 
 impl GradientFunction for FloatBinaryBackward {
@@ -1037,6 +1040,16 @@ impl GradientFunction for FloatBinaryBackward {
 
         for side in 0..2 {
             if !self.input_requires_grad[side] {
+                continue;
+            }
+            if let Some(chained) = self.chained {
+                let contribution =
+                    chained_contribution(&self.lhs, &self.rhs, grad_output, chained[side])?;
+                let grad = reduce_gradient_for_broadcasting(
+                    &contribution,
+                    &Shape::new(self.input_shapes[side].clone()),
+                )?;
+                accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
                 continue;
             }
             let partial = float_binary_tensor(&self.lhs, &self.rhs, self.partials[side])?;
@@ -1060,6 +1073,66 @@ impl GradientFunction for FloatBinaryBackward {
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// `chained(lhs, rhs, g)` at each place of the incoming gradient, the
+/// operands broadcast to its shape: in float64, and for float32 operands
+/// taken in float64 and narrowed once.
+fn chained_contribution(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    grad_output: &Tensor,
+    chained: fn(f64, f64, f64) -> f64,
+) -> Result<Tensor> {
+    let dims: Vec<isize> = (grad_output.shape().dims().iter())
+        .map(|&d| d as isize)
+        .collect();
+    let spread = |t: &Tensor| -> Result<Tensor> {
+        if t.shape() == grad_output.shape() {
+            t.contiguous()
+        } else {
+            t.expand(dims.clone())?.contiguous()
+        }
+    };
+    let (a, b, g) = (spread(lhs)?, spread(rhs)?, grad_output.contiguous()?);
+    let missing = || MinitensorError::internal_error("chained partials over mismatched dtypes");
+    let data = match grad_output.dtype() {
+        DataType::Float64 => {
+            let (Some(a), Some(b), Some(g)) = (
+                a.data().as_f64_slice(),
+                b.data().as_f64_slice(),
+                g.data().as_f64_slice(),
+            ) else {
+                return Err(missing());
+            };
+            TensorData::from_vec::<f64>(
+                ternary_map(a, b, g, chained),
+                DataType::Float64,
+                grad_output.device(),
+            )
+        }
+        DataType::Float32 => {
+            let (Some(a), Some(b), Some(g)) = (
+                a.data().as_f32_slice(),
+                b.data().as_f32_slice(),
+                g.data().as_f32_slice(),
+            ) else {
+                return Err(missing());
+            };
+            let narrowed = ternary_map(a, b, g, |a: f32, b: f32, g: f32| {
+                chained(f64::from(a), f64::from(b), f64::from(g)) as f32
+            });
+            TensorData::from_vec::<f32>(narrowed, DataType::Float32, grad_output.device())
+        }
+        _ => return Err(missing()),
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        grad_output.shape().clone(),
+        grad_output.dtype(),
+        grad_output.device(),
+        false,
+    ))
 }
 
 /// Gradient function for nan_to_num.

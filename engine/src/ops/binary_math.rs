@@ -42,6 +42,13 @@ use std::sync::Arc;
 /// monomorphizing it would mean a generic `FloatBinaryBackward` per op.
 pub type FloatBinaryKernel = (fn(f32, f32) -> f32, fn(f64, f64) -> f64);
 
+/// The incoming gradient times each partial derivative, `g ∂out/∂lhs` and
+/// `g ∂out/∂rhs` as functions of the two operands and `g`, rounded once:
+/// for an op whose partials [`FloatBinaryBackward`] would otherwise round
+/// and then multiply. Float64; a float32 one is taken in float64 and
+/// narrowed.
+pub type ChainedPartials = [fn(f64, f64, f64) -> f64; 2];
+
 /// Defines a forward kernel as two named functions, one per width, from a
 /// single body.
 ///
@@ -824,7 +831,7 @@ where
         dtype,
         output_shape,
         output_data,
-        (partials, selecting),
+        (partials, selecting, None),
     )
 }
 
@@ -848,7 +855,7 @@ unsafe fn float_binary_blocked<W, B>(
     rhs: &Tensor,
     wide: W,
     blocks: B,
-    partials: [FloatBinaryKernel; 2],
+    (partials, chained): ([FloatBinaryKernel; 2], Option<ChainedPartials>),
 ) -> Result<Tensor>
 where
     W: Fn(f64, f64) -> f64 + Send + Sync,
@@ -906,7 +913,7 @@ where
         dtype,
         output_shape,
         output_data,
-        (partials, false),
+        (partials, false, chained),
     )
 }
 
@@ -920,7 +927,7 @@ fn attach_float_binary_grad(
     dtype: DataType,
     output_shape: Shape,
     output_data: TensorData,
-    (partials, selecting): ([FloatBinaryKernel; 2], bool),
+    (partials, selecting, chained): ([FloatBinaryKernel; 2], bool, Option<ChainedPartials>),
 ) -> Result<Tensor> {
     let requires_grad = lhs.requires_grad() || rhs.requires_grad();
     let output = Tensor::new(
@@ -942,6 +949,7 @@ fn attach_float_binary_grad(
                 input_requires_grad: [lhs.requires_grad(), rhs.requires_grad()],
                 partials,
                 selecting,
+                chained,
             }),
         );
     }
@@ -1032,9 +1040,11 @@ macro_rules! float_binary_op {
 /// `(-pi, pi]`, keeping the quadrant that `atan(input / other)` loses.
 ///
 /// Float32 goes through `ops::simd::transcendental`, which computes it as
-/// `atan(y / x)` in float64 and narrows once. `atan2f` took 5.5ms over a
-/// million elements where the `atan` kernel it is one division away from costs
-/// 0.32.
+/// `atan(y / x)` in float64 and narrows once, taking a lane beside a
+/// float32 halfway point from the exact angle. `atan2f` took 5.5ms over a
+/// million elements where the `atan` kernel it is one division away from
+/// costs 0.32. Float64 is `arithmetic::exact_sum::atan2_of`, each value
+/// the float nearest the exact angle.
 pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
         return atan2(&lhs, &rhs)?.astype(DataType::Float32);
@@ -1045,9 +1055,15 @@ pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
         float_binary_blocked(
             lhs,
             rhs,
-            f64::atan2,
+            crate::ops::arithmetic::exact_sum::atan2_of,
             move |y, x, out| kernel.atan2(y, x, out),
-            [ATAN2_D_Y, ATAN2_D_X],
+            (
+                [ATAN2_D_Y, ATAN2_D_X],
+                Some([
+                    crate::ops::arithmetic::exact_sum::atan2_slope_y,
+                    crate::ops::arithmetic::exact_sum::atan2_slope_x,
+                ]),
+            ),
         )
     }
 }
@@ -1068,7 +1084,7 @@ pub fn logaddexp2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
             rhs,
             logaddexp2_f64,
             move |a, b, out| kernel.logaddexp2(a, b, out),
-            [LOGADDEXP2_D_LHS, LOGADDEXP2_D_RHS],
+            ([LOGADDEXP2_D_LHS, LOGADDEXP2_D_RHS], None),
         )
     }
 }
