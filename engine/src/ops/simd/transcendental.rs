@@ -351,7 +351,9 @@
 //! exponential to float64's own accuracy.
 
 use crate::ops::activation::slope_zeros;
-use crate::ops::arithmetic::exact_sum::{Activation, activation_value_f32, atan2_value_f32};
+use crate::ops::arithmetic::exact_sum::{
+    Activation, activation_value_f32, atan2_value_f32, pow_rounded_f32, pow_value_f32,
+};
 use std::mem::MaybeUninit;
 
 const LOG2E: f64 = std::f64::consts::LOG2_E;
@@ -895,20 +897,18 @@ fn exp_diff_wide_avx2(input: &[f32], shift: &[f32], out: &mut [f64]) {
     exp_diff_wide_block::<true>(input, shift, out)
 }
 
-/// `base^x` as `exp(x * ln base)` for one float32, the mirror of
-/// [`log_scaled_wide`]: a power of a scalar base, given its logarithm.
+/// `base^y` as `exp(y log base)` for one float32 exponent, in float64: a
+/// power of a scalar base, given its logarithm, the mirror of
+/// [`log_scaled_wide`].
 ///
-/// `exp2` computed this as scalar `exp2f`, on the stated grounds that
-/// `exp(x * ln 2)` "rounds the exponent before using it". That is true in
-/// float32 and false here: the product is formed in float64, where `ln 2` has
-/// 29 more bits than the float32 result needs. `exp2` has its own kernel now,
-/// [`exp2_wide`], which also catches the values beside a float32 halfway
-/// point -- `2^-150` is one, half the least subnormal, and goes to zero, the
-/// even neighbour, where the product's rounding lands a hair above it.
+/// The product is formed in float64, where `log base` has 29 more bits than
+/// the float32 result needs; `|y log base|` is at most 104 for any power a
+/// float32 holds, so that the product's rounding moves the exponential by
+/// some 2^7 float64 ulps, which [`HALFWAY_SLACK`] covers.
 ///
 /// The clamp inside `exp_core` is on the product, so it bites at
-/// `|x ln base| > 110` -- past float32's range in both directions (`e^110` is
-/// already infinity there and `e^-110` already zero), so nothing
+/// `|y log base| > 110` -- past float32's range in both directions (`e^110`
+/// is already infinity there and `e^-110` already zero), so nothing
 /// representable reaches it.
 ///
 /// It is kept separate from `exp_shifted_wide_block` rather than merged into
@@ -916,11 +916,11 @@ fn exp_diff_wide_avx2(input: &[f32], shift: &[f32], out: &mut [f64]) {
 /// one, and a runtime multiply by 1.0 is not a constant the compiler can fold
 /// away.
 #[inline(always)]
-fn exp_scaled_one<const FMA: bool>(x: f32, ln_base: f64, _unused: f64) -> f32 {
-    exp_core::<FMA>(x as f64 * ln_base) as f32
+fn pow_base_wide<const FMA: bool>(y: f32, ln_base: f64, _base: f64) -> f64 {
+    exp_core::<FMA>(y as f64 * ln_base)
 }
 
-/// `2^x`, [`exp_scaled_one`] at `log 2`, in float64.
+/// `2^x`, [`pow_base_wide`] at `log 2`, in float64.
 #[inline(always)]
 fn exp2_wide<const FMA: bool>(x: f32) -> f64 {
     exp_core::<FMA>(x as f64 * std::f64::consts::LN_2)
@@ -1885,7 +1885,8 @@ fn cbrt_wide<const FMA: bool>(x: f32) -> f64 {
     }
 }
 
-/// `x^y` as `exp(y * log(x))`, for the operands where that is what it means.
+/// `x^y` as `exp(y * log(x))` in float64, for the operands where that is
+/// what it means.
 ///
 /// `powf` is a `libm` call per element, 1.8ms over a million float32 where the
 /// `exp` and `log` kernels it is made of cost 0.23 and 0.32. Composing them
@@ -1903,29 +1904,31 @@ fn cbrt_wide<const FMA: bool>(x: f32) -> f64 {
 /// where the logarithm has no answer and the sign of an integer `y` decides
 /// one, and either operand infinite or NaN, where IEEE has a table of results
 /// rather than a formula. `x^0 = 1` and `1^y = 1` need no help -- the first
-/// falls out of `exp(0)` and the second of `log(1) = 0`.
+/// falls out of `exp(0)` and the second of `log(1) = 0`. Those lanes, and
+/// any whose float64 lies near a float32 halfway point, are the exact
+/// power's.
 #[inline(always)]
-fn pow_one<const FMA: bool>(x: f32, y: f32) -> f32 {
-    exp_core::<FMA>(y as f64 * log_core::<FMA, false>(x as f64, 0.0)) as f32
+fn pow_wide<const FMA: bool>(x: f32, y: f32) -> f64 {
+    exp_core::<FMA>(y as f64 * log_core::<FMA, false>(x as f64, 0.0))
 }
 
-/// `x^c` for an exponent the whole block shares. See [`pow_one`].
+/// `x^c` for an exponent the whole block shares. See [`pow_wide`].
 ///
 /// The constant arrives already widened, so the multiply is the only thing
 /// per element that the two-operand form does not also do.
 #[inline(always)]
-fn pow_const_one<const FMA: bool>(x: f32, exponent: f64, _unused: f64) -> f32 {
-    exp_core::<FMA>(exponent * log_core::<FMA, false>(x as f64, 0.0)) as f32
+fn pow_const_wide<const FMA: bool>(x: f32, exponent: f64, _unused: f64) -> f64 {
+    exp_core::<FMA>(exponent * log_core::<FMA, false>(x as f64, 0.0))
 }
 
-/// The bases [`pow_const_one`] cannot express. The exponent is checked once by
-/// the caller rather than once per element, since it does not vary.
+/// The bases [`pow_const_wide`] cannot express. The exponent is checked once
+/// by the caller rather than once per element, since it does not vary.
 #[inline(always)]
 fn pow_const_needs_scalar(x: f32, _exponent: f64) -> bool {
     !(x > 0.0 && x.is_finite())
 }
 
-/// The `pow` operands the composition cannot express. See [`pow_one`].
+/// The `pow` operands the composition cannot express. See [`pow_wide`].
 #[inline(always)]
 fn pow_needs_scalar(x: f32, y: f32) -> bool {
     !(x > 0.0 && x.is_finite() && y.is_finite())
@@ -2177,16 +2180,21 @@ macro_rules! checked_block_kernel {
     };
 }
 
-/// [`checked_block_kernel!`] for a kernel that takes two runtime scalars.
+/// [`checked_block_kernel!`] for a kernel that takes two runtime scalars,
+/// and marks as well the inputs `$needs` names, which the float64 cannot
+/// express.
 macro_rules! checked_block_kernel_param {
     ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr) => {
+        checked_block_kernel_param!($block, $wide, $avx512, $avx2, $exact, |_, _| false);
+    };
+    ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr, $needs:expr) => {
         #[inline(always)]
         fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
             debug_assert_eq!(input.len(), out.len());
             let mut unsure = false;
             for (o, &x) in out.iter_mut().zip(input.iter()) {
                 let y = $wide::<FMA>(x, a, b);
-                let near = near_halfway::<HALFWAY_SLACK>(y);
+                let near = near_halfway::<HALFWAY_SLACK>(y) | ($needs)(x, a);
                 unsure |= near;
                 o.write(if near { UNSURE } else { y as f32 });
             }
@@ -2219,42 +2227,6 @@ fn log_scaled_exact(x: f32, inv_ln_base: f64, _unused: f64) -> f32 {
     } else {
         log_scaled_wide::<false>(x, inv_ln_base, 0.0) as f32
     }
-}
-
-/// [`block_kernel_param!`] with the rare-case second pass of
-/// [`block_kernel2_fallback!`], for a kernel that takes a runtime scalar and
-/// still cannot express every input.
-macro_rules! block_kernel_param_fallback {
-    ($block:ident, $one:ident, $needs:ident, $scalar:path, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            debug_assert_eq!(input.len(), out.len());
-            let mut rare = 0u32;
-            for (o, &x) in out.iter_mut().zip(input.iter()) {
-                o.write($one::<FMA>(x, a, b));
-                rare |= $needs(x, a) as u32;
-            }
-            if rare != 0 {
-                for (o, &x) in out.iter_mut().zip(input.iter()) {
-                    if $needs(x, a) {
-                        o.write($scalar(x as f64, a) as f32);
-                    }
-                }
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            $block::<true>(input, out, a, b)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            $block::<true>(input, out, a, b)
-        }
-    };
 }
 
 /// Dispatch for [`block_kernel_param!`].
@@ -2308,57 +2280,13 @@ macro_rules! block_kernel2 {
     };
 }
 
-/// [`block_kernel2!`] with a second pass over the elements the vectorized
-/// body cannot express.
-///
-/// The same shape as [`checked_block_kernel!`] and for the same reason: a
-/// scalar `libm` call inside the main loop would scalarize all of it, for
-/// inputs that essentially never occur. The second pass is a compare per
-/// element over a block still in cache, and its body is almost never taken.
-macro_rules! block_kernel2_fallback {
-    ($block:ident, $one:ident, $needs:ident, $scalar:path, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            debug_assert_eq!(lhs.len(), out.len());
-            debug_assert_eq!(rhs.len(), out.len());
-            // Flagged in the first pass, branch-free, so the second can be
-            // skipped whole. It re-reads both operands and rewrites the
-            // output -- three streams against the first pass's three -- and
-            // for `atan2` over a million float32 that was a third of the
-            // kernel, spent on elements that are almost never there.
-            let mut rare = 0u32;
-            for ((o, &l), &r) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                o.write($one::<FMA>(l, r));
-                rare |= $needs(l, r) as u32;
-            }
-            if rare != 0 {
-                for ((o, &l), &r) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                    if $needs(l, r) {
-                        o.write($scalar(l as f64, r as f64) as f32);
-                    }
-                }
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(lhs, rhs, out)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(lhs, rhs, out)
-        }
-    };
-}
-
-/// [`block_kernel2_fallback!`] narrowed as [`checked_block_kernel!`]
-/// narrows: a pair the float64 `$wide` cannot express, or whose float64
-/// lies near a float32 halfway point, marked in the vectorized pass and
-/// taken from `$exact`, the float32 nearest the exact value, in a second
-/// pass that only a block holding one makes.
+/// [`block_kernel2!`] narrowed as [`checked_block_kernel!`] narrows: a pair
+/// the float64 `$wide` cannot express, or whose float64 lies near a float32
+/// halfway point, marked in the vectorized pass and taken from `$exact`, the
+/// float32 nearest the exact value, in a second pass that only a block
+/// holding one makes. A scalar call inside the main loop would scalarize all
+/// of it, for pairs that essentially never occur; the second pass is a
+/// compare per element over a block still in cache.
 macro_rules! checked_block_kernel2 {
     ($block:ident, $wide:ident, $needs:ident, $exact:path, $avx512:ident, $avx2:ident) => {
         #[inline(always)]
@@ -2478,19 +2406,19 @@ checked_block_kernel!(
     cbrt_block_avx2,
     |x| activation_value_f32(x, Activation::Cbrt)
 );
-block_kernel_param_fallback!(
+checked_block_kernel_param!(
     pow_const_block,
-    pow_const_one,
-    pow_const_needs_scalar,
-    f64::powf,
+    pow_const_wide,
     pow_const_block_avx512,
-    pow_const_block_avx2
+    pow_const_block_avx2,
+    |x, exponent, _| pow_rounded_f32(f64::from(x), exponent),
+    pow_const_needs_scalar
 );
-block_kernel2_fallback!(
+checked_block_kernel2!(
     pow_block,
-    pow_one,
+    pow_wide,
     pow_needs_scalar,
-    f64::powf,
+    pow_value_f32,
     pow_block_avx512,
     pow_block_avx2
 );
@@ -2569,11 +2497,12 @@ checked_block_kernel_param!(
     log_scaled_block_avx2,
     log_scaled_exact
 );
-block_kernel_param!(
-    exp_scaled_block,
-    exp_scaled_one,
-    exp_scaled_block_avx512,
-    exp_scaled_block_avx2
+checked_block_kernel_param!(
+    pow_base_block,
+    pow_base_wide,
+    pow_base_block_avx512,
+    pow_base_block_avx2,
+    |y, _, base| pow_rounded_f32(base, f64::from(y))
 );
 checked_block_kernel!(
     exp2_block,
@@ -3134,20 +3063,26 @@ impl F32Kernel {
         )
     }
 
-    /// Write `exp(input[i] * ln_base)` into every element of `out`.
-    ///
-    /// `ln_base` is `LN_2` for `exp2`.
+    /// Write `base^exponent[i]`, the float32 nearest each exact power, into
+    /// every element of `out`, for a positive finite `base` other than one
+    /// and `ln_base` its logarithm.
     #[inline]
-    pub(crate) fn exp_scaled(self, input: &[f32], out: &mut [MaybeUninit<f32>], ln_base: f64) {
+    pub(crate) fn pow_base(
+        self,
+        exponent: &[f32],
+        out: &mut [MaybeUninit<f32>],
+        base: f64,
+        ln_base: f64,
+    ) {
         dispatch_param!(
             self,
-            input,
+            exponent,
             out,
             ln_base,
-            0.0,
-            exp_scaled_block,
-            exp_scaled_block_avx512,
-            exp_scaled_block_avx2
+            base,
+            pow_base_block,
+            pow_base_block_avx512,
+            pow_base_block_avx2
         )
     }
 
@@ -3198,7 +3133,8 @@ impl F32Kernel {
         )
     }
 
-    /// Write `input[i].powf(exponent)` into every element of `out`.
+    /// Write `input[i]^exponent`, the float32 nearest each exact power, into
+    /// every element of `out`.
     ///
     /// `exponent` must be finite; an infinite or NaN one has an IEEE table of
     /// answers rather than a formula, and the caller checks it once.
@@ -3217,7 +3153,8 @@ impl F32Kernel {
         )
     }
 
-    /// Write `x[i].powf(y[i])` into every element of `out`.
+    /// Write `x[i]^y[i]`, the float32 nearest each exact power, into every
+    /// element of `out`.
     #[inline]
     pub(crate) fn pow(self, x: &[f32], y: &[f32], out: &mut [MaybeUninit<f32>]) {
         dispatch2!(self, x, y, out, pow_block, pow_block_avx512, pow_block_avx2)
@@ -4383,6 +4320,123 @@ mod tests {
                         "{backend:?} {label} against {fixed:e}: worst {worst} ulp"
                     );
                 }
+            }
+        }
+    }
+
+    /// `pow` takes two operands too, so this sweeps one exhaustively against
+    /// the other held at each of a dozen values: exponents half-whole,
+    /// whole, a third, small and large, which put the power at every size a
+    /// float32 holds, its halfway points among them -- `x^1.5` of a square
+    /// is a whole power -- and bases about one, either side of it, subnormal
+    /// and the largest. A held exponent is swept through both the
+    /// two-operand kernel and the one-exponent one, and a held base through
+    /// the two-operand kernel and the one-base one. Each must be the float32
+    /// nearest the exact power: where it is not the float64 routine's power
+    /// narrowed, it is held to the exact one itself. Each such difference is
+    /// printed, for a check against values formed apart from the engine.
+    #[test]
+    #[ignore = "sweeps all 2^32 float32 values against each fixed operand; takes a while"]
+    fn pow_is_the_nearest_float32_exhaustively() {
+        use rayon::prelude::*;
+        const EXPONENTS: [f32; 12] = [
+            0.5,
+            -0.5,
+            1.5,
+            -2.5,
+            0.3,
+            0.333_333_34,
+            2.2,
+            7.0,
+            -40.5,
+            1.0e-5,
+            1.0e5,
+            0.0,
+        ];
+        const BASES: [f32; 12] = [
+            2.0,
+            0.5,
+            10.0,
+            1.000_000_1,
+            0.999_999_94,
+            3.0,
+            0.1,
+            1.0e-40,
+            f32::MAX,
+            -2.0,
+            0.0,
+            f32::INFINITY,
+        ];
+        let cases = (EXPONENTS.iter().map(|&y| (y, false))).chain(BASES.iter().map(|&x| (x, true)));
+        for backend in available() {
+            for (fixed, base_held) in cases.clone() {
+                let (worst, differing) = (0..(1u64 << 32) / 8192)
+                    .into_par_iter()
+                    .map(|b| {
+                        let swept: Vec<f32> = (0..8192)
+                            .map(|k| f32::from_bits((b * 8192 + k) as u32))
+                            .collect();
+                        let other = vec![fixed; swept.len()];
+                        let (xs, ys) = if base_held {
+                            (&other, &swept)
+                        } else {
+                            (&swept, &other)
+                        };
+                        let kernel = F32Kernel(backend);
+                        let mut pair = vec![MaybeUninit::uninit(); swept.len()];
+                        kernel.pow(xs, ys, &mut pair);
+                        let mut held = vec![MaybeUninit::uninit(); swept.len()];
+                        let holds = fixed.is_finite() && (!base_held || fixed > 0.0);
+                        if !holds {
+                            held.copy_from_slice(&pair);
+                        } else if base_held {
+                            let ln = f64::from(fixed).ln();
+                            kernel.pow_base(ys, &mut held, f64::from(fixed), ln);
+                        } else {
+                            kernel.pow_const(xs, &mut held, f64::from(fixed));
+                        }
+                        let mut found = (0i64, 0u64);
+                        for (((&x, &y), p), h) in xs.iter().zip(ys).zip(pair).zip(held) {
+                            // SAFETY: the kernels initialized every element.
+                            let got = unsafe { [p.assume_init(), h.assume_init()] };
+                            let same = |a: f32, b: f32| {
+                                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+                            };
+                            let narrowed = (x as f64).powf(y as f64) as f32;
+                            if got.iter().all(|&g| same(g, narrowed)) {
+                                continue;
+                            }
+                            let want = pow_value_f32(x, y);
+                            if !same(want, narrowed) {
+                                println!(
+                                    "  DIFF {:08x} {:08x} {:08x} {:08x}",
+                                    x.to_bits(),
+                                    y.to_bits(),
+                                    want.to_bits(),
+                                    narrowed.to_bits()
+                                );
+                            }
+                            for g in got {
+                                if !same(g, want) {
+                                    found = (found.0.max(ulps_apart(g, want)), found.1 + 1);
+                                }
+                            }
+                        }
+                        found
+                    })
+                    .reduce(|| (0, 0), |a, b| (a.0.max(b.0), a.1 + b.1));
+                let label = if base_held {
+                    "y swept against base"
+                } else {
+                    "x swept against exponent"
+                };
+                println!(
+                    "  {backend:?} {label} {fixed:e}: {differing} of 2^32 differ, worst {worst} ulp"
+                );
+                assert_eq!(
+                    differing, 0,
+                    "{backend:?} {label} {fixed:e}: worst {worst} ulp"
+                );
             }
         }
     }

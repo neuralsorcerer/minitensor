@@ -126,10 +126,12 @@ native, and the code carries no special case.
 
 ### Float64 transcendentals
 
-The engine's float64 exponentials, logarithms, hyperbolic functions and their
-inverses carry each value as a pair of floats and round it once, to the
-float nearest the exact value, at 13–34 ms a million elements on this
-container; they stay with the engine. Its other float64 transcendentals are
+The engine's float64 exponentials, logarithms, hyperbolic and circular
+functions and their inverses, `atan2`, `cbrt`, `erf`, `erfc` and `pow` carry
+each value as a pair of floats and round it once, to the float nearest the
+exact value, at 10–40 ms a million elements on this container -- `pow`, a
+logarithm and an exponential each, at 60 against NumPy's 4 -- and they stay
+with the engine. Its other float64 transcendentals are
 scalar calls, one element at a time. Above 512 elements `remainder` and
 `fmod`, which are exact, go to NumPy's vectorized loops, on views of the
 engine's buffers, a large input split across the same number of threads the
@@ -140,7 +142,8 @@ its chunk runs, at about 1× at a million elements.
 `cbrt`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2` and `power` crossed
 too, and were 1.8–7.9× faster for it at a million elements, and do not now:
 NumPy's loops for them on an AVX-512 machine missed the nearest float more
-often than the engine's own, by up to 0.78 ulps against at most 0.54. Nothing in
+often than the engine's own, by up to 0.78 ulps; the engine's is now the
+float nearest the exact value. Nothing in
 float32 crosses: every float32 kernel in `ops::simd::transcendental`
 computes in float64 and rounds once, which makes it correctly rounded except
 where the true value lies closer to a float32 midpoint than float64 can tell
@@ -597,7 +600,8 @@ problems:
 
   `pow` was the other name here at 0.53–0.79 and is no longer behind in
   float32. Built out of the `exp` and `log` kernels rather than left on
-  `powf`, it reads 1.21; its float64 goes to NumPy. `cbrt` halved the same
+  `powf`, it reads 1.21. Its float64 went to NumPy, and stays with the engine
+now that each power is the float nearest the exact one. `cbrt` halved the same
   way, four passes became one kernel and 0.19 became 0.66, but that kernel was
   still `exp(log|x| / 3)`, a whole logarithm and a whole exponential for a
   root. It has a dedicated one now: a guess from the exponent bits and two

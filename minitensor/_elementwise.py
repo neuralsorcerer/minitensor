@@ -163,12 +163,7 @@ def neg(input: object) -> Tensor:
 
 
 def square(input: object) -> Tensor:
-    """`input * input`, element-wise.
-
-    A product rather than `pow(input, 2)`: the general power goes through
-    `exp(2 * log(x))` for a non-integral exponent and is both slower and less
-    exact than a multiplication, which is exact for every input.
-    """
+    """`input * input`, element-wise: one product, rounded once."""
 
     tensor = _atleast_tensor(input)
     return tensor * tensor

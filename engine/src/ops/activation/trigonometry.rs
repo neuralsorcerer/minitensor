@@ -78,22 +78,24 @@ enum Rounding {
 /// The power kernels of one float dtype.
 ///
 /// A whole exponent is the value nearest the exact power, by
-/// [`integer_power_of`]; any other is the general power. Float32's goes
+/// [`integer_power_of`]; so is any other, the general power. Float32's goes
 /// through `ops::simd::transcendental`, which composes it from the `exp` and
-/// `log` kernels in float64 -- see `pow_one` there for why that is accurate
-/// and why it would not be at float32 width. Float64 offers it to the
-/// installed provider first -- a vectorized `power`, 5.7x faster than the
-/// scalar `powf` over ten thousand elements -- and computes it with `powf`
-/// only if that declines.
+/// `log` kernels in float64 -- see `pow_wide` there for why that is accurate
+/// and why it would not be at float32 width -- and takes a lane beside a
+/// float32 halfway point from the exact power. Float64's is
+/// `arithmetic::exact_sum::pow_of`, from pairs of floats, and where those
+/// do not settle it, exactly.
 ///
 /// A trait rather than a `match` on the dtype because the caller is inside a
 /// macro that has already chosen `$ty`; specializing on it here is what lets
 /// one arm serve both widths.
 trait PowKernels: Sized + Copy + Default + Send + Sync + Into<f64> {
-    /// The general power over two equal-length slices.
-    fn general(base: &[Self], exponent: &[Self]) -> Vec<Self>;
-    /// The general power of one base to each of a slice of exponents.
-    fn general_of_base(base: Self, exponent: &[Self]) -> Vec<Self>;
+    /// The general power over two equal-length slices, rounded as
+    /// `rounding` says.
+    fn general(base: &[Self], exponent: &[Self], rounding: Rounding) -> Vec<Self>;
+    /// The general power of one base to each of a slice of exponents,
+    /// rounded as `rounding` says.
+    fn general_of_base(base: Self, exponent: &[Self], rounding: Rounding) -> Vec<Self>;
     /// `base[i] ** exponent`, for one exponent the whole slice shares.
     fn pow_by_scalar(base: &[Self], exponent: Self, rounding: Rounding) -> Vec<Self>;
     /// `out[i]`, for each `i` whose exponent `exponent(i)` is whole, the
@@ -201,7 +203,7 @@ fn pow_slice<T: PowKernels>(base: &[T], exponent: &[T], rounding: Rounding) -> V
         exponent,
         |index| base[index],
         rounding,
-        || T::general(base, exponent),
+        || T::general(base, exponent, rounding),
     )
 }
 
@@ -211,12 +213,12 @@ fn scalar_pow<T: PowKernels>(base: T, exponent: &[T], rounding: Rounding) -> Vec
         exponent,
         |_| base,
         rounding,
-        || T::general_of_base(base, exponent),
+        || T::general_of_base(base, exponent, rounding),
     )
 }
 
 impl PowKernels for f32 {
-    fn general(base: &[f32], exponent: &[f32]) -> Vec<f32> {
+    fn general(base: &[f32], exponent: &[f32], _: Rounding) -> Vec<f32> {
         let kernel = crate::ops::simd::F32Kernel::select();
         // SAFETY: `pow` writes every element of each block it is given.
         unsafe {
@@ -230,26 +232,32 @@ impl PowKernels for f32 {
         }
     }
 
-    fn general_of_base(base: f32, exponent: &[f32]) -> Vec<f32> {
+    fn general_of_base(base: f32, exponent: &[f32], _: Rounding) -> Vec<f32> {
         // `b ** y` is `exp(y * ln b)`, and `ln b` is a constant -- which makes
-        // it exactly the `exp` kernel's scaled form, with no `pow` kernel
-        // needed at all. Only for a base the logarithm answers for, and not
-        // `1`, where `ln b` is zero and `1 ** inf` would come out of
-        // `exp(inf * 0)` as NaN instead of as one.
+        // it the `exp` kernel scaled, with no logarithm per element. Only for
+        // a base the logarithm answers for, and not `1`, where `ln b` is zero
+        // and `1 ** inf` would come out of `exp(inf * 0)` as NaN instead of
+        // as one.
         if base > 0.0 && base.is_finite() && base != 1.0 {
             let kernel = crate::ops::simd::F32Kernel::select();
-            let ln_base = (base as f64).ln();
-            // SAFETY: `exp_scaled` writes every element of each block.
+            let base = f64::from(base);
+            let ln_base = crate::ops::arithmetic::exact_sum::activation_values(
+                &[base],
+                crate::ops::arithmetic::exact_sum::Activation::Ln,
+            )[0];
+            // SAFETY: `pow_base` writes every element of each block.
             return unsafe {
                 crate::ops::map::unary_map_blocks_threshold(
                     exponent,
                     crate::ops::map::VECTOR_F32_PAR_THRESHOLD,
-                    |src, dst| kernel.exp_scaled(src, dst, ln_base),
+                    |src, dst| kernel.pow_base(src, dst, base, ln_base),
                 )
             };
         }
+        // IEEE's table, which does not vary with `y` but at its sign, and a
+        // negative base, whose whole powers are written over these.
         unary_map_threshold(exponent, EXPENSIVE_PAR_THRESHOLD, move |y: f32| {
-            base.powf(y)
+            crate::ops::arithmetic::exact_sum::pow_value_f32(base, y)
         })
     }
 
@@ -274,7 +282,7 @@ impl PowKernels for f32 {
             // a formula, and one that does not vary down the slice -- so it
             // is not worth a kernel, and `pow_const` refuses it.
             return unary_map_threshold(base, EXPENSIVE_PAR_THRESHOLD, move |x: f32| {
-                x.powf(exponent)
+                crate::ops::arithmetic::exact_sum::pow_value_f32(x, exponent)
             });
         }
         let kernel = crate::ops::simd::F32Kernel::select();
@@ -300,13 +308,15 @@ impl PowKernels for f32 {
 }
 
 impl PowKernels for f64 {
-    fn general(base: &[f64], exponent: &[f64]) -> Vec<f64> {
-        crate::ops::map::binary_map(base, exponent, |x: f64, y: f64| x.powf(y))
+    fn general(base: &[f64], exponent: &[f64], rounding: Rounding) -> Vec<f64> {
+        let power = general_power(rounding);
+        crate::ops::map::binary_map(base, exponent, power)
     }
 
-    fn general_of_base(base: f64, exponent: &[f64]) -> Vec<f64> {
+    fn general_of_base(base: f64, exponent: &[f64], rounding: Rounding) -> Vec<f64> {
+        let power = general_power(rounding);
         unary_map_threshold(exponent, EXPENSIVE_PAR_THRESHOLD, move |y: f64| {
-            base.powf(y)
+            power(base, y)
         })
     }
 
@@ -328,14 +338,15 @@ impl PowKernels for f64 {
             // which the transcendental one missed by an ulp one time in forty.
             return whole_powers_by(base, exponent, rounding);
         }
-        // The square root rounds once, and in float64 it is a float32's too:
-        // the root of a float32 or an int32 is never within a float64 ulp of
-        // a float32 halfway point without being on it, which it cannot be.
-        if exponent == 0.5 {
+        // The square root rounds once. Rounded to float32 the general power
+        // is, for a base an integer gives float64 and that may lie within a
+        // float64 ulp of a float32 halfway point.
+        if exponent == 0.5 && rounding == Rounding::Own {
             return unary_map(base, square_root_power::<f64>);
         }
+        let power = general_power(rounding);
         unary_map_threshold(base, EXPENSIVE_PAR_THRESHOLD, move |x: f64| {
-            x.powf(exponent)
+            power(x, exponent)
         })
     }
 
@@ -354,6 +365,18 @@ impl PowKernels for f64 {
                 }
             }
             Rounding::Float32 => float32_powers(base, exponent, out),
+        }
+    }
+}
+
+/// The float64 general power, rounded as `rounding` says: to the float64
+/// nearest it, or for a float32 result straight to the float32 nearest it,
+/// held in float64 until the cast.
+fn general_power(rounding: Rounding) -> fn(f64, f64) -> f64 {
+    match rounding {
+        Rounding::Own => crate::ops::arithmetic::exact_sum::pow_of,
+        Rounding::Float32 => {
+            |x, y| f64::from(crate::ops::arithmetic::exact_sum::pow_rounded_f32(x, y))
         }
     }
 }
@@ -447,7 +470,7 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         }
     };
 
-    /// One dtype arm: map `powf` over the operands for the detected
+    /// One dtype arm: the power over the operands for the detected
     /// broadcast form. Uses the shared map primitives, so `pow` now
     /// parallelizes above the same thresholds as the other element-wise ops
     /// (the previous hand-written loops were always sequential).

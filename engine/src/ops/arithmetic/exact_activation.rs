@@ -296,6 +296,57 @@ fn exact_atan2(y: f64, x: f64, round: Quotient) -> f64 {
     settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 
+/// `x ** y` of two float64s, the float nearest the exact power: IEEE's
+/// table and the whole powers as [`pow_special`] gives them, and any other
+/// power from a pair where the bound settles it, exactly where it is
+/// rational, and in whole numbers where it is not.
+pub(crate) fn pow_of(x: f64, y: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { pow_fma(x, y) };
+    }
+    pow_at::<{ cfg!(target_arch = "aarch64") }>(x, y)
+}
+
+/// [`pow_at`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn pow_fma(x: f64, y: f64) -> f64 {
+    pow_at::<true>(x, y)
+}
+
+/// See [`pow_of`].
+#[inline(always)]
+fn pow_at<const FMA: bool>(x: f64, y: f64) -> f64 {
+    if let Some(value) = pow_special::<f64>(x, y) {
+        return value;
+    }
+    let m = x.abs();
+    pow_settled::<FMA>(m, y).unwrap_or_else(|| exact_pow::<f64>(m, y, nearest_f64))
+}
+
+/// `x ** y` of two float64s rounded once to float32: a whole power rounded
+/// straight to it, and any other power's float64 narrowed, unless that lies
+/// on a float32 halfway point, where the exact power decides.
+pub(crate) fn pow_rounded_f32(x: f64, y: f64) -> f32 {
+    if let Some(value) = pow_special::<f32>(x, y) {
+        return value;
+    }
+    let wide = pow_of(x, y);
+    if halfway_f32(wide) {
+        return exact_pow::<f32>(x.abs(), y, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
+/// [`pow_rounded_f32`] of two float32s, for the float32 kernels' rare lanes.
+#[cold]
+#[inline(never)]
+pub(crate) fn pow_value_f32(x: f32, y: f32) -> f32 {
+    pow_rounded_f32(f64::from(x), f64::from(y))
+}
+
 /// Whether a float64 lies exactly halfway between two float32s, its own
 /// float32 rounding a tie; in magnitudes, where the next float32 up and down
 /// are one step of the bits either way. The step past the largest float32 is
@@ -983,6 +1034,10 @@ use trig::{
 #[path = "exact_cbrt.rs"]
 mod cube;
 use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
+
+#[path = "exact_pow.rs"]
+mod power;
+use power::{exact_pow, pow_settled, pow_special};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);

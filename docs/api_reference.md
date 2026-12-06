@@ -2585,9 +2585,7 @@ assert row_std.shape == (2, 3)
   where the product and the sum each rounded; an integer literal the width
   does not hold is read exactly, as the operators read it. `rounding_mode`
   picks `"floor"` or `"trunc"` instead of the exact quotient.
-- `square(input)` — a product, not `pow(input, 2)`: the general power goes
-  through `exp(2 log x)` for a non-integral exponent and is both slower and less
-  exact than a multiplication, which is exact for every input.
+- `square(input)` — `input * input`, one product rounded once.
 - A whole exponent gives the float nearest the exact power, `x ** n` for a
   shared exponent, a tensor of them or one base to many, IEEE's answer at a
   zero, an infinite or a NaN base, and a zero or an infinity, signed, past
@@ -2600,6 +2598,18 @@ assert row_std.shape == (2, 3)
   once to float32 rather than first to float64. `vander` is these powers.
   `0.5` is the square root, except at `-0` and `-inf`, where the power is `+0`
   and `+inf`.
+- Any other exponent gives the float nearest the exact power too. It is
+  `e^(y log x)` from pairs of floats, settled by a bound that grows with
+  `y log x`; where the bound cannot say, the exact power where it is
+  rational -- a power of two, or a float's `2^k`-th root to a whole power,
+  which may lie halfway between two floats and goes to the even one -- and
+  otherwise the power in whole numbers. A zero, an infinite or a NaN operand
+  gives IEEE's answer, `1 ** y` and `x ** 0` are one, `-1` to an infinite
+  power is one, and a finite negative base to a power that is not whole is
+  NaN. The C library's `pow` put a thousandth of float64 powers an ulp out.
+  A float32 power is the float32 nearest the exact one, narrowed from
+  float64 and taken from the exact power beside a float32 halfway point, an
+  integer beside a float32 included.
 - `lerp(input, end, weight)` — `input + weight * (end - input)`, the point
   `weight` of the way from `input` to `end`. Each float element is the float
   nearest the exact value: both products are split exactly and the parts
