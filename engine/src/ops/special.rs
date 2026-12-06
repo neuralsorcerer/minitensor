@@ -86,7 +86,8 @@ macro_rules! wide_grad_kernel {
 
 unit_kernel!(
     /// The real cube root. Float32 goes through the vectorized kernel and
-    /// never reaches this arm; see [`cbrt`].
+    /// float64 through the exact one, and neither reaches this arm; see
+    /// [`cbrt`].
     CBRT,
     |x, _p| x.cbrt()
 );
@@ -94,7 +95,8 @@ unit_grad_kernel!(
     /// `d/dx x^(1/3) = 1 / (3 x^(2/3))`, written through the root rather than
     /// through a second fractional power so it is defined for a negative `x`
     /// -- and infinite at zero, where the curve is vertical and that is the
-    /// honest answer.
+    /// honest answer. A float64 gradient is rounded once, with `g`, in
+    /// `ops::arithmetic`.
     CBRT_D,
     |x, g, _p| {
         let root = x.cbrt();
@@ -110,25 +112,32 @@ unit_grad_kernel!(
 ///
 /// That used to be four passes of Python -- a `sign`, an `abs`, a `pow` and a
 /// multiply, with three full-size temporaries -- and it is one kernel now.
-/// Float32 composes it from `log` and `exp` in float64 the way `pow` does,
-/// which costs the same as one logarithm and is accurate to 3e-15 against the
-/// 6e-8 a float32 can see.
+/// Float32 takes the root in float64, from a guess off the bits and two
+/// Halley steps, and narrows it once; a root beside a float32 halfway point,
+/// where the narrowing could go the other way, is taken from the exact value,
+/// so that each is the float32 nearest the exact root.
 ///
-/// Float64 has no wider type to borrow that trick from and takes `f64::cbrt`,
-/// which was the float nearest the exact root at every input tried. NumPy's
-/// vectorized `cbrt`, which it went to above a few hundred elements, was 3-12x
-/// faster and missed at one input in 150.
+/// Float64 has no wider type to borrow that trick from. Each value is the
+/// float nearest the exact root: the platform's root and one Newton step on
+/// its exact residual, settled by a bound, and where the bound cannot say,
+/// the float whose neighbouring halfway points' cubes enclose `x`, compared
+/// exactly. `f64::cbrt` it replaces was an ulp out at one input in a few
+/// thousand, and NumPy's vectorized `cbrt` at one in 150.
 pub fn cbrt(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, cbrt(&widened));
     }
-    if tensor.dtype() == DataType::Float32 {
-        let values = crate::ops::activation::cbrt_f32(tensor)?;
-        return unary_unit_from_data_called(tensor, "cbrt", values, CBRT_D, [0.0; 2]);
-    }
-    unary_unit_called(tensor, "cbrt", CBRT, CBRT_D, [0.0; 2])
+    let values = match tensor.dtype() {
+        DataType::Float32 => crate::ops::activation::cbrt_f32(tensor)?,
+        DataType::Float64 => crate::ops::activation::activation_f64(
+            tensor,
+            crate::ops::arithmetic::exact_sum::Activation::Cbrt,
+        )?,
+        _ => return unary_unit_called(tensor, "cbrt", CBRT, CBRT_D, [0.0; 2]),
+    };
+    unary_unit_from_data_called(tensor, "cbrt", values, CBRT_D, [0.0; 2])
 }
 
 // --- exp2 ------------------------------------------------------------------

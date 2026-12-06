@@ -108,12 +108,12 @@ op.
 
 The table is float32. In float64 the engine has no wider type to compute in
 and round from. Its exponentials, logarithms, hyperbolic functions and their
-inverses, the circular functions and theirs, `erf`, `erfc`, and the
+inverses, the circular functions and theirs, `cbrt`, `erf`, `erfc`, and the
 activations made of them -- `sigmoid`, `logsigmoid`, `silu`, `softplus`,
 `mish`, `elu`, `selu`, `tanhshrink` and both forms of GELU -- carry each
 value as a pair of floats and round it once, to the float nearest the exact
-value; the rest of its transcendentals are scalar calls, `cbrt`, `atan2` and
-`pow` the more accurate for staying with the engine. Above 512 elements the
+value; the rest of its transcendentals are scalar calls, `atan2` and `pow`
+the more accurate for staying with the engine. Above 512 elements the
 exact `remainder` and `fmod` go to NumPy's vectorized ufuncs on views of the
 engine's buffers, split across the engine's thread count.
 `minitensor._core.dispatch.delegated_ufuncs()` lists them, and
@@ -169,15 +169,14 @@ pool it averages 9.7-10.9 either way, and its 99th percentile fell from
 40-42ms to 17-22.
 
 Accuracy did not pay for the speed. `tanh`, `exp`, `exp2`, `expm1`, `sinh`,
-`cosh`, `log`, `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`,
-`sigmoid`, `silu`, `mish`, `softplus`, `logsigmoid`, `erf`, `erfc` and both
-forms of GELU are each the float32 nearest the exact value on **all 2^32
-float32 inputs**, on every dispatch path, checked exhaustively: each computes
-in float64 and narrows once, and a lane whose float64 lies too near a float32
-halfway point for the narrowing to be sure of its side is taken again from
-the exact value. `sin`, `cos`, `tan` and `cbrt` are bit-identical to the
-float64 routine narrowed once on all of them. The tests are `#[ignore]`d
-because a sweep takes minutes:
+`cosh`, `log`, `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sin`,
+`cos`, `tan`, `atan`, `asin`, `acos`, `cbrt`, `sigmoid`, `silu`, `mish`,
+`softplus`, `logsigmoid`, `erf`, `erfc` and both forms of GELU are each the
+float32 nearest the exact value on **all 2^32 float32 inputs**, on every
+dispatch path, checked exhaustively: each computes in float64 and narrows
+once, and a lane whose float64 lies too near a float32 halfway point for the
+narrowing to be sure of its side is taken again from the exact value. The
+tests are `#[ignore]`d because a sweep takes minutes:
 
 ```bash
 cargo test --release -p engine -- --ignored --nocapture transcendental

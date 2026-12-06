@@ -139,10 +139,11 @@
 //! there has to be something below them or the result is noise.
 //!
 //! Past `2^20` there is nothing below them, and the honest fix is to stop:
-//! [`trig_block_kernel`] runs a second pass that redoes those elements with the
-//! scalar float64 routine, which reduces properly. It is a separate pass rather
-//! than a branch in the element function because a `libm` call inside the main
-//! loop would scalarize all of it, for inputs that essentially never occur.
+//! [`beyond_reach`] marks those lanes as the halfway check marks its own, and
+//! the second pass takes them from the exact value, whose reduction holds for
+//! every float. It is a separate pass rather than a branch in the element
+//! function because a scalar call inside the main loop would scalarize all of
+//! it, for inputs that essentially never occur.
 //!
 //! One subtlety worth recording: `sin` is *not* sign-preserving, so the
 //! `copysign` repair the other kernels use for `-0.0` would be wrong here
@@ -206,9 +207,10 @@
 //! multiple of the least subnormal.
 //!
 //! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
-//! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sigmoid`, `silu`,
-//! `mish`, `softplus`, `-logsigmoid`, `erf`, `erfc` and both GELUs look at
-//! each float64 before narrowing it. One within [`HALFWAY_SLACK`] float64
+//! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sin`, `cos`, `tan`,
+//! `atan`, `asin`, `acos`, `cbrt`, `sigmoid`, `silu`, `mish`, `softplus`,
+//! `-logsigmoid`, `erf`, `erfc` and both GELUs look at each float64 before
+//! narrowing it. One within [`HALFWAY_SLACK`] float64
 //! ulps of a float32 halfway point -- for `erfc` and GELU, [`ERFC_SLACK`] --
 //! marks its lane, and a block with a marked lane redoes just those lanes
 //! through `activation_value_f32`, which rounds the exact value to float32
@@ -1624,9 +1626,21 @@ const PIO2_1: f64 = 6.077100506303966e-11;
 const PIO2_2: f64 = 2.0222662487959506e-21;
 
 /// Above this the three-part split runs out of exactness. Those elements are
-/// redone with the scalar float64 routine, which reduces properly
-/// (Payne-Hanek) -- see [`trig_block_kernel`].
+/// handed to the exact value instead -- see [`beyond_reach`].
 const TRIG_LIMIT: f32 = 1048576.0; // 2^20
+
+/// `y`, or past [`TRIG_LIMIT`] in size -- and at the infinities -- `1 +
+/// 2^-24`, a float32 halfway point, which [`near_halfway`] always marks: so
+/// that the checked kernel takes those lanes from the exact value, whose
+/// reduction is good for every float.
+#[inline(always)]
+fn beyond_reach(x: f32, y: f64) -> f64 {
+    if x.abs() >= TRIG_LIMIT {
+        1.0 + 1.0 / 16_777_216.0
+    } else {
+        y
+    }
+}
 
 /// `sin(r)/r` and `cos(r)` for |r| <= pi/4, as polynomials in `t = r*r`.
 #[inline(always)]
@@ -1687,25 +1701,28 @@ fn reduce_trig<const FMA: bool>(xd: f64) -> (f64, f64, u64) {
     (s, c, q)
 }
 
+/// `sin(x)` in float64, before the checked narrowing.
 #[inline(always)]
-fn sin_one<const FMA: bool>(x: f32) -> f32 {
+fn sin_wide<const FMA: bool>(x: f32) -> f64 {
     let (s, c, q) = reduce_trig::<FMA>(x as f64);
     let v = if q & 1 != 0 { c } else { s };
-    (if q & 2 != 0 { -v } else { v }) as f32
+    beyond_reach(x, if q & 2 != 0 { -v } else { v })
 }
 
+/// `cos(x)` in float64, before the checked narrowing.
 #[inline(always)]
-fn cos_one<const FMA: bool>(x: f32) -> f32 {
+fn cos_wide<const FMA: bool>(x: f32) -> f64 {
     let (s, c, q) = reduce_trig::<FMA>(x as f64);
     let v = if q & 1 != 0 { s } else { c };
     // cos leads sin by one quadrant: negate on q in {1,2}
-    (if ((q + 1) & 2) != 0 { -v } else { v }) as f32
+    beyond_reach(x, if ((q + 1) & 2) != 0 { -v } else { v })
 }
 
+/// `tan(x)` in float64, before the checked narrowing.
 #[inline(always)]
-fn tan_one<const FMA: bool>(x: f32) -> f32 {
+fn tan_wide<const FMA: bool>(x: f32) -> f64 {
     let (s, c, q) = reduce_trig::<FMA>(x as f64);
-    (if q & 1 != 0 { -c / s } else { s / c }) as f32
+    beyond_reach(x, if q & 1 != 0 { -c / s } else { s / c })
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,10 +1773,11 @@ fn atan_poly<const FMA: bool>(u: f64) -> f64 {
 /// No special cases. An infinity divides to a signed zero and leaves the
 /// `pi/2` the fold added; a NaN fails both comparisons and comes through the
 /// arithmetic as a NaN; and `copysign` rather than a test on the sign is what
-/// carries `-0.0` through to `-0.0`.
+/// carries `-0.0` through to `-0.0`. In float64, before the checked
+/// narrowing.
 #[inline(always)]
-fn atan_one<const FMA: bool>(x: f32) -> f32 {
-    atan_core::<FMA>(x as f64) as f32
+fn atan_wide<const FMA: bool>(x: f32) -> f64 {
+    atan_core::<FMA>(x as f64)
 }
 
 /// [`atan_one`] in float64, so `atan2` can reuse it on a quotient.
@@ -1829,9 +1847,10 @@ fn atan2_one<const FMA: bool>(y: f32, x: f32) -> f32 {
 /// what is a root: 3.78ms over a million float32 on one core. Dividing the
 /// exponent field by three gives the root to about five bits, and each Halley
 /// step, `y * (y^3 + 2x) / (2y^3 + x)`, triples that -- fifteen, then
-/// forty-five, against the twenty-four a float32 needs. It is 1.70ms, and on
-/// every one of the 2^32 float32 inputs it rounds to the same float32 as
-/// `cbrt` taken in float64. What it costs is its two divisions.
+/// forty-five, against the twenty-four a float32 needs. It is 1.70ms. What it
+/// costs is its two divisions. Narrowed beside a float32 halfway point the
+/// root could round the other way from the exact one, which the checked
+/// narrowing takes from the exact value instead.
 ///
 /// A subnormal has no exponent field to divide, so it is scaled by 2^24 first,
 /// exactly, and its guess by 2^-8, the cube root of that. The guess is taken
@@ -1843,7 +1862,7 @@ fn atan2_one<const FMA: bool>(y: f32, x: f32) -> f32 {
 /// steps to be exact everywhere, which measured 3.7ns an element against these
 /// two steps' 2.2 at the AVX2 width.
 #[inline(always)]
-fn cbrt_one<const FMA: bool>(x: f32) -> f32 {
+fn cbrt_wide<const FMA: bool>(x: f32) -> f64 {
     let magnitude = x.abs();
     let tiny = magnitude < f32::MIN_POSITIVE;
     let scaled = if tiny {
@@ -1861,9 +1880,9 @@ fn cbrt_one<const FMA: bool>(x: f32) -> f32 {
         y = y * (cube + 2.0 * xd) / (2.0 * cube + xd);
     }
     if magnitude == 0.0 || !magnitude.is_finite() {
-        x
+        f64::from(x)
     } else {
-        (y as f32).copysign(x)
+        y.copysign(f64::from(x))
     }
 }
 
@@ -1972,8 +1991,9 @@ fn asin_half<const FMA: bool>(a: f64) -> (f64, bool) {
     (fma_or::<FMA>(s * u, asin_poly::<FMA>(u), s), big)
 }
 
+/// `asin(x)` in float64, before the checked narrowing.
 #[inline(always)]
-fn asin_one<const FMA: bool>(x: f32) -> f32 {
+fn asin_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let (v, big) = asin_half::<FMA>(xd.abs());
     let r = if big {
@@ -1981,7 +2001,7 @@ fn asin_one<const FMA: bool>(x: f32) -> f32 {
     } else {
         v
     };
-    (r.copysign(xd)) as f32
+    r.copysign(xd)
 }
 
 /// `acos`, taken from the same reduction rather than as `pi/2 - asin(x)`.
@@ -1989,12 +2009,12 @@ fn asin_one<const FMA: bool>(x: f32) -> f32 {
 /// That subtraction is where `acos` loses its accuracy near `x = 1`: both
 /// sides are close to `pi/2` and the difference is small, so the leading
 /// digits cancel. The half-angle branch hands back the small answer directly
-/// as `2v`, with nothing to cancel.
+/// as `2v`, with nothing to cancel. In float64, before the checked narrowing.
 #[inline(always)]
-fn acos_one<const FMA: bool>(x: f32) -> f32 {
+fn acos_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let (v, big) = asin_half::<FMA>(xd.abs());
-    let r = if big {
+    if big {
         if xd < 0.0 {
             std::f64::consts::PI - 2.0 * v
         } else {
@@ -2002,80 +2022,7 @@ fn acos_one<const FMA: bool>(x: f32) -> f32 {
         }
     } else {
         std::f64::consts::FRAC_PI_2 - v.copysign(xd)
-    };
-    r as f32
-}
-
-/// Generate the block loop LLVM vectorizes, plus one compilation of it per
-/// instruction set. Every kernel in this module is the same shape: a
-/// branch-free element function, wrapped in a loop, compiled several times.
-macro_rules! block_kernel {
-    ($block:ident, $one:ident, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            debug_assert_eq!(input.len(), out.len());
-            for (o, &x) in out.iter_mut().zip(input.iter()) {
-                o.write($one::<FMA>(x));
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(input, out)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(input, out)
-        }
-    };
-}
-
-/// The trig form: the vectorized loop, then a second pass redoing the rare
-/// elements the reduction cannot handle.
-///
-/// The fallback has to be a separate pass rather than a branch inside the
-/// element function. A `libm` call in the main loop would scalarize all of it,
-/// for inputs that essentially never occur -- the second pass is a compare per
-/// element over a block still in cache, and its body is almost never taken.
-macro_rules! trig_block_kernel {
-    ($block:ident, $one:ident, $scalar:path, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            debug_assert_eq!(input.len(), out.len());
-            // Flagged in the first pass, branch-free, so the second can be
-            // skipped whole rather than walked for nothing. It re-reads the
-            // input and rewrites the output, which is most of a memory-bound
-            // kernel's work; the same change took `atan2` from 1.005ms over a
-            // million float32 to 0.574.
-            let mut rare = 0u32;
-            for (o, &x) in out.iter_mut().zip(input.iter()) {
-                o.write($one::<FMA>(x));
-                rare |= (x.abs() >= TRIG_LIMIT) as u32;
-            }
-            if rare != 0 {
-                for (o, &x) in out.iter_mut().zip(input.iter()) {
-                    if x.abs() >= TRIG_LIMIT {
-                        o.write($scalar(x as f64) as f32);
-                    }
-                }
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(input, out)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(input, out)
-        }
-    };
+    }
 }
 
 /// The parameterized form, for kernels that take runtime scalars. The
@@ -2190,7 +2137,8 @@ fn resettle_param(
     }
 }
 
-/// [`block_kernel!`] for a kernel whose float64 value, within
+/// The block loop LLVM vectorizes, plus one compilation of it per
+/// instruction set, for a kernel whose float64 value, within
 /// [`HALFWAY_SLACK`] ulps of the exact one, is narrowed once: a lane whose
 /// value lies near a float32 halfway point, where the narrowing may go the
 /// other way from the exact value, is marked in the vectorized pass and
@@ -2364,10 +2312,10 @@ macro_rules! block_kernel2 {
 /// [`block_kernel2!`] with a second pass over the elements the vectorized
 /// body cannot express.
 ///
-/// The same shape as [`trig_block_kernel!`] and for the same reason: a scalar
-/// `libm` call inside the main loop would scalarize all of it, for inputs that
-/// essentially never occur. The second pass is a compare per element over a
-/// block still in cache, and its body is almost never taken.
+/// The same shape as [`checked_block_kernel!`] and for the same reason: a
+/// scalar `libm` call inside the main loop would scalarize all of it, for
+/// inputs that essentially never occur. The second pass is a compare per
+/// element over a block still in cache, and its body is almost never taken.
 macro_rules! block_kernel2_fallback {
     ($block:ident, $one:ident, $needs:ident, $scalar:path, $avx512:ident, $avx2:ident) => {
         #[inline(always)]
@@ -2475,7 +2423,13 @@ checked_block_kernel!(
     atanh_block_avx2,
     |x| activation_value_f32(x, Activation::Atanh)
 );
-block_kernel!(cbrt_block, cbrt_one, cbrt_block_avx512, cbrt_block_avx2);
+checked_block_kernel!(
+    cbrt_block,
+    cbrt_wide,
+    cbrt_block_avx512,
+    cbrt_block_avx2,
+    |x| activation_value_f32(x, Activation::Cbrt)
+);
 block_kernel_param_fallback!(
     pow_const_block,
     pow_const_one,
@@ -2544,27 +2498,15 @@ checked_block_kernel!(
     mish_block_avx2,
     |x| activation_value_f32(x, Activation::Mish)
 );
-trig_block_kernel!(
-    sin_block,
-    sin_one,
-    f64::sin,
-    sin_block_avx512,
-    sin_block_avx2
-);
-trig_block_kernel!(
-    cos_block,
-    cos_one,
-    f64::cos,
-    cos_block_avx512,
-    cos_block_avx2
-);
-trig_block_kernel!(
-    tan_block,
-    tan_one,
-    f64::tan,
-    tan_block_avx512,
-    tan_block_avx2
-);
+checked_block_kernel!(sin_block, sin_wide, sin_block_avx512, sin_block_avx2, |x| {
+    activation_value_f32(x, Activation::Sin)
+});
+checked_block_kernel!(cos_block, cos_wide, cos_block_avx512, cos_block_avx2, |x| {
+    activation_value_f32(x, Activation::Cos)
+});
+checked_block_kernel!(tan_block, tan_wide, tan_block_avx512, tan_block_avx2, |x| {
+    activation_value_f32(x, Activation::Tan)
+});
 checked_block_kernel_param!(
     softplus_block,
     softplus_wide,
@@ -2595,9 +2537,27 @@ checked_block_kernel!(
 checked_block_kernel!(exp_block, exp_wide, exp_block_avx512, exp_block_avx2, |x| {
     activation_value_f32(x, Activation::Exp)
 });
-block_kernel!(atan_block, atan_one, atan_block_avx512, atan_block_avx2);
-block_kernel!(asin_block, asin_one, asin_block_avx512, asin_block_avx2);
-block_kernel!(acos_block, acos_one, acos_block_avx512, acos_block_avx2);
+checked_block_kernel!(
+    atan_block,
+    atan_wide,
+    atan_block_avx512,
+    atan_block_avx2,
+    |x| activation_value_f32(x, Activation::Atan)
+);
+checked_block_kernel!(
+    asin_block,
+    asin_wide,
+    asin_block_avx512,
+    asin_block_avx2,
+    |x| activation_value_f32(x, Activation::Asin)
+);
+checked_block_kernel!(
+    acos_block,
+    acos_wide,
+    acos_block_avx512,
+    acos_block_avx2,
+    |x| activation_value_f32(x, Activation::Acos)
+);
 checked_block_kernel!(
     neg_log_sigmoid_block,
     neg_log_sigmoid_wide,
@@ -3859,10 +3819,8 @@ mod tests {
     }
 
     /// What each kernel is measured against: the float32 nearest the exact
-    /// value for the kernels that check for float32 halfway points, and the
-    /// float64 routine rounded once for the rest.
+    /// value, for every kernel checks for float32 halfway points.
     fn reference(op: Op, x: f32) -> f32 {
-        let xd = x as f64;
         let kind = match op {
             Op::Tanh => Activation::Tanh,
             Op::Exp => Activation::Exp,
@@ -3889,13 +3847,13 @@ mod tests {
             Op::Erfc => Activation::Erfc,
             Op::GeluErf => Activation::Gelu,
             Op::GeluTanh => Activation::GeluTanh,
-            Op::Cbrt => return xd.cbrt() as f32,
-            Op::Sin => return xd.sin() as f32,
-            Op::Cos => return xd.cos() as f32,
-            Op::Tan => return xd.tan() as f32,
-            Op::Atan => return xd.atan() as f32,
-            Op::Asin => return xd.asin() as f32,
-            Op::Acos => return xd.acos() as f32,
+            Op::Cbrt => Activation::Cbrt,
+            Op::Sin => Activation::Sin,
+            Op::Cos => Activation::Cos,
+            Op::Tan => Activation::Tan,
+            Op::Atan => Activation::Atan,
+            Op::Asin => Activation::Asin,
+            Op::Acos => Activation::Acos,
         };
         activation_value_f32(x, kind)
     }
@@ -3911,10 +3869,8 @@ mod tests {
     }
 
     /// The ops whose every output [`reference`] pins bit for bit, rather than
-    /// to within an ulp: the float32 nearest the exact value for the kernels
-    /// that check for halfway points, and the float64 routine rounded once
-    /// for `cbrt` and the trigonometric kernels.
-    fn bit_exact_ops() -> [Op; 27] {
+    /// to within an ulp: the float32 nearest the exact value.
+    fn bit_exact_ops() -> [Op; 29] {
         [
             Op::Cbrt,
             Op::Tanh,
@@ -3943,6 +3899,8 @@ mod tests {
             Op::Cos,
             Op::Tan,
             Op::Atan,
+            Op::Asin,
+            Op::Acos,
         ]
     }
 
@@ -4046,6 +4004,12 @@ mod tests {
                 0xc0f9_5bde,
                 0xc109_2947,
                 0xc13c_ed3a,
+                // Where the circular kernels' float64, narrowed as it came,
+                // rounded the other way from the exact value.
+                0x4619_9998,
+                0x3d8d_6b23,
+                0x3288_85a3,
+                0x3982_6222,
             ]
             .into_iter()
             .flat_map(|bits| [f32::from_bits(bits), -f32::from_bits(bits)]),
@@ -4069,26 +4033,6 @@ mod tests {
                     assert_eq!(
                         got.to_bits(),
                         want.to_bits(),
-                        "{op:?}/{backend:?}: f({x:e}) gave {got:e}, want {want:e}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_arcsines_stay_within_one_ulp() {
-        let xs = sample_inputs();
-        for op in [Op::Asin, Op::Acos] {
-            for backend in available() {
-                for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
-                    let want = reference(op, x);
-                    if want.is_nan() {
-                        assert!(got.is_nan(), "{op:?}/{backend:?}: {x:e} -> {got:e}");
-                        continue;
-                    }
-                    assert!(
-                        ulps_apart(got, want) <= 1,
                         "{op:?}/{backend:?}: f({x:e}) gave {got:e}, want {want:e}"
                     );
                 }

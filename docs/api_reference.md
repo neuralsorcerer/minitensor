@@ -2662,6 +2662,11 @@ assert row_std.shape == (2, 3)
 - `cbrt(input)` — the real cube root, element-wise. Not `input ** (1 / 3)`,
   which is NaN for every negative value because a fractional power is undefined
   there; the sign is taken out and put back, so every real number has one.
+  Each float64 value is the float nearest the exact root -- the float whose
+  neighbouring halfway points have cubes either side of the input, compared
+  exactly where a bound on a pair of floats does not settle it -- and so is
+  each float64 gradient, `g / (3 cbrt(x)²)`. A float32 value is the float32
+  nearest the exact root.
 - `positive(input)` — a copy, the unary `+`. It exists for the reason
   `negative` does: code that picks an operation by name needs the identity to
   have a name too.
@@ -2853,7 +2858,8 @@ assert row_std.shape == (2, 3)
   every digit of its remainder; the series are pairs of floats settled by a
   bound, and whole numbers where the bound cannot say. The platform's
   routines they replace put 0.08% to 0.21% of values an ulp out. A float32
-  value, and a float32 gradient, is taken in float64 and narrowed once.
+  value is the float32 nearest the exact one, and a float32 gradient is
+  taken in float64 and narrowed once.
 - `asin`, `acos`, `atan` — each float64 value is the float nearest the exact
   one, and so is each float64 gradient, `g / sqrt((1 - x)(1 + x))`, its
   negative, and `g / (1 + x²)`, which stays a float where `x²` would not.
@@ -2861,8 +2867,8 @@ assert row_std.shape == (2, 3)
   with `1 - x` taken exactly, so that `acos` keeps its digits next to one;
   the angle is a pair of floats settled by a bound, and whole numbers where
   the bound cannot say. The C library's routines they replace put 0.05% to
-  0.2% of values an ulp out. A float32 gradient is taken in float64 and
-  narrowed once.
+  0.2% of values an ulp out. A float32 value is the float32 nearest the
+  exact one, and a float32 gradient is taken in float64 and narrowed once.
 - `atan2(input, other)` — the angle of `(other, input)` from the positive
   x-axis, in `(-pi, pi]`. Unlike `atan(input / other)` it keeps the quadrant,
   and it answers on the y-axis instead of dividing by zero.

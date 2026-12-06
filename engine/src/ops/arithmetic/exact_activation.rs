@@ -103,6 +103,8 @@ pub(crate) enum Activation {
     Asin,
     /// `acos(x)`.
     Acos,
+    /// `∛x`, the real cube root.
+    Cbrt,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -172,6 +174,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::GeluTanh => gelu_tanh_value::<FMA>(x),
         Activation::Sin | Activation::Cos | Activation::Tan => trig_value::<FMA>(x, kind),
         Activation::Atan | Activation::Asin | Activation::Acos => arc_value::<FMA>(x, kind),
+        Activation::Cbrt => cbrt_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -873,6 +876,10 @@ macro_rules! one_copy {
 mod trig;
 use trig::{arc_slope, arc_value, arc_wide, trig_slope, trig_value, trig_wide};
 
+#[path = "exact_cbrt.rs"]
+mod cube;
+use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
+
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);
 
@@ -1460,6 +1467,26 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
+        // The float nearest the root, moved towards it by far less than any
+        // gap: the root lies within half an ulp of it, on that side of every
+        // halfway point a narrower float has but the float itself.
+        Activation::Cbrt => {
+            let (y, below) = cbrt_bracket(m);
+            let side = match below {
+                Some(true) => -1.0,
+                Some(false) => 1.0,
+                None => 0.0,
+            };
+            let place = ((y.to_bits() >> 52) as i32) - 1023;
+            let sign = 1f64.copysign(x);
+            over(
+                &[
+                    ([sign * y, 1.0, 1.0, 1.0], 0),
+                    ([sign * side, 1.0, 1.0, 1.0], place - 200),
+                ],
+                &[one],
+            )
+        }
     }
 }
 
@@ -1771,6 +1798,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::GeluTanh => gelu_tanh_slope::<FMA>(x, g),
         Activation::Sin | Activation::Cos | Activation::Tan => trig_slope::<FMA>(x, g, kind),
         Activation::Atan | Activation::Asin | Activation::Acos => arc_slope::<FMA>(x, g, kind),
+        Activation::Cbrt => cbrt_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -2616,6 +2644,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
         }
+        Activation::Cbrt => exact_cbrt_slope(x, g),
     }
 }
 
@@ -2835,7 +2864,8 @@ mod tests {
             1e-5,
             -1e-300,
         ];
-        let cases: [(Activation, &[f64]); 30] = [
+        let roots = [0.3, -2.0, 8.0, -27.0, 1e-300, -1e300, 5e-324, f64::MAX];
+        let cases: [(Activation, &[f64]); 31] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -2875,6 +2905,7 @@ mod tests {
             (Activation::Atan, &tangents),
             (Activation::Asin, &sines),
             (Activation::Acos, &sines),
+            (Activation::Cbrt, &roots),
         ];
         let gradients = [
             f64::MAX,
@@ -2991,6 +3022,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `cbrt` from its pair, in both builds, is the float the cubes of the
+    /// halfway points beside it settle: at exact cubes of floats, at the
+    /// ends of the range, where the root is taken 2^333 nearer one, and
+    /// between them.
+    #[test]
+    fn cube_roots_are_the_whole_numbers_values() {
+        for x in [
+            8.0,
+            27.0,
+            0.125,
+            2.0,
+            3.0,
+            0.1,
+            1.0 + power_of_two(-52),
+            1e-300,
+            power_of_two(-1074),
+            power_of_two(-901),
+            power_of_two(901),
+            1e300,
+            f64::MAX,
+        ]
+        .into_iter()
+        .flat_map(|x| [x, -x])
+        {
+            let want = exact(x, Activation::Cbrt, nearest_f64);
+            let mut builds = vec![value::<false>(x, Activation::Cbrt)];
+            if super::super::fused() {
+                // SAFETY: as in `fused_slope_at`.
+                builds.push(unsafe { fused_value(x, Activation::Cbrt) });
+            }
+            for got in builds {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "cbrt({x:e}): {got:e} against {want:e}"
+                );
+            }
+        }
+        assert_eq!(value::<false>(-27.0, Activation::Cbrt), -3.0);
+        assert_eq!(
+            value::<false>(power_of_two(-1074), Activation::Cbrt),
+            power_of_two(-358)
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

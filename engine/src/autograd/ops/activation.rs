@@ -69,6 +69,7 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "logsigmoid" => Some(Activation::LogSigmoid),
         "tanhshrink" => Some(Activation::Tanhshrink),
         "exp2" => Some(Activation::Exp2),
+        "cbrt" => Some(Activation::Cbrt),
         _ => None,
     }
 }

@@ -434,8 +434,10 @@ pub(crate) fn log1p_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized. The real cube root as `exp(log|x| / 3)` with the sign put
-    /// back -- see `ops::special::cbrt`.
+    /// Vectorized. The real cube root from a guess off the bits and two
+    /// Halley steps in float64, with the sign put back -- see
+    /// `ops::special::cbrt`; the float32 nearest the exact value on all 2^32
+    /// inputs.
     cbrt_f32,
     cbrt
 );
@@ -510,7 +512,7 @@ pub(crate) fn expm1_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized; bit-identical to `(x as f64).sin() as f32` on all 2^32 inputs.
+    /// Vectorized; the float32 nearest the exact value on all 2^32 inputs.
     sin_f32,
     sin
 );
@@ -521,7 +523,7 @@ pub(crate) fn sin_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized; bit-identical to `(x as f64).cos() as f32` on all 2^32 inputs.
+    /// Vectorized; the float32 nearest the exact value on all 2^32 inputs.
     cos_f32,
     cos
 );
@@ -532,7 +534,7 @@ pub(crate) fn cos_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized; bit-identical to `(x as f64).tan() as f32` on all 2^32 inputs.
+    /// Vectorized; the float32 nearest the exact value on all 2^32 inputs.
     /// Shares the reduction with `sin` and `cos`, so it costs a division more.
     tan_f32,
     tan
@@ -544,7 +546,8 @@ pub(crate) fn tan_f64(tensor: &Tensor) -> Result<TensorData> {
 }
 
 vector_f32!(
-    /// Vectorized, sharing its reduction with `acos_f32`.
+    /// Vectorized, sharing its reduction with `acos_f32`; the float32 nearest
+    /// the exact value on all 2^32 inputs.
     asin_f32,
     asin
 );
@@ -556,7 +559,8 @@ pub(crate) fn asin_f64(tensor: &Tensor) -> Result<TensorData> {
 
 vector_f32!(
     /// Vectorized. Taken from `asin`'s reduction rather than as `pi/2 - asin(x)`,
-    /// which cancels near `x = 1`.
+    /// which cancels near `x = 1`; the float32 nearest the exact value on all
+    /// 2^32 inputs.
     acos_f32,
     acos
 );
@@ -568,7 +572,8 @@ pub(crate) fn acos_f64(tensor: &Tensor) -> Result<TensorData> {
 
 vector_f32!(
     /// Vectorized. `f32::atan` is a `libm` call, so the scalar loop it replaces
-    /// was the one arc function left running a lane at a time.
+    /// was the one arc function left running a lane at a time. The float32
+    /// nearest the exact value on all 2^32 inputs.
     atan_f32,
     atan
 );
