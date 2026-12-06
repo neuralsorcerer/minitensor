@@ -21,8 +21,7 @@
 //! inexact result is moved to the odd one of the two float64s around it.
 //! Narrowing that to float32 is then the exact result rounded once, since
 //! the odd last bit is two places below where float32 rounds and stands for
-//! everything the float64 could not hold. No branch is taken, so the loop
-//! vectorizes as the plain kernels do.
+//! everything the float64 could not hold. No branch is taken.
 //!
 //! An int64 past 2^53 is carried out exactly in integer arithmetic instead,
 //! element by element, and rounded from there.
@@ -202,16 +201,16 @@ pub(crate) fn rounded_once(
             })?
         };
     }
-    // An int32 beside a float32 is the pairing that turns up, so it has
-    // kernels of its own, read in place with the operation fixed.
+    // An int32 beside a float32 is the pairing that turns up, so it is read
+    // in place rather than widened first.
     match (result, lhs.dtype(), rhs.dtype()) {
         (DataType::Float32, DataType::Int32, DataType::Float32) => {
             let (left, right) = (slice!(lhs, as_i32_slice), slice!(rhs, as_f32_slice));
-            return run::<f32, _, _>(lhs, rhs, left, right, op, output_shape);
+            return run_any::<f32, _, _>(lhs, rhs, left, right, op, output_shape);
         }
         (DataType::Float32, DataType::Float32, DataType::Int32) => {
             let (left, right) = (slice!(lhs, as_f32_slice), slice!(rhs, as_i32_slice));
-            return run::<f32, _, _>(lhs, rhs, left, right, op, output_shape);
+            return run_any::<f32, _, _>(lhs, rhs, left, right, op, output_shape);
         }
         _ => {}
     }
@@ -266,10 +265,12 @@ pub(super) fn wide_operand(tensor: &Tensor) -> Result<Cow<'_, Tensor>> {
     })
 }
 
-/// [`run`] with the operation chosen per element, for the pairings beside an
-/// int64, whose loops branch on each element's size in any case. One plain
-/// loop over blocks serves them: the vectorized builds the element-wise maps
-/// keep for every closure would buy a branching loop nothing.
+/// `lhs op rhs` broadcast, each element by [`once`], in one loop over blocks
+/// for every pairing. Where float64 holds both element types the operation
+/// is chosen once a block, so that the loop holds its arithmetic alone;
+/// beside an int64, whose elements branch on their size in any case, it is
+/// chosen once an element. A build for each operation and each order of an
+/// int32 and a float32 was 160 KB of the extension.
 fn run_any<T: Target, A: Operand, B: Operand>(
     lhs: &Tensor,
     rhs: &Tensor,
@@ -278,23 +279,46 @@ fn run_any<T: Target, A: Operand, B: Operand>(
     op: Arith,
     output_shape: &Shape,
 ) -> Result<TensorData> {
-    scalar_blocks(lhs, rhs, left, right, output_shape, move |a: A, b: B| {
-        once::<T, A, B>(op, a, b)
-    })
+    let block = |a: &[A], b: &[B], out: &mut [MaybeUninit<T>]| {
+        macro_rules! fill {
+            ($op:expr) => {
+                for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                    slot.write(once::<T, A, B>($op, x, y));
+                }
+            };
+        }
+        if !(A::WIDE && B::WIDE) {
+            fill!(op);
+            return;
+        }
+        match op {
+            Arith::Add => fill!(Arith::Add),
+            Arith::Sub => fill!(Arith::Sub),
+            Arith::Mul => fill!(Arith::Mul),
+            Arith::Div => fill!(Arith::Div),
+        }
+    };
+    // SAFETY: the block closure writes every element of the block it is
+    // handed.
+    let out = unsafe { blocks(lhs, rhs, left, right, output_shape, block) };
+    Ok(TensorData::from_vec(out, T::DTYPE, lhs.device()))
 }
 
-/// `element` over the broadcast operands, block by block, in one plain loop.
-fn scalar_blocks<T: Target, A: Operand, B: Operand>(
+/// `block` over the broadcast operands, block by block.
+///
+/// # Safety
+///
+/// `block` must write every element of the block it is handed.
+unsafe fn blocks<T: Target, A: Operand, B: Operand>(
     lhs: &Tensor,
     rhs: &Tensor,
     left: &[A],
     right: &[B],
     output_shape: &Shape,
-    element: impl Fn(A, B) -> T + Send + Sync,
-) -> Result<TensorData> {
-    // SAFETY: the block closure writes every element of the block it is
-    // handed.
-    let out = unsafe {
+    block: impl Fn(&[A], &[B], &mut [MaybeUninit<T>]) + Send + Sync,
+) -> Vec<T> {
+    // SAFETY: the caller's.
+    unsafe {
         broadcast_binary_blocks(
             left,
             right,
@@ -302,38 +326,8 @@ fn scalar_blocks<T: Target, A: Operand, B: Operand>(
             rhs.shape(),
             output_shape,
             BINARY_PAR_THRESHOLD,
-            |a: &[A], b: &[B], out: &mut [MaybeUninit<T>]| {
-                for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
-                    slot.write(element(x, y));
-                }
-            },
+            block,
         )
-    };
-    Ok(TensorData::from_vec(out, T::DTYPE, lhs.device()))
-}
-
-/// The kernel for one pair of element types, with the operation fixed at
-/// compile time so the loop's body is the operation's arithmetic alone.
-fn run<T: Target, A: Operand, B: Operand>(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    left: &[A],
-    right: &[B],
-    op: Arith,
-    output_shape: &Shape,
-) -> Result<TensorData> {
-    macro_rules! with {
-        ($op:expr) => {
-            broadcast_binary_data(lhs, rhs, left, right, output_shape, |a: A, b: B| {
-                once::<T, A, B>($op, a, b)
-            })
-        };
-    }
-    match op {
-        Arith::Add => with!(Arith::Add),
-        Arith::Sub => with!(Arith::Sub),
-        Arith::Mul => with!(Arith::Mul),
-        Arith::Div => with!(Arith::Div),
     }
 }
 
@@ -777,16 +771,16 @@ pub(crate) fn modulus_once(
             })?
         };
     }
-    // As for the arithmetic: an int32 beside a float32 has kernels of its
-    // own, and every other pairing is read as int64 and float64.
+    // As for the arithmetic: an int32 beside a float32 is read in place, and
+    // every other pairing as int64 and float64.
     match (result, lhs.dtype(), rhs.dtype()) {
         (DataType::Float32, DataType::Int32, DataType::Float32) => {
             let (left, right) = (slice!(lhs, as_i32_slice), slice!(rhs, as_f32_slice));
-            return run_modulus::<f32, _, _>(lhs, rhs, left, right, kind, output_shape);
+            return run_modulus_any::<f32, _, _>(lhs, rhs, left, right, kind, output_shape);
         }
         (DataType::Float32, DataType::Float32, DataType::Int32) => {
             let (left, right) = (slice!(lhs, as_f32_slice), slice!(rhs, as_i32_slice));
-            return run_modulus::<f32, _, _>(lhs, rhs, left, right, kind, output_shape);
+            return run_modulus_any::<f32, _, _>(lhs, rhs, left, right, kind, output_shape);
         }
         _ => {}
     }
@@ -817,9 +811,12 @@ pub(crate) fn modulus_once(
     }
 }
 
-/// [`run_modulus`] element by element, for the pairings beside an int64: one
-/// past 2^53 always takes the exact path, so each element takes whichever
-/// path it needs.
+/// Floor division or a remainder broadcast, as [`run_any`] is for the
+/// arithmetic. Where float64 holds both element types each block is filled
+/// from float64 without a branch -- the exact path is a call, and a call in
+/// the loop keeps it scalar -- and only a block in which some element could
+/// not be is gone over again for those; beside an int64 each element takes
+/// whichever path it needs.
 fn run_modulus_any<T: Target, A: Operand, B: Operand>(
     lhs: &Tensor,
     rhs: &Tensor,
@@ -828,49 +825,22 @@ fn run_modulus_any<T: Target, A: Operand, B: Operand>(
     kind: Modulus,
     output_shape: &Shape,
 ) -> Result<TensorData> {
-    scalar_blocks(lhs, rhs, left, right, output_shape, move |a: A, b: B| {
-        modulus_element::<T, A, B>(kind, a, b)
-    })
-}
-
-/// [`run`] for floor division and the remainders.
-///
-/// The exact path is a call, and a call in the loop keeps the loop scalar, so
-/// it is not taken element by element: each block is filled from float64
-/// without a branch, and only a block in which some element could not be is
-/// gone over again for those.
-fn run_modulus<T: Target, A: Operand, B: Operand>(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    left: &[A],
-    right: &[B],
-    kind: Modulus,
-    output_shape: &Shape,
-) -> Result<TensorData> {
-    macro_rules! with {
-        ($kind:expr) => {
-            // SAFETY: `modulus_block` writes every element of the block it
-            // is handed.
-            unsafe {
-                broadcast_binary_blocks(
-                    left,
-                    right,
-                    lhs.shape(),
-                    rhs.shape(),
-                    output_shape,
-                    BINARY_PAR_THRESHOLD,
-                    |a: &[A], b: &[B], out: &mut [MaybeUninit<T>]| {
-                        modulus_block::<T, A, B>($kind, a, b, out)
-                    },
-                )
+    let block = |a: &[A], b: &[B], out: &mut [MaybeUninit<T>]| {
+        if !(A::WIDE && B::WIDE) {
+            for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                slot.write(modulus_element::<T, A, B>(kind, x, y));
             }
-        };
-    }
-    let out = match kind {
-        Modulus::FloorDiv => with!(Modulus::FloorDiv),
-        Modulus::Floored => with!(Modulus::Floored),
-        Modulus::Truncated => with!(Modulus::Truncated),
+            return;
+        }
+        match kind {
+            Modulus::FloorDiv => modulus_block::<T, A, B>(Modulus::FloorDiv, a, b, out),
+            Modulus::Floored => modulus_block::<T, A, B>(Modulus::Floored, a, b, out),
+            Modulus::Truncated => modulus_block::<T, A, B>(Modulus::Truncated, a, b, out),
+        }
     };
+    // SAFETY: the block closure writes every element of the block it is
+    // handed.
+    let out = unsafe { blocks(lhs, rhs, left, right, output_shape, block) };
     Ok(TensorData::from_vec(out, T::DTYPE, lhs.device()))
 }
 
