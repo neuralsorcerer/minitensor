@@ -7,119 +7,227 @@
 use super::Layer;
 use crate::{
     error::{MinitensorError, Result},
-    ops::arithmetic,
+    ops::arithmetic::exact_sum::{Element, Output},
     random,
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{Tensor, TensorData},
 };
 use rand::RngExt;
 use std::sync::Arc;
 
-/// A mask element chosen without a branch: all of the scale's bits, or none
-/// of them, which is `+0.0`. As a float select it lowered to a branch even
-/// apart from the draw, the baseline x86-64 target having no float
-/// conditional move.
-trait MaskValue: Copy {
-    fn kept_or_zero(kept: bool, scale: Self) -> Self;
-}
-
-impl MaskValue for f32 {
-    #[inline(always)]
-    fn kept_or_zero(kept: bool, scale: f32) -> f32 {
-        f32::from_bits(scale.to_bits() & u32::from(kept).wrapping_neg())
+/// Which of `count` mask entries to keep, each with probability `keep`:
+/// one `u64` drawn for each entry, kept below `keep · 2^64` -- the draws
+/// `Bernoulli::new(keep)` and its `sample` make -- a block of draws at a
+/// time, and the choices made apart from them, where they vectorize: in one
+/// loop with the draw a coin flip compiled to a branch however it was
+/// written, mispredicting about every other entry.
+fn keep_mask(count: usize, keep: f64) -> Vec<bool> {
+    if keep >= 1.0 {
+        return vec![true; count];
     }
-}
-
-impl MaskValue for f64 {
-    #[inline(always)]
-    fn kept_or_zero(kept: bool, scale: f64) -> f64 {
-        f64::from_bits(scale.to_bits() & u64::from(kept).wrapping_neg())
+    if keep <= 0.0 {
+        return vec![false; count];
     }
-}
-
-/// Generate a dropout mask with values either `0` or `1/(1-p)`.
-///
-/// This utility is used by both `Dropout` and `Dropout2d` to create
-/// Bernoulli masks that keep activations with probability `1-p`.
-fn generate_dropout_mask_data<T: MaskValue>(
-    numel: usize,
-    keep_prob: f64,
-    zero: T,
-    one: T,
-    scale: impl FnOnce(f64) -> T,
-) -> Result<Vec<T>> {
-    if keep_prob >= 1.0 {
-        return Ok(vec![one; numel]);
-    }
-    if keep_prob <= 0.0 {
-        return Ok(vec![zero; numel]);
-    }
-
-    // `Bernoulli::new(keep_prob)` and its `sample`, drawn the same way -- one
-    // `u64` per element, kept below `keep_prob * 2^64` -- in blocks: a block's
-    // draws first, then its values. Whether an element is kept is a coin flip,
-    // and in one loop with the draw the choice compiled to a branch however it
-    // was written, mispredicting about every other element -- over half of
-    // what a float32 dropout over 32768 elements cost at `p = 0.5`. On its own
-    // the choice vectorises.
-    let threshold = (keep_prob * 2f64.powi(64)) as u64;
-    let scale = scale(keep_prob);
-    let mut data = vec![zero; numel];
+    let threshold = (keep * 2f64.powi(64)) as u64;
+    let mut mask = vec![false; count];
     let mut draws = [0u64; 64];
     random::with_rng(|rng| {
-        for block in data.chunks_mut(draws.len()) {
+        for block in mask.chunks_mut(draws.len()) {
             let draws = &mut draws[..block.len()];
             for draw in draws.iter_mut() {
                 *draw = rng.random::<u64>();
             }
-            for (v, &draw) in block.iter_mut().zip(draws.iter()) {
-                *v = T::kept_or_zero(draw < threshold, scale);
+            for (kept, &draw) in block.iter_mut().zip(draws.iter()) {
+                *kept = draw < threshold;
             }
         }
     });
-    Ok(data)
+    mask
 }
 
-fn generate_dropout_mask(
-    p: f64,
-    shape: &Shape,
-    dtype: DataType,
-    device: crate::device::Device,
-) -> Result<Tensor> {
-    let keep_prob = 1.0 - p;
-    let numel = shape.numel();
+/// What a kept value is divided by, `1 - p`, exactly, and its reciprocal.
+#[derive(Clone, Copy)]
+struct Keep {
+    /// `1 - p` as a two-sum's pair, which holds it exactly.
+    divisor: (f64, f64),
+    /// `1 / (1 - p)` as a pair within `2^-103` of the exact one, relative to
+    /// it.
+    reciprocal: (f64, f64),
+}
 
-    match dtype {
-        DataType::Float32 => {
-            let td = TensorData::from_vec_f32(
-                generate_dropout_mask_data(numel, keep_prob, 0.0f32, 1.0f32, |kp| {
-                    1.0f32 / kp as f32
-                })?,
-                device,
-            );
-            Ok(Tensor::new(
-                Arc::new(td),
-                shape.clone(),
-                dtype,
-                device,
-                false,
-            ))
+impl Keep {
+    fn of(p: f64) -> Self {
+        let divisor = crate::ops::arithmetic::rounded_once::two_sum(1.0, -p);
+        let first = 1.0 / divisor.0;
+        // `1 - first · d` with `d = 1 - p` exactly: the first part's
+        // remainder is exact, a quotient rounded to nearest, and the second's
+        // product rounds once, some `2^-105` of it. With that `r`,
+        // `1 / d = first / (1 - r)`, and `first (1 + r)` falls short of it by
+        // `first r²`, under `2^-104` of it.
+        let rest = first.mul_add(-divisor.0, 1.0) - first * divisor.1;
+        Self {
+            divisor,
+            reciprocal: (first, first * rest),
         }
-        DataType::Float64 => {
-            let td = TensorData::from_vec_f64(
-                generate_dropout_mask_data(numel, keep_prob, 0.0f64, 1.0f64, |kp| 1.0 / kp)?,
-                device,
-            );
-            Ok(Tensor::new(
-                Arc::new(td),
-                shape.clone(),
-                dtype,
-                device,
-                false,
-            ))
+    }
+}
+
+/// `x / (1 - p)` as the value of `T` nearest it, from the reciprocal's pair
+/// where its bound settles it, and whether it did: a zero, an infinity and
+/// NaN are themselves, and a magnitude so small or so large that the
+/// product's error may leave float64's range is left to the whole numbers.
+#[inline(always)]
+fn kept_lane<T: Output, const FMA: bool>(x: f64, keep: &Keep) -> (T, bool) {
+    use crate::ops::arithmetic::extended::error_of;
+    let (high, low) = keep.reciprocal;
+    let head = x * high;
+    let tail = error_of::<FMA>(x, high, head) + x * low;
+    let (value, rest) = crate::ops::arithmetic::rounded_once::two_sum(head, tail);
+    // The reciprocal's error and the tail's two roundings, a few `2^-106`
+    // of the quotient in all.
+    let (rounded, clear) = T::settle_lanes(value, rest, value.abs() * 2f64.powi(-100));
+    let ordinary = (x.abs() >= 2f64.powi(-960)) & (value.abs() <= 2f64.powi(990));
+    let special = (x == 0.0) | !x.is_finite();
+    let rounded = if special { T::narrow(x) } else { rounded };
+    (rounded, special | (clear & ordinary))
+}
+
+/// Each of `values` where `mask` keeps it over `1 - p`, the value nearest
+/// the exact quotient, and where it drops it times zero, into `out`.
+#[inline(always)]
+fn kept_block<T: Element + Output, const FMA: bool>(
+    values: &[T],
+    mask: &[bool],
+    keep: &Keep,
+    out: &mut [T],
+) {
+    use crate::ops::arithmetic::exact_sum::{Product, ratio_of_products_once};
+    let mut open = false;
+    for ((slot, &value), &kept) in out.iter_mut().zip(values).zip(mask) {
+        let x = value.wide();
+        let (quotient, clear) = kept_lane::<T, FMA>(x, keep);
+        *slot = if kept { quotient } else { T::narrow(x * 0.0) };
+        open |= kept & !clear;
+    }
+    if !open {
+        return;
+    }
+    let one = (1.0, 0.0);
+    let divisor = [Product::new([keep.divisor, one, one], false)];
+    for ((slot, &value), &kept) in out.iter_mut().zip(values).zip(mask) {
+        let x = value.wide();
+        if kept && !kept_lane::<T, FMA>(x, keep).1 {
+            *slot =
+                ratio_of_products_once::<T>(&[Product::new([(x, 0.0), one, one], false)], &divisor);
         }
-        _ => Err(MinitensorError::invalid_argument(
-            "Dropout mask generation only supports floating point tensors".to_string(),
-        )),
+    }
+}
+
+/// [`kept_block`] over every value, a block to a task, in the widest build
+/// the CPU runs.
+fn kept_values<T: Element + Output>(values: &[T], mask: &[bool], keep: &Keep) -> Vec<T> {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn fused<T: Element + Output>(values: &[T], mask: &[bool], keep: &Keep, out: &mut [T]) {
+        kept_block::<T, true>(values, mask, keep, out);
+    }
+    let mut out = vec![T::narrow(0.0); values.len()];
+    crate::ops::map::par_out_chunks(&mut out, 1 << 14, &|start, block| {
+        let span = start..start + block.len();
+        let (values, mask) = (&values[span.clone()], &mask[span]);
+        #[cfg(target_arch = "x86_64")]
+        if crate::ops::simd::simd_capabilities().avx2_fma {
+            // SAFETY: avx2 and fma were detected on this CPU.
+            return unsafe { fused(values, mask, keep, block) };
+        }
+        kept_block::<T, { cfg!(target_arch = "aarch64") }>(values, mask, keep, block);
+    });
+    out
+}
+
+/// `tensor`, contiguous and float32 or float64, kept or dropped by `mask`
+/// and divided by `1 - p` where kept.
+fn kept_data(tensor: &Tensor, mask: &[bool], keep: &Keep) -> Result<TensorData> {
+    let tensor = tensor.contiguous()?;
+    let device = tensor.device();
+    if let Some(values) = tensor.data().as_f32_slice() {
+        return Ok(TensorData::from_vec_f32(
+            kept_values(values, mask, keep),
+            device,
+        ));
+    }
+    if let Some(values) = tensor.data().as_f64_slice() {
+        return Ok(TensorData::from_vec_f64(
+            kept_values(values, mask, keep),
+            device,
+        ));
+    }
+    Err(MinitensorError::invalid_argument(
+        "Dropout only supports floating point tensors".to_string(),
+    ))
+}
+
+/// `input` with the elements `mask` drops times zero and the rest divided by
+/// `1 - p`, each the float nearest the exact quotient -- not times `1 / (1 -
+/// p)`, which rounds that reciprocal and then the product, and for float32
+/// rounded `1 - p` to float32 first. `mask` holds one entry for each run of
+/// `run` elements; the gradient is the incoming one divided and dropped
+/// alike.
+fn dropped(input: &Tensor, p: f64, mask: Vec<bool>, run: usize) -> Result<Tensor> {
+    let mask: Vec<bool> = if run == 1 {
+        mask
+    } else {
+        mask.into_iter()
+            .flat_map(|kept| std::iter::repeat_n(kept, run))
+            .collect()
+    };
+    let keep = Keep::of(p);
+    let data = kept_data(input, &mask, &keep)?;
+    let output = Tensor::new(
+        Arc::new(data),
+        input.shape().clone(),
+        input.dtype(),
+        input.device(),
+        false,
+    );
+    if !(input.requires_grad() && crate::autograd::is_grad_enabled()) {
+        return Ok(output);
+    }
+    let grad_fn = Arc::new(DropoutBackward {
+        mask,
+        keep,
+        input_ids: [input.id()],
+    });
+    crate::autograd::with_grad_fn(output.requires_grad_(true), grad_fn)
+}
+
+/// [`dropped`]'s gradient: the incoming one kept or dropped by the same
+/// mask, divided by `1 - p` where kept and rounded once.
+struct DropoutBackward {
+    mask: Vec<bool>,
+    keep: Keep,
+    input_ids: [crate::autograd::TensorId; 1],
+}
+
+impl crate::autograd::GradientFunction for DropoutBackward {
+    fn backward(
+        &self,
+        grad_output: &Tensor,
+    ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
+        let data = kept_data(grad_output, &self.mask, &self.keep)?;
+        let gradient = Tensor::new(
+            Arc::new(data),
+            grad_output.shape().clone(),
+            grad_output.dtype(),
+            grad_output.device(),
+            false,
+        );
+        let mut gradients = rustc_hash::FxHashMap::default();
+        gradients.insert(self.input_ids[0], gradient);
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[crate::autograd::TensorId] {
+        &self.input_ids
     }
 }
 
@@ -175,21 +283,6 @@ impl Dropout {
     pub fn eval(&mut self) {
         self.training = false;
     }
-
-    /// Generate a dropout mask for the given shape
-    ///
-    /// The mask contains either `0` or `1/(1-p)` for each element, where `p` is
-    /// the dropout probability. Elements with value `0` correspond to dropped
-    /// activations. The scaling factor `1/(1-p)` ensures that the expected value
-    /// of the activations remains the same during training.
-    fn generate_mask(
-        &self,
-        shape: &Shape,
-        dtype: DataType,
-        device: crate::device::Device,
-    ) -> Result<Tensor> {
-        generate_dropout_mask(self.p, shape, dtype, device)
-    }
 }
 
 impl Layer for Dropout {
@@ -205,13 +298,8 @@ impl Layer for Dropout {
         // which is all zeros there. A fresh tensor of zeros instead claimed
         // `requires_grad` with nothing behind it: backward stopped at it, and
         // the input was left with no gradient rather than a zero one.
-        // Generate dropout mask
-        let mask = self.generate_mask(input.shape(), input.dtype(), input.device())?;
-
-        // Apply mask element-wise. The mask is scaled by `1/(1-p)` so no
-        // additional scaling is required here.
-        let output = arithmetic::mul(input, &mask)?;
-        Ok(output)
+        let mask = keep_mask(input.numel(), 1.0 - self.p);
+        dropped(input, self.p, mask, 1)
     }
 
     fn parameters(&self) -> Vec<&Tensor> {
@@ -302,14 +390,11 @@ impl Layer for Dropout2d {
         // which is all zeros there. A fresh tensor of zeros instead claimed
         // `requires_grad` with nothing behind it: backward stopped at it, and
         // the input was left with no gradient rather than a zero one.
-        // Generate a mask that zeroes out entire channels. The mask has
-        // shape `[N, C, 1, 1]` and is broadcast across the spatial
-        // dimensions when multiplied with the input.
-        let mask_shape = Shape::new(vec![input.size(0)?, input.size(1)?, 1, 1]);
-        let mask = generate_dropout_mask(self.p, &mask_shape, input.dtype(), input.device())?;
-
-        let output = arithmetic::mul(input, &mask)?;
-        Ok(output)
+        // One entry for each channel of each sample, kept or dropped with
+        // all of its positions.
+        let channels = input.size(0)? * input.size(1)?;
+        let mask = keep_mask(channels, 1.0 - self.p);
+        dropped(input, self.p, mask, input.size(2)? * input.size(3)?)
     }
 
     fn parameters(&self) -> Vec<&Tensor> {
