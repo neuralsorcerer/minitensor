@@ -502,7 +502,8 @@ impl GradientFunction for TanBackward {
     }
 }
 
-/// Gradient function for inverse sine
+/// Gradient function for inverse sine: `g / √((1 - x)(1 + x))`, of the
+/// input.
 pub struct AsinBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -513,7 +514,7 @@ impl GradientFunction for AsinBackward {
         // d/dx asin(x) = 1 / sqrt((1 - x)(1 + x)): `1 - x` is exact near one,
         // where `1 - x^2` lost the digits of `x^2` -- millions of ulps a
         // millionth below one.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "asin", &|x| {
+        let grad = transcendental_grad(&self.input, grad_output, Activation::Asin, "asin", &|x| {
             1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
         })?;
         let mut gradients = FxHashMap::default();
@@ -526,10 +527,8 @@ impl GradientFunction for AsinBackward {
     }
 }
 
-/// Past this, `x^2` can leave the float64 range; see `AtanBackward`.
-const LARGE_SQUARE: f64 = (1u64 << 60) as f64;
-
-/// Gradient function for inverse cosine
+/// Gradient function for inverse cosine: `-g / √((1 - x)(1 + x))`, of the
+/// input.
 pub struct AcosBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -538,7 +537,7 @@ pub struct AcosBackward {
 impl GradientFunction for AcosBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx acos(x) = -1 / sqrt((1 - x)(1 + x)), as for `asin`.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "acos", &|x| {
+        let grad = transcendental_grad(&self.input, grad_output, Activation::Acos, "acos", &|x| {
             -1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
         })?;
         let mut gradients = FxHashMap::default();
@@ -551,7 +550,7 @@ impl GradientFunction for AcosBackward {
     }
 }
 
-/// Gradient function for inverse tangent
+/// Gradient function for inverse tangent: `g / (1 + x²)`, of the input.
 pub struct AtanBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -559,16 +558,9 @@ pub struct AtanBackward {
 
 impl GradientFunction for AtanBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        // d/dx atan(x) = 1 / (1 + x^2), as `r^2 / (1 + r^2)` with `r = 1/x`
-        // where `x^2` would overflow and leave nothing of a slope that is
-        // still a float.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "atan", &|x| {
-            if x.abs() <= LARGE_SQUARE {
-                1.0 / (1.0 + x * x)
-            } else {
-                let r = 1.0 / x;
-                r * r / (1.0 + r * r)
-            }
+        // A float32's square stays well inside float64's range.
+        let grad = transcendental_grad(&self.input, grad_output, Activation::Atan, "atan", &|x| {
+            1.0 / (1.0 + x * x)
         })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
@@ -646,16 +638,11 @@ pub struct AsinhBackward {
 
 impl GradientFunction for AsinhBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        // d/dx asinh(x) = 1 / sqrt(1 + x^2), as `|r| / sqrt(1 + r^2)` with
-        // `r = 1/x` where `x^2` would overflow.
+        // d/dx asinh(x) = 1 / sqrt(1 + x^2); a float32's square stays well
+        // inside float64's range.
         let grad =
             transcendental_grad(&self.input, grad_output, Activation::Asinh, "asinh", &|x| {
-                if x.abs() <= LARGE_SQUARE {
-                    1.0 / (1.0 + x * x).sqrt()
-                } else {
-                    let r = (1.0 / x).abs();
-                    r / (1.0 + r * r).sqrt()
-                }
+                1.0 / (1.0 + x * x).sqrt()
             })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);

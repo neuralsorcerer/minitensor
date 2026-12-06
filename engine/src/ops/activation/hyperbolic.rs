@@ -549,7 +549,10 @@ vector_f32!(
     asin
 );
 
-float_unary_kernel!(asin_f64, as_f64_slice, f64, Float64, "f64", f64::asin);
+/// `asin(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn asin_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Asin)
+}
 
 vector_f32!(
     /// Vectorized. Taken from `asin`'s reduction rather than as `pi/2 - asin(x)`,
@@ -558,7 +561,10 @@ vector_f32!(
     acos
 );
 
-float_unary_kernel!(acos_f64, as_f64_slice, f64, Float64, "f64", f64::acos);
+/// `acos(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn acos_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Acos)
+}
 
 vector_f32!(
     /// Vectorized. `f32::atan` is a `libm` call, so the scalar loop it replaces
@@ -567,7 +573,10 @@ vector_f32!(
     atan
 );
 
-float_unary_kernel!(atan_f64, as_f64_slice, f64, Float64, "f64", f64::atan);
+/// `atan(x)` of a float64 tensor, each value the float nearest the exact one.
+pub(crate) fn atan_f64(tensor: &Tensor) -> Result<TensorData> {
+    activation_f64(tensor, Activation::Atan)
+}
 
 #[cfg(test)]
 mod atanh_tests {

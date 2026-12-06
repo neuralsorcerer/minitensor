@@ -2854,7 +2854,15 @@ assert row_std.shape == (2, 3)
   bound, and whole numbers where the bound cannot say. The platform's
   routines they replace put 0.08% to 0.21% of values an ulp out. A float32
   value, and a float32 gradient, is taken in float64 and narrowed once.
-- `asin`, `acos`, `atan`
+- `asin`, `acos`, `atan` — each float64 value is the float nearest the exact
+  one, and so is each float64 gradient, `g / sqrt((1 - x)(1 + x))`, its
+  negative, and `g / (1 + x²)`, which stays a float where `x²` would not.
+  Each is an angle `atan(t)` for `t` at most one, or `pi / 2` less one,
+  with `1 - x` taken exactly, so that `acos` keeps its digits next to one;
+  the angle is a pair of floats settled by a bound, and whole numbers where
+  the bound cannot say. The C library's routines they replace put 0.05% to
+  0.2% of values an ulp out. A float32 gradient is taken in float64 and
+  narrowed once.
 - `atan2(input, other)` — the angle of `(other, input)` from the positive
   x-axis, in `(-pi, pi]`. Unlike `atan(input / other)` it keeps the quadrant,
   and it answers on the y-axis instead of dividing by zero.

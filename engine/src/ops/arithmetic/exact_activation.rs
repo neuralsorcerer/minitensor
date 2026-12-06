@@ -97,6 +97,12 @@ pub(crate) enum Activation {
     Cos,
     /// `tan(x)`.
     Tan,
+    /// `atan(x)`.
+    Atan,
+    /// `asin(x)`.
+    Asin,
+    /// `acos(x)`.
+    Acos,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -165,6 +171,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Gelu => gelu_value::<FMA>(x),
         Activation::GeluTanh => gelu_tanh_value::<FMA>(x),
         Activation::Sin | Activation::Cos | Activation::Tan => trig_value::<FMA>(x, kind),
+        Activation::Atan | Activation::Asin | Activation::Acos => arc_value::<FMA>(x, kind),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -864,7 +871,7 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
-use trig::{trig_slope, trig_value, trig_wide};
+use trig::{arc_slope, arc_value, arc_wide, trig_slope, trig_value, trig_wide};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);
@@ -1436,6 +1443,23 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
+        // `q π/2 + s W` in whole numbers, `atan`'s and `asin`'s with the sign
+        // of `x`.
+        Activation::Atan | Activation::Asin | Activation::Acos => {
+            let sign = if kind != Activation::Acos && x < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let (q, s, arc) = arc_wide(x, kind, l + 1);
+                let mut half_pi = pi_wide(l + 1);
+                half_pi.e -= 1;
+                put(&half_pi, &[(sign * q, 0)], &[(q, 0)]);
+                put(&arc, &[(sign * s, 0)], &[(1.0, 0)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
+        }
     }
 }
 
@@ -1746,6 +1770,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Gelu => gelu_slope::<FMA>(x, g),
         Activation::GeluTanh => gelu_tanh_slope::<FMA>(x, g),
         Activation::Sin | Activation::Cos | Activation::Tan => trig_slope::<FMA>(x, g, kind),
+        Activation::Atan | Activation::Asin | Activation::Acos => arc_slope::<FMA>(x, g, kind),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -2577,6 +2602,20 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
         }
+        // `g / (1 + x²)`, one quotient of exact totals.
+        Activation::Atan => {
+            let divisor = [([1.0, 1.0, 1.0, 1.0], 0), ([m, m, 1.0, 1.0], 0)];
+            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+        }
+        // `±g` times `1 / √(1 - x²)`, its square exact.
+        Activation::Asin | Activation::Acos => {
+            let g = if kind == Activation::Asin { g } else { -g };
+            let square = Total::of_scaled(&[([1.0, 1.0, 1.0, 1.0], 0), ([-m, m, 1.0, 1.0], 0)]);
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
+            };
+            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+        }
     }
 }
 
@@ -2786,7 +2825,17 @@ mod tests {
             beta: 1.0,
             threshold: f64::INFINITY,
         };
-        let cases: [(Activation, &[f64]); 27] = [
+        let tangents = [0.3, -2.0, 1e-5, 1.0, -1.0, 16.0, -1e10, 1e200, -1e300];
+        let sines = [
+            0.3,
+            -0.5,
+            std::f64::consts::FRAC_1_SQRT_2,
+            -0.99,
+            1.0 - power_of_two(-53),
+            1e-5,
+            -1e-300,
+        ];
+        let cases: [(Activation, &[f64]); 30] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -2823,6 +2872,9 @@ mod tests {
             (Activation::Sin, &turns),
             (Activation::Cos, &turns),
             (Activation::Tan, &turns),
+            (Activation::Atan, &tangents),
+            (Activation::Asin, &sines),
+            (Activation::Acos, &sines),
         ];
         let gradients = [
             f64::MAX,
@@ -2868,13 +2920,15 @@ mod tests {
         slope_at::<true>(x, g, kind)
     }
 
-    /// `sin`, `cos` and `tan` from their pairs, in the build with the fused
-    /// multiply-add and in the one without, are the whole numbers' values:
-    /// about multiples of `π / 2`, past 2^30, where `2/π` takes over the
-    /// reduction, and at the float nearest a multiple of `π / 2` of all.
+    /// `sin`, `cos`, `tan` and their inverses from their pairs, in the build
+    /// with the fused multiply-add and in the one without, are the whole
+    /// numbers' values: about multiples of `π / 2`, past 2^30, where `2/π`
+    /// takes over the reduction, and at the float nearest a multiple of `π /
+    /// 2` of all; and for the inverses beside the sixteenths their tangents
+    /// start from, about `1 / √2`, where they change sides, and next to one.
     #[test]
-    fn trigonometric_values_are_the_whole_numbers_values() {
-        let points = [
+    fn circular_values_are_the_whole_numbers_values() {
+        let turns = [
             0.5,
             2.0,
             std::f64::consts::FRAC_PI_2,
@@ -2889,7 +2943,38 @@ mod tests {
             1e300,
             f64::MAX,
         ];
-        for kind in [Activation::Sin, Activation::Cos, Activation::Tan] {
+        let tangents = [
+            power_of_two(-26),
+            1e-5,
+            0.03125,
+            0.5,
+            1.0,
+            1.0 + power_of_two(-52),
+            2.0,
+            15.96875,
+            1e10,
+            power_of_two(53) - 1.0,
+            1e300,
+        ];
+        let sines = [
+            1e-300,
+            power_of_two(-26),
+            1e-5,
+            0.5,
+            std::f64::consts::FRAC_1_SQRT_2 - power_of_two(-53),
+            std::f64::consts::FRAC_1_SQRT_2,
+            0.99,
+            1.0 - power_of_two(-53),
+        ];
+        let cases: [(Activation, &[f64]); 6] = [
+            (Activation::Sin, &turns),
+            (Activation::Cos, &turns),
+            (Activation::Tan, &turns),
+            (Activation::Atan, &tangents),
+            (Activation::Asin, &sines),
+            (Activation::Acos, &sines),
+        ];
+        for (kind, points) in cases {
             for x in points.iter().flat_map(|&x| [x, -x]) {
                 let want = exact(x, kind, nearest_f64);
                 let mut builds = vec![value::<false>(x, kind)];

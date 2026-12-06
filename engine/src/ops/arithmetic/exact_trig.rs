@@ -4,8 +4,8 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! `sin`, `cos` and `tan` of a float64, and their slopes, each the float
-//! nearest its exact value.
+//! `sin`, `cos` and `tan` of a float64, their inverses `atan`, `asin` and
+//! `acos`, and their slopes, each the float nearest its exact value.
 //!
 //! `x = k π/2 + r` with `|r|` at most a little past `π/4`, and the answer
 //! is `±sin(r)` or `±cos(r)` as `k` falls, or their quotient: each a series
@@ -14,6 +14,14 @@
 //! to as many limbs as `x`'s size takes. Where the bound cannot say, the
 //! same in whole numbers. None of these values but at zero is a halfway
 //! point between floats, so that more limbs always settle it.
+//!
+//! Each inverse is an angle `atan(y / x)` with `y` and `x` not below zero:
+//! `atan` of the smaller over the larger, or `π / 2` less that -- `x` over
+//! one for `atan`, and `x` and `√((1 - x)(1 + x))` for the others, `1 - x`
+//! exact -- from the nearest sixteenth and a series, as pairs and settled
+//! as the others are; in whole numbers, Euler's series, every term
+//! positive. Neither they nor their slopes are halfway points but at zero
+//! and, for `atan`'s slope at one, `g / 2`.
 
 use super::super::wide::two_over_pi_wide;
 use super::*;
@@ -235,4 +243,227 @@ pub(super) fn trig_wide(x: f64, l: usize) -> ((Wide, bool), (Wide, bool)) {
         _ => ((cosine.clone(), true), (sine, below)),
     };
     ((sine_of.0, sine_of.1 != (x < 0.0)), cosine_of)
+}
+
+/// `atan(j / 16)` for `j` from 0 to 16, as pairs within 2^-107 of
+/// themselves.
+const SIXTEENTHS: [Pair; 17] = [
+    Pair(0.0, 0.0),
+    Pair(0.06241880999595735, -1.5490756308295046e-18),
+    Pair(0.12435499454676144, -3.1253241424539383e-18),
+    Pair(0.18534794999569476, 4.180692268843079e-18),
+    Pair(0.24497866312686414, 1.0698755618734451e-17),
+    Pair(0.3028848683749714, -1.1010827903001369e-17),
+    Pair(0.35877067027057225, -2.4623815582638635e-17),
+    Pair(0.4124104415973873, -1.587652227770689e-17),
+    Pair(0.4636476090008061, 2.2698777452961687e-17),
+    Pair(0.5123894603107377, -2.5462781472855804e-17),
+    Pair(0.5585993153435624, -5.4556305485916264e-18),
+    Pair(0.6022873461349642, 2.950430737228402e-17),
+    Pair(0.6435011087932844, 1.5834785051444286e-17),
+    Pair(0.6823165548747481, 6.943223671560008e-18),
+    Pair(0.7188299996216245, -2.1478388444456983e-17),
+    Pair(0.7531512809621944, -2.4256934659182068e-17),
+    Pair(std::f64::consts::FRAC_PI_4, 3.061616997868383e-17),
+];
+
+/// `(-1)^n / (2n + 1)` for `n` from zero, as pairs within 2^-108 of
+/// themselves: `atan(u) = u Σ a_n u^2n`, the first left out below 2^-114
+/// of the sum for `|u|` at most 1/32.
+const ARCTANGENT: [Pair; 11] = [
+    Pair(1.0, 0.0),
+    Pair(-0.3333333333333333, -1.850371707708594e-17),
+    Pair(0.2, -1.1102230246251566e-17),
+    Pair(-0.14285714285714285, -7.93016446160826e-18),
+    Pair(0.1111111111111111, 6.1679056923619804e-18),
+    Pair(-0.09090909090909091, 2.523234146875356e-18),
+    Pair(0.07692307692307693, -4.270088556250602e-18),
+    Pair(-0.06666666666666667, -9.251858538542971e-19),
+    Pair(0.058823529411764705, 8.163404592832033e-19),
+    Pair(-0.05263157894736842, -2.921639538487254e-18),
+    Pair(0.047619047619047616, 2.64338815386942e-18),
+];
+
+/// `atan(t)` for a pair `t` from zero to a little past one: `atan(c) +
+/// atan(u)` for `c` the sixteenth nearest `t` and `u = (t - c) / (1 + c t)`,
+/// at most 1/32 in size, within some 2^-104 of itself. `t - c` is exact,
+/// and so is all of `u` where `c` is zero.
+#[inline(always)]
+fn atan_pair<const FMA: bool>(t: Pair) -> Pair {
+    let j = (16.0 * t.0).round();
+    let c = Pair(j / 16.0, 0.0);
+    let u = t
+        .add(c.neg())
+        .div::<FMA>(Pair(1.0, 0.0).add(t.mul::<FMA>(c)));
+    let square = u.mul::<FMA>(u);
+    let mut sum = ARCTANGENT[ARCTANGENT.len() - 1];
+    for &a in ARCTANGENT[..ARCTANGENT.len() - 1].iter().rev() {
+        sum = sum.mul::<FMA>(square).add(a);
+    }
+    SIXTEENTHS[j as usize].add(sum.mul::<FMA>(u))
+}
+
+/// `atan(y / x)` for pairs not below zero, not both zero: [`atan_pair`] of
+/// the smaller over the larger, or `π / 2` less it -- at least `π / 4`.
+#[inline(always)]
+fn angle<const FMA: bool>(y: Pair, x: Pair) -> Pair {
+    if y.0 <= x.0 {
+        atan_pair::<FMA>(y.div::<FMA>(x))
+    } else {
+        Pair(HALF_PI[0], HALF_PI[1]).add(atan_pair::<FMA>(x.div::<FMA>(y)).neg())
+    }
+}
+
+one_copy! {
+    /// `atan(x)`, `asin(x)` or `acos(x)` for `which` 0, 1 or 2, `|x|` at
+    /// most one for the last two, as a pair within some 2^-98 of itself: the
+    /// [`angle`] of `(|x|, 1)`, `(|x|, s)` or `(s, |x|)` for `s = √((1 - x)
+    /// (1 + x))`, both factors exact as pairs, with the sign of `x` -- or
+    /// below zero for `acos`, `π` less it.
+    fn arc_pair = arc_pair_inner(x: f64, which: u8) -> Pair
+}
+
+/// See [`arc_pair`].
+#[inline(always)]
+fn arc_pair_inner<const FMA: bool>(x: f64, which: u8) -> Pair {
+    let m = Pair(x.abs(), 0.0);
+    let value = if which == 0 {
+        angle::<FMA>(m, Pair(1.0, 0.0))
+    } else {
+        let (below, above) = (two_sum(1.0, -m.0), two_sum(1.0, m.0));
+        let root = sqrt_pair::<FMA>(Pair(below.0, below.1).mul::<FMA>(Pair(above.0, above.1)));
+        if which == 1 {
+            angle::<FMA>(m, root)
+        } else {
+            angle::<FMA>(root, m)
+        }
+    };
+    match (which, x < 0.0) {
+        (2, true) => Pair(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]).add(value.neg()),
+        (0 | 1, true) => value.neg(),
+        _ => value,
+    }
+}
+
+/// `atan`, `asin` or `acos` of `x`, settled. `atan` and `asin` are `x`
+/// itself below 2^-27 in size, within `x³ / 3` and `x³ / 6` of it, below a
+/// quarter of its gap; `atan` is the float nearest `±π / 2` from 2^53, where
+/// it lies within `1 / x` of it, and at the infinities. `asin` and `acos`
+/// are NaN past one in size, and at one the floats nearest `±π / 2`, zero
+/// and `π`.
+#[inline(always)]
+pub(super) fn arc_value<const FMA: bool>(x: f64, kind: Activation) -> Option<f64> {
+    let m = x.abs();
+    let which = match kind {
+        Activation::Atan => 0,
+        Activation::Asin => 1,
+        _ => 2,
+    };
+    if which == 0 {
+        if m.is_nan() || m < 2f64.powi(-27) {
+            return Some(x);
+        }
+        if m >= 2f64.powi(53) {
+            return Some(std::f64::consts::FRAC_PI_2.copysign(x));
+        }
+    } else {
+        if m.is_nan() || m > 1.0 {
+            return Some(f64::NAN);
+        }
+        if m == 1.0 {
+            return Some(match (which, x > 0.0) {
+                (1, _) => std::f64::consts::FRAC_PI_2.copysign(x),
+                (_, true) => 0.0,
+                _ => std::f64::consts::PI,
+            });
+        }
+        if which == 1 && m < 2f64.powi(-27) {
+            return Some(x);
+        }
+    }
+    settle(arc_pair::<FMA>(x, which), 2f64.powi(-96))
+}
+
+/// `g` times the slope of `atan`, `asin` or `acos` at `x`, settled: `g /
+/// (1 + x²)`, as `g 4^-k / (y² + 4^-k)` for `x = 2^k y`, `y` from one to
+/// two, so that nothing leaves the range, and `±g / √((1 - x)(1 + x))`. `g`
+/// itself, or `-g`, below 2^-27 in size, where they lie within `g x²` of
+/// it; `g / 2` exactly at `atan`'s `±1`, and a zero of `g`'s sign at its
+/// infinities. `asin`'s and `acos`'s are infinite at `±1`, NaN past it.
+#[inline(always)]
+pub(super) fn arc_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
+    let m = x.abs();
+    let g = if kind == Activation::Acos { -g } else { g };
+    if m < 2f64.powi(-27) {
+        return Some(g);
+    }
+    if kind == Activation::Atan {
+        if m == 1.0 || m.is_infinite() {
+            return Some(g * if m == 1.0 { 0.5 } else { 0.0 });
+        }
+        let k = (m.to_bits() >> 52) as i32 - 1023;
+        let y = m * power_of_two(-k);
+        let square = Pair(y * y, error_of::<FMA>(y, y, y * y)).add(Pair(power_of_two(-2 * k), 0.0));
+        return times_scaled::<FMA>(Pair(1.0, 0.0).div::<FMA>(square), -2 * k, g, 2f64.powi(-96));
+    }
+    if m.is_nan() || m >= 1.0 {
+        return Some(if m == 1.0 { g / 0.0 } else { f64::NAN });
+    }
+    let (below, above) = (two_sum(1.0, -m), two_sum(1.0, m));
+    let root = sqrt_pair::<FMA>(Pair(below.0, below.1).mul::<FMA>(Pair(above.0, above.1)));
+    times_settled::<FMA>(Pair(1.0, 0.0).div::<FMA>(root), g, 2f64.powi(-96))
+}
+
+/// `atan`, `asin` or `acos` of `x` in whole numbers to `l` limbs, as `q π/2
+/// + s W`, `q` and `s` small whole numbers and `W` within a relative
+/// 2^-(64 l - 16) of itself; `atan`'s and `asin`'s for `|x|`, their sign
+/// left to the caller. `W` is the `atan` of the smaller of `t` and `1 / t`
+/// for `t` the angle's tangent, `|x|` or `|x| / √((1 - x)(1 + x))`, by
+/// Euler's series: `atan(t) = t / (1 + t²) Σ (2n)!! / (2n + 1)!! z^n` for
+/// `z = t² / (1 + t²)`, at most a half, every term positive. For `asin`
+/// and `acos` the factor in front is `|x| √((1 - x)(1 + x))`, and `z` is
+/// `x²` or `(1 - x)(1 + x)`.
+pub(super) fn arc_wide(x: f64, kind: Activation, l: usize) -> (f64, f64, Wide) {
+    let (m, one) = (x.abs(), Wide::of(1.0));
+    let wide = Wide::of(m);
+    let (front, z, far) = if kind == Activation::Atan {
+        let far = m > 1.0;
+        let t = if far {
+            inverse_wide(&wide, 1.0 / m, l)
+        } else {
+            wide
+        };
+        let square = t.times(&t, l);
+        let near = m.min(1.0 / m);
+        let inverse = inverse_wide(&one.plus(&square, false, l), 1.0 / (1.0 + near * near), l);
+        (t.times(&inverse, l), square.times(&inverse, l), far)
+    } else {
+        let square = one
+            .plus(&wide, true, l)
+            .times(&one.plus(&wide, false, l), l);
+        let estimate = 1.0 / ((1.0 - m) * (1.0 + m)).sqrt();
+        let root = square.times(&inverse_sqrt_wide(&square, estimate, l), l);
+        let far = m * m > 0.5;
+        let z = if far { square } else { wide.times(&wide, l) };
+        (wide.times(&root, l), z, far)
+    };
+    let (mut term, mut sum) = (one.clone(), one);
+    for n in 1u64.. {
+        term = term
+            .times(&z, l)
+            .times(&Wide::of((2 * n) as f64), l)
+            .over(2 * n + 1, l);
+        if term.top() < sum.top() - 64 * l as i64 - 16 {
+            break;
+        }
+        sum = sum.plus(&term, false, l);
+    }
+    // `acos(|x|)` is `π / 2` less `asin(|x|)`, and below zero `π` less that.
+    let (q, s) = if far { (1.0, -1.0) } else { (0.0, 1.0) };
+    let (q, s) = match (kind, x < 0.0) {
+        (Activation::Acos, false) => (1.0 - q, -s),
+        (Activation::Acos, true) => (1.0 + q, s),
+        _ => (q, s),
+    };
+    (q, s, front.times(&sum, l))
 }
