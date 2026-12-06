@@ -119,7 +119,7 @@ pub fn sqrt(tensor: &Tensor) -> Result<Tensor> {
     if output.requires_grad() {
         let grad_fn = Arc::new(SqrtBackward {
             input_id: tensor.id(),
-            output: output.clone().detach(),
+            input: tensor.detach(),
         });
         return with_grad_fn(output, grad_fn);
     }
@@ -159,7 +159,7 @@ pub fn rsqrt(tensor: &Tensor) -> Result<Tensor> {
     if output.requires_grad() {
         let grad_fn = Arc::new(RsqrtBackward {
             input_id: tensor.id(),
-            output: output.clone().detach(),
+            input: tensor.detach(),
         });
         return with_grad_fn(output, grad_fn);
     }

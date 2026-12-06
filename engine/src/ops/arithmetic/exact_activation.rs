@@ -410,6 +410,98 @@ pub(crate) fn pow_slope_f32(b: f32, e: f32, g: f32, of_exponent: bool) -> f32 {
     wide as f32
 }
 
+/// `g / (2 √x)`, `sqrt`'s slope times `g`, or with `cube` `-g / (2 x √x)`,
+/// `rsqrt`'s: the float64 nearest the exact product, of the input -- through
+/// the rounded root, `g / (2 y)` and `-y³ g / 2` rounded two and four times
+/// more. For `x = m 4^k`, `m` in `[1, 4)`, `1 / √m` is a pair, `√m`'s
+/// residual `m - y²` exact, settled with `g` by a bound, and in whole
+/// numbers where the bound cannot say. A zero, an infinite, a negative or a
+/// NaN `x`, or a zero, infinite or NaN `g`, takes the formula's IEEE value
+/// from the rounded root, which is exact there.
+pub(crate) fn root_slope_of(x: f64, g: f64, cube: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { root_slope_fma(x, g, cube) };
+    }
+    root_slope_at::<{ cfg!(target_arch = "aarch64") }>(x, g, cube)
+}
+
+/// [`root_slope_at`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn root_slope_fma(x: f64, g: f64, cube: bool) -> f64 {
+    root_slope_at::<true>(x, g, cube)
+}
+
+/// See [`root_slope_of`].
+#[inline(always)]
+fn root_slope_at<const FMA: bool>(x: f64, g: f64, cube: bool) -> f64 {
+    if !(x > 0.0 && x.is_finite() && g.is_finite() && g != 0.0) {
+        return root_slope_formula(x, g, cube);
+    }
+    let field = ((x.to_bits() >> 52) & 0x7ff) as i32;
+    let exponent = if field == 0 {
+        (((x * 2f64.powi(64)).to_bits() >> 52) & 0x7ff) as i32 - 1023 - 64
+    } else {
+        field - 1023
+    };
+    let k = exponent.div_euclid(2);
+    let m = x * power_of_two(-k) * power_of_two(-k);
+    let y = m.sqrt();
+    let residual = (m - y * y) - error_of::<FMA>(y, y, y * y);
+    let inverse = Pair(1.0, 0.0).div::<FMA>(Pair(y, 0.5 * residual / y));
+    let (slope, n) = if cube {
+        (inverse.div::<FMA>(Pair(m, 0.0)).neg(), -1 - 3 * k)
+    } else {
+        (inverse, -1 - k)
+    };
+    times_scaled::<FMA>(slope, n, g, 2f64.powi(-97))
+        .unwrap_or_else(|| exact_root_slope(x, g, cube, nearest_f64))
+}
+
+/// `g / (2 √x)` or `-g (1 / √x)³ / 2` in floats, for the operands
+/// [`root_slope_of`] takes them at: there each step is exact.
+fn root_slope_formula(x: f64, g: f64, cube: bool) -> f64 {
+    let root = x.sqrt();
+    if cube {
+        let inverse = 1.0 / root;
+        -0.5 * g * (inverse * inverse * inverse)
+    } else {
+        g / (2.0 * root)
+    }
+}
+
+/// [`root_slope_of`] for a positive finite `x` and a finite nonzero `g` in
+/// whole numbers, rounded by `round`: `1 / √x` to as many limbs as it takes,
+/// times `±g / 2`, over `x` for the cube. Never a halfway point: irrational
+/// but where `x` is a square, and then `g` over a power of the root, with
+/// no more bits than `g`.
+#[cold]
+#[inline(never)]
+fn exact_root_slope(x: f64, g: f64, cube: bool, round: Quotient) -> f64 {
+    let square = Total::of_scaled(&[([x, 1.0, 1.0, 1.0], 0)]);
+    let factor = if cube { -g } else { g };
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        put(&inverse_root(&square, l), &[(factor, -1)], &[(g.abs(), -1)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, if cube { x } else { 1.0 }, round)
+}
+
+/// [`root_slope_of`] of two float32s, rounded once to float32: the float64
+/// narrowed, unless that lies on a float32 halfway point, where the whole
+/// numbers round to float32 themselves.
+#[cold]
+#[inline(never)]
+pub(crate) fn root_slope_f32(x: f32, g: f32, cube: bool) -> f32 {
+    let (x, g) = (f64::from(x), f64::from(g));
+    let wide = root_slope_of(x, g, cube);
+    if halfway_f32(wide) {
+        return exact_root_slope(x, g, cube, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
 /// See [`pow_slope_base`] and [`pow_slope_exponent`].
 fn pow_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
     #[cfg(target_arch = "x86_64")]
@@ -3343,6 +3435,40 @@ mod tests {
             value::<false>(power_of_two(-1074), Activation::Cbrt),
             power_of_two(-358)
         );
+    }
+
+    #[test]
+    fn root_slopes_settle_as_their_whole_numbers_do() {
+        // Positive finite `x` of every size, subnormals among them, and `g`
+        // of either sign and every size: each pair's settled product against
+        // the whole numbers', in both builds.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let x = f64::from_bits(next() % 0x7ff0_0000_0000_0000).max(power_of_two(-1074));
+            let g = f64::from_bits(next() % 0x7ff0_0000_0000_0000).max(power_of_two(-1074));
+            let g = if next() % 2 == 0 { g } else { -g };
+            for cube in [false, true] {
+                let want = exact_root_slope(x, g, cube, nearest_f64);
+                let mut builds = vec![root_slope_at::<false>(x, g, cube)];
+                #[cfg(target_arch = "x86_64")]
+                if super::super::fused() {
+                    // SAFETY: avx2 and fma were detected on this CPU.
+                    builds.push(unsafe { root_slope_fma(x, g, cube) });
+                }
+                for got in builds {
+                    assert_eq!(got.to_bits(), want.to_bits(), "x={x:e} g={g:e} cube={cube}");
+                }
+            }
+        }
+        // A square root that is a float: `1 / (2 * 3)` and `-1 / (2 * 27)`.
+        assert_eq!(root_slope_of(9.0, 1.0, false), 1.0 / 6.0);
+        assert_eq!(root_slope_of(9.0, 1.0, true), -1.0 / 54.0);
     }
 
     #[cfg(target_arch = "x86_64")]

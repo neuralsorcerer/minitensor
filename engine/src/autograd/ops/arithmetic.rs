@@ -285,26 +285,19 @@ impl GradientFunction for ExpBackward {
     }
 }
 
-/// Gradient function for square root.
-///
-/// Saves the output `y = sqrt(x)` (rather than the input) so the derivative
-/// `d/dx sqrt(x) = 0.5 / sqrt(x)` is a single division: `grad_output / (2y)`.
-/// At `x == 0` this divides by zero and yields `inf`.
+/// Gradient function for square root: `g / (2 sqrt(x))`, of the input, the
+/// float nearest the exact product -- through the rounded output it was
+/// rounded twice more. At `x = 0` it is infinite, the curve vertical there.
 pub struct SqrtBackward {
     pub input_id: TensorId,
-    pub output: Tensor,
+    pub input: Tensor,
 }
 
 impl GradientFunction for SqrtBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad = root_grad(&self.input, grad_output, false)?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx sqrt(x) = 0.5 / sqrt(x) = 1 / (2 * y)
-        let two_y = arithmetic::add(&self.output, &self.output)?;
-        let grad = arithmetic::div(grad_output, &two_y)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
@@ -313,35 +306,50 @@ impl GradientFunction for SqrtBackward {
     }
 }
 
-/// Gradient function for reciprocal square root.
-///
-/// Saves the output `y = x^(-1/2)` so the derivative
-/// `d/dx x^(-1/2) = -0.5 * x^(-3/2) = -0.5 * y^3` needs no reference to the
-/// input.
+/// Gradient function for reciprocal square root: `-g / (2 x sqrt(x))`, of
+/// the input, the float nearest the exact product -- as `-y^3 g / 2` of the
+/// rounded output it was rounded four times more.
 pub struct RsqrtBackward {
     pub input_id: TensorId,
-    pub output: Tensor,
+    pub input: Tensor,
 }
 
 impl GradientFunction for RsqrtBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad = root_grad(&self.input, grad_output, true)?;
         let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        // d/dx rsqrt(x) = -0.5 * y^3
-        let y2 = arithmetic::mul(&self.output, &self.output)?;
-        let y3 = arithmetic::mul(&y2, &self.output)?;
-        let scaled = arithmetic::mul(&y3, grad_output)?;
-        let neg_half = create_scalar_tensor(-0.5, self.output.dtype(), self.output.device())?;
-        let grad = arithmetic::mul(&scaled, &neg_half)?;
         gradients.insert(self.input_id, grad);
-
         Ok(gradients)
     }
 
     fn input_ids(&self) -> &[TensorId] {
         std::slice::from_ref(&self.input_id)
     }
+}
+
+/// `sqrt`'s slope times `g`, or with `cube` `rsqrt`'s, at each place of the
+/// saved input: see `exact_sum::root_slope_of`. A float32 one is its
+/// float64 formula narrowed, within a few ulps of the exact product, and
+/// beside a float32 halfway point that product's float32.
+fn root_grad(input: &Tensor, grad_output: &Tensor, cube: bool) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{root_slope_f32, root_slope_of};
+    unary_chain_grad(
+        input,
+        grad_output,
+        if cube { "rsqrt" } else { "sqrt" },
+        move |x: f32, g: f32| {
+            let (wide_x, wide_g) = (f64::from(x), f64::from(g));
+            let root = wide_x.sqrt();
+            let wide = if cube {
+                let inverse = 1.0 / root;
+                -0.5 * wide_g * (inverse * inverse * inverse)
+            } else {
+                wide_g / (2.0 * root)
+            };
+            narrowed_near(wide, || root_slope_f32(x, g, cube))
+        },
+        move |x: f64, g: f64| root_slope_of(x, g, cube),
+    )
 }
 
 /// Gradient function for logarithm

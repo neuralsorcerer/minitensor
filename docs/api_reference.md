@@ -2572,7 +2572,11 @@ assert row_std.shape == (2, 3)
   for `log_softmax`; an infinite incoming gradient gives the infinity those
   products agree on, and NaN where they do not or one is an infinity times a
   zero.
-- `abs`, `sqrt`, `exp`, `log`, `pow`, `matmul`
+- `abs`, `sqrt`, `exp`, `log`, `pow`, `matmul` -- `sqrt`'s gradient,
+  `g / (2 sqrt(x))`, is the float nearest the exact product, taken of the
+  input: as `g / (2 y)` of the rounded root it rounded twice more and was an
+  ulp out for a quarter of inputs. It is infinite at a zero, signed by it,
+  zero at infinity and NaN below zero.
 - `eq`, `ne`, `lt`, `le`, `gt`, `ge` — free-function forms of the comparison
   methods, returning bool tensors
 - `floor_divide`, `remainder`, `fmod`
@@ -2725,8 +2729,10 @@ assert row_std.shape == (2, 3)
 - `softsign`, `rsqrt`, `reciprocal`, `sign` — `softsign` is `x / (1 + |x|)`,
   the float nearest the exact quotient, and `±1` at the infinities; its
   gradient `g / (1 + |x|)^2` is the float nearest the exact product, zero at
-  the infinities. `sign` of
-  a zero is that zero:
+  the infinities. `rsqrt` is the float nearest `1 / sqrt(x)`, and its
+  gradient `-g / (2 x sqrt(x))` the float nearest the exact product, of the
+  input -- as `-y^3 g / 2` of the rounded output it rounded four times more
+  and was an ulp or so out for most inputs. `sign` of a zero is that zero:
   `sign` is odd, so `sign(-0.0)` is `-0.0`, its bit kept as `copysign` and
   `signbit` read it; of a NaN it is the NaN.
 - `leaky_relu(input, negative_slope=0.01)` — the gradient at exactly `0` is
