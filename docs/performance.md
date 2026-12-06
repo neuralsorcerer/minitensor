@@ -108,8 +108,10 @@ op.
 
 The table is float32. In float64 the engine has no wider type to compute in
 and round from. Its exponentials, logarithms, hyperbolic functions and their
-inverses carry each value as a pair of floats and round it once, to the
-float nearest the exact value; the rest of its transcendentals are scalar
+inverses, `erf`, `erfc`, and the activations made of them -- `sigmoid`,
+`logsigmoid`, `silu`, `softplus`, `mish`, `elu`, `selu`, `tanhshrink` and
+the exact GELU -- carry each value as a pair of floats and round it once, to
+the float nearest the exact value; the rest of its transcendentals are scalar
 calls, `cbrt`, `tan`, the inverse circular functions, `atan2` and `pow` the
 more accurate for staying with the engine. Above 512 elements the exact
 `remainder` and `fmod` go to NumPy's vectorized ufuncs on views of the
@@ -166,14 +168,16 @@ wide, Adam) with NumPy imported first and the default 130ms spin averaged
 pool it averages 9.7-10.9 either way, and its 99th percentile fell from
 40-42ms to 17-22.
 
-Accuracy did not pay for the speed. `tanh`, `exp`, `expm1`, `sinh`, `cosh`,
-`log`, `sin`, `cos`, `tan` and `cbrt` are bit-identical to the
-correctly-rounded float64 value on **all 2^32 float32 inputs**, checked
-exhaustively; `erf`, `erfc`, `log1p`, `asinh` and `acosh` carry a stated budget
-of at most one ulp on a bounded number of inputs. For `asinh` and `acosh` that
-is a pair of magnitudes whose values lie closer to a float32 midpoint than
-float64 resolves, and which the platform's float64 routine rounds differently
-from one machine to the next. The tests are `#[ignore]`d because a sweep takes minutes:
+Accuracy did not pay for the speed. `tanh`, `exp`, `exp2`, `expm1`, `sinh`,
+`cosh`, `log`, `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`,
+`sigmoid`, `silu`, `mish`, `softplus`, `logsigmoid`, `erf`, `erfc` and the
+exact GELU are each the float32 nearest the exact value on **all 2^32
+float32 inputs**, on every dispatch path, checked exhaustively: each computes
+in float64 and narrows once, and a lane whose float64 lies too near a float32
+halfway point for the narrowing to be sure of its side is taken again from
+the exact value. `sin`, `cos`, `tan` and `cbrt` are bit-identical to the
+float64 routine narrowed once on all of them. The tests are `#[ignore]`d
+because a sweep takes minutes:
 
 ```bash
 cargo test --release -p engine -- --ignored --nocapture transcendental

@@ -86,6 +86,8 @@ pub(crate) enum Activation {
     Erf,
     /// `erfc(x) = 1 - erf(x)`.
     Erfc,
+    /// `x Φ(x)`, `Φ` the normal distribution's: GELU, its exact form.
+    Gelu,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -151,6 +153,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Atanh => atanh_value::<FMA>(x),
         Activation::Erf => erf_value::<FMA>(x),
         Activation::Erfc => erfc_value::<FMA>(x),
+        Activation::Gelu => gelu_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -231,9 +234,11 @@ fn settle_scaled(p: Pair, n: i32, share: f64) -> Option<f64> {
 
 /// The subnormal nearest `p 2^(a + b)`, everything within a relative `share`
 /// of `p` rounding alike: `q = p 2^(a + b + 1074)`, exact while `p`'s parts
-/// are normal, to the nearest whole number of least subnormals, where `q`
-/// and its bound stay short of the halfway points either side -- `q`'s
-/// fraction exact, and its second part added within 2^-54.
+/// are normal, to the whole number of least subnormals nearest both its
+/// parts -- from 2^51 the first alone may lie halfway between two, and the
+/// second past it -- where `q` and its bound stay short of the halfway points
+/// either side: `q`'s fraction exact, and its second part added within
+/// 2^-54.
 #[cold]
 #[inline(never)]
 fn settle_subnormal(p: Pair, a: i32, b: i32, share: f64) -> Option<f64> {
@@ -244,8 +249,14 @@ fn settle_subnormal(p: Pair, a: i32, b: i32, share: f64) -> Option<f64> {
     let half = shift / 2;
     let scale = |v: f64| v * power_of_two(half) * power_of_two(shift - half);
     let q = Pair(scale(p.0), scale(p.1));
-    let whole = q.0.round_ties_even();
-    let off = (q.0 - whole) + q.1;
+    let mut whole = q.0.round_ties_even();
+    let mut off = (q.0 - whole) + q.1;
+    if off.abs() > 0.5 {
+        // The first part halfway between two, and the second towards the
+        // one it did not round to.
+        whole += off.signum();
+        off -= off.signum();
+    }
     if off.abs() + q.0.abs() * share + 2f64.powi(-53) >= 0.5 {
         return None;
     }
@@ -253,12 +264,24 @@ fn settle_subnormal(p: Pair, a: i32, b: i32, share: f64) -> Option<f64> {
 }
 
 /// `g p 2^n` settled, as [`settle_scaled`]; a zero `g` a zero of their signs.
+/// A `g` past 2^600 in size, or below 2^-600, is taken that power of two
+/// nearer one, and the power put with `n`: so that its product with `p`
+/// neither leaves the range -- nor, split in halves where there is no fused
+/// multiply-add, overflows from 2^996 -- and settles on its own grid.
 #[inline(always)]
 fn times_scaled<const FMA: bool>(p: Pair, n: i32, g: f64, share: f64) -> Option<f64> {
     if g == 0.0 {
         return Some(g * p.0);
     }
-    settle_scaled(p.mul::<FMA>(Pair(g, 0.0)), n, share)
+    let shift = if g.abs() > 2f64.powi(600) {
+        -600
+    } else if g.abs() < 2f64.powi(-600) {
+        600
+    } else {
+        0
+    };
+    let g = g * power_of_two(shift);
+    settle_scaled(p.mul::<FMA>(Pair(g, 0.0)), n - shift, share)
 }
 
 /// `σ(x)` as a pair, `(x < 0 ? u : 1) / (1 + u)` for `u = e^-|x|`, settled;
@@ -971,6 +994,80 @@ fn erfc_settled<const FMA: bool>(x: f64) -> Option<f64> {
     settle_scaled(tail, n, 2f64.powi(-93))
 }
 
+/// `1 / √2` as a pair, within 2^-107 of itself.
+const FRAC_1_SQRT_2: Pair = Pair(std::f64::consts::FRAC_1_SQRT_2, -4.833_646_656_726_457e-17);
+
+/// `1 / √(2π)` as a pair, within 2^-108 of itself.
+const FRAC_1_SQRT_2PI: Pair = Pair(0.398_942_280_401_432_7, -2.492_327_202_277_73e-17);
+
+/// Where GELU turns from the series to the continued fraction: `|x| / √2`
+/// at [`ERF_SPLIT`].
+const GELU_SPLIT: f64 = 4.242_640_687_119_285;
+
+/// `e^-x²/2 Σ x^2n / (2n + 1)!! / √(2π)` for `x²` exact as a pair, `x²` at
+/// most 18: `erf(x / √2) / 2x`, every term positive, within some 2^-96 of
+/// itself.
+#[inline(always)]
+fn gauss_ratio<const FMA: bool>(square: Pair) -> Pair {
+    let half = Pair(0.5 * square.0, 0.5 * square.1);
+    FRAC_1_SQRT_2PI
+        .mul::<FMA>(exp_pair::<FMA>(half.neg()))
+        .mul::<FMA>(erf_sum::<FMA>(square))
+}
+
+one_copy! {
+    /// `gelu(x) = x Φ(x)` as a pair, settled. Below `3 √2` in size it is
+    /// `x / 2 + x² R`, `R = e^-x²/2 Σ x^2n / (2n + 1)!! / √(2π)`, which below
+    /// zero cancels, its bound grown by the ratio of the terms to the sum,
+    /// at most 2^16.5; past it `x - x erfc(y) / 2` above zero, and below it
+    /// `x erfc(y) / 2` as `p 2^n`, for `y = |x| / √2` a pair within 2^-106
+    /// of itself, an error `erfc`'s fraction, near `1 / y`, keeps as small.
+    /// From 9 it is `x`, `1 - Φ` below 2^-62, and from -38.6 a negative zero,
+    /// `|x Φ(x)|` below 2^-1075. Below 2^-500 in size it is `x / 2`, and `x²
+    /// / √(2π)` more, below 2^-1000 of it but on a halfway point the side
+    /// it lies on, which the bound leaves to the whole numbers. A NaN and a
+    /// zero are themselves.
+    fn gelu_value = gelu_settled(x: f64) -> Option<f64>
+}
+
+/// See [`gelu_value`].
+#[inline(always)]
+fn gelu_settled<const FMA: bool>(x: f64) -> Option<f64> {
+    if x.is_nan() || x == 0.0 || x >= 9.0 {
+        return Some(x);
+    }
+    if x <= -38.6 {
+        return Some(-0.0);
+    }
+    let m = x.abs();
+    if m < 2f64.powi(-500) {
+        return settle_scaled(Pair(x * 2f64.powi(599), 0.0), -600, 2f64.powi(-100));
+    }
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    let half_x = Pair(0.5 * x, 0.0);
+    if m < GELU_SPLIT {
+        let rise = square.mul::<FMA>(gauss_ratio::<FMA>(square));
+        let value = half_x.add(rise);
+        let ratio = (0.5 * m + rise.0) / value.0.abs();
+        return settle(value, 2f64.powi(-93) * ratio);
+    }
+    let y = FRAC_1_SQRT_2.mul::<FMA>(Pair(m, 0.0));
+    let half = Pair(0.5 * square.0, 0.5 * square.1);
+    if x > 0.0 {
+        let tail = FRAC_1_SQRT_PI
+            .mul::<FMA>(exp_pair::<FMA>(half.neg()))
+            .mul::<FMA>(erfc_fraction::<FMA>(y))
+            .mul::<FMA>(half_x);
+        return settle(Pair(x, 0.0).add(tail.neg()), 2f64.powi(-93));
+    }
+    let (p, n) = exp_split::<FMA>(half.neg());
+    let tail = FRAC_1_SQRT_PI
+        .mul::<FMA>(p)
+        .mul::<FMA>(erfc_fraction::<FMA>(y))
+        .mul::<FMA>(half_x);
+    settle_scaled(tail, n, 2f64.powi(-93))
+}
+
 /// `w = 2^k (1 + u)` for a positive `w`, `u` from zero to under one.
 fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
     let k = w.top() - 1;
@@ -1214,7 +1311,48 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(ones, (&[], &[]), &wides, 1.0, round)
         }
+        // `x / 2 + x² R`, as wide as the cancellation below zero takes; `x²`
+        // exactly, of `x` taken 2^600 up below 2^-500, where it would leave
+        // the range.
+        Activation::Gelu => {
+            let (scaled, power) = if m < 2f64.powi(-500) {
+                (m * 2f64.powi(600), -1200)
+            } else {
+                (m, 0)
+            };
+            let (square, rest) = (
+                scaled * scaled,
+                error_of::<false>(scaled, scaled, scaled * scaled),
+            );
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                put(
+                    &gauss_ratio_wide(m, false, l),
+                    &[(square, power), (rest, power)],
+                    &[(2.0 * square, power)],
+                );
+            };
+            settled_total(&[([x, 0.5, 1.0, 1.0], 0)], (&[], &[]), &wides, 1.0, round)
+        }
     }
+}
+
+/// `e^-m²/2 Σ m^2n / (2n + 1)!! / √(2π)`, GELU's `R`, for an `m` above zero
+/// to `l` limbs -- with `slope`, `e^-m²/2 (Σ + 1) / √(2π)`, its slope's --
+/// within a relative 2^-(64 l - 90) of itself for `m` up to 54, as
+/// [`erf_wide`].
+fn gauss_ratio_wide(m: f64, slope: bool, l: usize) -> Wide {
+    let square = Wide::of(m).times(&Wide::of(m), l + 1);
+    let mut half = square.clone();
+    half.e -= 1;
+    let mut sum = gauss_sum_wide(&square, m * m, l);
+    if slope {
+        sum = sum.plus(&Wide::of(1.0), false, l);
+    }
+    let mut two_pi = pi_wide(l + 1);
+    two_pi.e += 1;
+    exp_neg(&half, 0.5 * m * m, l)
+        .times(&sum, l)
+        .times(&inverse_sqrt_wide(&two_pi, FRAC_1_SQRT_2PI.0, l), l)
 }
 
 /// `erf(m)` for an `m` above zero to `l` limbs, `2/√π m e^-m² Σ (2m²)^n /
@@ -1483,6 +1621,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Atanh => atanh_slope::<FMA>(x, g),
         Activation::Erf => erf_slope::<FMA>(x, g),
         Activation::Erfc => erf_slope::<FMA>(x, -g),
+        Activation::Gelu => gelu_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -1494,13 +1633,11 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
     })
 }
 
-/// `g p`, settled, for a pair `p` within a relative `share` of the slope.
+/// `g p`, settled, for a pair `p` within a relative `share` of the slope, as
+/// [`times_scaled`].
 #[inline(always)]
 fn times_settled<const FMA: bool>(p: Pair, g: f64, share: f64) -> Option<f64> {
-    if g == 0.0 {
-        return Some(g * p.0);
-    }
-    settle(p.mul::<FMA>(Pair(g, 0.0)), share)
+    times_scaled::<FMA>(p, 0, g, share)
 }
 
 /// `g c e^-y` for `y` past [`TAIL`], where the slope is `c e^-y` within
@@ -1945,6 +2082,58 @@ fn erf_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     times_scaled::<FMA>(FRAC_2_SQRT_PI.mul::<FMA>(p), n, g, 2f64.powi(-96))
 }
 
+one_copy! {
+    /// `g gelu'(x)`, `gelu'(x) = Φ(x) + x φ(x) = 1/2 + x R'` for `R' = e^-x²/2
+    /// (Σ x^2n / (2n + 1)!! + 1) / √(2π)`, settled. Below `3 √2` in size
+    /// that sum, which below zero cancels about the slope's zero near
+    /// -0.7518, its bound grown by the ratio of the terms to the sum; past it
+    /// above zero `1 + x φ(x) - erfc(y) / 2`, and below zero `φ(x) (x + F /
+    /// √2)` as `p 2^n`, for `F` the fraction at `y = |x| / √2`, near `1 / y`,
+    /// which cancels a seventeenth at most. From 9 the slope is one within
+    /// 2^-56.6, and `g` itself; and below -54 a zero of the sign of `-g`,
+    /// the slope times the largest float below 2^-1075 there.
+    fn gelu_slope = gelu_slope_settled(x: f64, g: f64) -> Option<f64>
+}
+
+/// See [`gelu_slope`].
+#[inline(always)]
+fn gelu_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    if x >= 9.0 {
+        return Some(g);
+    }
+    if x <= -54.0 {
+        return Some(g * -0.0);
+    }
+    let m = x.abs();
+    let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
+    let half = Pair(0.5 * square.0, 0.5 * square.1);
+    if m < GELU_SPLIT {
+        let rise = FRAC_1_SQRT_2PI
+            .mul::<FMA>(exp_pair::<FMA>(half.neg()))
+            .mul::<FMA>(erf_sum::<FMA>(square).add(Pair(1.0, 0.0)))
+            .mul::<FMA>(Pair(x, 0.0));
+        let slope = Pair(0.5, 0.0).add(rise);
+        let ratio = (0.5 + rise.0.abs()) / slope.0.abs();
+        return times_settled::<FMA>(slope, g, 2f64.powi(-93) * ratio);
+    }
+    let fraction = erfc_fraction::<FMA>(FRAC_1_SQRT_2.mul::<FMA>(Pair(m, 0.0)));
+    if x > 0.0 {
+        let decay = exp_pair::<FMA>(half.neg());
+        let density = FRAC_1_SQRT_2PI.mul::<FMA>(decay).mul::<FMA>(Pair(x, 0.0));
+        let tail = FRAC_1_SQRT_PI.mul::<FMA>(decay).mul::<FMA>(fraction);
+        let slope = Pair(1.0, 0.0).add(density.add(Pair(-0.5 * tail.0, -0.5 * tail.1)));
+        return times_settled::<FMA>(slope, g, 2f64.powi(-93));
+    }
+    // `e^-x²/2` as the square of `e^-x²/4`, which [`exp_split`] takes down
+    // to -54 where it would not take `x² / 2` past -44.7.
+    let bracket = Pair(x, 0.0).add(FRAC_1_SQRT_2.mul::<FMA>(fraction));
+    let (p, n) = exp_split::<FMA>(Pair(-0.25 * square.0, -0.25 * square.1));
+    let slope = FRAC_1_SQRT_2PI
+        .mul::<FMA>(p.mul::<FMA>(p))
+        .mul::<FMA>(bracket);
+    times_scaled::<FMA>(slope, 2 * n, g, 2f64.powi(-92))
+}
+
 /// A polynomial in `u` with float coefficients: for each power from zero,
 /// its coefficient as a sum of exact products of three floats.
 type Poly = [Vec<[f64; 3]>];
@@ -2076,7 +2265,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 put(
                     &inverse_wide(&base, estimate, l),
                     &[(g, 0)],
-                    &[(4.0 * g.abs(), 0)],
+                    &[(g.abs(), 2)],
                 );
             };
             settled_total(&[], (&[], &[]), &wides, x, |n, d| n.quotient::<f64>(d))
@@ -2094,7 +2283,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                     l,
                 );
                 let slope = u.times(&log_2_wide(l), l);
-                put(&slope, &[(g, power)], &[(4.0 * g.abs(), power)]);
+                put(&slope, &[(g, power)], &[(g.abs(), power + 2)]);
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, |n, d| n.quotient::<f64>(d))
         }
@@ -2137,9 +2326,24 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 let mut slope = exp_neg(&square, m * m, l)
                     .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
                 slope.e += 1;
-                put(&slope, &[(g, 0)], &[(4.0 * g.abs(), 0)]);
+                put(&slope, &[(g, 0)], &[(g.abs(), 2)]);
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+        }
+        // `g / 2 + g x R'`, `R'` GELU's slope's sum, as wide as the
+        // cancellation about the slope's zero and below it takes.
+        Activation::Gelu => {
+            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+                let rise = Wide::of(m).times(&gauss_ratio_wide(m, true, l), l);
+                put(&rise, &[(g * 1f64.copysign(x), 0)], &[(g.abs(), 2)]);
+            };
+            settled_total(
+                &[([g, 0.5, 1.0, 1.0], 0)],
+                (&[], &[]),
+                &wides,
+                1.0,
+                nearest_f64,
+            )
         }
     }
 }
@@ -2292,5 +2496,127 @@ mod tests {
             exact(-150.0, Activation::Exp2, nearest_f64),
             power_of_two(-150)
         );
+    }
+
+    /// From 2^51 least subnormals a pair's first part may lie halfway between
+    /// two whole numbers of them, its second part then deciding which: the
+    /// pair settles to that one.
+    #[test]
+    fn subnormal_pairs_settle_past_their_first_parts_halfway_points() {
+        let units = |n: u64| f64::from_bits(n);
+        let top = 2f64.powi(51);
+        for (p, want) in [
+            (Pair(top + 0.5, 0.2), units((1 << 51) + 1)),
+            (Pair(top + 0.5, -0.2), units(1 << 51)),
+            (Pair(top + 1.5, -0.2), units((1 << 51) + 1)),
+            (Pair(-(top + 2.5), -0.2), -units((1 << 51) + 3)),
+            (Pair(0.5, 0.2), units(1)),
+            (Pair(-0.5, -0.2), -units(1)),
+        ] {
+            let got = settle_subnormal(p, -537, -537, 2f64.powi(-92));
+            assert_eq!(got.map(f64::to_bits), Some(want.to_bits()), "{p:?}");
+        }
+    }
+
+    /// Each slope times an incoming gradient from the largest float down to
+    /// the least subnormal is the whole numbers' value, in the build without
+    /// the fused multiply-add -- whose halves of a factor past 2^996 overflow
+    /// -- and in the one with it.
+    #[test]
+    fn slopes_at_extreme_gradients_are_the_whole_numbers_values() {
+        let common = [
+            0.3,
+            -0.3,
+            2.0,
+            -2.0,
+            5.0,
+            -5.0,
+            30.0,
+            -30.0,
+            1e-5,
+            -0.7517915246935645,
+        ];
+        let positive = [0.3, 2.0, 5.0, 30.0, 1e-5, 100.0, 1e-300];
+        let elu = Activation::Elu {
+            alpha: SELU_ALPHA,
+            scale: SELU_SCALE,
+        };
+        let softplus = Activation::Softplus {
+            beta: 1.0,
+            threshold: f64::INFINITY,
+        };
+        let cases: [(Activation, &[f64]); 23] = [
+            (Activation::Sigmoid, &common),
+            (Activation::Tanh, &common),
+            (Activation::Silu, &common),
+            (softplus, &common),
+            (Activation::LogSigmoid, &common),
+            (elu, &common),
+            (Activation::Mish, &common),
+            (Activation::Tanhshrink, &common),
+            (Activation::Exp, &common),
+            (Activation::Expm1, &common),
+            (Activation::Ln, &positive),
+            (Activation::Ln1p, &[0.3, -0.3, 2.0, 30.0, 1e-5, -0.9]),
+            (Activation::Log2, &positive),
+            (Activation::Log10, &positive),
+            (Activation::Exp2, &common),
+            (Activation::Sinh, &common),
+            (Activation::Cosh, &common),
+            (Activation::Asinh, &common),
+            (
+                Activation::Acosh,
+                &[1.5, 2.0, 30.0, 1.0 + power_of_two(-30), 1e200],
+            ),
+            (Activation::Atanh, &[0.3, -0.3, 0.9, -0.99, 1e-5]),
+            (Activation::Erf, &common),
+            (Activation::Erfc, &common),
+            (
+                Activation::Gelu,
+                &[0.3, -2.0, 5.0, -5.0, -30.0, -0.7517915246935645, -46.0],
+            ),
+        ];
+        let gradients = [
+            f64::MAX,
+            -f64::MAX,
+            power_of_two(997) * 1.5,
+            -1e300,
+            power_of_two(600),
+            3.0,
+            f64::MIN_POSITIVE,
+            -1e-310,
+            power_of_two(-1074),
+        ];
+        for (kind, xs) in cases {
+            for &x in xs {
+                for g in gradients {
+                    let want = exact_slope(x, g, kind);
+                    let mut builds = vec![slope_at::<false>(x, g, kind)];
+                    if super::super::fused() {
+                        // SAFETY: the fused build runs only where the CPU has
+                        // the fused multiply-add, which `fused` has seen.
+                        builds.push(unsafe { fused_slope_at(x, g, kind) });
+                    }
+                    for got in builds {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{kind:?} at {x:e} times {g:e}: {got:e} against {want:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    unsafe fn fused_slope_at(x: f64, g: f64, kind: Activation) -> f64 {
+        slope_at::<true>(x, g, kind)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn fused_slope_at(x: f64, g: f64, kind: Activation) -> f64 {
+        slope_at::<true>(x, g, kind)
     }
 }

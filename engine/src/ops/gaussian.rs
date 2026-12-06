@@ -85,24 +85,9 @@ pub(crate) fn standard_normal_cdf(z: f64) -> f64 {
     0.5 * tail
 }
 
-/// `phi(z)`, the standard normal density, with the rounding of `z^2` put
-/// back: `e^(-z^2/2)` turns it into `z^2/2` ulps of the answer, 450 at
-/// `z = 30`.
-#[inline]
-pub(crate) fn standard_normal_pdf(z: f64) -> f64 {
-    const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-    let square = z * z;
-    let density = (-0.5 * square).exp() * FRAC_1_SQRT_2PI;
-    // Zero past `|z| = 38.6`, where the square is too large to split, and at
-    // an infinity, where its error is NaN.
-    if density == 0.0 {
-        return density;
-    }
-    density * (1.0 - 0.5 * product_error::<false>(z, z, square))
-}
-
 /// `g` times `erf`'s slope `2/sqrt(pi) e^(-x^2)`, with the rounding of `x^2`
-/// put back as in [`standard_normal_pdf`], and rounded once with `g`.
+/// put back, and rounded once with `g`: float32's, float64's being the float
+/// nearest the exact product (see `exact_sum::activation_slopes`).
 ///
 /// `e^(-x^2)` turns the square's rounding, 2^-53 of it, into up to `x^2`
 /// ulps of the slope: some 500 by `x = 23.5`, where the slope is still an
@@ -181,41 +166,6 @@ fn tanh_argument(x: f64) -> (f64, f64) {
         // whatever its last digits.
         (LINEAR.0 * x + CUBIC.0 * (x * x * x), 0.0)
     }
-}
-
-/// Below this `phi(x)` lies within some ninety binades of float64's normal
-/// range and `Phi(x)` closer still: [`gelu_erf_far`] takes gelu and its slope
-/// there.
-pub(crate) const GELU_ERF_FAR: f64 = -37.0;
-
-/// gelu's `x Phi(x)` and its slope `Phi(x) + x phi(x)` for `x` below
-/// [`GELU_ERF_FAR`], where `phi(x)` and `Phi(x)` leave float64's normal range
-/// while the slope, and for a while gelu itself, does not.
-///
-/// As floats there the two kept only their last few bits, which `x` made some
-/// thirty ulps of the slope's. They are `-phi(x) M` and `phi(x) (x + M / |x|)`
-/// for `M = |x| Phi(x) / phi(x)`, from its asymptotic series
-/// `1 - 1/x^2 + 3/x^4 - 15/x^6 + ...`, eight terms of which are within 2^-60 of
-/// it from here down, with `phi(x)` kept as a [`Scaled`], its rounding of
-/// `x^2` put back as in [`standard_normal_pdf`], so that each rounds once.
-/// Past -40 both are below the smallest float.
-pub(crate) fn gelu_erf_far(x: f64) -> (f64, f64) {
-    const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-    if x < -40.0 {
-        return (-0.0, -0.0);
-    }
-    let square = x * x;
-    let correction = 1.0 - 0.5 * product_error::<false>(x, x, square);
-    let density =
-        Scaled::exp_parts(exp_split(-0.5 * square)).times(Scaled::of(correction * FRAC_1_SQRT_2PI));
-    let t = 1.0 / square;
-    let mills = 1.0
-        + t * (-1.0
-            + t * (3.0 + t * (-15.0 + t * (105.0 + t * (-945.0 + t * (10395.0 - t * 135135.0))))));
-    (
-        density.times(Scaled::of(-mills)).value(),
-        density.times(Scaled::of(x - mills / x)).value(),
-    )
 }
 
 /// gelu's tanh form `x s(x)`, `s` = [`tanh_cdf`], and its slope, where its

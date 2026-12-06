@@ -2727,11 +2727,16 @@ assert row_std.shape == (2, 3)
   dedicated routine rather than computing `1 - erf(x)`: past about `x = 6` in
   float64 `erf(x)` rounds to 1 and that subtraction returns exactly zero, which
   is precisely the tail `erfc` exists to give you (`erfc(20) ≈ 5.4e-176`).
-  Their slope, `+-2/sqrt(pi) exp(-x**2)`, has the rounding of `x**2` put back
-  -- the exponential made it `x**2` ulps of the slope, some 500 by `x = 23` --
-  and is rounded once with the incoming gradient, so it keeps its digits past
-  `x = 26.6`, where it falls below float64's normal range, for as long as
-  their product is a float.
+  Each value is the float nearest the exact one, in float64 and float32
+  alike: below 3 from the series `2/sqrt(pi) x e^-x^2 sum (2x^2)^n / (2n +
+  1)!!`, every term positive, and above it from `erfc`'s continued fraction,
+  as pairs of floats carried with their bounds, and in whole numbers where a
+  bound does not settle the value. Their slope, `+-2/sqrt(pi) exp(-x**2)`,
+  has the rounding of `x**2` put back -- the exponential made it `x**2` ulps
+  of the slope, some 500 by `x = 23` -- and is rounded once with the incoming
+  gradient, so it keeps its digits past `x = 26.6`, where it falls below
+  float64's normal range, for as long as their product is a float; in
+  float64 that product is the float nearest the exact one.
 - `erfinv(input)` — the inverse of `erf` on `[-1, 1]`, infinite at the
   endpoints. Anything outside that interval gives NaN: `erf` never reaches
   there, so nothing inverts to it. Its slope is `sqrt(pi)/2 exp(y**2)` for
@@ -2903,12 +2908,19 @@ assert row_std.shape == (2, 3)
   without one there is no cut-over, because none is needed. A fixed 20 took
   the tail where float64 still tells the two apart, 2e-9 off just above it.
 - `gelu`, `elu`, `selu`, `silu`. `gelu` keeps its digits in the
-  negative tail, where it is a small number: the exact form is
-  `x * erfc(-x / sqrt(2)) / 2` with the rounding of `-x / sqrt(2)` taken back
-  out, since `erfc` would otherwise turn it into `x^2` ulps of the answer, and
-  the tanh form's exponent is carried to twice a double's precision for the
-  same reason. Both are within a few ulps in float64 down to where the answer
-  leaves the normal floats, and so are their gradients. A float32 `elu` or
+  negative tail, where it is a small number. Its exact form, `x Phi(x)`, is
+  the float nearest the exact value in float64 and float32 alike, and so is
+  its float64 gradient, `Phi(x) + x phi(x)` times the incoming gradient:
+  below `|x| = 3 sqrt(2)` they are `x / 2 + x^2 R` and `1/2 + x R'` for
+  `R = e^(-x^2 / 2) sum x^2n / (2n + 1)!! / sqrt(2 pi)` and `R'` the same
+  with one more added to the sum, every term positive, and past it they are
+  formed from `erfc`'s continued fraction -- pairs of floats carried with
+  their bounds, and whole numbers where a bound does not settle the value.
+  As `x * erfc(-x / sqrt(2)) / 2` they were within a few ulps. The tanh
+  form's exponent is carried to twice a double's precision, since its
+  exponential would otherwise turn the rounding of its argument into `x^2`
+  ulps of the answer; it is within a few ulps in float64 down to where the
+  answer leaves the normal floats, and so is its gradient. A float32 `elu` or
   `selu` is scaled in float64 before its one narrowing, where scaling an
   `expm1` already rounded to float32 rounded twice.
 - Gradients are taken of the input, in float64, with no difference of

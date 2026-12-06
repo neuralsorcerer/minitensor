@@ -207,18 +207,18 @@
 //!
 //! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
 //! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sigmoid`, `silu`,
-//! `mish`, `softplus`, `-logsigmoid`, `erf` and `erfc` look at each float64
-//! before narrowing it. One within [`HALFWAY_SLACK`] float64 ulps of a
-//! float32 halfway point -- for `erfc`, [`ERFC_SLACK`] -- marks its lane, and
-//! a block with a marked lane redoes just those lanes
+//! `mish`, `softplus`, `-logsigmoid`, `erf`, `erfc` and the exact GELU look
+//! at each float64 before narrowing it. One within [`HALFWAY_SLACK`] float64
+//! ulps of a float32 halfway point -- for `erfc` and GELU, [`ERFC_SLACK`] --
+//! marks its lane, and a block with a marked lane redoes just those lanes
 //! through `activation_value_f32`, which rounds the exact value to float32
 //! directly. The look is a mask and a compare per lane, and the redo is rare:
 //! the slack spans `2^11` of the `2^29` float64 values between two float32
-//! ones, so about one input in `2^18`. `silu` and both GELUs take inputs
-//! below `2^-125` straight past the halfway point instead, as `x / 2` moved
-//! one float64 ulp toward `+inf`. Each of these kernels is the float32 nearest
-//! the exact value on all 2^32 inputs, on every dispatch path (AVX-512,
-//! AVX2+FMA, portable).
+//! ones, so about one input in `2^18`, and the wider one one in `2^13`.
+//! `silu` and both GELUs take inputs below `2^-125` straight past the
+//! halfway point instead, as `x / 2` moved one float64 ulp toward `+inf`.
+//! Each of these kernels is the float32 nearest the exact value on all 2^32
+//! inputs, on every dispatch path (AVX-512, AVX2+FMA, portable).
 //!
 //! Before the check each narrowed its float64 as it came, which rounds twice.
 //! A sweep of every input against exact values found `sigmoid` 4 out, `mish`
@@ -248,7 +248,10 @@
 //! `x = 2` and leaves its float64 up to some 8000 ulps out there, hence its
 //! wider slack; above 2, where it matters, it reads the `erfc` branch directly
 //! and forms no difference at all. The routines they replace misround
-//! 127,576,760 (`erff`, 2.97%) and 19,954,784 (`erfcf`, 0.465%).
+//! 127,576,760 (`erff`, 2.97%) and 19,954,784 (`erfcf`, 0.465%). The exact
+//! GELU, `x erfc(-x / √2) / 2` from the same `erfc`, narrowed as it came
+//! rounded 13 inputs the wrong way, all but one below zero, where its
+//! float64 lies up to some 3900 ulps out.
 //!
 //! These claims are checked exhaustively rather than sampled, by the ignored
 //! tests at the bottom of this file; the ordinary tests re-check a spread of
@@ -652,18 +655,18 @@ fn erfc_wide<const FMA: bool>(x: f32) -> f64 {
 
 /// Exact GELU: `0.5 * x * (1 + erf(x/sqrt 2))`, in float64 throughout.
 #[inline(always)]
-fn gelu_erf_one<const FMA: bool>(x: f32) -> f32 {
+fn gelu_erf_wide<const FMA: bool>(x: f32) -> f64 {
     let xd = x as f64;
     let cdf = one_plus_erf::<FMA>(xd * std::f64::consts::FRAC_1_SQRT_2);
     // Where the factor has reached zero the answer is a zero of `x`'s sign --
     // which is also the limit at `x = -inf`, where the product would be
     // `-inf * 0`. A NaN `x` fails the comparison and carries through.
     if cdf == 0.0 {
-        0.0f64.copysign(xd) as f32
+        0.0f64.copysign(xd)
     } else if xd.abs() < TINY_HALF {
-        half_above(xd) as f32
+        half_above(xd)
     } else {
-        (0.5 * xd * cdf) as f32
+        0.5 * xd * cdf
     }
 }
 
@@ -2104,7 +2107,8 @@ macro_rules! block_kernel_param {
 const HALFWAY_SLACK: u64 = 1 << 10;
 
 /// [`HALFWAY_SLACK`] for `erfc`, which forms `1 - erf` below 2 and lies up to
-/// some 8000 float64 ulps from the exact value just below it.
+/// some 8000 float64 ulps from the exact value just below it, and for the
+/// exact GELU, `x erfc(-x / √2) / 2` from the same `erfc`, up to some 3900.
 const ERFC_SLACK: u64 = 1 << 15;
 
 /// What a lane [`near_halfway`] marks holds until its second pass: a NaN no
@@ -2625,11 +2629,13 @@ checked_block_kernel!(
     cosh_block_avx2,
     |x| activation_value_f32(x, Activation::Cosh)
 );
-block_kernel!(
+checked_block_kernel!(
     gelu_erf_block,
-    gelu_erf_one,
+    gelu_erf_wide,
     gelu_erf_block_avx512,
-    gelu_erf_block_avx2
+    gelu_erf_block_avx2,
+    |x| activation_value_f32(x, Activation::Gelu),
+    ERFC_SLACK
 );
 block_kernel!(
     gelu_tanh_block,
@@ -3852,10 +3858,10 @@ mod tests {
     /// value for the kernels that check for float32 halfway points, and the
     /// float64 routine rounded once for the rest.
     fn reference(op: Op, x: f32) -> f32 {
-        // GELU is `x` times a factor that vanishes as `x -> -inf`; the limit
-        // there is a negative zero, not the `-inf * 0` the formulas below
-        // would form.
-        if x == f32::NEG_INFINITY && matches!(op, Op::GeluErf | Op::GeluTanh) {
+        // The tanh GELU is `x` times a factor that vanishes as `x -> -inf`;
+        // the limit there is a negative zero, not the `-inf * 0` its formula
+        // below would form.
+        if x == f32::NEG_INFINITY && matches!(op, Op::GeluTanh) {
             return -0.0;
         }
         let xd = x as f64;
@@ -3883,14 +3889,12 @@ mod tests {
             Op::NegLogSigmoid => return -activation_value_f32(x, Activation::LogSigmoid),
             Op::Erf => Activation::Erf,
             Op::Erfc => Activation::Erfc,
-            // Both GELU references are written cancellation-free, matching
-            // the kernels. `1 + erf(u)` is `erfc(-u)`, and
-            // `0.5*(1 + tanh(v))` is the logistic `1/(1 + exp(-2v))`. Spelling
-            // them the naive way would make the *reference* the inaccurate
-            // side of the comparison in the negative tail.
-            Op::GeluErf => {
-                return (0.5 * xd * libm::erfc(-xd * std::f64::consts::FRAC_1_SQRT_2)) as f32;
-            }
+            Op::GeluErf => Activation::Gelu,
+            // The tanh GELU reference is written cancellation-free, matching
+            // the kernel: `0.5*(1 + tanh(v))` is the logistic `1/(1 +
+            // exp(-2v))`. Spelling it the naive way would make the
+            // *reference* the inaccurate side of the comparison in the
+            // negative tail.
             Op::GeluTanh => {
                 let inner = 0.7978845608028654 * (xd + 0.044715 * xd * xd * xd);
                 return (xd / (1.0 + (-2.0 * inner).exp())) as f32;
@@ -3920,12 +3924,13 @@ mod tests {
     /// to within an ulp: the float32 nearest the exact value for the kernels
     /// that check for halfway points, and the float64 routine rounded once
     /// for `cbrt` and the trigonometric kernels.
-    fn bit_exact_ops() -> [Op; 25] {
+    fn bit_exact_ops() -> [Op; 26] {
         [
             Op::Cbrt,
             Op::Tanh,
             Op::Erf,
             Op::Erfc,
+            Op::GeluErf,
             Op::Exp,
             Op::Exp2,
             Op::Atanh,
@@ -3992,9 +3997,10 @@ mod tests {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ]);
-        // Inputs whose exact value lies within about a float64 ulp of a
-        // float32 halfway point for some kernel here, or on one: narrowing a
-        // float64 rounds those the wrong way unless the kernel catches them.
+        // Inputs whose exact value lies within a kernel's float64 error of a
+        // float32 halfway point -- about an ulp for most, thousands for
+        // `erfc` and GELU -- or on one: narrowing that float64 rounds those
+        // the wrong way unless the kernel catches them.
         xs.extend(
             [
                 0xb76b_0000u32,
@@ -4036,6 +4042,19 @@ mod tests {
                 0x4038_c50b,
                 0x4078_c9a0,
                 0x40ad_03f6,
+                0x37b0_a46f,
+                0xbfef_f58d,
+                0xc018_6373,
+                0xc044_861c,
+                0xc05b_f0e6,
+                0xc086_3c82,
+                0xc092_5885,
+                0xc09f_7c81,
+                0xc0b5_8b04,
+                0xc0d7_6985,
+                0xc0f9_5bde,
+                0xc109_2947,
+                0xc13c_ed3a,
             ]
             .into_iter()
             .flat_map(|bits| [f32::from_bits(bits), -f32::from_bits(bits)]),
@@ -4067,9 +4086,9 @@ mod tests {
     }
 
     #[test]
-    fn erf_and_gelu_stay_within_one_ulp() {
+    fn tanh_gelu_and_the_arcsines_stay_within_one_ulp() {
         let xs = sample_inputs();
-        for op in [Op::GeluErf, Op::GeluTanh, Op::Asin, Op::Acos] {
+        for op in [Op::GeluTanh, Op::Asin, Op::Acos] {
             for backend in available() {
                 for (&x, got) in xs.iter().zip(run(op, backend, &xs)) {
                     let want = reference(op, x);

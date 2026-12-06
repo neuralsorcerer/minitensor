@@ -185,11 +185,18 @@ impl GradientFunction for GeluBackward {
             let grad = gelu_backward_f32(&self.input, grad_output, approximate)?;
             return Ok(single(self.input_id, grad));
         }
+        // The exact form's: each `g gelu'(x)` the float nearest the exact
+        // product.
+        if !approximate {
+            let grad = activation_grad_f64(&self.input, grad_output, Activation::Gelu)?;
+            return Ok(single(self.input_id, grad));
+        }
 
-        // Same cancellation-free spellings as the float32 kernels and as the
-        // forward pass: `0.5*(1 + tanh(v))` is the logistic `s`, and
-        // `sech^2(v) = 1 - tanh(v)^2` is `4*s*(1 - s)`. Written the obvious way
-        // this gradient was 1% wrong at x = -10 and lost every digit past that.
+        // The tanh form, in the same cancellation-free spelling as the
+        // float32 kernel and as the forward pass: `0.5*(1 + tanh(v))` is the
+        // logistic `s`, and `sech^2(v) = 1 - tanh(v)^2` is `4*s*(1 - s)`.
+        // Written the obvious way this gradient was 1% wrong at x = -10 and
+        // lost every digit past that.
         let grad = unary_chain_grad_f64(&self.input, grad_output, "GELU", &move |x: f64| {
             // The limits, where either formula would form `inf * 0`.
             if x.is_infinite() {
@@ -197,37 +204,21 @@ impl GradientFunction for GeluBackward {
             }
             // About the slope's zero its two terms cancel; there it is its
             // series instead (see `ops::activation::slope_zeros`).
-            let near = if approximate {
-                slope_zeros::GELU_TANH.near(x)
-            } else {
-                slope_zeros::GELU_ERF.near(x)
-            };
-            if let Some(slope) = near {
+            if let Some(slope) = slope_zeros::GELU_TANH.near(x) {
                 return slope;
             }
-            // Each factor with the rounding of its argument taken back, as in
-            // the forward pass; see `ops::gaussian`.
             // Where the density leaves float64's normal range and the slope
             // does not; see `ops::gaussian`.
-            if approximate {
-                if x < -20.0
-                    && let Some((_, slope)) = crate::ops::gaussian::gelu_tanh_far(x)
-                {
-                    return slope;
-                }
-            } else if x < crate::ops::gaussian::GELU_ERF_FAR {
-                return crate::ops::gaussian::gelu_erf_far(x).1;
+            if x < -20.0
+                && let Some((_, slope)) = crate::ops::gaussian::gelu_tanh_far(x)
+            {
+                return slope;
             }
-            if approximate {
-                // `1 - s` is the form at `-x`, which keeps its digits where
-                // the subtraction would cancel them.
-                let s = crate::ops::gaussian::tanh_cdf(x);
-                let sech2 = 4.0 * s * crate::ops::gaussian::tanh_cdf(-x);
-                s + 0.5 * x * sech2 * coeff64 * (1.0 + 3.0 * GELU_CUBIC_F64 * x * x)
-            } else {
-                crate::ops::gaussian::standard_normal_cdf(x)
-                    + x * crate::ops::gaussian::standard_normal_pdf(x)
-            }
+            // `1 - s` is the form at `-x`, which keeps its digits where the
+            // subtraction would cancel them.
+            let s = crate::ops::gaussian::tanh_cdf(x);
+            let sech2 = 4.0 * s * crate::ops::gaussian::tanh_cdf(-x);
+            s + 0.5 * x * sech2 * coeff64 * (1.0 + 3.0 * GELU_CUBIC_F64 * x * x)
         })?;
         Ok(single(self.input_id, grad))
     }

@@ -165,7 +165,9 @@ def test_float64_specials():
 
 
 @pytest.mark.parametrize("name", ["erf", "erfc"])
-@pytest.mark.parametrize("scale", [1.0, -3.0, 1e300, 1e-300])
+@pytest.mark.parametrize(
+    "scale", [1.0, -3.0, 1e300, 1e-300, 1.7976931348623157e308, -5e-324]
+)
 def test_float64_slopes_are_the_nearest_floats(name, scale):
     xs = [x for x in _inputs() if abs(x) < 39]
     t = mt.Tensor(np.array(xs, dtype=np.float64), dtype="float64", requires_grad=True)
