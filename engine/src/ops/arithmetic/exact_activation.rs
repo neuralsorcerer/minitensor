@@ -2006,13 +2006,29 @@ fn times_settled<const FMA: bool>(p: Pair, g: f64, share: f64) -> Option<f64> {
     times_scaled::<FMA>(p, 0, g, share)
 }
 
+/// `g` times a slope of about `2^size`, with the slope's `sign`, where the
+/// product lies far outside float64's range: its infinity or its zero, of
+/// the product's sign. None between, for the whole numbers -- which, given
+/// `e^x` of an `x` near the float64 maximum, took some 10 µs to say so.
+#[inline(always)]
+fn far_product(g: f64, size: f64, sign: f64) -> Option<f64> {
+    let size = g.abs().log2() + size;
+    if size > 1030.0 {
+        Some(g.signum() * sign * f64::INFINITY)
+    } else if size < -1080.0 {
+        Some(g * sign * 0.0)
+    } else {
+        None
+    }
+}
+
 /// `g c e^-y` for `y` past [`TAIL`], where the slope is `c e^-y` within
 /// `3 e^-y` of itself, settled as [`times_scaled`]; past 1000, where `e^-y`
-/// is below 2^-1442, the whole numbers.
+/// is below 2^-1442, by [`far_product`].
 #[inline(always)]
 fn far_slope<const FMA: bool>(y: f64, c: Pair, g: f64) -> Option<f64> {
     if y > 1000.0 {
-        return None;
+        return far_product(g, c.0.abs().log2() - y * LOG2_E.0, c.0.signum());
     }
     let (p, n) = exp_split::<FMA>(Pair(-y, 0.0));
     times_scaled::<FMA>(p.mul::<FMA>(c), n, g, 2f64.powi(-94))
@@ -2104,7 +2120,11 @@ fn softplus_slope<const FMA: bool>(x: f64, g: f64, beta: f64, threshold: f64) ->
     } else {
         s.abs() > 2f64.powi(-960) && beta.abs() < 2f64.powi(990) && x.abs() < 2f64.powi(990)
     };
-    if s < -1000.0 || !split {
+    if s < -1000.0 {
+        // `σ(s)`, within `e^2s` of `e^s`.
+        return far_product(g, s * LOG2_E.0, 1.0);
+    }
+    if !split {
         return None;
     }
     let s = Pair(s, error_of::<FMA>(beta, x, s));
@@ -2267,7 +2287,7 @@ fn exp_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
         return Some(if x > 0.0 { g * x } else { g * 0.0 });
     }
     if x.abs() > 1000.0 {
-        return None;
+        return far_product(g, x * LOG2_E.0, 1.0);
     }
     let (p, n) = exp_split::<FMA>(Pair(x, 0.0));
     times_scaled::<FMA>(p, n, g, 2f64.powi(-95))
@@ -2315,7 +2335,8 @@ fn exp2_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
         return Some(if x > 0.0 { g * x } else { g * 0.0 });
     }
     if x.abs() > 1400.0 {
-        return None;
+        // `2^x log 2`.
+        return far_product(g, x - 0.53, 1.0);
     }
     let n = x.trunc();
     let power = Pair(x - n, 0.0).mul::<FMA>(LN_2);
@@ -2340,15 +2361,12 @@ fn hyperbolic_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option
     }
     if m > 40.0 {
         // `e^|x| / 2`, `e^-2|x|` below 2^-115 of it, as `p 2^n`.
+        let negative = kind == Activation::Cosh && x < 0.0;
         if m > 1000.0 {
-            return None;
+            return far_product(g, m * LOG2_E.0 - 1.0, if negative { -1.0 } else { 1.0 });
         }
         let (p, n) = exp_split::<FMA>(Pair(m, 0.0));
-        let p = if kind == Activation::Cosh && x < 0.0 {
-            p.neg()
-        } else {
-            p
-        };
+        let p = if negative { p.neg() } else { p };
         return times_scaled::<FMA>(p, n - 1, g, 2f64.powi(-95));
     }
     let slope = if kind == Activation::Sinh {
@@ -2442,7 +2460,8 @@ fn erf_slope_settled<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     }
     let square = Pair(m * m, error_of::<FMA>(m, m, m * m));
     if square.0 > 1000.0 {
-        return None;
+        // `2 e^-x² / √π`.
+        return far_product(g, 0.17 - square.0 * LOG2_E.0, 1.0);
     }
     let (p, n) = exp_split::<FMA>(square.neg());
     times_scaled::<FMA>(FRAC_2_SQRT_PI.mul::<FMA>(p), n, g, 2f64.powi(-96))
