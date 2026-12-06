@@ -2057,17 +2057,27 @@ float, float32 for int32 and float64 for int64, taken from each element less
 the first of its slice, exactly, so int64s past `2^53` keep the steps between
 them: `var([2^53, 2^53 + 1, 2^53 + 2])` is `1`.
 
-The gradient of a variance is `2 g (x - mean) / (N - ddof)`, each deviation
-the difference with the slice's exact mean, carried as a pair of floats, and
-rounded once; a standard deviation's is that over twice its root. Taken with
-the mean rounded to the dtype, `x - mean` was all rounding for data far from
-zero against its spread: float32 values about `3e7` two apart had gradients
-a third off, a thousand about `1e4` a part in a thousand, and float64 values
-about `1e12` a part in ten thousand. A float32 variance's gradient is now the
-float nearest the exact one, a float64 one within two ulps, and a standard
-deviation's an ulp more. A slice whose variance is NaN -- a NaN or an
+The gradient of a variance is `2 g (x - mean) / (N - ddof)`, and a standard
+deviation's `g (x - mean) / sqrt((N - ddof) Σ (x - mean)²)`; each is the
+float nearest its exact value, `2 g (N x - S) / (N (N - ddof))` or the root
+of `g² (N x - S)² / (N (N - ddof) (N Q - S²))` with its sign, for `S` and `Q`
+the exact sums of the values and their squares. Taken with the mean rounded
+to the dtype, `x - mean` was all rounding for data far from zero against its
+spread: float32 values about `3e7` two apart had gradients a third off. Then
+the deviation from the exact mean was rounded, and times a factor rounded,
+rounded again, and a standard deviation's went through the variance's at
+`g / (2 s)` for its rounded root: a quarter of the variances' gradients of
+short float64 slices, and half the standard deviations', were an ulp or more
+out. Each is now taken as a standardized value is -- the mean and the root
+carried as pairs with bounds, and a gradient the bound cannot settle formed
+in whole numbers -- in the input's dtype directly. A zero takes the sign of
+`g (x - mean)` with an exact deviation of `+0`, or of `x` itself where `x`
+and the mean are both zero. A slice whose variance is NaN -- a NaN or an
 infinity in it, or no more values than `ddof` -- has NaN for its gradient,
-and a NaN that `nanvar` or `nanstd` skips takes zero.
+as does a NaN `g`; a slice whose values are all alike has `g · 0`, the
+corner's zero slope for a standard deviation; an infinite `g` gives an
+infinity of each deviation's sign, NaN at a zero one; and a NaN that
+`nanvar` or `nanstd` skips takes zero.
 
 A float32 `mean` is carried in float64 and rounded once, so it is the float32
 nearest the exact mean: the mean of a constant tensor is the constant, where

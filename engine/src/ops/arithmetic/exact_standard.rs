@@ -109,6 +109,39 @@ impl Standard {
         })
     }
 
+    /// The statistics of a variance's gradient over `values`, all finite,
+    /// for `ddof` below their count `n` -- each deviation times
+    /// `2 / (n - ddof)` -- or with `root` of a standard deviation's, each
+    /// over the root of `(n - ddof)` times the sum of the squared
+    /// deviations; None where a value or a statistic lies too far out for
+    /// the pairs to be bounded.
+    #[inline(always)]
+    fn spread<const FMA: bool>(values: &[f64], (ddof, root): (usize, bool)) -> Option<Self> {
+        let m = (values.len() - ddof) as f64;
+        let ((centre, centre_rest, centre_bound), total) = moments::<FMA>(values, true)?;
+        let (scale, scale_rest, scale_relative) = if root {
+            let (high, low, bound, ordinary) = total.times(m)?.quotient_parts::<FMA>(1.0);
+            if !ordinary {
+                return None;
+            }
+            inverse_root::<FMA>(high, low, generous(bound))?
+        } else {
+            // `2 / m` as a pair: `q m` lies within a rounding of 2, so the
+            // remainder `2 - q m` is exact, and its quotient rounds once.
+            let q = 2.0 / m;
+            let (product, error) = split::<FMA>(q, m);
+            (q, ((2.0 - product) - error) / m, 2f64.powi(-100))
+        };
+        Some(Self {
+            centre,
+            centre_rest,
+            centre_bound,
+            scale,
+            scale_rest,
+            scale_relative,
+        })
+    }
+
     /// The float64 nearest the standardized `x` -- times `weight` plus
     /// `bias` with `affine` -- where the bound settles it, as the pair's
     /// float64 nearest and whether it did.
@@ -675,6 +708,29 @@ impl Exactly {
         }
     }
 
+    /// [`Standard::spread`]'s statistics in whole numbers: the divisor
+    /// `(n (n - ddof) / 2)^2` for a variance's gradient, and
+    /// `n (n - ddof) (n Q - S^2)` for a standard deviation's.
+    fn spread(values: &[f64], (ddof, root): (usize, bool)) -> Self {
+        let n = values.len() as f64;
+        let m = Whole::float((values.len() - ddof) as f64);
+        let sum = Whole::of(Total::of_wide(values.iter().copied()).expect("finite"));
+        let divisor = if root {
+            let terms: Vec<_> = values.iter().map(|&value| (n, value, value)).collect();
+            let spread = Whole::of(Total::of_terms(&terms)).plus(&sum.times(&sum).negated());
+            spread.times(&Whole::float(n)).times(&m)
+        } else {
+            let half = Whole::float(0.5 * n).times(&m);
+            half.times(&half)
+        };
+        Self {
+            count: n,
+            centred: true,
+            sum,
+            divisor,
+        }
+    }
+
     /// The standardized `x` as the root of `U / D` and its sign: `U` and
     /// whether the value is negative.
     fn numerator(&self, x: f64) -> (Whole, bool) {
@@ -891,6 +947,7 @@ pub(crate) fn standardized_rows<I: Element, T: Output>(
         constant: None,
         eps,
         centred,
+        spread: None,
     };
     // Rows a task takes, by their work: the plain pass a float32 row takes
     // is light beside the pairs a float64 one does.
@@ -1154,6 +1211,11 @@ struct Row<'a> {
     constant: Option<(f64, f64)>,
     eps: f64,
     centred: bool,
+    /// For a variance's gradient `(ddof, false)`, and for a standard
+    /// deviation's `(ddof, true)`: the deviations over `(n - ddof) / 2`, or
+    /// over the root of `n - ddof` times the sum of their squares, in place
+    /// of the root of their mean square plus `eps`.
+    spread: Option<(usize, bool)>,
 }
 
 /// `values` less their mean, over the root of their variance plus `eps`,
@@ -1178,11 +1240,62 @@ pub(crate) fn standardized_slice<T: Output>(
         constant: (!identity).then_some((weight, bias)),
         eps,
         centred: true,
+        spread: None,
     };
     if values.is_empty() || !(eps.is_finite() && eps >= 0.0) {
         return;
     }
     let mut squares = vec![0.0f64; values.len()];
+    one_row(values, &mut squares, &shape, 0, out);
+}
+
+/// The gradient of the variance of `values` at `g` -- `2 g (x - mean) /
+/// (n - ddof)` for each of the `n` values -- or with `root` of their
+/// standard deviation, `g (x - mean) / sqrt((n - ddof) Σ (x - mean)^2)`,
+/// into `out`: each the value of `T` nearest its exact one, as
+/// [`standardized_slice`] finds a standardized value, `g` the weight.
+///
+/// Values that are not all finite, or no more of them than `ddof`, have a
+/// variance of NaN and NaN gradients, as does a NaN `g`. Values all alike
+/// have no spread to move, and each gradient is `g · 0`, the corner's zero
+/// slope for a standard deviation. An infinite `g` gives an infinity of each
+/// deviation's sign, and NaN where the deviation is exactly zero.
+pub(crate) fn spread_slopes<T: Output>(
+    values: &[f64],
+    g: f64,
+    (ddof, root): (usize, bool),
+    out: &mut [T],
+) {
+    let spread = (ddof, root);
+    if values.len() <= ddof || g.is_nan() || !values.iter().all(|value| value.is_finite()) {
+        out.fill(T::narrow(f64::NAN));
+        return;
+    }
+    if values.iter().all(|&value| value == values[0]) {
+        out.fill(T::narrow(g * 0.0));
+        return;
+    }
+    if g.is_infinite() {
+        let exactly = Exactly::spread(values, spread);
+        for (slot, &x) in out.iter_mut().zip(values) {
+            let (square, negative) = exactly.numerator(x);
+            let sign = if negative { -1.0 } else { 1.0 };
+            *slot = T::narrow(if square.is_zero() { f64::NAN } else { sign * g });
+        }
+        return;
+    }
+    let shape = Row {
+        norm: values.len(),
+        weight: None,
+        bias: None,
+        period: 1,
+        constant: Some((g, -0.0)),
+        eps: 0.0,
+        centred: true,
+        spread: Some(spread),
+    };
+    // Room for the squares, which only the plain float32 pass takes.
+    let mut squares = vec![0.0f64; if T::PLAIN { values.len() } else { 0 }];
     one_row(values, &mut squares, &shape, 0, out);
 }
 
@@ -1245,7 +1358,11 @@ fn pair_row_fma<T: Output>(row: &[f64], shape: &Row<'_>, index: usize, out: &mut
 /// where one did not, the row's outputs again by [`exact_row`].
 #[inline(always)]
 fn pair_row<T: Output, const FMA: bool>(row: &[f64], shape: &Row<'_>, index: usize, out: &mut [T]) {
-    let Some(standard) = Standard::of::<FMA>(row, shape.eps, shape.centred) else {
+    let standard = match shape.spread {
+        None => Standard::of::<FMA>(row, shape.eps, shape.centred),
+        Some(spread) => Standard::spread::<FMA>(row, spread),
+    };
+    let Some(standard) = standard else {
         return exact_row(row, shape, index, None, out);
     };
     let mut open = false;
@@ -1337,14 +1454,47 @@ fn plain_row<T: Output>(
     }
     let total = <f64 as Element>::block(squares);
     let (sum, _) = super::two_sum(total.sum, total.error);
-    let q = sum / n + shape.eps;
-    let q_error = (4.0 * unit * sum + total.slack + n * mean_error * mean_error) / n * margin
-        + 2.0 * unit * q;
+    let off = 4.0 * unit * sum + total.slack + n * mean_error * mean_error;
+    // The mean square plus the floor, or for a standard deviation's
+    // gradient the sum of squares times `n - ddof`, each operation rounding
+    // once; a variance's gradient takes `2 / (n - ddof)` itself.
+    let (q, q_error) = match shape.spread {
+        None => {
+            let q = sum / n + shape.eps;
+            (q, off / n * margin + 2.0 * unit * q)
+        }
+        Some((ddof, root)) => {
+            let m = n - ddof as f64;
+            if !root {
+                let scale = (2.0 / m, unit * margin);
+                return plain_scaled(row, (mean, mean_error), scale, shape, index, out);
+            }
+            let q = sum * m;
+            (q, off * m * margin + unit * q)
+        }
+    };
     if !(q > 0.0 && q.is_finite() && q_error <= q * 2f64.powi(-30)) {
         return false;
     }
     let r = 1.0 / q.sqrt();
     let relative = (0.5 * (q_error / q) * (1.0 + q_error / q) + 2.0 * unit) * margin;
+    plain_scaled(row, (mean, mean_error), (r, relative), shape, index, out)
+}
+
+/// [`plain_row`]'s outputs from the mean, within `mean_error` of the exact
+/// one, and the factor `r` each deviation is taken times, within `relative`
+/// of the exact one relative to it.
+#[inline(always)]
+fn plain_scaled<T: Output>(
+    row: &[f64],
+    (mean, mean_error): (f64, f64),
+    (r, relative): (f64, f64),
+    shape: &Row<'_>,
+    index: usize,
+    out: &mut [T],
+) -> bool {
+    let unit = 2f64.powi(-53);
+    let margin = 1.0 + 2f64.powi(-20);
     let b0 = r * (1.0 + relative) * mean_error * margin;
     let b1 = r * (relative + unit * (1.0 + relative)) * margin;
     let statistics = (mean, r, b0, b1);
@@ -1427,7 +1577,10 @@ fn exact_row<T: Output>(
     standard: Option<&Standard>,
     out: &mut [T],
 ) {
-    let exactly = Exactly::of(row, shape.eps, shape.centred);
+    let exactly = match shape.spread {
+        None => Exactly::of(row, shape.eps, shape.centred),
+        Some(spread) => Exactly::spread(row, spread),
+    };
     for (i, &x) in row.iter().enumerate() {
         let plain = match standard.map(|standard| standard.settled::<false>(x, None)) {
             Some((value, true)) => value,

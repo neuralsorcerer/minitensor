@@ -775,7 +775,8 @@ pub fn var(
 /// The variance over `dim`, or with `root` the standard deviation, of every
 /// value or with `skip_nan` of those that are not NaN, each rounded once,
 /// and its gradient: `2 (x - mean) / (N - ddof)` over the values it takes,
-/// zero for a NaN it skips, through the root for a standard deviation.
+/// or `(x - mean) / ((N - ddof) s)` for a standard deviation `s`, and zero
+/// for a NaN it skips.
 pub(crate) fn spread(
     tensor: &Tensor,
     dim: Option<Vec<isize>>,
@@ -789,19 +790,12 @@ pub(crate) fn spread(
         return Ok(values);
     }
     let output = values.requires_grad_(true);
-    if root {
-        let variance = spread(tensor, dim, keepdim, unbiased, false, skip_nan)?;
-        let grad_fn = Arc::new(crate::autograd::StdBackward {
-            input_id: variance.id(),
-            output: output.clone().detach(),
-        });
-        return crate::autograd::with_grad_fn(output, grad_fn);
-    }
     let grad_fn = Arc::new(VarianceBackward {
         input: tensor.detach(),
         dims: statistic_dims(tensor, &dim)?,
         ddof: usize::from(unbiased),
         skip_nan,
+        root,
         input_ids: [tensor.id()],
     });
     crate::autograd::with_grad_fn(output, grad_fn)
@@ -1235,18 +1229,22 @@ fn keep_numbers<I: crate::ops::arithmetic::exact_sum::Element>(values: &[I], kep
     });
 }
 
-/// The gradient of a variance over `dims`: `2 (x - mean) / (N - ddof)` times
-/// the incoming gradient, spread back over the reduced axes; with `skip_nan`
-/// the mean and the count are of each slice's values that are not NaN, and a
-/// NaN it skipped takes zero. Each deviation is the difference with the
-/// slice's exact mean, carried as a pair of floats, rounded once: from a
-/// mean rounded to the dtype, `x - mean` was all rounding where the values
-/// sit far from zero against their spread.
+/// The gradient of a variance over `dims`, `2 g (x - mean) / (N - ddof)` at
+/// the incoming gradient `g`, or with `root` of a standard deviation,
+/// `g (x - mean) / sqrt((N - ddof) Σ (x - mean)^2)`, spread back over the
+/// reduced axes; with `skip_nan` the mean and the count are of each slice's
+/// values that are not NaN, and a NaN it skipped takes zero. Each is the
+/// value of the input's dtype nearest the exact one, the deviation taken
+/// from the exact mean: from a mean rounded to the dtype, `x - mean` was all
+/// rounding where the values sit far from zero against their spread, and a
+/// standard deviation's gradient, `g / (2 s)` through the variance's, was
+/// three roundings off its own.
 struct VarianceBackward {
     input: Tensor,
     dims: Vec<usize>,
     ddof: usize,
     skip_nan: bool,
+    root: bool,
     input_ids: [crate::autograd::TensorId; 1],
 }
 
@@ -1255,13 +1253,8 @@ impl crate::autograd::GradientFunction for VarianceBackward {
         &self,
         grad_output: &Tensor,
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
-        let gradient = variance_gradient(
-            &self.input,
-            grad_output,
-            &self.dims,
-            self.ddof,
-            self.skip_nan,
-        )?;
+        let how = (self.ddof, self.skip_nan, self.root);
+        let gradient = variance_gradient(&self.input, grad_output, &self.dims, how)?;
         let mut gradients = rustc_hash::FxHashMap::default();
         gradients.insert(self.input_ids[0], gradient);
         Ok(gradients)
@@ -1273,14 +1266,14 @@ impl crate::autograd::GradientFunction for VarianceBackward {
 }
 
 /// [`VarianceBackward`]'s gradient: each slice over `dims` moved last, as
-/// runs, widened to float64 and narrowed back once.
+/// runs, widened to float64 -- which holds every value -- and each gradient
+/// rounded once to the input's dtype.
 #[inline(never)]
 fn variance_gradient(
     input: &Tensor,
     grad: &Tensor,
     dims: &[usize],
-    ddof: usize,
-    skip_nan: bool,
+    how: (usize, bool, bool),
 ) -> Result<Tensor> {
     let shape = input.shape().dims();
     let order: Vec<usize> = (0..shape.len())
@@ -1297,15 +1290,16 @@ fn variance_gradient(
         flowing.ok_or_else(mismatched)?,
     );
     let run: usize = dims.iter().map(|&axis| shape[axis]).product();
-    let mut out = vec![0.0f64; values.len()];
-    deviation_rows(values, flowing, &mut out, (run, ddof, skip_nan));
-    let out = Tensor::new(
-        Arc::new(TensorData::from_vec_f64(out, x.device())),
-        x.shape().clone(),
-        DataType::Float64,
-        x.device(),
-        false,
-    );
+    let (data, dtype) = if input.dtype() == DataType::Float32 {
+        let mut out = vec![0.0f32; values.len()];
+        deviation_rows(values, flowing, &mut out, run, how);
+        (TensorData::from_vec_f32(out, x.device()), DataType::Float32)
+    } else {
+        let mut out = vec![0.0f64; values.len()];
+        deviation_rows(values, flowing, &mut out, run, how);
+        (TensorData::from_vec_f64(out, x.device()), DataType::Float64)
+    };
+    let out = Tensor::new(Arc::new(data), x.shape().clone(), dtype, x.device(), false);
     let mut back = vec![0usize; order.len()];
     for (at, &axis) in order.iter().enumerate() {
         back[axis] = at;
@@ -1327,12 +1321,14 @@ fn reordered(tensor: &Tensor, order: Option<&Vec<usize>>) -> Result<Tensor> {
 
 /// [`variance_gradient`] of runs of `run` values, each with its incoming
 /// gradient in `grad`, into `out`.
-fn deviation_rows(
+fn deviation_rows<T: crate::ops::arithmetic::exact_sum::Output>(
     x: &[f64],
     grad: &[f64],
-    out: &mut [f64],
-    (run, ddof, skip_nan): (usize, usize, bool),
+    out: &mut [T],
+    run: usize,
+    (ddof, skip_nan, root): (usize, bool, bool),
 ) {
+    use crate::ops::arithmetic::exact_sum::spread_slopes;
     if run == 0 {
         return;
     }
@@ -1343,63 +1339,30 @@ fn deviation_rows(
         rows * run,
         crate::ops::map::PAR_THRESHOLD / 8,
         &|start, part| {
-            let mut taken = Vec::with_capacity(run);
+            let (mut taken, mut slopes) = (Vec::new(), Vec::new());
             for (offset, row) in part.chunks_mut(run).enumerate() {
                 let at = start + offset * run;
                 let values = &x[at..at + run];
+                let g = grad[at / run];
+                if !(skip_nan && values.iter().any(|value| value.is_nan())) {
+                    spread_slopes(values, g, (ddof, root), row);
+                    continue;
+                }
                 taken.clear();
-                taken.extend(values.iter().filter(|value| !(skip_nan && value.is_nan())));
-                deviation_slope(&mut taken, grad[at / run], ddof);
-                let mut slopes = taken.iter();
+                taken.extend(values.iter().filter(|value| !value.is_nan()));
+                slopes.clear();
+                slopes.resize(taken.len(), T::narrow(0.0));
+                spread_slopes(&taken, g, (ddof, root), &mut slopes);
+                let mut found = slopes.iter();
                 for (slot, value) in row.iter_mut().zip(values) {
-                    *slot = if skip_nan && value.is_nan() {
-                        0.0
-                    } else {
-                        slopes.next().copied().unwrap_or(f64::NAN)
+                    *slot = match value.is_nan() {
+                        true => T::narrow(0.0),
+                        false => found.next().copied().unwrap_or(T::narrow(f64::NAN)),
                     };
                 }
             }
         },
     );
-}
-
-/// `2 g (x - mean) / (N - ddof)` for each of the `N` values in `values`, in
-/// place: the values scaled into range by a power of two, their sum carried
-/// as a pair, and the mean the pair's quotient as a pair, the remainder of
-/// its leading part exact; each deviation the difference with that pair,
-/// rounded once, and times `2 g / (N - ddof)`, rounded once. NaN throughout
-/// where a value is a NaN or an infinity, whose variance is NaN.
-#[inline(never)]
-fn deviation_slope(values: &mut [f64], g: f64, ddof: usize) {
-    use super::distance_impl::{binary_exponent, into_range, times_scaled};
-    use crate::ops::arithmetic::rounded_once::{product_error, two_sum};
-    let Some(shift) = into_range(values) else {
-        values.fill(f64::NAN);
-        return;
-    };
-    let (mut sum, mut low) = (0.0f64, 0.0f64);
-    for &value in values.iter() {
-        let (total, error) = two_sum(sum, value);
-        (sum, low) = (total, low + error);
-    }
-    let (sum, low) = two_sum(sum, low);
-    let count = values.len() as f64;
-    let mean = sum / count;
-    let product = mean * count;
-    let mean_low = ((sum - product) - product_error(mean, count, product) + low) / count;
-    for value in values.iter_mut() {
-        let (difference, error) = two_sum(*value, -mean);
-        *value = difference + (error - mean_low);
-    }
-    // The factor as `m 2^e`, `m` in `[1, 2)`, so that no product on the way
-    // to a slope leaves the range where the slope does not.
-    let factor = 2.0 * g / (count - ddof as f64);
-    let e = if factor.is_finite() && factor != 0.0 {
-        binary_exponent(factor.abs())
-    } else {
-        0
-    };
-    times_scaled(values, libm::scalbn(factor, -e), e - shift);
 }
 
 // Helper functions for type-specific operations
