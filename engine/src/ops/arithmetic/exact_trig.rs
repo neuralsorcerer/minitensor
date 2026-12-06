@@ -139,12 +139,28 @@ fn pair_of(wide: &Wide, negative: bool) -> Pair {
 #[inline(always)]
 fn series<const FMA: bool>(r: Pair, cosine: bool) -> Pair {
     let square = r.mul::<FMA>(r);
-    let coefficients: &[Pair] = if cosine { &COSINE } else { &SINE };
-    let mut sum = coefficients[coefficients.len() - 1];
-    for &c in coefficients[..coefficients.len() - 1].iter().rev() {
-        sum = sum.mul::<FMA>(square).add(c);
-    }
+    let sum = if cosine {
+        horner::<FMA>(&COSINE, 9, square)
+    } else {
+        horner::<FMA>(&SINE, 8, square)
+    };
     if cosine { sum } else { sum.mul::<FMA>(r) }
+}
+
+/// `Σ c_n u^n` for a pair `u`: from the `split`th term on, each below 2^-53
+/// of the sum, in floats of `u`'s first part, and the rest in pairs -- the
+/// floats' roundings below 2^-104 of the sum.
+#[inline(always)]
+fn horner<const FMA: bool>(coefficients: &[Pair], split: usize, u: Pair) -> Pair {
+    let mut tail = 0.0;
+    for c in coefficients[split..].iter().rev() {
+        tail = tail * u.0 + c.0;
+    }
+    let mut sum = Pair(tail, 0.0);
+    for &c in coefficients[..split].iter().rev() {
+        sum = sum.mul::<FMA>(u).add(c);
+    }
+    sum
 }
 
 one_copy! {
@@ -197,11 +213,15 @@ pub(super) fn trig_value<const FMA: bool>(x: f64, kind: Activation) -> Option<f6
 }
 
 /// `g` times the slope of `sin`, `cos` or `tan` at `x`, settled: `g cos(x)`,
-/// `-g sin(x)` and `g / cos²(x)`. At zero they are `g`, `-0 g` and `g`.
+/// `-g sin(x)` and `g / cos²(x)`. At zero they are `g`, `-0 g` and `g`, and
+/// `cos`'s below 2^-27 in size [`tiny_sine_times`].
 #[inline(always)]
 pub(super) fn trig_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
     if x == 0.0 {
         return Some(if kind == Activation::Cos { -0.0 * g } else { g });
+    }
+    if kind == Activation::Cos && x.abs() < 2f64.powi(-27) {
+        return tiny_sine_times::<FMA>(x, -g);
     }
     let (value, share) = trig_pair::<FMA>(x, u8::from(kind != Activation::Cos));
     match kind {
@@ -212,6 +232,51 @@ pub(super) fn trig_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> O
             times_settled::<FMA>(inverse.mul::<FMA>(inverse), g, 2.0 * share)
         }
     }
+}
+
+/// `h sin(x)` for `x` below 2^-27 in size, settled: `w = h x` moved towards
+/// zero by `w d`, `d = 1 - sin(x) / x` between `x²/6 - x⁴/120` and `x²/6`,
+/// less than a quarter of any gap there. So it is `w`'s float `p` unless `w`
+/// lies on the halfway point towards zero from `p`, or short of it by less
+/// than `w d` -- often, for a gradient that is a small whole number, and too
+/// near for any bound on a pair -- and then the float beyond. `Δ`, `w`'s
+/// distance past that point, is taken exactly against `w x² / 6` and that
+/// less a part in 2^57, which `d`'s bounds put either side of `w d`;
+/// between the two, None.
+fn tiny_sine_times<const FMA: bool>(x: f64, h: f64) -> Option<f64> {
+    let p = h * x;
+    if p == 0.0 {
+        return Some(p);
+    }
+    let toward = f64::from_bits(p.to_bits() - 1);
+    let gap = (p - toward).abs();
+    if p.abs() > 2f64.powi(-960) && h.abs() < 2f64.powi(990) {
+        // `w` exact, or past `p` from the halfway point, or short of it by
+        // more than `w d`, below `|p| x² 0.17` -- or, where `x²` leaves the
+        // normal floats, below the 2^-107 of `|p|` that short is at least.
+        let e = error_of::<FMA>(h, x, p);
+        let nudge = p.abs() * (x * x) * 0.17;
+        if e == 0.0 || (e > 0.0) == (p > 0.0) || e.abs() + nudge < 0.5 * gap {
+            return Some(p);
+        }
+    }
+    let (h, m, q) = (h.abs(), x.abs(), p.abs());
+    // `6 Δ = 6 |w| - 6 |p| + 3 gap`, against `|h| |x|³ = |w| x²`.
+    let mut terms = vec![
+        ([6.0, h, m, 1.0], 0),
+        ([-6.0, q, 1.0, 1.0], 0),
+        ([3.0, gap, 1.0, 1.0], 0),
+        ([-h, m, m, m], 0),
+    ];
+    if super::super::softmax::sign(&Total::of_scaled(&terms)) != Some(true) {
+        return Some(p);
+    }
+    terms.extend([
+        ([6.0, h, m, 1.0], -57),
+        ([-6.0, q, 1.0, 1.0], -57),
+        ([3.0, gap, 1.0, 1.0], -57),
+    ]);
+    (super::super::softmax::sign(&Total::of_scaled(&terms)) != Some(false)).then_some(toward)
 }
 
 /// `sin(x)` and `cos(x)` in whole numbers to `l` limbs, each `(size,
@@ -295,11 +360,7 @@ fn atan_pair<const FMA: bool>(t: Pair) -> Pair {
     let u = t
         .add(c.neg())
         .div::<FMA>(Pair(1.0, 0.0).add(t.mul::<FMA>(c)));
-    let square = u.mul::<FMA>(u);
-    let mut sum = ARCTANGENT[ARCTANGENT.len() - 1];
-    for &a in ARCTANGENT[..ARCTANGENT.len() - 1].iter().rev() {
-        sum = sum.mul::<FMA>(square).add(a);
-    }
+    let sum = horner::<FMA>(&ARCTANGENT, 5, u.mul::<FMA>(u));
     SIXTEENTHS[j as usize].add(sum.mul::<FMA>(u))
 }
 
