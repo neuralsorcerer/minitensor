@@ -213,12 +213,17 @@ pub(super) fn trig_value<const FMA: bool>(x: f64, kind: Activation) -> Option<f6
 }
 
 /// `g` times the slope of `sin`, `cos` or `tan` at `x`, settled: `g cos(x)`,
-/// `-g sin(x)` and `g / cos²(x)`. At zero they are `g`, `-0 g` and `g`, and
-/// `cos`'s below 2^-27 in size [`tiny_sine_times`].
+/// `-g sin(x)` and `g / cos²(x)`. At a zero they are `g`, `-x g` -- `-sin`
+/// is odd, a zero of the other sign -- and `g`, and `cos`'s below 2^-27 in
+/// size [`tiny_sine_times`]; an infinity's is NaN, as its value is -- where
+/// the whole numbers, given it, had no answer.
 #[inline(always)]
 pub(super) fn trig_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> {
+    if !x.is_finite() {
+        return Some(f64::NAN);
+    }
     if x == 0.0 {
-        return Some(if kind == Activation::Cos { -0.0 * g } else { g });
+        return Some(if kind == Activation::Cos { -x * g } else { g });
     }
     if kind == Activation::Cos && x.abs() < 2f64.powi(-27) {
         return tiny_sine_times::<FMA>(x, -g);

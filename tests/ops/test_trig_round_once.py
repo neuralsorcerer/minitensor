@@ -164,7 +164,16 @@ def test_float64_slopes_are_the_nearest_floats(name, scale):
     for x, g in zip(xs, got):
         want = _nearest(Fraction(scale) * _SLOPES[name](*_sine_cosine(x)))
         if name == "cos" and x == 0:
-            # `-sin(0)` is a zero signed against `x`'s direction of travel:
-            # `-0` times `g`.
-            want = -0.0 * scale
+            # `-sin` is odd: at a zero, a zero of the other sign, times `g`.
+            want = -x * scale
         assert _same(float(g), want), (name, x, scale, float(g), want)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("name", ["sin", "cos", "tan"])
+def test_slopes_at_infinities_are_nan(name, dtype):
+    # As the values are: the whole numbers, handed an infinity, had no
+    # answer and raised.
+    t = mt.Tensor(np.array([np.inf, -np.inf, np.nan]), dtype=dtype, requires_grad=True)
+    getattr(t, name)().backward(mt.Tensor(np.array([1.0, -2.0, 1.0]), dtype=dtype))
+    assert np.isnan(t.grad.numpy()).all()
