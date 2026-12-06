@@ -6,8 +6,12 @@
 
 use super::*;
 use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
-use crate::ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE, activation_values};
+use crate::ops::arithmetic::exact_sum::{
+    Activation, Carried, Output, Product, SELU_ALPHA, SELU_SCALE, activation_values,
+    ratio_of_products_once, ratio_settled,
+};
 use crate::ops::arithmetic::extended::Pair;
+use crate::ops::arithmetic::rounded_once::two_sum;
 use crate::ops::simd::F32Kernel;
 use crate::ops::util::check_dim;
 use crate::{
@@ -841,14 +845,19 @@ pub(crate) fn activation_f64(tensor: &Tensor, kind: Activation) -> Result<Tensor
 }
 
 float_unary_kernel!(softsign_f32, as_f32_slice, f32, Float32, "f32", |x: f32| {
-    // `inf / inf` at either end; the limits are -1 and 1.
+    // `inf / inf` at either end; the limits are -1 and 1. A zero is itself.
     if x.is_infinite() {
         return x.signum();
     }
-    // In float64 and rounded once: in float32 the sum and the quotient each
-    // rounded, and the answer was an ulp and a third out.
+    if x == 0.0 || x.is_nan() {
+        return x;
+    }
+    // In float64, within an ulp and a half of the exact quotient, and
+    // narrowed once: in float32 the sum and the quotient each rounded, and
+    // the answer was an ulp and a third out. Beside a float32 halfway point
+    // the exact quotient's float32.
     let x = f64::from(x);
-    (x / (1.0 + x.abs())) as f32
+    crate::ops::simd::narrowed_near(x / (1.0 + x.abs()), || softsign_quotient(x))
 });
 
 float_unary_kernel!(softsign_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
@@ -862,18 +871,37 @@ float_unary_kernel!(softsign_f64, as_f64_slice, f64, Float64, "f64", |x: f64| {
     softsign_quotient(x)
 });
 
-/// The float64 nearest `x / (1 + |x|)`, for a finite `x` that is not zero:
+/// The value nearest `x / (1 + |x|)`, for a finite `x` that is not zero:
 /// the denominator a two-sum's pair, settled by a bound, and the exact
 /// quotient where it cannot say. In float64 the sum and the quotient each
 /// rounded.
 #[inline(never)]
-fn softsign_quotient(x: f64) -> f64 {
-    use crate::ops::arithmetic::exact_sum::{
-        Carried, Product, ratio_of_products_once, ratio_settled,
-    };
-    let denominator = crate::ops::arithmetic::rounded_once::two_sum(1.0, x.abs());
-    ratio_settled::<f64, false>(Carried::of(x, 0.0, 0.0), denominator).unwrap_or_else(|| {
+fn softsign_quotient<T: Output>(x: f64) -> T {
+    let denominator = two_sum(1.0, x.abs());
+    ratio_settled::<T, false>(Carried::of(x, 0.0, 0.0), denominator).unwrap_or_else(|| {
         let term = |value: f64| Product::new([(value, 0.0), (1.0, 0.0), (1.0, 0.0)], false);
         ratio_of_products_once(&[term(x)], &[term(1.0), term(x.abs())])
     })
+}
+
+/// `g / (1 + |x|)^2`, softsign's slope times `g`, the value nearest the
+/// exact product: `1 + |x|` a two-sum's pair, its square and the quotient
+/// carried and settled by a bound, and taken whole where it cannot say. A
+/// NaN stays one; an infinite `x` takes the slope's limit, zero, and an
+/// infinite or zero `g` is itself, the slope being positive.
+#[inline(never)]
+pub(crate) fn softsign_slope<T: Output>(x: f64, g: f64) -> T {
+    if x.is_nan() || g.is_nan() {
+        return T::narrow(x + g);
+    }
+    if x.is_infinite() {
+        return T::narrow(g * 0.0);
+    }
+    if g == 0.0 || g.is_infinite() {
+        return T::narrow(g);
+    }
+    let root = two_sum(1.0, x.abs());
+    let numerator = Product::new([(g, 0.0), (1.0, 0.0), (1.0, 0.0)], false);
+    let square = Product::new([root, root, (1.0, 0.0)], false);
+    ratio_of_products_once(&[numerator], &[square])
 }

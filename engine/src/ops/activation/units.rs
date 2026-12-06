@@ -108,6 +108,8 @@ macro_rules! unit_kernel {
 }
 
 /// [`unit_kernel!`] for the chain rule, which also takes the incoming gradient.
+/// Given an activation `= kind` whose exact slope there is, a float32 that
+/// the float64 leaves beside a halfway point is taken from it.
 macro_rules! unit_grad_kernel {
     ($(#[$meta:meta])* $name:ident, |$x:pat_param, $g:pat_param, $p:pat_param| $body:expr) => {
         $(#[$meta])*
@@ -118,6 +120,27 @@ macro_rules! unit_grad_kernel {
             #[inline(always)]
             fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
                 wide(f64::from(x), f64::from(g), p.map(f64::from)) as f32
+            }
+            #[inline(always)]
+            fn wide($x: f64, $g: f64, $p: UnitParams<f64>) -> f64 {
+                $body
+            }
+            (narrow, wide)
+        };
+    };
+    ($(#[$meta:meta])* $name:ident = $kind:expr,
+     |$x:pat_param, $g:pat_param, $p:pat_param| $body:expr) => {
+        $(#[$meta])*
+        const $name: UnitGradKernel = {
+            // The float64 within a few ulps of the exact product, narrowed
+            // once; beside a float32 halfway point, the exact product's
+            // float32.
+            #[inline(always)]
+            fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
+                let wide = wide(f64::from(x), f64::from(g), p.map(f64::from));
+                $crate::ops::simd::narrowed_near(wide, || {
+                    $crate::ops::arithmetic::exact_sum::activation_slope_f32(x, g, $kind)
+                })
             }
             #[inline(always)]
             fn wide($x: f64, $g: f64, $p: UnitParams<f64>) -> f64 {
@@ -386,7 +409,7 @@ const TANHSHRINK: UnitKernel = {
 unit_grad_kernel!(
     /// `1 - sech^2(x) = tanh^2(x)`, written as the square so no second
     /// transcendental is needed.
-    TANHSHRINK_D,
+    TANHSHRINK_D = Activation::Tanhshrink,
     |x, g, _p| {
         let t = x.tanh();
         g * t * t
@@ -450,7 +473,7 @@ unit_grad_kernel!(
 // nothing evaluates. The gradient has no such kernel and stays.
 unit_grad_kernel!(
     /// `d/dx log(sigmoid(x)) = 1 - sigmoid(x) = sigmoid(-x)`.
-    LOGSIGMOID_D,
+    LOGSIGMOID_D = Activation::LogSigmoid,
     |x, g, _p| g * stable_sigmoid!(-x)
 );
 

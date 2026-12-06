@@ -224,3 +224,22 @@ def test_float32_values_are_the_nearest_floats():
     for a, g in zip(x, got):
         want = _nearest(_gelu_exact(float(a)), 24, -149, 128)
         assert _same(float(g), want), (float(a), float(g), want)
+
+
+@pytest.mark.parametrize("scale", [1e30, 3.4028234663852886e38, -2.5e35])
+def test_float32_slopes_in_the_tail_under_a_large_gradient(scale):
+    # The slope `Phi(x) + x phi(x)` falls below float32's range near -14,
+    # but an incoming gradient past 1e30 brings it back down to about -20,
+    # where `Phi(x)` is still a relative `1 / x^2` of it: taken as zero there,
+    # or from an `erfc` fit past its range, the gradient was not the nearest
+    # float32.
+    rng = np.random.default_rng(9)
+    x = np.concatenate(
+        [np.linspace(-20.25, -13.5, 28), rng.uniform(-20.25, -13.5, 20)]
+    ).astype(np.float32)
+    g = np.full(len(x), scale, dtype=np.float32)
+    t = mt.Tensor(x, dtype="float32", requires_grad=True)
+    t.gelu(approximate="none").backward(mt.Tensor(g, dtype="float32"))
+    for a, v in zip(x, t.grad.numpy()):
+        want = _nearest(Fraction(float(g[0])) * _slope_exact(float(a)), 24, -149, 128)
+        assert _same(float(v), want), (float(a), float(v), want)

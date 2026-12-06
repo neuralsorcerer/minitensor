@@ -4,12 +4,16 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Activation gradients where the product leaves float64's range.
+"""Activation gradients at the ends of the line, against infinite incoming
+gradients, and where the product leaves float64's range.
 
-Where `g` times a slope of `e^x` lies far outside float64's range, the product
-is its infinity or its zero without the whole numbers, which took some 10
-microseconds an element to say so; between, it is still the float nearest the
-exact product.
+The conventions hold alike in float64 and float32: an infinite `x` takes the
+slope's limit, a zero signed as the slope approaches it, and an infinite `g`
+takes the slope's sign -- NaN against a slope of exactly zero, as at an
+infinite `x` whose limit is zero. Where `g` times a slope of `e^x` lies far
+outside float64's range, the product is its infinity or its zero without the
+whole numbers, which took some 10 microseconds an element to say so; between,
+it is still the float nearest the exact product.
 """
 
 from __future__ import annotations
@@ -41,6 +45,49 @@ def _same(got: float, want: float) -> bool:
     if math.isnan(want):
         return math.isnan(got)
     return got == want and math.copysign(1.0, got) == math.copysign(1.0, want)
+
+
+_ALL = ["silu", "mish", "gelu", "gelu_tanh"]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("name", _ALL)
+def test_slopes_that_tend_to_zero_from_below(name, dtype):
+    # Below about -1.28, -1.19 and -0.75 these slopes are negative.
+    got = _grad(name, [-_INF, -_INF, -_INF], [1.0, -2.0, 0.0], dtype)
+    for v, want in zip(got, [-0.0, 0.0, -0.0]):
+        assert _same(float(v), want), (name, dtype, list(got))
+
+
+_SIGNS = {
+    # Gradients against `g = inf` at -400, -30, -15, 400, inf and -inf.
+    "tanh": [_INF, _INF, _INF, _INF, math.nan, math.nan],
+    "sigmoid": [_INF, _INF, _INF, _INF, math.nan, math.nan],
+    "silu": [-_INF, -_INF, -_INF, _INF, _INF, math.nan],
+    "mish": [-_INF, -_INF, -_INF, _INF, _INF, math.nan],
+    "gelu": [-_INF, -_INF, -_INF, _INF, _INF, math.nan],
+    "gelu_tanh": [-_INF, -_INF, -_INF, _INF, _INF, math.nan],
+}
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("name", sorted(_SIGNS))
+def test_an_infinite_gradient_takes_the_slope_s_sign(name, dtype):
+    x = [-400.0, -30.0, -15.0, 400.0, _INF, -_INF]
+    got = _grad(name, x, [_INF] * len(x), dtype)
+    for a, v, want in zip(x, got, _SIGNS[name]):
+        assert _same(float(v), want), (name, dtype, a, float(v), want)
+    negated = _grad(name, x, [-_INF] * len(x), dtype)
+    for a, v, want in zip(x, negated, _SIGNS[name]):
+        assert _same(float(v), -want), (name, dtype, a, float(v), -want)
+
+
+def test_asinh_slope_at_zero_against_a_zero_gradient():
+    # `asinh'(0)` is one, so the product is `g`: `g / |x|` made it `0 / 0`.
+    for dtype in ["float64", "float32"]:
+        got = _grad("asinh", [0.0, -0.0, 0.0], [0.0, -0.0, -0.0], dtype)
+        for v, want in zip(got, [0.0, -0.0, -0.0]):
+            assert _same(float(v), want), (dtype, list(got))
 
 
 def _nearest(value: Fraction) -> float:

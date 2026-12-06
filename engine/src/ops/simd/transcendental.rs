@@ -352,7 +352,8 @@
 
 use crate::ops::activation::slope_zeros;
 use crate::ops::arithmetic::exact_sum::{
-    Activation, activation_value_f32, atan2_value_f32, pow_rounded_f32, pow_value_f32,
+    Activation, activation_slope_f32, activation_value_f32, atan2_value_f32, pow_rounded_f32,
+    pow_value_f32,
 };
 use std::mem::MaybeUninit;
 
@@ -726,26 +727,52 @@ const GELU_PDF_LIMIT: f64 = 300.0;
 /// `1/sqrt(2*pi)`, the normal density's normalization.
 const INV_SQRT_2PI: f64 = 0.3989422804014327;
 
+/// Below this the exact-GELU slope `Phi(x) + x phi(x)` is taken as
+/// `phi(x) (x + Phi(x) / phi(x))`, the ratio from its asymptotic series:
+/// `Phi` from the `erfc` fit is its clamped zero from -15.56, past
+/// [`ERF_LIMIT`], where it is still a relative `1 / x^2` of the slope -- and
+/// an incoming gradient past 1e30 brings that slope back into float32's
+/// range down to about -20.
+const GELU_TAIL: f64 = -15.0;
+
+/// `-x Phi(x) / phi(x)` below [`GELU_TAIL`]: `S(1 / x^2)` for the series
+/// `S(w) = sum (-1)^n (2n - 1)!! w^n`, nine terms, the first left out
+/// below 2^-45 of it there.
+#[inline(always)]
+fn mills_series<const FMA: bool>(w: f64) -> f64 {
+    const TERMS: [f64; 9] = [
+        1.0, -1.0, 3.0, -15.0, 105.0, -945.0, 10395.0, -135135.0, 2027025.0,
+    ];
+    TERMS[..8]
+        .iter()
+        .rev()
+        .fold(TERMS[8], |sum, &term| fma_or::<FMA>(w, sum, term))
+}
+
 /// `d/dx [x * Phi(x)] = Phi(x) + x * phi(x)`, times the incoming gradient.
 #[inline(always)]
-fn gelu_erf_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn gelu_erf_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     let xd = x as f64;
     // `one_plus_erf` is already the cancellation-free form, so `cdf` keeps its
     // digits into the negative tail where it decays to zero.
     let cdf = 0.5 * one_plus_erf::<FMA>(xd * std::f64::consts::FRAC_1_SQRT_2);
     let (two_pow_n, r) = reduce_exp::<FMA>(-(0.5 * xd * xd).min(GELU_PDF_LIMIT));
     let pdf = two_pow_n * (1.0 + expm1_poly::<FMA>(r)) * INV_SQRT_2PI;
+    let tail = pdf * (xd - mills_series::<FMA>(1.0 / (xd * xd)) / xd);
     // Past the clamp `x * pdf` has underflowed the float32 result, and with
     // the clamped `pdf` an infinite `x` would make it infinite instead: the
-    // derivative there is the `cdf` term alone, 0 or 1.
+    // derivative there is 1 above zero, and below it negative and far below
+    // float32's range, a zero of that sign.
     let local = if 0.5 * xd * xd > GELU_PDF_LIMIT {
-        cdf
+        if xd < 0.0 { -0.0 } else { cdf }
+    } else if xd < GELU_TAIL {
+        tail
     } else {
         fma_or::<FMA>(xd, pdf, cdf)
     };
     // About the slope's zero its two terms cancel: there it is its series.
     let (near, series) = slope_zeros::GELU_ERF.near_f32::<FMA>(xd);
-    ((if near { series } else { local }) * gout as f64) as f32
+    (if near { series } else { local }) * gout as f64
 }
 
 /// Derivative of the tanh-approximation GELU, times the incoming gradient.
@@ -755,7 +782,7 @@ fn gelu_erf_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
 /// negative `v`, and subtracting from 1 destroys them. As products of
 /// `e/(e+1)` they keep their digits -- `sech^2` is `4e/(e+1)^2`.
 #[inline(always)]
-fn gelu_tanh_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn gelu_tanh_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     const COEFF: f64 = 0.7978845608028654; // sqrt(2/pi)
     const CUBIC: f64 = 0.044715;
     let xd = x as f64;
@@ -773,11 +800,13 @@ fn gelu_tanh_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
         4.0 * e * recip * recip
     };
     let d_inner = COEFF * fma_or::<FMA>(3.0 * CUBIC, x2, 1.0);
-    // Outside the clamp the derivative is its limit, 0 below and 1 above: the
-    // clamped `sech2` is a floor rather than the true, vanishing value, and an
-    // infinite `x` would turn `x * sech2` into `inf * 0` or `inf`.
+    // Outside the clamp the derivative is its limit, a negative zero below
+    // -- the slope is negative there, and far below float32's range -- and 1
+    // above: the clamped `sech2` is a floor rather than the true, vanishing
+    // value, and an infinite `x` would turn `x * sech2` into `inf * 0` or
+    // `inf`.
     let local = if saturated {
-        0.0
+        -0.0
     } else if inner > GELU_TANH_LIMIT {
         1.0
     } else {
@@ -785,7 +814,7 @@ fn gelu_tanh_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
     };
     // About the slope's zero its two terms cancel: there it is its series.
     let (near, series) = slope_zeros::GELU_TANH.near_f32::<FMA>(xd);
-    ((if near { series } else { local }) * gout as f64) as f32
+    (if near { series } else { local }) * gout as f64
 }
 
 // ---------------------------------------------------------------------------
@@ -1459,13 +1488,14 @@ fn silu_wide<const FMA: bool>(x: f32) -> f64 {
 
 /// `d/dx [x*sigmoid(x)] = s * (1 + x*(1 - s))`, times the incoming gradient.
 #[inline(always)]
-fn silu_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn silu_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     let xd = x as f64;
     let (s, one_minus_s) = logistic_parts::<FMA>(xd);
-    // Outside the clamp the derivative is its limit, 0 below and 1 above; the
-    // clamped `1 - s` is a floor an infinite `x` would scale to infinity.
+    // Outside the clamp the derivative is its limit, a negative zero below --
+    // `x e^x` far below float32's range -- and 1 above; the clamped `1 - s`
+    // is a floor an infinite `x` would scale to infinity.
     let local = if xd < -LOGISTIC_LIMIT {
-        0.0
+        -0.0
     } else if xd > LOGISTIC_LIMIT {
         1.0
     } else {
@@ -1473,7 +1503,7 @@ fn silu_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
     };
     // About the slope's zero `1 + x (1 - s)` cancels: there it is its series.
     let (near, series) = slope_zeros::SILU.near_f32::<FMA>(xd);
-    ((if near { series } else { local }) * gout as f64) as f32
+    (if near { series } else { local }) * gout as f64
 }
 
 /// `t = exp(-k|x|)` for the logistic-shaped slopes below, by the reduction
@@ -1529,19 +1559,19 @@ pub(crate) fn exp_split(v: f64) -> (f64, i32) {
 /// `d/dx tanh(x) = 4t / (1 + t)^2` for `t = exp(-2|x|)`, times the incoming
 /// gradient: of the input, with no difference of numbers near one in it.
 #[inline(always)]
-fn tanh_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn tanh_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     let t = tail_exp::<FMA>(-2.0 * (x as f64).abs());
     let u = 1.0 + t;
-    (4.0 * t / (u * u) * gout as f64) as f32
+    4.0 * t / (u * u) * gout as f64
 }
 
 /// `d/dx sigmoid(x) = t / (1 + t)^2` for `t = exp(-|x|)`, times the incoming
 /// gradient.
 #[inline(always)]
-fn sigmoid_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn sigmoid_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     let t = tail_exp::<FMA>(-(x as f64).abs());
     let u = 1.0 + t;
-    (t / (u * u) * gout as f64) as f32
+    t / (u * u) * gout as f64
 }
 
 /// Past this `mish(x)` is `x` and its slope 1, to within float64: the factor
@@ -1584,29 +1614,33 @@ fn mish_wide<const FMA: bool>(x: f32) -> f64 {
 /// times the incoming gradient; through the same `n` the value uses,
 /// `sech^2(sp) = 4 (n + 1) / (n + 2)^2` and `sigmoid(x) = e / (e + 1)`.
 #[inline(always)]
-fn mish_backward_one<const FMA: bool>(x: f32, gout: f32) -> f32 {
+fn mish_backward_wide<const FMA: bool>(x: f32, gout: f32) -> f64 {
     let xd = x as f64;
     let (e, n) = mish_parts::<FMA>(xd);
     let d = n + 2.0;
-    // The limits outside the clamp: 1 above, 0 below, where the formula would
-    // form `inf * 0` at an infinite `x`.
+    // The limits outside the clamp: 1 above, and below a negative zero --
+    // `x e^x`, far below float32's range -- where the formula would form
+    // `inf * 0` at an infinite `x`.
     let local = if xd > MISH_UPPER {
         1.0
     } else if xd < -LOGISTIC_LIMIT {
-        0.0
+        -0.0
     } else {
         n / d + xd * (4.0 * (n + 1.0) / (d * d)) * (e / (e + 1.0))
     };
     // About the slope's zero its two terms cancel: there it is its series.
     let (near, series) = slope_zeros::MISH.near_f32::<FMA>(xd);
-    ((if near { series } else { local }) * gout as f64) as f32
+    (if near { series } else { local }) * gout as f64
 }
 
-/// [`mish_backward_one`] for one element, for a caller whose loop is not one of
-/// the dispatched blocks.
+/// [`mish_backward_wide`] narrowed for one element, for a caller whose loop is
+/// not one of the dispatched blocks; beside a float32 halfway point, the
+/// float32 nearest the exact product.
 #[inline(always)]
 pub(crate) fn mish_backward_f32(x: f32, gout: f32) -> f32 {
-    mish_backward_one::<false>(x, gout)
+    narrowed_near(mish_backward_wide::<false>(x, gout), || {
+        activation_slope_f32(x, gout, Activation::Mish)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2088,6 +2122,19 @@ fn near_halfway<const SLACK: u64>(y: f64) -> bool {
     }
 }
 
+/// `wide`, within [`HALFWAY_SLACK`] float64 ulps of an exact value, narrowed
+/// to the float32 nearest that value: itself away from every float32
+/// halfway point, and from `exact` beside one, or where it is NaN -- `inf *
+/// 0` of a slope whose float64 overflowed, say. An infinity is one already:
+/// past the float64 range is past float32's.
+#[inline(always)]
+pub(crate) fn narrowed_near(wide: f64, exact: impl FnOnce() -> f32) -> f32 {
+    if near_halfway::<HALFWAY_SLACK>(wide) || wide.is_nan() {
+        return exact();
+    }
+    wide as f32
+}
+
 /// Below this `x / 2` is no normal float32: `silu` and the GELUs, `x / 2`
 /// and more by some `x^2 / 4`, round there as [`half_above`] does.
 const TINY_HALF: f64 = 2.0 * f32::MIN_POSITIVE as f64;
@@ -2253,40 +2300,14 @@ macro_rules! dispatch_param {
     }};
 }
 
-/// The two-input form, for gradient kernels: saved input and incoming
-/// gradient in, gradient out.
-macro_rules! block_kernel2 {
-    ($block:ident, $one:ident, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            debug_assert_eq!(lhs.len(), out.len());
-            debug_assert_eq!(rhs.len(), out.len());
-            for ((o, &x), &g) in out.iter_mut().zip(lhs.iter()).zip(rhs.iter()) {
-                o.write($one::<FMA>(x, g));
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(lhs, rhs, out)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>]) {
-            $block::<true>(lhs, rhs, out)
-        }
-    };
-}
-
-/// [`block_kernel2!`] narrowed as [`checked_block_kernel!`] narrows: a pair
-/// the float64 `$wide` cannot express, or whose float64 lies near a float32
-/// halfway point, marked in the vectorized pass and taken from `$exact`, the
-/// float32 nearest the exact value, in a second pass that only a block
-/// holding one makes. A scalar call inside the main loop would scalarize all
-/// of it, for pairs that essentially never occur; the second pass is a
-/// compare per element over a block still in cache.
+/// The two-input form of [`checked_block_kernel!`], for the two-operand
+/// kernels and the gradient kernels (saved input and incoming gradient in,
+/// gradient out): a pair the float64 `$wide` cannot express, or whose
+/// float64 lies near a float32 halfway point, marked in the vectorized pass
+/// and taken from `$exact`, the float32 nearest the exact value, in a second
+/// pass that only a block holding one makes. A scalar call inside the main
+/// loop would scalarize all of it, for pairs that essentially never occur;
+/// the second pass is a compare per element over a block still in cache.
 macro_rules! checked_block_kernel2 {
     ($block:ident, $wide:ident, $needs:ident, $exact:path, $avx512:ident, $avx2:ident) => {
         #[inline(always)]
@@ -2331,7 +2352,7 @@ fn resettle2(lhs: &[f32], rhs: &[f32], out: &mut [MaybeUninit<f32>], exact: fn(f
     }
 }
 
-/// Dispatch for [`block_kernel2!`].
+/// Dispatch for [`checked_block_kernel2!`].
 macro_rules! dispatch2 {
     ($self:expr, $lhs:expr, $rhs:expr, $out:expr, $block:ident, $avx512:ident, $avx2:ident) => {{
         // Every block writes through `zip`, so an output longer than its input
@@ -2584,33 +2605,73 @@ checked_block_kernel!(
     gelu_tanh_block_avx2,
     |x| activation_value_f32(x, Activation::GeluTanh)
 );
-block_kernel2!(
+/// A gradient kernel's float64 needs a scalar call beside a halfway point,
+/// and against an infinite incoming gradient: the product is then the
+/// slope's sign, or NaN against its limit of zero at an infinite `x`, where
+/// the kernels' tails -- clamped zeros, or the least of their exponentials
+/// -- gave NaN or an infinity.
+#[inline(always)]
+fn slope_needs_scalar(_x: f32, gout: f32) -> bool {
+    gout.is_infinite()
+}
+
+/// The float32 nearest `g f'(x)` for the gradient kernels' rare lanes, one
+/// path for each `f`.
+macro_rules! slope_f32 {
+    ($($name:ident = $kind:expr),* $(,)?) => {$(
+        #[cold]
+        #[inline(never)]
+        fn $name(x: f32, gout: f32) -> f32 {
+            activation_slope_f32(x, gout, $kind)
+        }
+    )*};
+}
+
+slope_f32!(
+    tanh_slope_f32 = Activation::Tanh,
+    sigmoid_slope_f32 = Activation::Sigmoid,
+    silu_slope_f32 = Activation::Silu,
+    gelu_erf_slope_f32 = Activation::Gelu,
+    gelu_tanh_slope_f32 = Activation::GeluTanh,
+);
+
+checked_block_kernel2!(
     tanh_backward_block,
-    tanh_backward_one,
+    tanh_backward_wide,
+    slope_needs_scalar,
+    tanh_slope_f32,
     tanh_backward_block_avx512,
     tanh_backward_block_avx2
 );
-block_kernel2!(
+checked_block_kernel2!(
     sigmoid_backward_block,
-    sigmoid_backward_one,
+    sigmoid_backward_wide,
+    slope_needs_scalar,
+    sigmoid_slope_f32,
     sigmoid_backward_block_avx512,
     sigmoid_backward_block_avx2
 );
-block_kernel2!(
+checked_block_kernel2!(
     silu_backward_block,
-    silu_backward_one,
+    silu_backward_wide,
+    slope_needs_scalar,
+    silu_slope_f32,
     silu_backward_block_avx512,
     silu_backward_block_avx2
 );
-block_kernel2!(
+checked_block_kernel2!(
     gelu_erf_backward_block,
-    gelu_erf_backward_one,
+    gelu_erf_backward_wide,
+    slope_needs_scalar,
+    gelu_erf_slope_f32,
     gelu_erf_backward_block_avx512,
     gelu_erf_backward_block_avx2
 );
-block_kernel2!(
+checked_block_kernel2!(
     gelu_tanh_backward_block,
-    gelu_tanh_backward_one,
+    gelu_tanh_backward_wide,
+    slope_needs_scalar,
+    gelu_tanh_slope_f32,
     gelu_tanh_backward_block_avx512,
     gelu_tanh_backward_block_avx2
 );

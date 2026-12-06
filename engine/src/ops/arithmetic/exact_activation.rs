@@ -195,6 +195,21 @@ pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
     wide as f32
 }
 
+/// `g f'(x)` of two float32s, the float32 nearest the exact product: the
+/// float64 one narrowed, unless that lies on a float32 halfway point, where
+/// the whole numbers round to float32 themselves. For the float32 gradient
+/// kernels' rare lanes.
+#[cold]
+#[inline(never)]
+pub(crate) fn activation_slope_f32(x: f32, g: f32, kind: Activation) -> f32 {
+    let (x, g) = (f64::from(x), f64::from(g));
+    let wide = activation_slopes(&[x], &[g], kind)[0];
+    if halfway_f32(wide) {
+        return exact_slope(x, g, kind, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
 /// `atan2(y, x)` of two float64s, the float nearest the exact angle: from
 /// a pair where the bound settles it, and in whole numbers where it does
 /// not.
@@ -245,6 +260,27 @@ pub(crate) fn atan2_slope_x(y: f64, x: f64, g: f64) -> f64 {
     atan2_slope(y, x, g, false)
 }
 
+/// [`atan2_slope_y`] of three float32s, rounded once to float32.
+pub(crate) fn atan2_slope_y_f32(y: f32, x: f32, g: f32) -> f32 {
+    atan2_slope_f32(y, x, g, true)
+}
+
+/// [`atan2_slope_x`] of three float32s, rounded once to float32.
+pub(crate) fn atan2_slope_x_f32(y: f32, x: f32, g: f32) -> f32 {
+    atan2_slope_f32(y, x, g, false)
+}
+
+/// The float64 product narrowed, unless that lies on a float32 halfway
+/// point, where the exact quotient decides.
+fn atan2_slope_f32(y: f32, x: f32, g: f32, wrt_y: bool) -> f32 {
+    let (y, x, g) = (f64::from(y), f64::from(x), f64::from(g));
+    let wide = atan2_slope(y, x, g, wrt_y);
+    if halfway_f32(wide) {
+        return exact_atan2_slope(y, x, g, wrt_y, nearest_f32) as f32;
+    }
+    wide as f32
+}
+
 /// See [`atan2_slope_y`]: from a pair where the bound settles it, and as one
 /// exact quotient where it does not.
 fn atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool) -> f64 {
@@ -254,10 +290,10 @@ fn atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool) -> f64 {
         if let Some(slope) = unsafe { atan2_slope_fma(y, x, g, wrt_y) } {
             return slope;
         }
-        return exact_atan2_slope(y, x, g, wrt_y);
+        return exact_atan2_slope(y, x, g, wrt_y, nearest_f64);
     }
     atan2_slope_settled::<{ cfg!(target_arch = "aarch64") }>(y, x, g, wrt_y)
-        .unwrap_or_else(|| exact_atan2_slope(y, x, g, wrt_y))
+        .unwrap_or_else(|| exact_atan2_slope(y, x, g, wrt_y, nearest_f64))
 }
 
 /// [`atan2_slope_settled`] compiled with fused multiply-adds.
@@ -267,15 +303,16 @@ fn atan2_slope_fma(y: f64, x: f64, g: f64, wrt_y: bool) -> Option<f64> {
     atan2_slope_settled::<true>(y, x, g, wrt_y)
 }
 
-/// `g x / (x² + y²)` or `-g y / (x² + y²)`, one quotient of exact totals.
+/// `g x / (x² + y²)` or `-g y / (x² + y²)`, one quotient of exact totals,
+/// rounded by `round`.
 #[cold]
 #[inline(never)]
-fn exact_atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool) -> f64 {
+fn exact_atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool, round: Quotient) -> f64 {
     let num = if wrt_y { x } else { -y };
-    Total::of_scaled(&[([g, num, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&[
-        ([x, x, 1.0, 1.0], 0),
-        ([y, y, 1.0, 1.0], 0),
-    ]))
+    round(
+        Total::of_scaled(&[([g, num, 1.0, 1.0], 0)]),
+        Total::of_scaled(&[([x, x, 1.0, 1.0], 0), ([y, y, 1.0, 1.0], 0)]),
+    )
 }
 
 /// `atan2(y, x)` in whole numbers for finite, nonzero operands:
@@ -358,6 +395,19 @@ pub(crate) fn pow_slope_base(b: f64, e: f64, g: f64) -> f64 {
 /// the exact product; zero times `g` where `b^e` is zero.
 pub(crate) fn pow_slope_exponent(b: f64, e: f64, g: f64) -> f64 {
     pow_slope(b, e, g, true)
+}
+
+/// [`pow_slope_base`] or, with `of_exponent`, [`pow_slope_exponent`] of
+/// three float32s, rounded once to float32: the float64 product narrowed,
+/// unless that lies on a float32 halfway point, where the exact product
+/// decides.
+pub(crate) fn pow_slope_f32(b: f32, e: f32, g: f32, of_exponent: bool) -> f32 {
+    let (b, e, g) = (f64::from(b), f64::from(e), f64::from(g));
+    let wide = pow_slope(b, e, g, of_exponent);
+    if halfway_f32(wide) {
+        return slope_exact_f32(b, e, g, of_exponent) as f32;
+    }
+    wide as f32
 }
 
 /// See [`pow_slope_base`] and [`pow_slope_exponent`].
@@ -1067,7 +1117,7 @@ use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
 
 #[path = "exact_pow.rs"]
 mod power;
-use power::{exact_pow, pow_settled, pow_special, slope_settled};
+use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);
@@ -1993,9 +2043,9 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         if g == 0.0 {
             // A finite slope here: a zero with the signs of `g` and of the
             // slope, which whole numbers keep where it rounds to zero.
-            return g * exact_slope(x, 1.0, kind).signum();
+            return g * exact_slope(x, 1.0, kind, nearest_f64).signum();
         }
-        exact_slope(x, g, kind)
+        exact_slope(x, g, kind, nearest_f64)
     })
 }
 
@@ -2070,7 +2120,8 @@ fn tanh_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
 #[inline(always)]
 fn silu_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
-        return Some(if x > 0.0 { g } else { g * 0.0 });
+        // Below zero the slope is negative, and tends to zero from below.
+        return Some(if x > 0.0 { g } else { g * -0.0 });
     }
     if x >= 45.0 {
         // Within `x u`, below 2^-59, of one.
@@ -2196,7 +2247,8 @@ fn elu_slope<const FMA: bool>(x: f64, g: f64, alpha: Pair, scale: Pair) -> Optio
 #[inline(always)]
 fn mish_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     if x.is_infinite() {
-        return Some(if x > 0.0 { g } else { g * 0.0 });
+        // Below zero the slope is negative, and tends to zero from below.
+        return Some(if x > 0.0 { g } else { g * -0.0 });
     }
     if x >= 30.0 {
         // Within `4x u^2`, below 2^-79, of one.
@@ -2404,7 +2456,10 @@ fn root_slope<const FMA: bool>(x: f64, g: f64, kind: Activation) -> Option<f64> 
         return Some(f64::NAN);
     }
     if m.is_infinite() || g == 0.0 || (!asinh && m == 1.0) {
-        return Some(if asinh { g / m } else { g / (m - 1.0) });
+        // The slope's limit at an infinity, zero; a zero `g` times a slope
+        // that is positive -- `asinh`'s one at zero, where `g / m` was `0 /
+        // 0` -- or infinite, `acosh`'s at one.
+        return Some(if asinh { g / m.max(1.0) } else { g / (m - 1.0) });
     }
     if !(g.abs() > 2f64.powi(-900) && g.abs() < 2f64.powi(900)) {
         return None;
@@ -2587,16 +2642,16 @@ type Poly = [Vec<[f64; 3]>];
 /// and numbers taken to as many limbs as it takes.
 #[cold]
 #[inline(never)]
-fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
+fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
     let m = x.abs();
     let at_m = |l: usize| exp_wide((m, 0.0), l);
     let c = |a: f64, b: f64| vec![[a, b, 1.0]];
     let one_plus_squared = vec![c(1.0, 1.0), c(2.0, 1.0), c(1.0, 1.0)];
     match kind {
-        Activation::Sigmoid => enclosed(m, &at_m, &[vec![], c(g, 1.0)], &one_plus_squared),
+        Activation::Sigmoid => enclosed(m, &at_m, &[vec![], c(g, 1.0)], &one_plus_squared, round),
         Activation::Tanh => {
             let at = |l: usize| exp_wide((2.0 * m, 0.0), l);
-            enclosed(2.0 * m, &at, &[vec![], c(4.0, g)], &one_plus_squared)
+            enclosed(2.0 * m, &at, &[vec![], c(4.0, g)], &one_plus_squared, round)
         }
         Activation::Silu => {
             let numerator = if x >= 0.0 {
@@ -2606,7 +2661,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 // `g (1 + x) u + g u^2`
                 vec![vec![], vec![[g, 1.0, 1.0], [g, x, 1.0]], c(g, 1.0)]
             };
-            enclosed(m, &at_m, &numerator, &one_plus_squared)
+            enclosed(m, &at_m, &numerator, &one_plus_squared, round)
         }
         Activation::Softplus { beta, .. } => {
             let s = beta * x;
@@ -2617,7 +2672,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             } else {
                 vec![vec![], c(g, 1.0)]
             };
-            enclosed(s.abs(), &at, &numerator, &[c(1.0, 1.0), c(1.0, 1.0)])
+            enclosed(s.abs(), &at, &numerator, &[c(1.0, 1.0), c(1.0, 1.0)], round)
         }
         Activation::LogSigmoid => {
             let numerator = if x < 0.0 {
@@ -2625,12 +2680,12 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             } else {
                 vec![vec![], c(g, 1.0)]
             };
-            enclosed(m, &at_m, &numerator, &[c(1.0, 1.0), c(1.0, 1.0)])
+            enclosed(m, &at_m, &numerator, &[c(1.0, 1.0), c(1.0, 1.0)], round)
         }
         Activation::Elu { alpha, scale } => {
             if x > 0.0 {
                 let terms = [([g, scale.0, 1.0, 1.0], 0), ([g, scale.1, 1.0, 1.0], 0)];
-                return Total::of_scaled(&terms).rounded::<f64>();
+                return round(Total::of_scaled(&terms), Total::of_scaled(&[([1.0; 4], 0)]));
             }
             let k = vec![
                 [g, scale.0, alpha.0],
@@ -2638,7 +2693,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 [g, scale.1, alpha.0],
                 [g, scale.1, alpha.1],
             ];
-            enclosed(m, &at_m, &[vec![], k], &[c(1.0, 1.0)])
+            enclosed(m, &at_m, &[vec![], k], &[c(1.0, 1.0)], round)
         }
         Activation::Mish => {
             let six = vec![[6.0, g, 1.0], [4.0, x, g]];
@@ -2670,26 +2725,32 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                     ],
                 )
             };
-            enclosed(m, &at_m, &numerator, &divisor)
+            enclosed(m, &at_m, &numerator, &divisor, round)
         }
         Activation::Tanhshrink => {
             // `g (1 - v)^2 / (1 + v)^2`.
             let at = |l: usize| exp_wide((2.0 * m, 0.0), l);
             let numerator = vec![c(g, 1.0), c(-2.0, g), c(g, 1.0)];
-            enclosed(2.0 * m, &at, &numerator, &one_plus_squared)
+            enclosed(2.0 * m, &at, &numerator, &one_plus_squared, round)
         }
         // `g u`, or `g / u` for a positive `x`.
         Activation::Exp | Activation::Expm1 if x < 0.0 => {
-            enclosed(m, &at_m, &[vec![], c(g, 1.0)], &[c(1.0, 1.0)])
+            enclosed(m, &at_m, &[vec![], c(g, 1.0)], &[c(1.0, 1.0)], round)
         }
         Activation::Exp | Activation::Expm1 => {
-            enclosed(m, &at_m, &[c(g, 1.0)], &[vec![], c(1.0, 1.0)])
+            enclosed(m, &at_m, &[c(g, 1.0)], &[vec![], c(1.0, 1.0)], round)
         }
-        Activation::Ln => g / x,
+        Activation::Ln => round(
+            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+            Total::of_scaled(&[([x, 1.0, 1.0, 1.0], 0)]),
+        ),
         Activation::Ln1p => {
             let (sum, rest) = two_sum(1.0, x);
             let divisor = [([sum, 1.0, 1.0, 1.0], 0), ([rest, 1.0, 1.0, 1.0], 0)];
-            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+            round(
+                Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+                Total::of_scaled(&divisor),
+            )
         }
         Activation::Log2 | Activation::Log10 => {
             // `g (1 / log b)` over `x`.
@@ -2710,7 +2771,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                     &[(g.abs(), 2)],
                 );
             };
-            settled_total(&[], (&[], &[]), &wides, x, |n, d| n.quotient::<f64>(d))
+            settled_total(&[], (&[], &[]), &wides, x, round)
         }
         Activation::Exp2 => {
             // `g log 2 2^(n + 1) e^-y`, `y = (n + 1 - x) log 2`.
@@ -2727,7 +2788,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 let slope = u.times(&log_2_wide(l), l);
                 put(&slope, &[(g, power)], &[(g.abs(), power + 2)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, |n, d| n.quotient::<f64>(d))
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         // `g (1 + u^2) / 2u` for `sinh`'s slope, and `g (1 - u^2) / 2u` with
         // `x`'s sign for `cosh`'s.
@@ -2743,6 +2804,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 &at_m,
                 &[c(g, 1.0), vec![], c(square, 1.0)],
                 &[vec![], c(2.0, 1.0)],
+                round,
             )
         }
         // `g` times `1 / sqrt(x^2 ± 1)`, its square exact.
@@ -2752,12 +2814,15 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
                 put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, |n, d| n.quotient::<f64>(d))
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         // `g / (1 - x^2)`, one quotient of exact totals.
         Activation::Atanh => {
             let divisor = [([1.0, 1.0, 1.0, 1.0], 0), ([-m, m, 1.0, 1.0], 0)];
-            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+            round(
+                Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+                Total::of_scaled(&divisor),
+            )
         }
         // `±g 2/√π e^-m²`, the exponential and the constant as wide as it
         // takes, the products' errors twice the parts'.
@@ -2770,7 +2835,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 slope.e += 1;
                 put(&slope, &[(g, 0)], &[(g.abs(), 2)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         // `g / 2 + g x R'`, `R'` GELU's slope's sum, as wide as the
         // cancellation about the slope's zero and below it takes.
@@ -2779,13 +2844,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 let rise = Wide::of(m).times(&gauss_ratio_wide(m, true, l), l);
                 put(&rise, &[(g * 1f64.copysign(x), 0)], &[(g.abs(), 2)]);
             };
-            settled_total(
-                &[([g, 0.5, 1.0, 1.0], 0)],
-                (&[], &[]),
-                &wides,
-                1.0,
-                nearest_f64,
-            )
+            settled_total(&[([g, 0.5, 1.0, 1.0], 0)], (&[], &[]), &wides, 1.0, round)
         }
         // `g s + 2 g x u' s (1 - s)`, `s` as `1 / (1 + r)` above zero and `r
         // / (1 + r)` below it, as wide as the cancellation about the slope's
@@ -2820,7 +2879,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 put(&s, &[(g, 0)], &[(g.abs(), 0)]);
                 put(&tail, &[(g * 1f64.copysign(x), 1)], &[(g.abs(), 2)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         // `g cos(x)`, `-g sin(x)` and `g / cos²(x)`.
         Activation::Sin | Activation::Cos | Activation::Tan => {
@@ -2836,12 +2895,15 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
                 };
                 put(&value, &[(if below { -g } else { g }, 0)], &[(g.abs(), 0)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         // `g / (1 + x²)`, one quotient of exact totals.
         Activation::Atan => {
             let divisor = [([1.0, 1.0, 1.0, 1.0], 0), ([m, m, 1.0, 1.0], 0)];
-            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]).quotient::<f64>(Total::of_scaled(&divisor))
+            round(
+                Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+                Total::of_scaled(&divisor),
+            )
         }
         // `±g` times `1 / √(1 - x²)`, its square exact.
         Activation::Asin | Activation::Acos => {
@@ -2850,13 +2912,13 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
             let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
                 put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
             };
-            settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+            settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
-        Activation::Cbrt => exact_cbrt_slope(x, g),
+        Activation::Cbrt => exact_cbrt_slope(x, g, round),
     }
 }
 
-/// The value nearest `N(u) / D(u)` for `u = e^-y` -- `wide(l)` to `l` limbs,
+/// The value nearest `N(u) / D(u)`, rounded by `round`, for `u = e^-y` -- `wide(l)` to `l` limbs,
 /// within a relative 2^-(64 l - 88) of it -- and `D` positive.
 ///
 /// `u` is taken a little past both ends of what it may lack, so that the
@@ -2867,7 +2929,13 @@ fn exact_slope(x: f64, g: f64, kind: Activation) -> f64 {
 /// round alike, that is the value; past the last level, which no input has
 /// needed, the value at `u` itself. Past 2980, where `u` is below 2^-4299,
 /// it lies between 2^-4302 and 2^-4299.
-fn enclosed(y: f64, wide: &dyn Fn(usize) -> Wide, numerator: &Poly, divisor: &Poly) -> f64 {
+fn enclosed(
+    y: f64,
+    wide: &dyn Fn(usize) -> Wide,
+    numerator: &Poly,
+    divisor: &Poly,
+    round: Quotient,
+) -> f64 {
     let degree = numerator.len().max(divisor.len());
     let signs = |poly: &Poly| -> Vec<Option<bool>> {
         (poly.iter())
@@ -2905,7 +2973,7 @@ fn enclosed(y: f64, wide: &dyn Fn(usize) -> Wide, numerator: &Poly, divisor: &Po
         }
         Total::of_scaled(&terms)
     };
-    let quotient = |n: Total, d: Total| n.quotient::<f64>(d);
+    let quotient = round;
     for (level, &l) in LIMBS.iter().enumerate() {
         let (low, high) = if y > 2980.0 {
             (Wide::cut(vec![1], -4302, 1), Wide::cut(vec![1], -4299, 1))
@@ -3129,7 +3197,7 @@ mod tests {
         for (kind, xs) in cases {
             for &x in xs {
                 for g in gradients {
-                    let want = exact_slope(x, g, kind);
+                    let want = exact_slope(x, g, kind, nearest_f64);
                     let mut builds = vec![slope_at::<false>(x, g, kind)];
                     if super::super::fused() {
                         // SAFETY: the fused build runs only where the CPU has

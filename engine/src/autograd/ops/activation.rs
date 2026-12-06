@@ -12,7 +12,9 @@ use super::*;
 use crate::{
     error::{MinitensorError, Result},
     ops::activation::units::UnitParams,
-    ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE, activation_slopes},
+    ops::arithmetic::exact_sum::{
+        Activation, SELU_ALPHA, SELU_SCALE, activation_slope_f32, activation_slopes,
+    },
     ops::arithmetic::extended::Pair,
     tensor::{DataType, Tensor, TensorData},
 };
@@ -62,6 +64,36 @@ pub(crate) fn activation_grad_f64(
     ))
 }
 
+/// `g f'(x)` of an activation `kind` whose float64 slope `local` lies
+/// within a few ulps of the exact one: each float64 the float nearest the
+/// exact product, from [`activation_grad_f64`], and each float32 the
+/// float64 product narrowed by [`narrowed_near`], the exact product's float32
+/// beside a halfway point. The slope comes behind a pointer, so that every
+/// caller shares one copy of the loop.
+///
+/// [`narrowed_near`]: crate::ops::simd::narrowed_near
+pub(crate) fn activation_chain_grad(
+    saved: &Tensor,
+    grad_output: &Tensor,
+    kind: Activation,
+    op: &str,
+    local: &(dyn Fn(f64) -> f64 + Sync),
+) -> Result<Tensor> {
+    if saved.dtype() == DataType::Float64 {
+        return activation_grad_f64(saved, grad_output, kind);
+    }
+    unary_chain_grad(
+        saved,
+        grad_output,
+        op,
+        move |x: f32, g: f32| {
+            let wide = f64::from(g) * local(f64::from(x));
+            crate::ops::simd::narrowed_near(wide, || activation_slope_f32(x, g, kind))
+        },
+        move |x: f64, g: f64| g * local(x),
+    )
+}
+
 /// The units whose float64 slope [`activation_slopes`] rounds once.
 fn exact_unit(name: &str) -> Option<Activation> {
     match name {
@@ -83,12 +115,8 @@ impl GradientFunction for SoftplusBackward {
         // through its own slope, as the forward does. In float64 throughout,
         // the forward's threshold test included.
         let (beta, threshold) = (self.beta, self.threshold);
-        if self.input.dtype() == DataType::Float64 {
-            let kind = Activation::Softplus { beta, threshold };
-            let grad = activation_grad_f64(&self.input, grad_output, kind)?;
-            return Ok(single(self.input_id, grad));
-        }
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "Softplus", &move |x| {
+        let kind = Activation::Softplus { beta, threshold };
+        let grad = activation_chain_grad(&self.input, grad_output, kind, "Softplus", &move |x| {
             let scaled = beta * x;
             if scaled > threshold {
                 return 1.0;
@@ -210,13 +238,11 @@ impl GradientFunction for EluBackward {
         // the input: as `elu(x) + alpha` it was a difference of two numbers
         // near -alpha, zero from x = -38 in float64 where e^x is not.
         let alpha = self.alpha;
-        if self.input.dtype() == DataType::Float64 {
-            let (alpha, scale) = (Pair(alpha, 0.0), Pair(1.0, 0.0));
-            let grad =
-                activation_grad_f64(&self.input, grad_output, Activation::Elu { alpha, scale })?;
-            return Ok(single(self.input_id, grad));
-        }
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "ELU", &move |x| {
+        let kind = Activation::Elu {
+            alpha: Pair(alpha, 0.0),
+            scale: Pair(1.0, 0.0),
+        };
+        let grad = activation_chain_grad(&self.input, grad_output, kind, "ELU", &move |x| {
             if x > 0.0 { 1.0 } else { alpha * x.exp() }
         })?;
         Ok(single(self.input_id, grad))
@@ -235,14 +261,12 @@ impl GradientFunction for SeluBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // As with ELU, of the input: for x <= 0, selu(x) = scale alpha
         // (e^x - 1), so d/dx = scale alpha e^x.
-        if self.input.dtype() == DataType::Float64 {
-            let (alpha, scale) = (SELU_ALPHA, SELU_SCALE);
-            let grad =
-                activation_grad_f64(&self.input, grad_output, Activation::Elu { alpha, scale })?;
-            return Ok(single(self.input_id, grad));
-        }
+        let kind = Activation::Elu {
+            alpha: SELU_ALPHA,
+            scale: SELU_SCALE,
+        };
         let (alpha, scale) = (SELU_ALPHA.0, SELU_SCALE.0);
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "SELU", &|x| {
+        let grad = activation_chain_grad(&self.input, grad_output, kind, "SELU", &|x| {
             if x > 0.0 {
                 scale
             } else {
@@ -381,11 +405,21 @@ pub struct SoftsignBackward {
 }
 impl GradientFunction for SoftsignBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        // d/dx x/(1 + |x|) = 1 / (1 + |x|)^2.
-        let grad = unary_chain_grad_f64(&self.input, grad_output, "Softsign", &|x| {
-            let denom = 1.0 + x.abs();
-            1.0 / (denom * denom)
-        })?;
+        // d/dx x/(1 + |x|) = 1 / (1 + |x|)^2, times `g` the float nearest
+        // the exact product: in float32 from the float64 quotient, within two
+        // ulps of it, beside a halfway point from the exact one.
+        use crate::ops::activation::softsign_slope;
+        let grad = unary_chain_grad(
+            &self.input,
+            grad_output,
+            "Softsign",
+            |x: f32, g: f32| {
+                let (x, g) = (f64::from(x), f64::from(g));
+                let root = 1.0 + x.abs();
+                crate::ops::simd::narrowed_near(g / (root * root), || softsign_slope(x, g))
+            },
+            |x: f64, g: f64| softsign_slope(x, g),
+        )?;
         Ok(single(self.input_id, grad))
     }
 

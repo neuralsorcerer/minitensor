@@ -7,9 +7,10 @@
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::Activation,
+    ops::arithmetic::exact_sum::{Activation, activation_slope_f32},
     ops::binary_math::{FloatBinaryKernel, float_binary_tensor},
     ops::map::{binary_map, outputs_per_task, par_out_chunks, par_out_chunks2, ternary_map},
+    ops::simd::narrowed_near,
     ops::util::create_scalar_tensor,
     ops::{arithmetic, reduction, shape_ops},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -263,24 +264,6 @@ impl GradientFunction for CumsumBackward {
 
 // Gradient functions for activation functions
 
-/// `g f'(x)` of the saved input: for float64 each the float nearest the
-/// exact product, `f` the function `kind` (see [`activation_grad_f64`]), and
-/// otherwise `local`'s derivative in float64, its product with `g` rounded
-/// to the dtype.
-fn transcendental_grad(
-    input: &Tensor,
-    grad_output: &Tensor,
-    kind: Activation,
-    op: &str,
-    local: &(dyn Fn(f64) -> f64 + Sync),
-) -> Result<Tensor> {
-    if input.dtype() == DataType::Float64 {
-        activation_grad_f64(input, grad_output, kind)
-    } else {
-        unary_chain_grad_f64(input, grad_output, op, local)
-    }
-}
-
 /// Gradient function for exponential: `g e^x`, of the input, which keeps
 /// the product from rounding twice through the rounded output.
 pub struct ExpBackward {
@@ -291,7 +274,7 @@ pub struct ExpBackward {
 impl GradientFunction for ExpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Exp, "exp", &f64::exp)?;
+            activation_chain_grad(&self.input, grad_output, Activation::Exp, "exp", &f64::exp)?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -397,7 +380,7 @@ impl GradientFunction for Log1pBackward {
 
         // `g / (1 + x)`, with `1 + x` never rounded on its own.
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Ln1p, "log1p", &|x| {
+            activation_chain_grad(&self.input, grad_output, Activation::Ln1p, "log1p", &|x| {
                 1.0 / (1.0 + x)
             })?;
         gradients.insert(self.input_id, grad);
@@ -421,7 +404,7 @@ impl GradientFunction for Expm1Backward {
         // d/dx expm1(x) = e^x, taken of the input: as `expm1(x) + 1` of the
         // rounded output it was a difference of two numbers near -1, zero
         // from x = -38 in float64 where e^x is not.
-        let grad = transcendental_grad(
+        let grad = activation_chain_grad(
             &self.input,
             grad_output,
             Activation::Expm1,
@@ -447,7 +430,7 @@ pub struct SinBackward {
 impl GradientFunction for SinBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Sin, "sin", &f64::cos)?;
+            activation_chain_grad(&self.input, grad_output, Activation::Sin, "sin", &f64::cos)?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -466,7 +449,7 @@ pub struct CosBackward {
 
 impl GradientFunction for CosBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let grad = transcendental_grad(&self.input, grad_output, Activation::Cos, "cos", &|x| {
+        let grad = activation_chain_grad(&self.input, grad_output, Activation::Cos, "cos", &|x| {
             -x.sin()
         })?;
         let mut gradients = FxHashMap::default();
@@ -488,7 +471,7 @@ pub struct TanBackward {
 
 impl GradientFunction for TanBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let grad = transcendental_grad(&self.input, grad_output, Activation::Tan, "tan", &|x| {
+        let grad = activation_chain_grad(&self.input, grad_output, Activation::Tan, "tan", &|x| {
             let secant = 1.0 / x.cos();
             secant * secant
         })?;
@@ -514,9 +497,10 @@ impl GradientFunction for AsinBackward {
         // d/dx asin(x) = 1 / sqrt((1 - x)(1 + x)): `1 - x` is exact near one,
         // where `1 - x^2` lost the digits of `x^2` -- millions of ulps a
         // millionth below one.
-        let grad = transcendental_grad(&self.input, grad_output, Activation::Asin, "asin", &|x| {
-            1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
-        })?;
+        let grad =
+            activation_chain_grad(&self.input, grad_output, Activation::Asin, "asin", &|x| {
+                1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -537,9 +521,10 @@ pub struct AcosBackward {
 impl GradientFunction for AcosBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // d/dx acos(x) = -1 / sqrt((1 - x)(1 + x)), as for `asin`.
-        let grad = transcendental_grad(&self.input, grad_output, Activation::Acos, "acos", &|x| {
-            -1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
-        })?;
+        let grad =
+            activation_chain_grad(&self.input, grad_output, Activation::Acos, "acos", &|x| {
+                -1.0 / ((1.0 - x) * (1.0 + x)).sqrt()
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -559,9 +544,10 @@ pub struct AtanBackward {
 impl GradientFunction for AtanBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         // A float32's square stays well inside float64's range.
-        let grad = transcendental_grad(&self.input, grad_output, Activation::Atan, "atan", &|x| {
-            1.0 / (1.0 + x * x)
-        })?;
+        let grad =
+            activation_chain_grad(&self.input, grad_output, Activation::Atan, "atan", &|x| {
+                1.0 / (1.0 + x * x)
+            })?;
         let mut gradients = FxHashMap::default();
         gradients.insert(self.input_id, grad);
         Ok(gradients)
@@ -584,7 +570,7 @@ impl GradientFunction for SinhBackward {
         gradients.reserve(1);
 
         // d/dx sinh(x) = cosh(x), its product with `g` rounded once.
-        let grad = transcendental_grad(
+        let grad = activation_chain_grad(
             &self.input,
             grad_output,
             Activation::Sinh,
@@ -613,7 +599,7 @@ impl GradientFunction for CoshBackward {
         gradients.reserve(1);
 
         // d/dx cosh(x) = sinh(x), its product with `g` rounded once.
-        let grad = transcendental_grad(
+        let grad = activation_chain_grad(
             &self.input,
             grad_output,
             Activation::Cosh,
@@ -641,7 +627,7 @@ impl GradientFunction for AsinhBackward {
         // d/dx asinh(x) = 1 / sqrt(1 + x^2); a float32's square stays well
         // inside float64's range.
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Asinh, "asinh", &|x| {
+            activation_chain_grad(&self.input, grad_output, Activation::Asinh, "asinh", &|x| {
                 1.0 / (1.0 + x * x).sqrt()
             })?;
         let mut gradients = FxHashMap::default();
@@ -665,7 +651,7 @@ impl GradientFunction for AcoshBackward {
         // d/dx acosh(x) = 1 / (sqrt(x - 1) sqrt(x + 1)): `x - 1` exact near
         // one, and no product of the two to overflow.
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Acosh, "acosh", &|x| {
+            activation_chain_grad(&self.input, grad_output, Activation::Acosh, "acosh", &|x| {
                 1.0 / ((x - 1.0).sqrt() * (x + 1.0).sqrt())
             })?;
         let mut gradients = FxHashMap::default();
@@ -689,7 +675,7 @@ impl GradientFunction for AtanhBackward {
         // d/dx atanh(x) = 1 / ((1 - x)(1 + x)): `1 - x` is exact near one,
         // where `1 - x^2` lost the digits of `x^2`.
         let grad =
-            transcendental_grad(&self.input, grad_output, Activation::Atanh, "atanh", &|x| {
+            activation_chain_grad(&self.input, grad_output, Activation::Atanh, "atanh", &|x| {
                 1.0 / ((1.0 - x) * (1.0 + x))
             })?;
         let mut gradients = FxHashMap::default();
@@ -724,7 +710,7 @@ impl GradientFunction for LogBaseBackward {
         } else {
             Activation::Log10
         };
-        let grad = transcendental_grad(&self.input, grad_output, kind, "log_base", &move |x| {
+        let grad = activation_chain_grad(&self.input, grad_output, kind, "log_base", &move |x| {
             1.0 / (x * ln_base)
         })?;
         gradients.insert(self.input_id, grad);
@@ -740,9 +726,10 @@ impl GradientFunction for LogBaseBackward {
 /// Gradient function for `erf` and `erfc`.
 ///
 /// `d/dx erf(x) = 2/sqrt(pi) * exp(-x^2)`, and `erfc = 1 - erf` so its
-/// derivative is the same thing negated: in float64 each `g` times it the
-/// float nearest the exact product, and in float32
-/// [`crate::ops::gaussian::erf_slope`].
+/// derivative is the same thing negated: each `g` times it the float
+/// nearest the exact product -- in float32 the float64 of
+/// [`crate::ops::gaussian::erf_slope`] narrowed, and beside a halfway point
+/// the exact product's float32.
 pub struct ErfBackward {
     pub input_id: TensorId,
     pub input: Tensor,
@@ -756,20 +743,22 @@ impl GradientFunction for ErfBackward {
         gradients.reserve(1);
 
         use crate::ops::gaussian::erf_slope;
-        let sign = if self.complementary { -1.0 } else { 1.0 };
+        let (sign, kind) = if self.complementary {
+            (-1.0, Activation::Erfc)
+        } else {
+            (1.0, Activation::Erf)
+        };
         let grad = if self.input.dtype() == DataType::Float64 {
-            let kind = if self.complementary {
-                Activation::Erfc
-            } else {
-                Activation::Erf
-            };
             activation_grad_f64(&self.input, grad_output, kind)?
         } else {
             unary_chain_grad(
                 &self.input,
                 grad_output,
                 "erf",
-                move |x: f32, g: f32| erf_slope(f64::from(x), sign * f64::from(g)) as f32,
+                move |x: f32, g: f32| {
+                    let wide = erf_slope(f64::from(x), sign * f64::from(g));
+                    narrowed_near(wide, || activation_slope_f32(x, g, kind))
+                },
                 move |x: f64, g: f64| erf_slope(x, sign * g),
             )?
         };
@@ -1076,13 +1065,12 @@ impl GradientFunction for FloatBinaryBackward {
 }
 
 /// `chained(lhs, rhs, g)` at each place of the incoming gradient, the
-/// operands broadcast to its shape: in float64, and for float32 operands
-/// taken in float64 and narrowed once.
+/// operands broadcast to its shape, in the dtype's own width.
 fn chained_contribution(
     lhs: &Tensor,
     rhs: &Tensor,
     grad_output: &Tensor,
-    chained: fn(f64, f64, f64) -> f64,
+    (narrow, wide): crate::ops::binary_math::ChainedPartial,
 ) -> Result<Tensor> {
     let dims: Vec<isize> = (grad_output.shape().dims().iter())
         .map(|&d| d as isize)
@@ -1106,7 +1094,7 @@ fn chained_contribution(
                 return Err(missing());
             };
             TensorData::from_vec::<f64>(
-                ternary_map(a, b, g, chained),
+                ternary_map(a, b, g, wide),
                 DataType::Float64,
                 grad_output.device(),
             )
@@ -1119,10 +1107,11 @@ fn chained_contribution(
             ) else {
                 return Err(missing());
             };
-            let narrowed = ternary_map(a, b, g, |a: f32, b: f32, g: f32| {
-                chained(f64::from(a), f64::from(b), f64::from(g)) as f32
-            });
-            TensorData::from_vec::<f32>(narrowed, DataType::Float32, grad_output.device())
+            TensorData::from_vec::<f32>(
+                ternary_map(a, b, g, narrow),
+                DataType::Float32,
+                grad_output.device(),
+            )
         }
         _ => return Err(missing()),
     };
@@ -1361,9 +1350,10 @@ impl GradientFunction for ClampBackward {
 }
 /// The slopes of `b ** e` times an incoming gradient `g`, in the element
 /// type: in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each
-/// the float nearest the exact product -- float64's own, a float32's taken
-/// in float64 and narrowed once. See `exact_sum::pow_slope_base` for the
-/// conventions at the zeros and infinities.
+/// the float nearest the exact product -- a float32's taken in float64 and
+/// narrowed once, or beside a halfway point rounded from the exact product.
+/// See `exact_sum::pow_slope_base` for the conventions at the zeros and
+/// infinities.
 trait PowSlopes: Copy + Send + Sync {
     fn base_slope(b: Self, e: Self, g: Self) -> Self;
     fn exponent_slope(b: Self, e: Self, g: Self) -> Self;
@@ -1381,11 +1371,11 @@ impl PowSlopes for f64 {
 
 impl PowSlopes for f32 {
     fn base_slope(b: f32, e: f32, g: f32) -> f32 {
-        f64::base_slope(b.into(), e.into(), g.into()) as f32
+        crate::ops::arithmetic::exact_sum::pow_slope_f32(b, e, g, false)
     }
 
     fn exponent_slope(b: f32, e: f32, g: f32) -> f32 {
-        f64::exponent_slope(b.into(), e.into(), g.into()) as f32
+        crate::ops::arithmetic::exact_sum::pow_slope_f32(b, e, g, true)
     }
 }
 

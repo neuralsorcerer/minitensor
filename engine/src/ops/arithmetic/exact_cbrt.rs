@@ -125,19 +125,22 @@ fn inverse_cbrt_wide(m: f64, l: usize) -> Wide {
     z
 }
 
-/// `g / (3 ∛x²)` in whole numbers: at a float root `y`, one exact quotient
-/// `g / (3 y²)`, which may be a halfway point among the subnormals; and
-/// otherwise `g z² / 3` for `z = |x|^(-1/3)` to as many limbs as it takes.
-pub(super) fn exact_cbrt_slope(x: f64, g: f64) -> f64 {
+/// `g / (3 ∛x²)` in whole numbers, rounded by `round`: at a float root `y`,
+/// one exact quotient `g / (3 y²)`, which may be a halfway point among the
+/// subnormals; and otherwise `g z² / 3` for `z = |x|^(-1/3)` to as many
+/// limbs as it takes.
+pub(super) fn exact_cbrt_slope(x: f64, g: f64, round: Quotient) -> f64 {
     let m = x.abs();
     let (y, below) = cbrt_bracket(m);
     if below.is_none() {
-        return Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)])
-            .quotient::<f64>(Total::of_scaled(&[([3.0, y, y, 1.0], 0)]));
+        return round(
+            Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+            Total::of_scaled(&[([3.0, y, y, 1.0], 0)]),
+        );
     }
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
         let z = inverse_cbrt_wide(m, l + 1);
         put(&z.times(&z, l), &[(g, 0)], &[(g.abs(), 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 3.0, nearest_f64)
+    settled_total(&[], (&[], &[]), &wides, 3.0, round)
 }

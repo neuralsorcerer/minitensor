@@ -26,6 +26,7 @@ use crate::{
         UnitGradKernel, UnitKernel, UnitParams, unary_unit_called, unary_unit_from_data_called,
         unit_grad_kernel, unit_kernel,
     },
+    ops::arithmetic::exact_sum::Activation,
     tensor::{DataType, Tensor},
 };
 use libm::erfc;
@@ -97,7 +98,7 @@ unit_grad_kernel!(
     /// -- and infinite at zero, where the curve is vertical and that is the
     /// honest answer. A float64 gradient is rounded once, with `g`, in
     /// `ops::arithmetic`.
-    CBRT_D,
+    CBRT_D = Activation::Cbrt,
     |x, g, _p| {
         let root = x.cbrt();
         g / (3.0 * root * root)
@@ -131,10 +132,7 @@ pub fn cbrt(tensor: &Tensor) -> Result<Tensor> {
     }
     let values = match tensor.dtype() {
         DataType::Float32 => crate::ops::activation::cbrt_f32(tensor)?,
-        DataType::Float64 => crate::ops::activation::activation_f64(
-            tensor,
-            crate::ops::arithmetic::exact_sum::Activation::Cbrt,
-        )?,
+        DataType::Float64 => crate::ops::activation::activation_f64(tensor, Activation::Cbrt)?,
         _ => return unary_unit_called(tensor, "cbrt", CBRT, CBRT_D, [0.0; 2]),
     };
     unary_unit_from_data_called(tensor, "cbrt", values, CBRT_D, [0.0; 2])
@@ -157,7 +155,7 @@ unit_grad_kernel!(
     /// The slope is below the top of float64 for `x` up to 1024.53, where
     /// `2^x` overflows from 1024: past 1023 it is taken as `2^(x - 1)` times
     /// `2 ln 2`, which `x - 1` exact keeps in range.
-    EXP2_D,
+    EXP2_D = Activation::Exp2,
     |x, g, _p| {
         let slope = if x > 1023.0 {
             (x - 1.0).exp2() * (2.0 * LN_2)
@@ -198,10 +196,7 @@ pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
     }
     let values = match tensor.dtype() {
         DataType::Float32 => crate::ops::activation::exp2_f32(tensor)?,
-        DataType::Float64 => crate::ops::activation::activation_f64(
-            tensor,
-            crate::ops::arithmetic::exact_sum::Activation::Exp2,
-        )?,
+        DataType::Float64 => crate::ops::activation::activation_f64(tensor, Activation::Exp2)?,
         _ => return unary_unit_called(tensor, "exp2", EXP2, EXP2_D, [0.0; 2]),
     };
     unary_unit_from_data_called(tensor, "exp2", values, EXP2_D, [0.0; 2])

@@ -2614,7 +2614,9 @@ assert row_std.shape == (2, 3)
   rounded once, the first exactly where `x^(y - 1)` is rational -- `x ** 2`'s
   `2 x g` and `x ** 3`'s `3 x² g` among them, which may lie halfway between
   two floats -- and both in whole numbers where pairs of floats cannot say;
-  a float32 gradient is taken in float64 and narrowed once. The slope in the
+  a float32 gradient is taken in float64 and narrowed once, and from the
+  exact product where the float64 lies on a float32 halfway point. The
+  slope in the
   base is zero where the exponent is zero or `x^(y - 1)` is zero. The slope
   in the exponent is zero at a base of one, and where the power is zero at a
   zero, an infinite or a negative base or an infinite exponent; it is NaN at
@@ -2721,7 +2723,9 @@ assert row_std.shape == (2, 3)
   would overflow -- its magnitude is one past what the signed type holds.
 - `logical_and`, `logical_or`, `logical_xor`, `logical_not`
 - `softsign`, `rsqrt`, `reciprocal`, `sign` — `softsign` is `x / (1 + |x|)`,
-  the float nearest the exact quotient, and `±1` at the infinities. `sign` of
+  the float nearest the exact quotient, and `±1` at the infinities; its
+  gradient `g / (1 + |x|)^2` is the float nearest the exact product, zero at
+  the infinities. `sign` of
   a zero is that zero:
   `sign` is odd, so `sign(-0.0)` is `-0.0`, its bit kept as `copysign` and
   `signbit` read it; of a NaN it is the NaN.
@@ -2888,7 +2892,8 @@ assert row_std.shape == (2, 3)
   the angle is a pair of floats settled by a bound, and whole numbers where
   the bound cannot say. The C library's routines they replace put 0.05% to
   0.2% of values an ulp out. A float32 value is the float32 nearest the
-  exact one, and a float32 gradient is taken in float64 and narrowed once.
+  exact one, and so is a float32 gradient: taken in float64, narrowed once,
+  and from the exact product beside a float32 halfway point.
 - `atan2(input, other)` — the angle of `(other, input)` from the positive
   x-axis, in `(-pi, pi]`. Unlike `atan(input / other)` it keeps the quadrant,
   and it answers on the y-axis instead of dividing by zero. Each float64
@@ -2897,7 +2902,9 @@ assert row_std.shape == (2, 3)
   `g other / (input² + other²)` and `-g input / (input² + other²)`, formed
   with `g` and rounded once. A quotient below the normal floats is the
   angle's own rounding but on the halfway point beneath it, where the angle
-  lies just below. A float32 angle is the float32 nearest the exact one.
+  lies just below. A float32 angle is the float32 nearest the exact one,
+  and so is a float32 gradient, the float64 one narrowed and, where that
+  lies on a float32 halfway point, the exact quotient rounded to float32.
 - `sinh`, `cosh`, `asinh`, `acosh`, `atanh`
 - `maximum`, `minimum`
 - `hypot(input, other)` — `sqrt(input**2 + other**2)` without forming either
@@ -2964,7 +2971,11 @@ assert row_std.shape == (2, 3)
   with one more added to the sum, every term positive, and past it they are
   formed from `erfc`'s continued fraction -- pairs of floats carried with
   their bounds, and whole numbers where a bound does not settle the value.
-  As `x * erfc(-x / sqrt(2)) / 2` they were within a few ulps. The tanh
+  As `x * erfc(-x / sqrt(2)) / 2` they were within a few ulps. A float32
+  gradient is the float32 nearest the exact product as well; below -15,
+  where an incoming gradient past 1e30 brings the slope back into float32's
+  range, its `Phi(x) / phi(x)` comes from that ratio's asymptotic series,
+  `Phi` itself having passed the end of the float32 kernel's `erfc`. The tanh
   form, `x / (1 + e^-2u)` for `u = sqrt(2/pi) (x + 0.044715 x^3)` with both
   constants exact, is the nearest float the same way, and so is its float64
   gradient, `s + 2x s (1 - s) u'` for `s` that logistic: `e^-2|u|` and `u`
@@ -2982,13 +2993,16 @@ assert row_std.shape == (2, 3)
   float64 and 9 in float32. So are `expm1`'s (`e^x`, not `expm1(x) + 1`),
   `asin`'s, `acos`'s and `atanh`'s (`(1 - x)(1 + x)` rather than `1 - x^2`,
   millions of ulps out a millionth below one), and `acosh`'s, `asinh`'s and
-  `atan`'s, with no `x^2` to overflow past `1e154`. A float32 gradient --
-  these, `softplus`'s, `softsign`'s and every unit's below -- is the float32
-  nearest its exact value, the incoming gradient's product rounded once with
-  it. A float64 one is the float64 nearest the exact product, whatever the
-  incoming gradient's size, for `tanh`, `sigmoid`, `elu`, `selu`, `expm1`,
-  `atanh`, `acosh`, `asinh`, `softplus`, `logsigmoid`, `mish` and
-  `tanhshrink`; for `asin`, `acos` and `atan` it is within a couple of ulps.
+  `atan`'s, with no `x^2` to overflow past `1e154`. A float64 gradient is
+  the float64 nearest the exact product, whatever the incoming gradient's
+  size, for each of these, `softplus`, `logsigmoid`, `mish` and
+  `tanhshrink`. A float32 one is the float32 nearest the exact product too:
+  formed in float64, within a few ulps of it, and narrowed once -- and
+  beside a float32 halfway point, where the float64's own error may carry
+  it to the other side, taken from the exact product. `tanhshrink`'s
+  `tanh(x)^2` near zero is the plainest case: the float64 square is `x^2`
+  exactly, a halfway point for every `x = 2^k (1 + m 2^-12)`, and the slope
+  lies just below it.
 - `silu`'s, `gelu`'s (both forms) and `mish`'s slopes each cross zero a little
   below the origin, as a sum of two terms that cancel there: `s (1 + x s(-x))`
   near -1.2785 for `silu`, `Phi(x) + x phi(x)` near -0.7518 for `gelu`. Formed

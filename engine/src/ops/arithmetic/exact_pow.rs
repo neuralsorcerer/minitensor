@@ -420,16 +420,25 @@ fn whole_slope<const FMA: bool>(b: f64, e: f64, g: f64) -> f64 {
         power
     };
     let q = power.mul::<FMA>(Pair(e, 0.0));
-    times_scaled::<FMA>(q, n * s, g, 2f64.powi(-100)).unwrap_or_else(|| {
-        // `b^|n|` as two factors, each `b` or one.
-        let [p, r] = [n.abs() > 0, n.abs() > 1].map(|take| if take { b } else { 1.0 });
-        let (top, bottom) = if n < 0 {
-            ([e, g, 1.0, 1.0], [p, r, 1.0, 1.0])
-        } else {
-            ([e, g, p, r], [1.0; 4])
-        };
-        Total::of_scaled(&[(top, 0)]).quotient::<f64>(Total::of_scaled(&[(bottom, 0)]))
-    })
+    times_scaled::<FMA>(q, n * s, g, 2f64.powi(-100))
+        .unwrap_or_else(|| whole_exact(b, e, g, nearest_f64))
+}
+
+/// [`whole_slope`]'s product as exact products, or for a negative `e - 1`
+/// their quotient, rounded by `round`.
+fn whole_exact(b: f64, e: f64, g: f64, round: Quotient) -> f64 {
+    let n = e as i32 - 1;
+    // `b^|n|` as two factors, each `b` or one.
+    let [p, r] = [n.abs() > 0, n.abs() > 1].map(|take| if take { b } else { 1.0 });
+    let (top, bottom) = if n < 0 {
+        ([e, g, 1.0, 1.0], [p, r, 1.0, 1.0])
+    } else {
+        ([e, g, p, r], [1.0; 4])
+    };
+    round(
+        Total::of_scaled(&[(top, 0)]),
+        Total::of_scaled(&[(bottom, 0)]),
+    )
 }
 
 /// `g e b^(e - 1)` or, with `of_exponent`, `g b^e log b`: the float nearest
@@ -440,30 +449,65 @@ fn whole_slope<const FMA: bool>(b: f64, e: f64, g: f64) -> f64 {
 /// where it does not settle, or `t` is past 1000, [`far_slope`].
 #[inline(always)]
 pub(super) fn slope_settled<const FMA: bool>(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
-    let small = !of_exponent && (-1.0..=3.0).contains(&e) && e == e.trunc() && e != 0.0;
-    if small && b.is_finite() && b != 0.0 && g.is_finite() && g != 0.0 {
+    if small_whole(b, e, g, of_exponent) {
         return whole_slope::<FMA>(b, e, g);
     }
+    let (b, g) = match general(b, e, g, of_exponent) {
+        Ok(operands) => operands,
+        Err(value) => return value,
+    };
+    match slope_pair::<FMA>(b, e, of_exponent) {
+        Some((q, n, share)) => times_scaled::<FMA>(q, n, g, share)
+            .unwrap_or_else(|| exact_slope(b, e, g, of_exponent, nearest_f64)),
+        None => far_slope(b, e, g, of_exponent),
+    }
+}
+
+/// Whether [`whole_slope`] takes `g e b^(e - 1)`: a whole `e` from -1 to 3
+/// other than zero, `b` and `g` finite and nonzero.
+fn small_whole(b: f64, e: f64, g: f64, of_exponent: bool) -> bool {
+    let small = !of_exponent && (-1.0..=3.0).contains(&e) && e == e.trunc() && e != 0.0;
+    small && b.is_finite() && b != 0.0 && g.is_finite() && g != 0.0
+}
+
+/// The operands of a slope that follows from `|b|^(e - 1)` or `b^e` --
+/// `|b|`, and `g` against the sign of an odd power of a negative `b` -- or
+/// else the slope itself: the conventions of [`base_slope_special`] and
+/// [`exponent_slope_special`], and an infinite or zero `g` times the sign
+/// of a factor that is neither zero nor infinite.
+fn general(b: f64, e: f64, g: f64, of_exponent: bool) -> Result<(f64, f64), f64> {
     let special = if of_exponent {
         exponent_slope_special(b, e, g)
     } else {
         base_slope_special(b, e, g)
     };
     if let Some(value) = special {
-        return value;
+        return Err(value);
     }
     let odd = !of_exponent && b < 0.0 && (e.abs() >= 2f64.powi(53) || 0.5 * e == (0.5 * e).trunc());
     let (b, g) = (b.abs(), if odd { -g } else { g });
     if !g.is_finite() || g == 0.0 {
-        // The product of `g` and a factor that is neither zero nor infinite.
         let factor = if of_exponent { b - 1.0 } else { e };
-        return g * factor.signum();
+        return Err(g * factor.signum());
     }
-    match slope_pair::<FMA>(b, e, of_exponent) {
-        Some((q, n, share)) => {
-            times_scaled::<FMA>(q, n, g, share).unwrap_or_else(|| exact_slope(b, e, g, of_exponent))
-        }
-        None => far_slope(b, e, g, of_exponent),
+    Ok((b, g))
+}
+
+/// [`slope_settled`]'s product rounded once to float32 (widened), for
+/// operands whose float64 product lies on a float32 halfway point, where
+/// narrowing it would round twice: the small whole exponents' exact
+/// products, the conventions' values -- `±e g`, a zero, an infinity or NaN,
+/// each exact for float32 operands -- and otherwise [`exact_slope`] to
+/// float32.
+#[cold]
+#[inline(never)]
+pub(super) fn slope_exact_f32(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
+    if small_whole(b, e, g, of_exponent) {
+        return whole_exact(b, e, g, nearest_f32);
+    }
+    match general(b, e, g, of_exponent) {
+        Ok((b, g)) => exact_slope(b, e, g, of_exponent, nearest_f32),
+        Err(value) => value,
     }
 }
 
@@ -487,7 +531,7 @@ fn far_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
     if size < -1080.0 {
         return sign * 0.0;
     }
-    exact_slope(b, e, g, of_exponent)
+    exact_slope(b, e, g, of_exponent, nearest_f64)
 }
 
 /// `g e b^(e - 1)` exactly where `b^(e - 1)` is rational and the product may
@@ -496,7 +540,7 @@ fn far_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
 /// [`rational_root`]). A larger power of a root with an odd part has more
 /// than 54 bits in its own, and a negative one is no dyadic fraction: neither
 /// is a float or a halfway point. `b` positive, `g` finite and nonzero.
-fn rational_slope(b: f64, e: f64, g: f64) -> Option<f64> {
+fn rational_slope(b: f64, e: f64, g: f64, round: Quotient) -> Option<f64> {
     let (root, n, k) = rational_root(b, e)?;
     let n = n.checked_sub(1 << k)?;
     let terms = match root {
@@ -518,18 +562,21 @@ fn rational_slope(b: f64, e: f64, g: f64) -> Option<f64> {
                 .collect()
         }
     };
-    Some(Total::of_scaled(&terms).quotient::<f64>(Total::of_scaled(&[([1.0; 4], 0)])))
+    Some(round(
+        Total::of_scaled(&terms),
+        Total::of_scaled(&[([1.0; 4], 0)]),
+    ))
 }
 
 /// `g e b^(e - 1)` or `g b^e log b` in whole numbers, for a positive, finite
-/// `b` other than one, a finite `e` and a finite nonzero `g`: exactly where
-/// [`rational_slope`] takes it, and otherwise [`power_wide`]'s power times
-/// `|e|` or `|log b|` to as many limbs as it takes -- irrational, and so never
-/// a float or a halfway point.
+/// `b` other than one, a finite `e` and a finite nonzero `g`, rounded by
+/// `round`: exactly where [`rational_slope`] takes it, and otherwise
+/// [`power_wide`]'s power times `|e|` or `|log b|` to as many limbs as it
+/// takes -- irrational, and so never a float or a halfway point.
 #[cold]
 #[inline(never)]
-fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
-    if !of_exponent && let Some(value) = rational_slope(b, e, g) {
+fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool, round: Quotient) -> f64 {
+    if !of_exponent && let Some(value) = rational_slope(b, e, g, round) {
         return value;
     }
     let power = if of_exponent {
@@ -548,5 +595,5 @@ fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
         let g = if negative { -g } else { g };
         put(&w.times(&factor, l + 1), &[(g, 0)], &[(g.abs(), 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 1.0, nearest_f64)
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }

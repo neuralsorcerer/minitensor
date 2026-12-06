@@ -42,12 +42,14 @@ use std::sync::Arc;
 /// monomorphizing it would mean a generic `FloatBinaryBackward` per op.
 pub type FloatBinaryKernel = (fn(f32, f32) -> f32, fn(f64, f64) -> f64);
 
-/// The incoming gradient times each partial derivative, `g ∂out/∂lhs` and
-/// `g ∂out/∂rhs` as functions of the two operands and `g`, rounded once:
-/// for an op whose partials [`FloatBinaryBackward`] would otherwise round
-/// and then multiply. Float64; a float32 one is taken in float64 and
-/// narrowed.
-pub type ChainedPartials = [fn(f64, f64, f64) -> f64; 2];
+/// The incoming gradient times one partial derivative, `g ∂out/∂lhs` or
+/// `g ∂out/∂rhs` as a function of the two operands and `g`, rounded once,
+/// at each width.
+pub type ChainedPartial = (fn(f32, f32, f32) -> f32, fn(f64, f64, f64) -> f64);
+
+/// [`ChainedPartial`]s for both operands: for an op whose partials
+/// [`FloatBinaryBackward`] would otherwise round and then multiply.
+pub type ChainedPartials = [ChainedPartial; 2];
 
 /// Defines a forward kernel as two named functions, one per width, from a
 /// single body.
@@ -1049,19 +1051,20 @@ pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
         return atan2(&lhs, &rhs)?.astype(DataType::Float32);
     }
+    use crate::ops::arithmetic::exact_sum;
     let kernel = crate::ops::simd::F32Kernel::select();
     // SAFETY: the block closure is one `F32Kernel` method call.
     unsafe {
         float_binary_blocked(
             lhs,
             rhs,
-            crate::ops::arithmetic::exact_sum::atan2_of,
+            exact_sum::atan2_of,
             move |y, x, out| kernel.atan2(y, x, out),
             (
                 [ATAN2_D_Y, ATAN2_D_X],
                 Some([
-                    crate::ops::arithmetic::exact_sum::atan2_slope_y,
-                    crate::ops::arithmetic::exact_sum::atan2_slope_x,
+                    (exact_sum::atan2_slope_y_f32, exact_sum::atan2_slope_y),
+                    (exact_sum::atan2_slope_x_f32, exact_sum::atan2_slope_x),
                 ]),
             ),
         )
