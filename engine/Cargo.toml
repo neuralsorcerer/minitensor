@@ -76,4 +76,4 @@ blas = ["dep:blas-src", "dep:cblas"]
 [dev-dependencies]
 criterion = "0.8"
 proptest = "1.11"
-approx = "0.5"
+approx = "0.7"
