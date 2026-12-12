@@ -96,7 +96,11 @@ pub fn sqrt(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, sqrt(&widened));
+        // `sqrt(n)` against a halfway point `m` is `n` against `m²`, which
+        // has at most 50 bits and so is exact.
+        return crate::ops::util::narrowed_by(tensor, &widened, sqrt(&widened), &|x, m| {
+            x.partial_cmp(&(m * m)).unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => sqrt_f32(tensor)?,
@@ -136,7 +140,10 @@ pub fn rsqrt(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, rsqrt(&widened));
+        // `1/sqrt(n)` above `m` is `n m²` below one.
+        return crate::ops::util::narrowed_by(tensor, &widened, rsqrt(&widened), &|x, m| {
+            crate::ops::util::product_order(x, m * m, 1.0).reverse()
+        });
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => rsqrt_f32(tensor)?,
@@ -174,7 +181,12 @@ pub fn reciprocal(tensor: &Tensor) -> Result<Tensor> {
     // magnitude above 1, a result nobody asking for a reciprocal wants; the
     // rest of this family widens too.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, reciprocal(&widened));
+        // `1/n` above `m` is `n m` below one for a positive `n`, above it for
+        // a negative one.
+        return crate::ops::util::narrowed_by(tensor, &widened, reciprocal(&widened), &|x, m| {
+            let order = crate::ops::util::product_order(x, m, 1.0);
+            if x > 0.0 { order.reverse() } else { order }
+        });
     }
     match tensor.dtype() {
         DataType::Float32 | DataType::Float64 => powf(tensor, -1.0),

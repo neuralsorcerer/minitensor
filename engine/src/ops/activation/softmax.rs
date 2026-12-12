@@ -433,7 +433,7 @@ pub(crate) fn hardshrink_f64(
 
 pub(crate) fn leaky_relu_f32(
     tensor: &Tensor,
-    negative_slope: f32,
+    negative_slope: f64,
     store_mask: bool,
 ) -> Result<(TensorData, Option<Vec<bool>>)> {
     let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
@@ -450,8 +450,15 @@ pub(crate) fn leaky_relu_f32(
     // give zero at zero -- so only the gradient at the kink moves.
     let out = unary_map(
         input_data,
+        // The slope as given, a float64, its product with `v` rounded to
+        // float32 once: taken in float32, the slope was rounded first, and
+        // `0.01` against its float32 moved a quarter of the products.
         move |v: f32| {
-            if v > 0.0 { v } else { negative_slope * v }
+            if v > 0.0 {
+                v
+            } else {
+                crate::ops::util::product_f32(v, negative_slope)
+            }
         },
     );
     let mask = store_mask.then(|| unary_map(input_data, |v: f32| v > 0.0));

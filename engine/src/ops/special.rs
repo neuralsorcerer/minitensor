@@ -253,7 +253,20 @@ pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, logit(&widened, eps));
+        // The logit of the clamped input, its float32 taken exactly where
+        // the float64 lies halfway between two.
+        let clamped = match eps {
+            Some(eps) if (0.0..=0.5).contains(&eps) => {
+                crate::ops::activation::clip(&widened, Some(eps), Some(1.0 - eps))?
+            }
+            _ => widened.clone(),
+        };
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &clamped,
+            logit(&widened, eps),
+            Activation::Logit,
+        );
     }
     let clamp = match eps {
         None => f64::NAN,

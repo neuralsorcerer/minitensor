@@ -2756,7 +2756,10 @@ assert row_std.shape == (2, 3)
   `sign` is odd, so `sign(-0.0)` is `-0.0`, its bit kept as `copysign` and
   `signbit` read it; of a NaN it is the NaN.
 - `leaky_relu(input, negative_slope=0.01)` — the gradient at exactly `0` is
-  `negative_slope`, the same side `relu` takes
+  `negative_slope`, the same side `relu` takes. The slope is the float64
+  given, and each product with it, value or gradient, is the float nearest
+  the exact one: in float32 the slope was rounded to float32 first, and
+  `0.01` against its float32 moved a quarter of the products by an ulp.
 - `isnan`, `isinf`, `isfinite`
 - `clip`, `clamp`, `clamp_min`, `clamp_max` — `clip` is `clamp` under another
   name. A bound of `clamp` may be a tensor, which bounds each element

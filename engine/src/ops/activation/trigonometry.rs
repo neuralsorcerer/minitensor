@@ -1005,7 +1005,10 @@ pub fn softsign(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and the widening is the one `mean` documents.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, softsign(&widened));
+        // `n / (1 + |n|)` above `m` is `n` above `m (1 + |n|)`.
+        return crate::ops::util::narrowed_by(tensor, &widened, softsign(&widened), &|x, m| {
+            crate::ops::util::product_order(m, 1.0 + x.abs(), x).reverse()
+        });
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => softsign_f32(tensor)?,
@@ -1153,7 +1156,19 @@ pub fn leaky_relu(tensor: &Tensor, negative_slope: f64) -> Result<Tensor> {
     // the rest of this family: none of these has an integer answer. See
     // `ops::util::widen_integer_input`.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, leaky_relu(&widened, negative_slope));
+        // Below zero `slope n`, against `m` exactly; elsewhere `n` itself.
+        return crate::ops::util::narrowed_by(
+            tensor,
+            &widened,
+            leaky_relu(&widened, negative_slope),
+            &|x, m| {
+                if x < 0.0 {
+                    crate::ops::util::product_order(negative_slope, x, m)
+                } else {
+                    x.partial_cmp(&m).unwrap_or(std::cmp::Ordering::Equal)
+                }
+            },
+        );
     }
 
     // As with `relu`, only materialize the backward mask when a gradient
@@ -1162,7 +1177,7 @@ pub fn leaky_relu(tensor: &Tensor, negative_slope: f64) -> Result<Tensor> {
 
     // Perform LeakyReLU based on data type and capture mask of positive inputs
     let (output_data, mask) = match tensor.dtype() {
-        DataType::Float32 => leaky_relu_f32(tensor, negative_slope as f32, store_mask)?,
+        DataType::Float32 => leaky_relu_f32(tensor, negative_slope, store_mask)?,
         DataType::Float64 => leaky_relu_f64(tensor, negative_slope, store_mask)?,
         _ => {
             return Err(MinitensorError::invalid_operation(

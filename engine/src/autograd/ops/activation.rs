@@ -655,15 +655,15 @@ impl GradientFunction for LeakyReluBackward {
                         "Failed to get mutable f32 slice from grad_data",
                     )
                 })?;
-                let slope = self.negative_slope as f32;
-                zip_mask_into(
-                    grad_slice,
-                    go,
-                    &self.mask,
-                    |g: f32, keep| {
-                        if keep { g } else { g * slope }
-                    },
-                );
+                // `g` times the slope as given, rounded to float32 once.
+                let slope = self.negative_slope;
+                zip_mask_into(grad_slice, go, &self.mask, |g: f32, keep| {
+                    if keep {
+                        g
+                    } else {
+                        crate::ops::util::product_f32(g, slope)
+                    }
+                });
             }
             DataType::Float64 => {
                 let go = grad_output.data().as_f64_slice().ok_or_else(|| {

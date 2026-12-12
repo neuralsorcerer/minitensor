@@ -642,6 +642,149 @@ pub(crate) fn narrowed_as(
     ))
 }
 
+/// [`narrowed`] for an op whose float64 result is the float nearest its
+/// exact value, given `side`: an int32's result rounded to float32 once.
+/// Where the float64 lies halfway between two float32s, the exact value may
+/// lie on either side of it or on it, and a cast breaks the tie to the even
+/// neighbour whichever it is; `side(x, m)` says, as the exact value's order
+/// against the halfway point `m` at the widened input `x`, and the float32
+/// is the neighbour on that side, or the even one on it.
+pub(crate) fn narrowed_by(
+    input: &Tensor,
+    widened: &Tensor,
+    result: Result<Tensor>,
+    side: &dyn Fn(f64, f64) -> std::cmp::Ordering,
+) -> Result<Tensor> {
+    let result = result?;
+    if input.dtype() != DataType::Int32 || result.dtype() != DataType::Float64 {
+        return Ok(result);
+    }
+    let (widened, wide) = (widened.contiguous()?, result.contiguous()?);
+    let (Some(x), Some(values)) = (widened.data().as_f64_slice(), wide.data().as_f64_slice())
+    else {
+        return result.astype(DataType::Float32);
+    };
+    let narrow: Vec<f32> = (values.iter().zip(x))
+        .map(|(&v, &x)| {
+            let tie = v as f32;
+            if !crate::ops::arithmetic::exact_sum::halfway_f32(v) {
+                return tie;
+            }
+            // The neighbours either side of `v`, the tie being one of them.
+            let step = |f: f32, up: bool| {
+                let toward = if up { f32::INFINITY } else { f32::NEG_INFINITY };
+                if f == toward {
+                    f
+                } else {
+                    next_toward(f, toward)
+                }
+            };
+            let (below, above) = if f64::from(tie) > v {
+                (step(tie, false), tie)
+            } else {
+                (tie, step(tie, true))
+            };
+            match side(x, v) {
+                std::cmp::Ordering::Less => below,
+                std::cmp::Ordering::Greater => above,
+                std::cmp::Ordering::Equal => tie,
+            }
+        })
+        .collect();
+    Ok(Tensor::new(
+        std::sync::Arc::new(TensorData::from_vec(
+            narrow,
+            DataType::Float32,
+            wide.device(),
+        )),
+        wide.shape().clone(),
+        DataType::Float32,
+        wide.device(),
+        false,
+    ))
+}
+
+/// `a b` of a float32 `a` and a float64 `b`, rounded to float32 once: the
+/// float64 product, within half its own ulp of the exact one, narrowed --
+/// but where it lies halfway between two float32s, the neighbour on the side
+/// its rounding error says, which a cast would have left to the even one.
+#[inline(always)]
+pub(crate) fn product_f32(a: f32, b: f64) -> f32 {
+    let product = f64::from(a) * b;
+    let narrow = product as f32;
+    // A tie has its low 29 bits `1000...0` among the normal float32s; below
+    // them the cold check takes the subnormals' grid.
+    let suspect = (product.to_bits() & 0x1fff_ffff) == 0x1000_0000
+        || product.abs() < f64::from(f32::MIN_POSITIVE);
+    if !suspect || !crate::ops::arithmetic::exact_sum::halfway_f32(product) {
+        return narrow;
+    }
+    let order = product_order(f64::from(a), b, product);
+    let toward = match order {
+        std::cmp::Ordering::Greater => f32::INFINITY,
+        std::cmp::Ordering::Less => f32::NEG_INFINITY,
+        std::cmp::Ordering::Equal => return narrow,
+    };
+    // `narrow` is one neighbour of the tie; the other is a step past it.
+    let other = next_toward(
+        narrow,
+        if f64::from(narrow) > product {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        },
+    );
+    let (low, high) = if f64::from(narrow) > product {
+        (other, narrow)
+    } else {
+        (narrow, other)
+    };
+    if toward > 0.0 { high } else { low }
+}
+
+/// The float32 next to `f` towards `toward`, for a finite `f`.
+fn next_toward(f: f32, toward: f32) -> f32 {
+    if f == 0.0 {
+        return f32::from_bits(1).copysign(toward);
+    }
+    let bits = f.to_bits();
+    f32::from_bits(if (toward > f) == (f > 0.0) {
+        bits + 1
+    } else {
+        bits - 1
+    })
+}
+
+/// The order of `a b` against `c`, exactly: the product as the float
+/// nearest it and that float's error, which together are it while neither
+/// overflows nor underflows.
+pub(crate) fn product_order(a: f64, b: f64, c: f64) -> std::cmp::Ordering {
+    // Far from one, both sides scaled by the same power of two, exactly, so
+    // that the error's halves neither underflow nor overflow.
+    let magnitude = (a * b).abs();
+    let scale = if magnitude < 2f64.powi(-900) {
+        2f64.powi(600)
+    } else if magnitude > 2f64.powi(900) {
+        2f64.powi(-600)
+    } else {
+        1.0
+    };
+    let (a, c) = (a * scale, c * scale);
+    let product = a * b;
+    let error = crate::ops::arithmetic::rounded_once::product_error(a, b, product);
+    match product.partial_cmp(&c) {
+        Some(std::cmp::Ordering::Equal) | None => {
+            error.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        Some(order) => {
+            // `product` and `c` are floats, so where they differ by at least
+            // an ulp of the product, the error, under half of one, cannot
+            // close the gap.
+            order
+        }
+    }
+}
+
 /// A 0-d float tensor holding `value`, for the scalar coefficients the loss
 /// and gradient kernels multiply through (`1/n`, `2/n`, …).
 ///

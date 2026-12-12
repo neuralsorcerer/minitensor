@@ -613,7 +613,7 @@ fn pow_slope_fma(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
 /// float32 rounding a tie; in magnitudes, where the next float32 up and down
 /// are one step of the bits either way. The step past the largest float32 is
 /// to `2^128`, halfway to which rounding overflows.
-fn halfway_f32(v: f64) -> bool {
+pub(crate) fn halfway_f32(v: f64) -> bool {
     let m = v.abs();
     if !m.is_finite() || m == 0.0 {
         return false;

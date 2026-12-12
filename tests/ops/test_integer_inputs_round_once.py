@@ -18,6 +18,7 @@ points are now settled from the exact value.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -115,3 +116,56 @@ def test_parameterized_activations_settle_their_halfway_points_too():
             or (x != x and y != y)
             for x, y in zip(a.tolist(), b.tolist())
         )
+
+
+# int32 arguments whose float64 result lies exactly halfway between two
+# float32s, and the float32 the exact value rounds to: 1/n above or below
+# the tie, and `0.01 n`, whose float64 product lands on the tie from the far
+# side.
+_TIES = [
+    ("reciprocal", 846731599, 0x30A25129),
+    ("reciprocal", 939524103, 0x30924925),
+    ("reciprocal", 1614112203, 0x302A4BF1),
+    ("reciprocal", 1879048206, 0x30124925),
+    ("leaky_relu", -419430425, 0xCA800001),
+    ("leaky_relu", -419430525, 0xCA800003),
+    ("softsign", 33554431, 0x3F800000),
+]
+
+
+@pytest.mark.parametrize("name,n,bits", _TIES)
+def test_int32_ties_round_to_the_side_of_the_exact_value(name, n, bits):
+    got = getattr(mt, name)(mt.Tensor(np.array([n], dtype=np.int32), dtype="int32"))
+    assert got.dtype == "float32"
+    assert int(got.numpy().view(np.uint32)[0]) == bits
+
+
+def _nearest_f32(value):
+    """The float32 nearest a fraction, a tie to the even one."""
+    a = np.float32(float(value))
+    below = Fraction(float(a))
+    toward = np.float32(np.inf) if value > below else np.float32(-np.inf)
+    b = np.nextafter(a, toward)
+    ea, eb = abs(value - below), abs(value - Fraction(float(b)))
+    if ea != eb:
+        return a if ea < eb else b
+    return a if int(a.view(np.uint32)) % 2 == 0 else b
+
+
+def test_float32_leaky_relu_takes_its_slope_exactly():
+    rng = np.random.default_rng(3)
+    x = (-np.abs(rng.standard_normal(4000)) * 10.0 ** rng.uniform(-3, 3, 4000)).astype(
+        np.float32
+    )
+    x = np.concatenate([x, np.array([-419430425.0, -1e-40, -3.0], dtype=np.float32)])
+    for slope in (0.01, 0.3, 0.2):
+        t = mt.Tensor(x, dtype="float32", requires_grad=True)
+        out = mt.leaky_relu(t, slope)
+        g = np.full(len(x), -1.7, dtype=np.float32)
+        out.backward(mt.Tensor(g, dtype="float32"))
+        got, grad = out.detach().numpy(), t.grad.numpy()
+        for v, value, d in zip(x, got, grad):
+            want = _nearest_f32(Fraction(float(v)) * Fraction(slope))
+            assert value.view(np.uint32) == want.view(np.uint32), (float(v), slope)
+            want = _nearest_f32(Fraction(float(np.float32(-1.7))) * Fraction(slope))
+            assert d.view(np.uint32) == want.view(np.uint32), (float(v), slope)
