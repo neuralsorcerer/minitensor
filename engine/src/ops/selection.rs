@@ -58,7 +58,7 @@ pub fn where_op(condition: &Tensor, input: &Tensor, other: &Tensor) -> Result<Te
 
     /// One dtype arm: run the where selection into a fresh buffer.
     macro_rules! where_arm {
-        ($accessor:ident, $ty:ty, $tyname:literal) => {{
+        ($accessor:ident, $ty:ty, $bits:ty, $tyname:literal) => {{
             let input_slice = input_tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!(
                     "Failed to get ",
@@ -77,13 +77,15 @@ pub fn where_op(condition: &Tensor, input: &Tensor, other: &Tensor) -> Result<Te
                 MinitensorError::internal_error("Failed to get bool slice from condition tensor")
             })?;
             TensorData::from_vec::<$ty>(
-                where_map(
+                where_bits::<$ty, $bits>(
                     cond_slice,
                     input_slice,
                     other_slice,
-                    condition.shape(),
-                    input_tensor.shape(),
-                    other_tensor.shape(),
+                    [
+                        condition.shape(),
+                        input_tensor.shape(),
+                        other_tensor.shape(),
+                    ],
                     &output_shape,
                 )?,
                 result_dtype,
@@ -93,11 +95,11 @@ pub fn where_op(condition: &Tensor, input: &Tensor, other: &Tensor) -> Result<Te
     }
 
     let output_data = match result_dtype {
-        DataType::Float32 => where_arm!(as_f32_slice, f32, "f32"),
-        DataType::Float64 => where_arm!(as_f64_slice, f64, "f64"),
-        DataType::Int32 => where_arm!(as_i32_slice, i32, "i32"),
-        DataType::Int64 => where_arm!(as_i64_slice, i64, "i64"),
-        DataType::Bool => where_arm!(as_bool_slice, bool, "bool"),
+        DataType::Float32 => where_arm!(as_f32_slice, f32, u32, "f32"),
+        DataType::Float64 => where_arm!(as_f64_slice, f64, u64, "f64"),
+        DataType::Int32 => where_arm!(as_i32_slice, i32, u32, "i32"),
+        DataType::Int64 => where_arm!(as_i64_slice, i64, u64, "i64"),
+        DataType::Bool => where_arm!(as_bool_slice, bool, bool, "bool"),
     };
 
     let requires_grad = input.requires_grad() || other.requires_grad();
@@ -465,6 +467,34 @@ pub fn masked_index_assign(input: &mut Tensor, mask: &Tensor, values: &Tensor) -
     Ok(())
 }
 
+/// [`where_map`] over the values' bits, `B` a type of `T`'s size and
+/// alignment: a select moves values without reading them, so one build for
+/// each width serves every dtype of that width, and every bit -- a NaN's
+/// payload included -- arrives as it was.
+fn where_bits<T: Copy + Send + Sync, B: Copy + Send + Sync>(
+    condition: &[bool],
+    input: &[T],
+    other: &[T],
+    [condition_shape, input_shape, other_shape]: [&Shape; 3],
+    output_shape: &Shape,
+) -> Result<Vec<T>> {
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<B>());
+        assert!(std::mem::align_of::<T>() == std::mem::align_of::<B>());
+    }
+    // SAFETY: `B` has `T`'s size and alignment, and each is plain data for
+    // which any bits of the other are the bits of a value read back as `T`.
+    let bits = |values: &[T]| unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<B>(), values.len())
+    };
+    let shapes = (condition_shape, input_shape, other_shape);
+    let out = where_map::<B>(condition, bits(input), bits(other), shapes, output_shape)?;
+    let mut out = std::mem::ManuallyDrop::new(out);
+    // SAFETY: the allocation holds `len` initialized values of `B`, each the
+    // bits of a `T`, and the two types share a layout.
+    Ok(unsafe { Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity()) })
+}
+
 /// Select `input[i]` where `condition[i]` else `other[i]`, with the usual
 /// broadcasting, into a fresh fully-initialized buffer. Parallel above the
 /// binary threshold on both the same-shape and the broadcast path (the
@@ -473,9 +503,7 @@ fn where_map<T: Copy + Send + Sync>(
     condition: &[bool],
     input: &[T],
     other: &[T],
-    condition_shape: &Shape,
-    input_shape: &Shape,
-    other_shape: &Shape,
+    (condition_shape, input_shape, other_shape): (&Shape, &Shape, &Shape),
     output_shape: &Shape,
 ) -> Result<Vec<T>> {
     use crate::ops::map::{BINARY_PAR_THRESHOLD, PAR_CHUNK, build_vec_with};
