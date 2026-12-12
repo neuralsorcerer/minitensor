@@ -7,7 +7,7 @@
 use crate::ops::map::par_out_chunks;
 use crate::ops::map::{
     BINARY_PAR_THRESHOLD, PAR_CHUNK, SIMD_PAR_CHUNK, SIMD_PAR_THRESHOLD, binary_map,
-    binary_map_blocks_threshold, build_vec_with, unary_map_threshold,
+    binary_map_blocks_threshold, build_vec_with, map_kernel_of, unary_map_threshold, zip_kernel,
 };
 use crate::ops::simd::*;
 use crate::{
@@ -897,6 +897,28 @@ where
     .unwrap_or_else(|e| match e {})
 }
 
+/// `op` with its left operand fixed: one closure type for every map of the
+/// right operand alone, so that the scalar fast path and the broadcast runs
+/// share one build of the loop.
+#[inline(always)]
+fn with_left<'a, A, B, U, F>(op: &'a F, lhs: A) -> impl Fn(B) -> U + Send + Sync + 'a
+where
+    A: Copy + Send + Sync + 'a,
+    F: Fn(A, B) -> U + Send + Sync,
+{
+    move |rhs| op(lhs, rhs)
+}
+
+/// `op` with its right operand fixed; see [`with_left`].
+#[inline(always)]
+fn with_right<'a, A, B, U, F>(op: &'a F, rhs: B) -> impl Fn(A) -> U + Send + Sync + 'a
+where
+    B: Copy + Send + Sync + 'a,
+    F: Fn(A, B) -> U + Send + Sync,
+{
+    move |lhs| op(lhs, rhs)
+}
+
 /// Generic broadcasting binary map: applies `op` element-wise over broadcast
 /// operands, producing a fresh, fully-initialized output buffer (no zeroing
 /// pass — every element is written exactly once).
@@ -932,58 +954,69 @@ where
     // Fast paths when one side is a scalar and the other already matches the
     // output shape: a unary map with the scalar captured.
     if lhs_data.len() == 1 && rhs_dims == output_dims {
-        let lhs_val = lhs_data[0];
-        return Ok(unary_map_threshold(
-            rhs_data,
-            BINARY_PAR_THRESHOLD,
-            move |r| op(lhs_val, r),
-        ));
+        let fixed = with_left(&op, lhs_data[0]);
+        return Ok(unary_map_threshold(rhs_data, BINARY_PAR_THRESHOLD, fixed));
     }
 
     if rhs_data.len() == 1 && lhs_dims == output_dims {
-        let rhs_val = rhs_data[0];
-        return Ok(unary_map_threshold(
-            lhs_data,
-            BINARY_PAR_THRESHOLD,
-            move |l| op(l, rhs_val),
-        ));
+        let fixed = with_right(&op, rhs_data[0]);
+        return Ok(unary_map_threshold(lhs_data, BINARY_PAR_THRESHOLD, fixed));
     }
 
     let runs = BroadcastRuns::new(lhs_shape, rhs_shape, output_shape);
     let (inner, lhs_step, rhs_step) = (runs.inner, runs.lhs_step, runs.rhs_step);
 
-    // Fill one output row given its input base offsets.
+    // A run is one more block for the loops the fast paths above run, the
+    // builds chosen once here and shared with theirs rather than compiled
+    // again for every operation. A call costs some 3 ns, which a short run
+    // does not repay: under 64, a run along both operands -- a bias added to
+    // each row -- is a loop of its own, and any other one strided loop.
+    let zip = zip_kernel::<A, B, U, F, false>();
+    let left = map_kernel_of(&with_right(&op, rhs_data[0]));
+    let right = map_kernel_of(&with_left(&op, lhs_data[0]));
     let fill_row = |out_row: &mut [std::mem::MaybeUninit<U>], lhs_base: usize, rhs_base: usize| {
-        let lhs_ptr = lhs_data.as_ptr();
-        let rhs_ptr = rhs_data.as_ptr();
-        // SAFETY: the operands' steps along a row are 0 or 1; for every k in
-        // 0..inner the offsets `*_base + k * step` stay in bounds (step 0
-        // repeats the broadcast scalar, step 1 walks a contiguous run of length
-        // `inner`).
-        unsafe {
-            match (lhs_step, rhs_step) {
-                (1, 1) => {
+        if inner < 64 {
+            let (lhs_ptr, rhs_ptr) = (lhs_data.as_ptr(), rhs_data.as_ptr());
+            // SAFETY: the operands' steps along a row are 0 or 1; for every k
+            // in 0..inner the offsets `*_base + k * step` stay in bounds (step
+            // 0 repeats the broadcast value, step 1 walks a contiguous run of
+            // length `inner`).
+            unsafe {
+                if (lhs_step, rhs_step) == (1, 1) {
                     for (k, out) in out_row.iter_mut().enumerate() {
                         out.write(op(*lhs_ptr.add(lhs_base + k), *rhs_ptr.add(rhs_base + k)));
                     }
-                }
-                (1, 0) => {
-                    let rv = *rhs_ptr.add(rhs_base);
+                } else {
                     for (k, out) in out_row.iter_mut().enumerate() {
-                        out.write(op(*lhs_ptr.add(lhs_base + k), rv));
+                        out.write(op(
+                            *lhs_ptr.add(lhs_base + k * lhs_step),
+                            *rhs_ptr.add(rhs_base + k * rhs_step),
+                        ));
                     }
                 }
-                (0, 1) => {
-                    let lv = *lhs_ptr.add(lhs_base);
-                    for (k, out) in out_row.iter_mut().enumerate() {
-                        out.write(op(lv, *rhs_ptr.add(rhs_base + k)));
-                    }
-                }
+            }
+            return;
+        }
+        let (lhs_run, rhs_run) = (lhs_base..lhs_base + inner, rhs_base..rhs_base + inner);
+        // SAFETY: the kernels were chosen for this CPU's features, and each
+        // run is `inner` long, as the output row is.
+        unsafe {
+            match (lhs_step, rhs_step) {
+                (1, 1) => zip(&lhs_data[lhs_run], &rhs_data[rhs_run], out_row, &op),
+                (1, 0) => left(
+                    &lhs_data[lhs_run],
+                    out_row,
+                    &with_right(&op, rhs_data[rhs_base]),
+                ),
+                (0, 1) => right(
+                    &rhs_data[rhs_run],
+                    out_row,
+                    &with_left(&op, lhs_data[lhs_base]),
+                ),
                 _ => {
-                    let lv = *lhs_ptr.add(lhs_base);
-                    let rv = *rhs_ptr.add(rhs_base);
+                    let value = op(lhs_data[lhs_base], rhs_data[rhs_base]);
                     for out in out_row.iter_mut() {
-                        out.write(op(lv, rv));
+                        out.write(value);
                     }
                 }
             }

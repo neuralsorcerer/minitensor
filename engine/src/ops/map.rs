@@ -1123,6 +1123,22 @@ where
     T: Copy,
     F: Fn(T) -> U,
 {
+    // SAFETY: `map_kernel` chose a build whose features this CPU has.
+    unsafe { map_kernel::<T, U, F, SELECTS>()(input, out, op) }
+}
+
+/// One build of a map's loop over a block, as [`map_kernel`] chooses it:
+/// unsafe to call, as a build may take features only some CPUs have.
+pub(crate) type MapKernel<T, U, F> = unsafe fn(&[T], &mut [MaybeUninit<U>], &F);
+
+/// The build of [`map_into`]'s loop this CPU takes, chosen once: for a
+/// caller that runs it over many short blocks, the runs of a broadcast, and
+/// that so shares its builds with the whole-tensor map of the same `op`.
+pub(crate) fn map_kernel<T, U, F, const SELECTS: bool>() -> MapKernel<T, U, F>
+where
+    T: Copy,
+    F: Fn(T) -> U,
+{
     #[inline(always)]
     fn body<T: Copy, U, F: Fn(T) -> U>(input: &[T], out: &mut [MaybeUninit<U>], op: &F) {
         debug_assert_eq!(input.len(), out.len());
@@ -1142,15 +1158,22 @@ where
     }
     #[cfg(target_arch = "x86_64")]
     if (SELECTS || wide_lanes_pay::<T, U>()) && crate::ops::simd::simd_capabilities().avx512bw {
-        // SAFETY: the AVX-512 subsets named above were detected on this CPU.
-        return unsafe { body_avx512(input, out, op) };
+        return body_avx512::<T, U, F>;
     }
     #[cfg(target_arch = "x86_64")]
     if crate::ops::simd::simd_capabilities().avx2_fma {
-        // SAFETY: avx2 and fma were detected on this CPU.
-        return unsafe { body_avx2(input, out, op) };
+        return body_avx2::<T, U, F>;
     }
-    body(input, out, op)
+    body::<T, U, F>
+}
+
+/// [`map_kernel`] for the type of `op`, which a closure's cannot be named.
+pub(crate) fn map_kernel_of<T, U, F>(_op: &F) -> MapKernel<T, U, F>
+where
+    T: Copy,
+    F: Fn(T) -> U,
+{
+    map_kernel::<T, U, F, false>()
 }
 
 /// Whether a map from `T` to `U` should take its AVX-512 build: whether it
@@ -1196,6 +1219,21 @@ fn zip_into<A, B, U, F, const SELECTS: bool>(
     B: Copy,
     F: Fn(A, B) -> U,
 {
+    // SAFETY: `zip_kernel` chose a build whose features this CPU has.
+    unsafe { zip_kernel::<A, B, U, F, SELECTS>()(lhs, rhs, out, op) }
+}
+
+/// One build of a zip's loop over a block, as [`zip_kernel`] chooses it.
+pub(crate) type ZipKernel<A, B, U, F> = unsafe fn(&[A], &[B], &mut [MaybeUninit<U>], &F);
+
+/// The build of [`zip_into`]'s loop this CPU takes, chosen once; see
+/// [`map_kernel`].
+pub(crate) fn zip_kernel<A, B, U, F, const SELECTS: bool>() -> ZipKernel<A, B, U, F>
+where
+    A: Copy,
+    B: Copy,
+    F: Fn(A, B) -> U,
+{
     #[inline(always)]
     fn body<A: Copy, B: Copy, U, F: Fn(A, B) -> U>(
         lhs: &[A],
@@ -1231,15 +1269,13 @@ fn zip_into<A, B, U, F, const SELECTS: bool>(
     }
     #[cfg(target_arch = "x86_64")]
     if (SELECTS || wide_lanes_pay::<A, U>()) && crate::ops::simd::simd_capabilities().avx512bw {
-        // SAFETY: the AVX-512 subsets named above were detected on this CPU.
-        return unsafe { body_avx512(lhs, rhs, out, op) };
+        return body_avx512::<A, B, U, F>;
     }
     #[cfg(target_arch = "x86_64")]
     if crate::ops::simd::simd_capabilities().avx2_fma {
-        // SAFETY: avx2 and fma were detected on this CPU.
-        return unsafe { body_avx2(lhs, rhs, out, op) };
+        return body_avx2::<A, B, U, F>;
     }
-    body(lhs, rhs, out, op)
+    body::<A, B, U, F>
 }
 
 /// The sequential cores for a caller that owns the output and its blocking:
