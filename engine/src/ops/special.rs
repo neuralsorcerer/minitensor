@@ -34,7 +34,7 @@ use libm::erfc;
 // why the inverse error function is spelled through the normal quantile's
 // lower tail. It replaced `statrs`, whose only other use was the
 // truncated-normal sampler.
-use crate::ops::arithmetic::extended::{PI as PI_PAIR, Pair, sin_cos_pi};
+use crate::ops::arithmetic::extended::Pair;
 use crate::ops::gaussian::{erf_inverse as erf_inv, erf_inverse_estimate};
 use std::f64::consts::{FRAC_2_SQRT_PI, LN_2, PI};
 
@@ -317,164 +317,55 @@ pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
 
 // --- sinc ------------------------------------------------------------------
 
-/// `x` reduced mod 2 into `[-1, 1]`, exactly, with no rounding call.
+/// `sin(pi x) / (pi x)` over a whole tensor, and `1` at the origin, where
+/// the quotient is `0 / 0` but the limit is not; at the infinities, the
+/// limit 0. Each value is the float nearest the exact one: in float64 by
+/// `Activation::Sinc` -- the sine of `pi` times `x` reduced mod 2, exactly,
+/// over `pi x`, as pairs settled by a bound and in whole numbers where the
+/// bound cannot say -- and a float32's float64 value narrowed once, the
+/// exact value's float32 where that lies halfway between two.
 ///
-/// Adding and subtracting `2^p` (`p` the mantissa width, signed as `x / 2`)
-/// rounds `x / 2` to an integer in the floating-point unit's own rounding, so
-/// this is two adds and a select a lane and vectorizes. `round` instead is a
-/// libm call on the baseline target, which kept the whole kernel scalar and
-/// made `sinc` twice as slow as the unreduced form it replaced. Past `2^p`,
-/// `x / 2` is an integer already, so `x` is even and the remainder is 0.
-#[inline(always)]
-fn reduced_mod_two<T: num_traits::Float>(x: T) -> T {
-    let big = T::one() / T::epsilon();
-    let half = x * (T::one() + T::one()).recip();
-    let shift = big.copysign(half);
-    let nearest = (half + shift) - shift;
-    if half.abs() >= big {
-        T::zero()
-    } else {
-        x - (nearest + nearest)
-    }
-}
-
-/// [`reduced_mod_two`] folded into `[-1/2, 1/2]` by `sin(pi r) = sin(pi (1 - r))`.
-///
-/// Both candidates are formed and one is selected, so the loop it sits in
-/// vectorizes; branching on which half `r` lies in mispredicts on most data.
-#[inline(always)]
-fn folded_for_sin<T: num_traits::Float>(r: T) -> T {
-    let half = (T::one() + T::one()).recip();
-    let mirrored = T::one().copysign(r) - r;
-    if r.abs() > half { mirrored } else { r }
-}
-
-/// `sin(pi x) / (pi x)` over a whole tensor, and `1` at the origin, where the
-/// quotient is `0 / 0` but the limit is not. At the infinities the value is
-/// its limit, 0.
-///
-/// The sine is of `pi` times `x` reduced mod 2, not of `pi * x`: that product
-/// is rounded before the sine sees it, so at an integer the sine was of a
-/// near-multiple of pi rather than of one, and `sinc(50)` came out 6e-18
-/// where it is 0. The reduction is exact, and it also keeps the digits a large
-/// argument loses in the product. The quotient loses nothing near zero --
-/// `sin(u)` and `u` agree there to the last bit -- which is why only the
-/// derivative below needs a series.
-///
-/// A block at a time, the sines and then the quotients, in float64: a
-/// float32 tensor is taken through float64 and narrowed once at the end.
+/// The reduction keeps every digit a large argument has, and makes a zero
+/// at a whole number exact, where `sin` of the rounded product `pi * x` was
+/// of a near-multiple of `pi`: `sinc(50)` came out 6e-18. Even so the sine
+/// and the quotient each rounded, and a third of the float64 values were
+/// an ulp out.
 fn sinc_values(tensor: &Tensor) -> Result<TensorData> {
-    use crate::ops::map::{outputs_per_task, par_out_chunks};
+    use crate::ops::arithmetic::exact_sum::{activation_values, activation_values_f32};
     let missing = || MinitensorError::internal_error("sinc: dtype does not match the data");
-    if tensor.dtype() == DataType::Float32 {
-        // In float64 and narrowed once: in float32 the product with pi, the
-        // sine and the quotient each rounded, and a third of the values were
-        // an ulp out.
-        let wide = sinc_values(&tensor.astype(DataType::Float64)?)?;
-        let values = wide.as_f64_slice().ok_or_else(missing)?;
-        let narrow = values.iter().map(|&value| value as f32).collect();
-        return Ok(TensorData::from_vec::<f32>(
-            narrow,
-            DataType::Float32,
-            tensor.device(),
-        ));
-    }
-    if tensor.dtype() != DataType::Float64 {
-        return Err(MinitensorError::invalid_operation(format!(
-            "sinc needs a floating-point tensor, got {:?}",
-            tensor.dtype()
-        )));
-    }
     let tensor = tensor.contiguous()?;
-    let xs = tensor.data().as_f64_slice().ok_or_else(missing)?;
-    let mut out = vec![0f64; xs.len()];
-    par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
-        let x = &xs[offset..offset + block.len()];
-        // sinc is even, and each value is taken at its magnitude, so that
-        // `sinc(-x)` is `sinc(x)` to the bit: the zeros at the whole numbers
-        // had the sign of their argument.
-        for (o, &v) in block.iter_mut().zip(x) {
-            *o = (PI * folded_for_sin(reduced_mod_two(v.abs()))).sin();
+    match tensor.dtype() {
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
+            let wide: Vec<f64> = input.iter().map(|&x| f64::from(x)).collect();
+            Ok(TensorData::from_vec::<f32>(
+                activation_values_f32(&wide, Activation::Sinc),
+                DataType::Float32,
+                tensor.device(),
+            ))
         }
-        for (o, &v) in block.iter_mut().zip(x) {
-            let v = v.abs();
-            let quotient = *o / (PI * v);
-            *o = if v == 0.0 {
-                1.0
-            } else if v.is_infinite() {
-                0.0
-            } else {
-                quotient
-            };
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
+            Ok(TensorData::from_vec::<f64>(
+                activation_values(input, Activation::Sinc),
+                DataType::Float64,
+                tensor.device(),
+            ))
         }
-    });
-    Ok(TensorData::from_vec::<f64>(
-        out,
-        DataType::Float64,
-        tensor.device(),
-    ))
+        other => Err(MinitensorError::invalid_operation(format!(
+            "sinc needs a floating-point tensor, got {other:?}"
+        ))),
+    }
 }
-
-/// `g` times `sinc`'s slope, `(cos(pi x) - sinc(x)) / x`, as pairs and
-/// rounded once: within half an ulp but where the exact value lies within
-/// 2^-100 of it of a midpoint, or the input within a hundredth of an ulp of
-/// one of the slope's zeros.
-///
-/// The two terms agree near the origin, where their difference is `-u^2 / 3`
-/// for `u = pi x`, and again near the zeros away from it, where `tan(pi x)`
-/// is `pi x`: at 1.4303, 2.4590, ... and then just short of each half-integer.
-/// As float64 the difference there was what the terms' roundings left of it:
-/// up to 7e14 ulps out at the inputs nearest the zeros, and a few ulps for
-/// some distance either side. Here the slope is `(u cos(pi x) - sin(pi x)) /
-/// (u x)` in pairs: the sine and cosine of `pi r` for the exact `r = x mod 2`,
-/// from [`sin_cos_pi`], and `u` the pair `pi x`.
-///
-/// Below `|u| = 0.1`, where the pairs' own 2^-104 would show beside `u^2`,
-/// the series `-(pi^2 x / 3) (1 - u^2/10 + u^4/280 - u^6/15120 + u^8/1330560
-/// - u^10/172972800)` takes over, the leading product a pair and the rest, at
-/// most a thousandth of it, float64. Its first dropped term is `42 u^12 / 15!`
-/// of the whole, 3e-23 at the cutoff; the four-term series this was dropped
-/// `u^8 / 1330560`, 7.5e-15 there, which was some sixty ulps.
-#[inline(always)]
-fn sinc_slope<const FMA: bool>(x: f64, g: f64) -> f64 {
-    let u = PI * x;
-    let slope = if u.abs() < 0.1 {
-        let s = u * u;
-        let w = s
-            * (-0.1
-                + s * (1.0 / 280.0
-                    + s * (-1.0 / 15120.0 + s * (1.0 / 1_330_560.0 - s / 172_972_800.0))));
-        let lead = PI_SQUARED_THIRD.mul::<FMA>(Pair(-x, 0.0));
-        lead.add(Pair(lead.0 * w, 0.0))
-    } else {
-        let r = reduced_mod_two(x);
-        let f = folded_for_sin(r);
-        if f == 0.0 {
-            // A whole number -- as every float past 2^52 is -- or infinite:
-            // `sin(pi x)` is 0 and `cos(pi x)` is 1 or -1, so the slope is
-            // that over `x`.
-            let cosine = if r == 0.0 { 1.0 } else { -1.0 };
-            return (cosine * g) / x;
-        }
-        let (sine, cosine) = sin_cos_pi::<FMA>(f);
-        let cosine = if r.abs() > 0.5 { cosine.neg() } else { cosine };
-        let u = PI_PAIR.mul::<FMA>(Pair(x, 0.0));
-        let numerator = u.mul::<FMA>(cosine).add(sine.neg());
-        numerator.div::<FMA>(u.mul::<FMA>(Pair(x, 0.0)))
-    };
-    slope.times_rounded::<FMA>(g)
-}
-
-/// `pi^2 / 3` as a pair: the leading coefficient of [`sinc_slope`]'s series.
-const PI_SQUARED_THIRD: Pair = Pair(3.289_868_133_696_453, 6.081_344_700_796_952e-17);
 
 unit_grad_kernel!(
-    /// `d/dx sinc(x)`, by [`sinc_slope`], with the fused multiply-add where the
-    /// CPU has it. The constants are float64 whatever the tensor's dtype: as
-    /// parameters they arrived rounded to a float32 tensor's width, 3e-8 of
-    /// them, and near the slope's zeros that was all of a float32 slope.
-    SINC_D,
-    |x, g, _p| crate::ops::arithmetic::extended::fused!(sinc_slope(x: f64, g: f64) -> f64)
+    /// `d/dx sinc(x)` times the incoming gradient, `Activation::Sinc`'s slope:
+    /// the float64 nearest the exact product, which the float32 kernel
+    /// narrows, and where the series near the origin and the cancellation
+    /// near the slope's zeros leave the pairs' bound unsure, the whole
+    /// numbers.
+    SINC_D = Activation::Sinc,
+    |x, g, _p| crate::ops::arithmetic::exact_sum::sinc_slope_of(x, g)
 );
 
 /// `sin(pi * input) / (pi * input)`, taken as `1` at zero.

@@ -107,6 +107,8 @@ pub(crate) enum Activation {
     Cbrt,
     /// `log(x / (1 - x))`, the inverse of the sigmoid.
     Logit,
+    /// `sin(π x) / (π x)`, one at zero.
+    Sinc,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -178,6 +180,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Atan | Activation::Asin | Activation::Acos => arc_value::<FMA>(x, kind),
         Activation::Cbrt => cbrt_value::<FMA>(x),
         Activation::Logit => logit_value::<FMA>(x),
+        Activation::Sinc => sinc_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -1275,9 +1278,47 @@ macro_rules! one_copy {
 #[path = "exact_trig.rs"]
 mod trig;
 use trig::{
-    angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, trig_slope,
-    trig_value, trig_wide,
+    angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, exact_sinc,
+    exact_sinc_slope, sinc_slope, sinc_value, trig_slope, trig_value, trig_wide,
 };
+
+/// `g` times sinc's slope, the float64 nearest the exact product, as
+/// [`activation_slopes`] has it: one at a time, for the float32 kernel's
+/// first pass, with the fused multiply-add where the CPU has it.
+pub(crate) fn sinc_slope_of(x: f64, g: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if super::fused() {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { sinc_slope_fma(x, g) };
+    }
+    sinc_slope_at::<{ cfg!(target_arch = "aarch64") }>(x, g)
+}
+
+/// [`sinc_slope_at`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn sinc_slope_fma(x: f64, g: f64) -> f64 {
+    sinc_slope_at::<true>(x, g)
+}
+
+/// See [`sinc_slope_of`]; NaN and an infinite `g` as [`slopes`] takes them.
+#[inline(always)]
+fn sinc_slope_at<const FMA: bool>(x: f64, g: f64) -> f64 {
+    if x.is_nan() || g.is_nan() {
+        return x + g;
+    }
+    if g.is_infinite() {
+        let slope = slope_at::<FMA>(x, 1.0, Activation::Sinc);
+        return if x.is_infinite() {
+            g * slope
+        } else if x == 0.0 {
+            f64::NAN
+        } else {
+            g * slope.signum()
+        };
+    }
+    slope_at::<FMA>(x, g, Activation::Sinc)
+}
 
 #[path = "exact_cbrt.rs"]
 mod cube;
@@ -1895,6 +1936,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             )
         }
         Activation::Logit => exact_logit(x, round),
+        Activation::Sinc => exact_sinc(x, round),
     }
 }
 
@@ -2167,7 +2209,7 @@ fn slopes<const FMA: bool>(
 /// is not zero, though it may round to one.
 fn slope_is_zero(x: f64, kind: Activation) -> bool {
     match kind {
-        Activation::Tanhshrink | Activation::Cosh | Activation::Cos => x == 0.0,
+        Activation::Tanhshrink | Activation::Cosh | Activation::Cos | Activation::Sinc => x == 0.0,
         Activation::Elu { alpha, scale } => {
             if x > 0.0 {
                 scale.0 == 0.0
@@ -2208,6 +2250,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Atan | Activation::Asin | Activation::Acos => arc_slope::<FMA>(x, g, kind),
         Activation::Cbrt => cbrt_slope::<FMA>(x, g),
         Activation::Logit => logit_slope::<FMA>(x, g),
+        Activation::Sinc => sinc_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3102,6 +3145,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         Activation::Cbrt => exact_cbrt_slope(x, g, round),
+        Activation::Sinc => exact_sinc_slope(x, g, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3338,7 +3382,22 @@ mod tests {
         ];
         let roots = [0.3, -2.0, 8.0, -27.0, 1e-300, -1e300, 5e-324, f64::MAX];
         let odds = [0.3, 0.7, 1e-5, 1.0 - 1e-5, 1e-300, 5e-324, 2.0, -0.5, 1e300];
-        let cases: [(Activation, &[f64]); 32] = [
+        let waves = [
+            0.3,
+            -0.75,
+            0.02,
+            0.031,
+            0.032,
+            0.159,
+            0.16,
+            1.430_296_653_124_202,
+            -2.459_024_123_708_416,
+            100.5,
+            3.0,
+            1e-200,
+            2.5e15 + 0.5,
+        ];
+        let cases: [(Activation, &[f64]); 33] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3380,6 +3439,7 @@ mod tests {
             (Activation::Acos, &sines),
             (Activation::Cbrt, &roots),
             (Activation::Logit, &odds),
+            (Activation::Sinc, &waves),
         ];
         let gradients = [
             f64::MAX,
@@ -3411,6 +3471,60 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `sinc` from its pairs, in both builds, is the whole numbers' value:
+    /// either side of a half, where the series and the quotient meet, beside
+    /// the whole numbers, where it is near zero, near the top of its pairs'
+    /// range, and below where it rounds to one.
+    #[test]
+    fn sinc_values_are_the_whole_numbers_values() {
+        let step =
+            |x: f64, up: bool| f64::from_bits(if up { x.to_bits() + 1 } else { x.to_bits() - 1 });
+        let mut xs = vec![
+            0.3,
+            -0.75,
+            2.5,
+            1.0 + 1e-9,
+            7.0 - 1e-12,
+            1e-8,
+            -3e-4,
+            123_456.789,
+            2.5e15 + 0.5,
+            power_of_two(-27),
+        ];
+        for mark in [0.5, 1.0, 1.5, 2.0] {
+            xs.extend([step(mark, true), step(mark, false)]);
+        }
+        for x in xs {
+            let want = exact(x, Activation::Sinc, nearest_f64);
+            let mut builds = vec![value::<false>(x, Activation::Sinc)];
+            if super::super::fused() {
+                // SAFETY: the fused build runs only where the CPU has the
+                // fused multiply-add, which `fused` has seen.
+                builds.push(unsafe { fused_value(x, Activation::Sinc) });
+            }
+            for got in builds {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "sinc({x:e}) = {got:e}, wanted {want:e}"
+                );
+            }
+        }
+        for (x, want) in [
+            (0.0, 1.0f64),
+            (3.0, 0.0),
+            (-1e300, 0.0),
+            (f64::INFINITY, 0.0),
+            (1e-10, 1.0),
+        ] {
+            assert_eq!(
+                value::<false>(x, Activation::Sinc).to_bits(),
+                want.to_bits(),
+                "{x}"
+            );
         }
     }
 

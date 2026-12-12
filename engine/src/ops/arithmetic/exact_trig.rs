@@ -25,6 +25,7 @@
 
 use super::super::wide::two_over_pi_wide;
 use super::*;
+use crate::ops::arithmetic::extended::{PI as PI_PAIR, sin_cos_pi};
 
 /// `π / 2` as three floats, within 2^-164 of itself.
 const HALF_PI: [f64; 3] = [
@@ -291,18 +292,7 @@ pub(super) fn trig_wide(x: f64, l: usize) -> ((Wide, bool), (Wide, bool)) {
     let ((r, below), k) = reduced_wide(x.abs(), l);
     let square = r.times(&r, l + 1);
     let series = |first: Wide, step: u64| {
-        let (mut term, mut sum) = (first.clone(), [first, Wide::of(0.0)]);
-        for n in 1u64.. {
-            term = term
-                .times(&square, l + 1)
-                .over((2 * n + step - 1) * (2 * n + step), l + 1);
-            if term.top() < sum[0].top() - 64 * l as i64 - 16 {
-                break;
-            }
-            let side = (n % 2) as usize;
-            sum[side] = sum[side].plus(&term, false, l + 1);
-        }
-        sum[0].plus(&sum[1], true, l)
+        alternating(first, &square, |n| (2 * n + step - 1) * (2 * n + step), l)
     };
     let (sine, cosine) = (series(r.clone(), 1), series(Wide::of(1.0), 0));
     // `|x| = k π/2 ± r`: the quarter turns' signs, `r`'s on the sine.
@@ -313,6 +303,212 @@ pub(super) fn trig_wide(x: f64, l: usize) -> ((Wide, bool), (Wide, bool)) {
         _ => ((cosine.clone(), true), (sine, below)),
     };
     ((sine_of.0, sine_of.1 != (x < 0.0)), cosine_of)
+}
+
+/// `Σ (-1)^n t_n` for `t_0 = first` and `t_n = t_(n-1) q / divisor(n)`, to
+/// `l` limbs, its positive and negative terms apart: the series of a sine,
+/// a cosine and their quotients, the terms falling from the first.
+pub(super) fn alternating(first: Wide, q: &Wide, divisor: impl Fn(u64) -> u64, l: usize) -> Wide {
+    let (mut term, mut sum) = (first.clone(), [first, Wide::of(0.0)]);
+    // Below the first's last limb, or zero, whose place is far below all.
+    let floor = (sum[0].top() - 64 * l as i64 - 16).max(i64::MIN / 8);
+    for n in 1u64.. {
+        term = term.times(q, l + 1).over(divisor(n), l + 1);
+        if term.top() < floor {
+            break;
+        }
+        let side = (n % 2) as usize;
+        sum[side] = sum[side].plus(&term, false, l + 1);
+    }
+    sum[0].plus(&sum[1], true, l)
+}
+
+/// `x` reduced mod 2 into `[-1, 1]`, exactly: adding and subtracting `2^52`
+/// rounds `x / 2` to a whole number in the floating-point unit's own
+/// rounding, two adds and a select a lane, where `round` is a call. Past
+/// `2^52`, `x / 2` is whole already, so `x` is even and the remainder 0.
+#[inline(always)]
+fn reduced_mod_two(x: f64) -> f64 {
+    let big = power_of_two(52);
+    let half = x * 0.5;
+    let shift = big.copysign(half);
+    let nearest = (half + shift) - shift;
+    if half.abs() >= big {
+        0.0
+    } else {
+        x - (nearest + nearest)
+    }
+}
+
+/// [`reduced_mod_two`] folded into `[-1/2, 1/2]` by `sin(π r) = sin(π (1 -
+/// r))`, both candidates formed and one selected, so that a loop of them
+/// vectorizes.
+#[inline(always)]
+fn folded_for_sin(r: f64) -> f64 {
+    let mirrored = 1f64.copysign(r) - r;
+    if r.abs() > 0.5 { mirrored } else { r }
+}
+
+/// `sin(π x) / (π x)` as a pair, settled, at `m = |x|`, the function even:
+/// the sine of `π f` for `f` the exact fold of `m` mod 2, relatively within
+/// some 2^-100 of itself, over the pair `π m`. One below 2^-28, where `(π
+/// x)² / 6` lies under a quarter of the gap below one; zero at a whole
+/// number, as every float past 2^52 is, and at an infinity, the limit.
+#[inline(always)]
+pub(super) fn sinc_value<const FMA: bool>(x: f64) -> Option<f64> {
+    let m = x.abs();
+    if m.is_nan() {
+        return Some(x);
+    }
+    if m < power_of_two(-28) {
+        return Some(1.0);
+    }
+    if m.is_infinite() {
+        return Some(0.0);
+    }
+    let f = folded_for_sin(reduced_mod_two(m));
+    if f == 0.0 {
+        return Some(0.0);
+    }
+    let (sine, _) = sin_cos_pi::<FMA>(f);
+    settle(
+        sine.div::<FMA>(PI_PAIR.mul::<FMA>(Pair(m, 0.0))),
+        power_of_two(-96),
+    )
+}
+
+/// `sin(π x) / (π x)` in whole numbers, for `|x|` at least 2^-28, finite
+/// and not whole: to a half, where `π x` is at most `π / 2`, the quotient's
+/// own series in `(π x)²`, which needs no division; past it the sine's at
+/// `π |f|`, `f` the fold of `|x|` mod 2, with `f`'s sign, over `π |x|`.
+pub(super) fn exact_sinc(x: f64, round: Quotient) -> f64 {
+    let m = x.abs();
+    let f = folded_for_sin(reduced_mod_two(m));
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let pi = pi_wide(l + 1);
+        if m <= 0.5 {
+            let u = pi.times(&Wide::of(m), l + 1);
+            let z = u.times(&u, l + 1);
+            let series = alternating(Wide::of(1.0), &z, |n| (2 * n) * (2 * n + 1), l);
+            put(&series, &[(1.0, 0)], &[(2.0, 0)]);
+        } else {
+            let r = pi.times(&Wide::of(f.abs()), l + 1);
+            let square = r.times(&r, l + 1);
+            let sine = alternating(r, &square, |n| (2 * n) * (2 * n + 1), l);
+            let divisor = pi.times(&Wide::of(m), l + 1);
+            let inverse = inverse_wide(&divisor, 1.0 / (std::f64::consts::PI * m), l + 1);
+            put(
+                &sine.times(&inverse, l),
+                &[(1f64.copysign(f), 0)],
+                &[(4.0, 0)],
+            );
+        }
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
+/// `π² / 3` and `-1 / 10` as pairs, for [`sinc_slope`]'s series.
+const PI_SQUARED_THIRD: Pair = Pair(3.289_868_133_696_453, 6.081_344_700_796_952e-17);
+const MINUS_TENTH: Pair = Pair(-0.1, 5.551_115_123_125_783e-18);
+
+/// `g` times sinc's slope, `(π x cos(π x) - sin(π x)) / (π x²)`, settled.
+///
+/// The two terms agree near the origin, where their difference is `-u² / 3`
+/// for `u = π x`, and again near the slope's zeros away from it, where
+/// `tan(π x)` is `π x`. Below `|u| = 0.1` the slope is the series `-(π² x /
+/// 3)(1 - u²/10 + u⁴/280 - u⁶/15120 + u⁸/1330560 - u¹⁰/172972800)`, the
+/// leading product and `u² / 10` pairs and the rest, under a thousandth of
+/// it, float64; its first dropped term is `42 u¹² / 15!` of the whole. Past
+/// it the slope is the sine and cosine of `π r` for the exact `r = x mod 2`,
+/// from [`sin_cos_pi`], each within 2^-104 of the larger, as pairs, settled
+/// by a bound on the numerator taken against its size: near a zero the
+/// numerator cancels and the bound leaves it to the whole numbers. A whole
+/// `x` -- as every float past 2^52 is -- or an infinite one has `sin(π x)`
+/// zero and the slope `cos(π x) / x`.
+#[inline(always)]
+pub(super) fn sinc_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    let m = x.abs();
+    if m == 0.0 {
+        // Zero, signed as the slope beside it, `-x`'s.
+        return Some(-x * g);
+    }
+    if m * std::f64::consts::PI < 0.1 {
+        if m < power_of_two(-500) || g.abs() >= power_of_two(900) {
+            return None;
+        }
+        let u = PI_PAIR.mul::<FMA>(Pair(x, 0.0));
+        let s = u.mul::<FMA>(u);
+        let w = s.0;
+        let rest = w
+            * w
+            * (1.0 / 280.0 + w * (-1.0 / 15120.0 + w * (1.0 / 1_330_560.0 - w / 172_972_800.0)));
+        let series = Pair(1.0, 0.0)
+            .add(s.mul::<FMA>(MINUS_TENTH))
+            .add(Pair(rest, 0.0));
+        let slope = PI_SQUARED_THIRD
+            .mul::<FMA>(Pair(-x, 0.0))
+            .mul::<FMA>(series);
+        return times_settled::<FMA>(slope, g, power_of_two(-70));
+    }
+    let r = reduced_mod_two(x);
+    let f = folded_for_sin(r);
+    if f == 0.0 {
+        let cosine = if r == 0.0 { 1.0 } else { -1.0 };
+        return Some((cosine * g) / x);
+    }
+    let (sine, cosine) = sin_cos_pi::<FMA>(f);
+    let cosine = if r.abs() > 0.5 { cosine.neg() } else { cosine };
+    let u = PI_PAIR.mul::<FMA>(Pair(x, 0.0));
+    let lead = u.mul::<FMA>(cosine);
+    let numerator = lead.add(sine.neg());
+    let slope = numerator.div::<FMA>(u.mul::<FMA>(Pair(x, 0.0)));
+    // Each of the sine and cosine within 2^-104, and `u` times the cosine's
+    // error: the numerator within 2^-100 of the sizes, relative to itself.
+    let size = lead.0.abs() + sine.0.abs() + u.0.abs();
+    times_settled::<FMA>(slope, g, power_of_two(-100) * size / numerator.0.abs())
+}
+
+/// `g` times sinc's slope in whole numbers, for a finite `x` that is not
+/// whole: below `|π x| = 1/2` the series `-(π² x / 3) Σ (-1)^k c_k u^2k`,
+/// `c_k / c_(k-1) = 1 / (2k (2k + 3))`; past it `(π m C - S) / (π m²)` with
+/// `x`'s sign, `S` and `C` the sine and cosine of `π x`, from their series at
+/// `π |f|` for `f` the fold of `m = |x|` mod 2, each with its sign, as wide
+/// as their cancellation takes.
+pub(super) fn exact_sinc_slope(x: f64, g: f64, round: Quotient) -> f64 {
+    let m = x.abs();
+    let sign = if x < 0.0 { -g } else { g };
+    let r = reduced_mod_two(m);
+    let f = folded_for_sin(r);
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let pi = pi_wide(l + 1);
+        let u = pi.times(&Wide::of(m), l + 1);
+        if m * std::f64::consts::PI < 0.5 {
+            let z = u.times(&u, l + 1);
+            let lead = pi.times(&u, l + 1).over(3, l + 1);
+            let series = alternating(lead, &z, |k| (2 * k) * (2 * k + 3), l);
+            put(&series, &[(-sign, 0)], &[(g.abs(), 1)]);
+        } else {
+            let t = pi.times(&Wide::of(f.abs()), l + 1);
+            let square = t.times(&t, l + 1);
+            let sine = alternating(t, &square, |n| (2 * n) * (2 * n + 1), l + 1);
+            let cosine = alternating(Wide::of(1.0), &square, |n| (2 * n - 1) * (2 * n), l + 1);
+            let divisor = u.times(&Wide::of(m), l + 1);
+            let estimate = 1.0 / (std::f64::consts::PI * m * m);
+            let inverse = inverse_wide(&divisor, estimate, l + 1);
+            let turned = if r.abs() > 0.5 { -sign } else { sign };
+            put(
+                &u.times(&cosine, l + 1).times(&inverse, l),
+                &[(turned, 0)],
+                &[(g.abs(), 2)],
+            );
+            put(
+                &sine.times(&inverse, l),
+                &[(-sign * 1f64.copysign(f), 0)],
+                &[(g.abs(), 2)],
+            );
+        }
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 
 /// `atan(j / 16)` for `j` from 0 to 16, as pairs within 2^-107 of

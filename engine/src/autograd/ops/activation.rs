@@ -103,6 +103,7 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "exp2" => Some(Activation::Exp2),
         "cbrt" => Some(Activation::Cbrt),
         "logit" => Some(Activation::Logit),
+        "sinc" => Some(Activation::Sinc),
         _ => None,
     }
 }

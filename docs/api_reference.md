@@ -2795,14 +2795,18 @@ assert row_std.shape == (2, 3)
   dtype, and stays finite up to `x = 1024.53`, where it reaches the top of
   float64 though `2^x` passed it at 1024.
 - `sinc(input)` — `sin(pi x) / (pi x)`, taken as `1` at zero. The normalized
-  convention, so the zeros sit on the non-zero integers. A float32 input is
-  taken in float64 and narrowed once. Its slope, `(cos(pi x) - sinc(x)) / x`,
-  is formed as pairs of float64s from `x` reduced mod 2 exactly, and rounded
-  once with the incoming gradient: the float nearest the exact slope at every
-  input tried, in both dtypes. Its two terms agree by the origin, to `u^2/3`
-  of themselves for `u = pi x`, and again near the slope's zeros away from it,
-  where `tan(pi x) = pi x`; formed as float64 there the slope was up to 7e14
-  ulps out.
+  convention, so the zeros sit on the non-zero integers. Each value is the
+  float nearest its exact value, in both dtypes: the sine is a pair of
+  float64s from `x` reduced mod 2 exactly, divided by `pi x` as a pair, a
+  float32 value is checked against its halfway points, and a value the bound
+  does not settle is taken in whole numbers. With the sine and the quotient
+  each rounded, a third of the float64 values were an ulp out. Its slope,
+  `(cos(pi x) - sinc(x)) / x`, times the incoming gradient, is the float
+  nearest its exact value too, and at zero a zero signed as the slope beside
+  it. Its two terms agree by the origin, to `u^2/3` of themselves for
+  `u = pi x`, where it is a series in `u^2`, and again near the slope's zeros
+  away from it, where `tan(pi x) = pi x`; formed as float64 there the slope
+  was up to 7e14 ulps out.
 - `lgamma(input)`, `digamma(input)` — `log |gamma(x)|` and its derivative.
   `lgamma` is finite where `gamma` overflows: `gamma(200)` is past the top of
   float64 and `lgamma(200)` is 858. `digamma` differentiates to `trigamma`,
