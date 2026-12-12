@@ -27,6 +27,8 @@ use crate::ops::util::check_dim;
 use crate::{
     autograd::with_grad_fn,
     error::{MinitensorError, Result},
+    ops::arithmetic::exact_sum::{Activation, SELU_ALPHA, SELU_SCALE},
+    ops::arithmetic::extended::Pair,
     tensor::{DataType, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -241,10 +243,8 @@ impl PowKernels for f32 {
         if base > 0.0 && base.is_finite() && base != 1.0 {
             let kernel = crate::ops::simd::F32Kernel::select();
             let base = f64::from(base);
-            let ln_base = crate::ops::arithmetic::exact_sum::activation_values(
-                &[base],
-                crate::ops::arithmetic::exact_sum::Activation::Ln,
-            )[0];
+            let ln_base =
+                crate::ops::arithmetic::exact_sum::activation_values(&[base], Activation::Ln)[0];
             // SAFETY: `pow_base` writes every element of each block.
             return unsafe {
                 crate::ops::map::unary_map_blocks_threshold(
@@ -777,7 +777,12 @@ pub fn softplus(tensor: &Tensor, beta: f64, threshold: f64) -> Result<Tensor> {
     // the rest of this family: none of these has an integer answer. See
     // `ops::util::widen_integer_input`.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, softplus(&widened, beta, threshold));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            softplus(&widened, beta, threshold),
+            Activation::Softplus { beta, threshold },
+        );
     }
 
     let output_data = match tensor.dtype() {
@@ -818,7 +823,16 @@ pub fn gelu(tensor: &Tensor, approximate: bool) -> Result<Tensor> {
     // the rest of this family: none of these has an integer answer. See
     // `ops::util::widen_integer_input`.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, gelu(&widened, approximate));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            gelu(&widened, approximate),
+            if approximate {
+                Activation::GeluTanh
+            } else {
+                Activation::Gelu
+            },
+        );
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => gelu_f32(tensor, approximate)?,
@@ -863,7 +877,15 @@ pub fn elu(tensor: &Tensor, alpha: f64) -> Result<Tensor> {
     // the rest of this family: none of these has an integer answer. See
     // `ops::util::widen_integer_input`.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, elu(&widened, alpha));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            elu(&widened, alpha),
+            Activation::Elu {
+                alpha: Pair(alpha, 0.0),
+                scale: Pair(1.0, 0.0),
+            },
+        );
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => elu_f32(tensor, alpha)?,
@@ -901,7 +923,15 @@ pub fn selu(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and the widening is the one `mean` documents.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, selu(&widened));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            selu(&widened),
+            Activation::Elu {
+                alpha: SELU_ALPHA,
+                scale: SELU_SCALE,
+            },
+        );
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => selu_f32(tensor)?,
@@ -938,7 +968,7 @@ pub fn silu(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and the widening is the one `mean` documents.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, silu(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, silu(&widened), Activation::Silu);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => silu_f32(tensor)?,

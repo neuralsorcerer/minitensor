@@ -127,7 +127,7 @@ pub fn cbrt(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, cbrt(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, cbrt(&widened), Activation::Cbrt);
     }
     let values = match tensor.dtype() {
         DataType::Float32 => crate::ops::activation::cbrt_f32(tensor)?,
@@ -191,7 +191,7 @@ pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, exp2(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, exp2(&widened), Activation::Exp2);
     }
     let values = match tensor.dtype() {
         DataType::Float32 => crate::ops::activation::exp2_f32(tensor)?,
@@ -372,7 +372,7 @@ pub fn sinc(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, sinc(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, sinc(&widened), Activation::Sinc);
     }
     let values = sinc_values(tensor)?;
     unary_unit_from_data_called(tensor, "sinc", values, SINC_D, [0.0; 2])
@@ -1193,7 +1193,7 @@ fn rounded_unit(
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         let wide = rounded_unit(&widened, name, kind, estimate, grad);
-        return crate::ops::util::narrowed(tensor, wide);
+        return crate::ops::util::narrowed_as(tensor, &widened, wide, kind);
     }
     let values = rounded_values(tensor, name, kind, estimate)?;
     unary_unit_from_data_called(tensor, name, values, grad, [0.0; 2])

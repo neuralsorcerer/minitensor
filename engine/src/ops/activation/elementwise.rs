@@ -15,6 +15,7 @@ use crate::{
         TanhBackward,
     },
     error::{MinitensorError, Result},
+    ops::arithmetic::exact_sum::Activation,
     tensor::{DataType, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -34,7 +35,7 @@ pub fn exp(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, exp(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, exp(&widened), Activation::Exp);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -77,7 +78,7 @@ pub fn log(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, log(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, log(&widened), Activation::Ln);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -120,7 +121,7 @@ pub fn log1p(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, log1p(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, log1p(&widened), Activation::Ln1p);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => log1p_f32(tensor)?,
@@ -157,7 +158,7 @@ pub fn log2(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, log2(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, log2(&widened), Activation::Log2);
     }
     log_base(tensor, log2_f32, log2_f64, std::f64::consts::LN_2, "log2")
 }
@@ -167,7 +168,7 @@ pub fn log10(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, log10(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, log10(&widened), Activation::Log10);
     }
     log_base(
         tensor,
@@ -223,7 +224,7 @@ pub fn erf(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, erf(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, erf(&widened), Activation::Erf);
     }
     erf_family(tensor, false)
 }
@@ -237,7 +238,7 @@ pub fn erfc(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, erfc(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, erfc(&widened), Activation::Erfc);
     }
     erf_family(tensor, true)
 }
@@ -280,7 +281,7 @@ pub fn expm1(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, expm1(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, expm1(&widened), Activation::Expm1);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => expm1_f32(tensor)?,
@@ -317,7 +318,7 @@ pub fn sin(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, sin(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, sin(&widened), Activation::Sin);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -360,7 +361,7 @@ pub fn cos(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, cos(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, cos(&widened), Activation::Cos);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -403,7 +404,7 @@ pub fn tan(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, tan(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, tan(&widened), Activation::Tan);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -446,7 +447,7 @@ pub fn asin(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, asin(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, asin(&widened), Activation::Asin);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => asin_f32(tensor)?,
@@ -483,7 +484,7 @@ pub fn acos(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, acos(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, acos(&widened), Activation::Acos);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => acos_f32(tensor)?,
@@ -520,7 +521,7 @@ pub fn atan(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, atan(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, atan(&widened), Activation::Atan);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => atan_f32(tensor)?,
@@ -557,7 +558,7 @@ pub fn sinh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, sinh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, sinh(&widened), Activation::Sinh);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => sinh_f32(tensor)?,
@@ -594,7 +595,7 @@ pub fn cosh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, cosh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, cosh(&widened), Activation::Cosh);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => cosh_f32(tensor)?,
@@ -631,7 +632,7 @@ pub fn asinh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, asinh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, asinh(&widened), Activation::Asinh);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => asinh_f32(tensor)?,
@@ -668,7 +669,7 @@ pub fn acosh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, acosh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, acosh(&widened), Activation::Acosh);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => acosh_f32(tensor)?,
@@ -705,7 +706,7 @@ pub fn atanh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, atanh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, atanh(&widened), Activation::Atanh);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => atanh_f32(tensor)?,
@@ -742,7 +743,7 @@ pub fn tanh(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, tanh(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, tanh(&widened), Activation::Tanh);
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {
@@ -785,7 +786,12 @@ pub fn sigmoid(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, sigmoid(&widened));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            sigmoid(&widened),
+            Activation::Sigmoid,
+        );
     }
     // Create output tensor data
     let output_data = match tensor.dtype() {

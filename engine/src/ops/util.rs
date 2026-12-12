@@ -606,6 +606,42 @@ pub(crate) fn narrowed(input: &Tensor, result: Result<Tensor>) -> Result<Tensor>
     }
 }
 
+/// [`narrowed`] for an op that is `kind`, whose float64 result is the float
+/// nearest the exact value: an int32's result rounded to float32 once, from
+/// `widened`, the input as [`widen_integer_input`] widened it -- the float64
+/// narrowed, which is that float32 but where the float64 lies halfway
+/// between two float32s, and there the exact value's float32. Narrowed with
+/// a cast, the float64's own rounding left such a value a float32 ulp out
+/// whenever it had landed on the halfway point from the far side.
+pub(crate) fn narrowed_as(
+    input: &Tensor,
+    widened: &Tensor,
+    result: Result<Tensor>,
+    kind: crate::ops::arithmetic::exact_sum::Activation,
+) -> Result<Tensor> {
+    let result = result?;
+    if input.dtype() != DataType::Int32 || result.dtype() != DataType::Float64 {
+        return Ok(result);
+    }
+    let (widened, wide) = (widened.contiguous()?, result.contiguous()?);
+    let (Some(x), Some(values)) = (widened.data().as_f64_slice(), wide.data().as_f64_slice())
+    else {
+        return result.astype(DataType::Float32);
+    };
+    let narrow = crate::ops::arithmetic::exact_sum::narrowed_values(x, values, kind);
+    Ok(Tensor::new(
+        std::sync::Arc::new(TensorData::from_vec(
+            narrow,
+            DataType::Float32,
+            wide.device(),
+        )),
+        wide.shape().clone(),
+        DataType::Float32,
+        wide.device(),
+        false,
+    ))
+}
+
 /// A 0-d float tensor holding `value`, for the scalar coefficients the loss
 /// and gradient kernels multiply through (`1/n`, `2/n`, …).
 ///

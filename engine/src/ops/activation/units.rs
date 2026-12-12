@@ -616,7 +616,12 @@ plain_unit!(
 /// gradient is the unit one, attached the way every other unit attaches it.
 pub fn tanhshrink(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, tanhshrink(&widened));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            tanhshrink(&widened),
+            Activation::Tanhshrink,
+        );
     }
     let output_data = match tensor.dtype() {
         DataType::Float64 => activation_f64(tensor, Activation::Tanhshrink)?,
@@ -632,7 +637,7 @@ pub fn tanhshrink(tensor: &Tensor) -> Result<Tensor> {
 /// the gradient is the unit one, attached the way every other unit attaches it.
 pub fn mish(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, mish(&widened));
+        return crate::ops::util::narrowed_as(tensor, &widened, mish(&widened), Activation::Mish);
     }
     let output_data = match tensor.dtype() {
         DataType::Float32 => mish_f32(tensor)?,
@@ -656,7 +661,12 @@ pub fn logsigmoid(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and the widening is the one `mean` documents.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, logsigmoid(&widened));
+        return crate::ops::util::narrowed_as(
+            tensor,
+            &widened,
+            logsigmoid(&widened),
+            Activation::LogSigmoid,
+        );
     }
     let output_data = match tensor.dtype() {
         // SAFETY: `neg_log_sigmoid` writes every element of `dst`, so the

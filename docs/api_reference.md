@@ -999,6 +999,16 @@ exact in float64, where the operation's exact error rounds the result to odd and
 the one narrowing to float32 is then correct; an int64 past 2^53 is carried in
 integer arithmetic.
 
+The unary functions with a real answer -- `exp`, `log`, `sin`, `tanh`, `erf`,
+the activations and the special functions among them -- take an int32
+argument the same way: widened to float64, where it is exact, and the exact
+value rounded to float32 once. The float64 result is the float nearest that
+value, so its float32 is the right one except where the float64 lies exactly
+halfway between two float32s, and there the exact value's float32 is taken.
+Cast instead, a value rounded onto a halfway point from one side went to the
+even neighbour: of the seven int32s whose sine or cosine lands on one, three
+came out a float32 ulp out.
+
 The gradients of `*` and `/` round once as well, where the incoming gradient and
 both operands share a float dtype. A factor broadcast against the other gathers,
 at each of its elements, the dot of the incoming gradient with the other factor

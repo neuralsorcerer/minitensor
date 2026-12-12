@@ -227,7 +227,14 @@ pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
 /// float32 but where the float64 lies halfway between two float32s, and
 /// there the whole numbers' rounding to float32 itself.
 pub(crate) fn activation_values_f32(input: &[f64], kind: Activation) -> Vec<f32> {
-    let wide = activation_values(input, kind);
+    narrowed_values(input, &activation_values(input, kind), kind)
+}
+
+/// `wide`, `kind` of each of `input` as the float64 nearest it, narrowed to
+/// the float32 nearest the exact value: that float64's float32 but where it
+/// lies halfway between two float32s, and there the whole numbers' rounding
+/// to float32 itself.
+pub(crate) fn narrowed_values(input: &[f64], wide: &[f64], kind: Activation) -> Vec<f32> {
     (wide.iter().zip(input))
         .map(|(&value, &x)| {
             if halfway_f32(value) {
