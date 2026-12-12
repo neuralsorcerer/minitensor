@@ -2887,7 +2887,9 @@ assert row_std.shape == (2, 3)
   plainer float64 estimate -- the power series below thirty and a fixed
   sixteen terms of the asymptotic one past it, within some 13 float64 ulps
   -- narrowed once and checked against the float32 halfway points, and a
-  float32 slope its float64 form likewise. The power series' float, times a
+  float32 slope likewise, from the plain series for `i0` and `i1` and for
+  the scaled forms, whose slopes cancel, from the pairs unsettled. The
+  power series' float, times a
   float exponential for the scaled forms, and a fixed sixteen terms of the
   asymptotic series past thirty, left a tenth of `i0`'s and `i1`'s float64
   values an ulp out, a quarter of the scaled forms', and a quarter to a half

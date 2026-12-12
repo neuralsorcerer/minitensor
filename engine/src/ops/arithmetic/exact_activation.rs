@@ -251,6 +251,18 @@ pub(crate) fn activation_slope_f32(x: f32, g: f32, kind: Activation) -> f32 {
     wide as f32
 }
 
+/// `g f'(x)` for one of the Bessel kinds from its pair, unsettled: within
+/// some 2^-94 of the exact product, what a float32 slope is narrowed from.
+pub(crate) fn bessel_slope_estimate(x: f64, g: f64, kind: Activation) -> f64 {
+    let (order, scaled) = match kind {
+        Activation::I0 => (0, false),
+        Activation::I1 => (1, false),
+        Activation::I0e => (0, true),
+        _ => (1, true),
+    };
+    bessel::slope_estimate(x, g, order, scaled)
+}
+
 /// `atan2(y, x)` of two float64s, the float nearest the exact angle: from
 /// a pair where the bound settles it, and in whole numbers where it does
 /// not.
@@ -3508,6 +3520,7 @@ mod tests {
             45.1,
             100.0,
             -200.0,
+            -1200.0,
             5000.0,
             1e-300,
             1e300,

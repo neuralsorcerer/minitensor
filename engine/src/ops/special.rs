@@ -26,7 +26,7 @@ use crate::{
         UnitGradKernel, UnitKernel, UnitParams, unary_unit_called, unary_unit_from_data_called,
         unit_grad_kernel, unit_kernel,
     },
-    ops::arithmetic::exact_sum::Activation,
+    ops::arithmetic::exact_sum::{Activation, bessel_slope_estimate},
     tensor::{DataType, Tensor},
 };
 use libm::erfc;
@@ -34,7 +34,6 @@ use libm::erfc;
 // why the inverse error function is spelled through the normal quantile's
 // lower tail. It replaced `statrs`, whose only other use was the
 // truncated-normal sampler.
-use crate::ops::arithmetic::extended::Pair;
 use crate::ops::gaussian::{erf_inverse as erf_inv, erf_inverse_estimate};
 use std::f64::consts::{FRAC_2_SQRT_PI, LN_2, PI};
 
@@ -903,104 +902,26 @@ const BESSEL_CROSSOVER: f64 = 30.0;
 /// function of its input.
 const BESSEL_ASYMPTOTIC_TERMS: i32 = 16;
 
-/// `I_order(t)` by the power series, for a non-negative `t` below
-/// [`BESSEL_CROSSOVER`] and an order of zero or one, rounded once.
-///
-/// `I_v(t) = sum_k (t/2)^(2k+v) / (k! (k+v)!)`, each term from the last by
-/// `(t/2)^2 / (k (k+v))`. In doubles every term carried the roundings of every
-/// one before it and of `(t/2)^2` once per step: the terms that matter near
-/// `t = 30` had forty of them, and `i0` was 13 ulps out there. Here each term
-/// carries what its roundings left -- the products' errors recovered exactly,
-/// the reciprocals' taken from a table -- and the sum carries its own, so the
-/// result is the float nearest the series. That costs about three times what
-/// the plain series did, for a function that is not on any hot path.
-fn bessel_series(order: u32, t: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("fma") {
-            #[target_feature(enable = "fma")]
-            fn with_fma(order: u32, t: f64) -> f64 {
-                bessel_series_with::<true>(order, t)
-            }
-            // SAFETY: the feature was detected on this CPU just above.
-            unsafe { with_fma(order, t) }
-        } else {
-            bessel_series_with::<false>(order, t)
-        }
-    }
-    // A fused multiply is in the baseline here.
-    #[cfg(target_arch = "aarch64")]
-    {
-        bessel_series_with::<true>(order, t)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        bessel_series_with::<false>(order, t)
-    }
-}
-
-/// `1 / (k (k + v))` for `k` from one, as the double nearest it and what that
-/// leaves out, for orders zero and one.
-fn bessel_reciprocals(order: u32) -> &'static [(f64, f64)] {
-    static TABLES: [std::sync::OnceLock<Vec<(f64, f64)>>; 2] =
+/// `1 / (k (k + v))` for `k` from one, as the double nearest it, for orders
+/// zero and one.
+fn bessel_reciprocals(order: u32) -> &'static [f64] {
+    static TABLES: [std::sync::OnceLock<Vec<f64>>; 2] =
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     TABLES[order as usize].get_or_init(|| {
         // Past every term the series reaches below the crossover: at thirty it
         // has converged by seventy.
         (0..128u32)
-            .map(|k| {
-                let divisor = f64::from(k.max(1) * (k.max(1) + order));
-                let high = 1.0 / divisor;
-                (high, -high.mul_add(divisor, -1.0) / divisor)
-            })
+            .map(|k| 1.0 / f64::from(k.max(1) * (k.max(1) + order)))
             .collect()
     })
 }
 
-#[inline(always)]
-fn bessel_series_with<const FMA: bool>(order: u32, t: f64) -> f64 {
-    let (total, total_low) = bessel_series_parts::<FMA>(order, t);
-    total + total_low
-}
-
-/// [`bessel_series_with`]'s sum before its one rounding: the float nearest it
-/// and what that leaves, a pair to about 2^-100 of it.
-#[inline(always)]
-fn bessel_series_parts<const FMA: bool>(order: u32, t: f64) -> (f64, f64) {
-    use crate::ops::simd::product_error;
-    let reciprocals = bessel_reciprocals(order);
-    let half = t / 2.0;
-    let square = half * half;
-    let square_low = product_error::<FMA>(half, half, square);
-    // `(t/2)^v / v!` for the orders here, zero and one, is exact.
-    let (mut term, mut term_low) = (half.powi(order as i32), 0.0);
-    let (mut total, mut total_low) = (term, 0.0);
-    let mut k = 1;
-    while term > 1e-18 * total && k < reciprocals.len() {
-        let (reciprocal, reciprocal_low) = reciprocals[k];
-        let product = term * square;
-        let product_low = product_error::<FMA>(term, square, product);
-        let next = product * reciprocal;
-        let next_low = product_error::<FMA>(product, reciprocal, next);
-        term_low = (term_low * square + product_low + term * square_low) * reciprocal
-            + next_low
-            + product * reciprocal_low;
-        term = next;
-        let sum = total + term;
-        let back = sum - total;
-        total_low += (total - (sum - back)) + (term - back) + term_low;
-        total = sum;
-        k += 1;
-    }
-    (total, total_low)
-}
-
-/// [`bessel_series`] without the roundings carried, which is what float32
-/// asks of it.
-///
-/// Each term then carries the roundings of the ones before it, about forty
-/// of them near the crossover and 13 float64 ulps of the answer -- a
-/// ten-millionth of a float32 ulp, at a quarter of the cost.
+/// `I_order(t)` by the power series, `sum_k (t/2)^(2k+v) / (k! (k+v)!)`, each
+/// term from the last by `(t/2)^2 / (k (k+v))`, for a non-negative `t` below
+/// [`BESSEL_CROSSOVER`] and an order of zero or one: what the float32 values
+/// are narrowed from. Each term carries the roundings of the ones before it,
+/// about forty of them near the crossover and 13 float64 ulps of the answer
+/// -- a ten-millionth of a float32 ulp.
 fn plain_bessel_series(order: u32, t: f64) -> f64 {
     let reciprocals = bessel_reciprocals(order);
     let half = t / 2.0;
@@ -1009,17 +930,11 @@ fn plain_bessel_series(order: u32, t: f64) -> f64 {
     let mut total = term;
     let mut k = 1;
     while term > 1e-18 * total && k < reciprocals.len() {
-        term *= square * reciprocals[k].0;
+        term *= square * reciprocals[k];
         total += term;
         k += 1;
     }
     total
-}
-
-/// [`i0_with`] as float64 takes it, for the tests.
-#[cfg(test)]
-fn i0_scalar(x: f64) -> f64 {
-    i0_with(x, bessel_series)
 }
 
 /// `I_0(x)` itself, by `series` below the crossover rather than as
@@ -1033,14 +948,8 @@ fn i0_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
         // `exp(inf) * i0e(inf)` is `inf * 0`; the limit is infinite.
         f64::INFINITY
     } else {
-        rescale(t, i0e_scalar(x))
+        rescale(t, scaled_bessel_asymptotic(0, t))
     }
-}
-
-/// [`i1_with`] as float64 takes it, for the tests.
-#[cfg(test)]
-fn i1_scalar(x: f64) -> f64 {
-    i1_with(x, bessel_series)
 }
 
 /// `I_1(x)` itself, as [`i0_with`] is; odd, which the sign of `x` carries.
@@ -1053,7 +962,7 @@ fn i1_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
     } else if t.is_infinite() {
         x
     } else {
-        rescale(t, i1e_scalar(x))
+        rescale(t, scaled_bessel_asymptotic(1, t)).copysign(x)
     }
 }
 
@@ -1137,48 +1046,8 @@ fn scaled_bessel_asymptotic(order: u32, t: f64) -> f64 {
     (quotient + quotient_low) * unscale
 }
 
-/// `sqrt(2 pi t)`, which past about 2.9e307 cannot be formed as written:
-/// `2 pi t` overflows, and the series then divided by infinity. Split, the
-/// root fits; below the split it is the expression as written, to the bit.
-fn root_two_pi_t(t: f64) -> f64 {
-    if t > 1e300 {
-        (2.0 * PI).sqrt() * t.sqrt()
-    } else {
-        (2.0 * PI * t).sqrt()
-    }
-}
-
-/// `d/dt` of [`scaled_bessel_asymptotic`], term by term:
-/// `-1/(t sqrt(2 pi t)) sum_k (k + 1/2) (-1)^k a_k / t^k`.
-///
-/// What the `e`-suffixed gradients need past the crossover. Their closed forms,
-/// `i1e - i0e` and `i0e - i1e (1 + 1/t)`, subtract two values that agree to
-/// `2t` parts in one; at `t = 1e8` that was eight digits gone. Differentiating
-/// the series instead leaves nothing to cancel.
-fn scaled_bessel_asymptotic_slope(order: u32, t: f64) -> f64 {
-    let mu = 4.0 * (order as f64) * (order as f64);
-    // The terms after the first are summed apart from it, for the reason
-    // given in `scaled_bessel_asymptotic`.
-    let mut tail = 0.0;
-    let mut coefficient = 1.0;
-    let mut sign = -1.0;
-    let mut power = 1.0;
-    for k in 1..=BESSEL_ASYMPTOTIC_TERMS {
-        let step = 2.0 * k as f64 - 1.0;
-        coefficient *= (mu - step * step) / (8.0 * k as f64);
-        power *= t;
-        tail += sign * (k as f64 + 0.5) * coefficient / power;
-        sign = -sign;
-    }
-    -(0.5 + tail) / (t * root_two_pi_t(t))
-}
-
-/// `exp(-|x|) I_0(x)`. Even, and bounded by one.
-fn i0e_scalar(x: f64) -> f64 {
-    i0e_with(x, bessel_series)
-}
-
-/// [`i0e_scalar`] with the power series it sums below the crossover.
+/// `exp(-|x|) I_0(x)`, by `series` below the crossover and the asymptotic
+/// series past it. Even, and bounded by one.
 #[inline(always)]
 fn i0e_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
     let t = x.abs();
@@ -1189,12 +1058,8 @@ fn i0e_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
     }
 }
 
-/// `exp(-|x|) I_1(x)`. Odd, which the sign of `x` carries.
-fn i1e_scalar(x: f64) -> f64 {
-    i1e_with(x, bessel_series)
-}
-
-/// [`i1e_scalar`] with the power series it sums below the crossover.
+/// `exp(-|x|) I_1(x)`, as [`i0e_with`] is. Odd, which the sign of `x`
+/// carries.
 #[inline(always)]
 fn i1e_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
     let t = x.abs();
@@ -1206,50 +1071,21 @@ fn i1e_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
     magnitude.copysign(x)
 }
 
-/// `exp(-|x|) I_1(x) / x`, which is `1/2` at the origin where the quotient is
-/// not.
-///
-/// Both gradients below need it there, and dividing would give `0/0`. Taking
-/// the `t` out of the series instead leaves a series in `t^2` that starts at
-/// `1/2` and is as accurate at zero as anywhere else.
-fn scaled_i1_over_x(x: f64) -> f64 {
-    let t = x.abs();
-    if t >= BESSEL_CROSSOVER {
-        return scaled_bessel_asymptotic(1, t) / t;
-    }
-    let quarter = t * t / 4.0;
-    let mut term = 0.5;
-    let mut total = term;
-    let mut k = 1.0;
-    while term > 1e-18 * total {
-        term *= quarter / (k * (k + 1.0));
-        total += term;
-        k += 1.0;
-    }
-    total * (-t).exp()
-}
-
-/// The sign of `x`, and zero at zero -- which `f64::signum` is not.
-fn direction(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x.signum() }
-}
-
-/// `I_0`, `I_1`, `i0e` or `i1e` over a whole tensor, as `kind` says, each
-/// value the float nearest the exact one: in float64 by the activation's
-/// pairs, settled, and in whole numbers where they cannot say; in float32
-/// `estimate`, the plain series' float64 value, within some 13 ulps of the
-/// exact one, narrowed once, and beside a float32 halfway point the exact
-/// value's float32. The power series' float, times a float exponential for
-/// the scaled ones, and the asymptotic series past thirty, left a tenth of
-/// the float64 values an ulp out, and a quarter of the scaled ones.
-fn bessel_values(
+/// `kind` over a whole tensor, each value the float nearest the exact one:
+/// in float64 by the activation's pairs, settled, and in whole numbers where
+/// they cannot say; in float32 `estimate`'s float64, within some tens of ulps
+/// of the exact value, narrowed once, and beside a float32 halfway point the
+/// exact value's float32. For the special functions with an activation of
+/// their own: `erfinv` and the Bessel functions.
+fn rounded_values(
     tensor: &Tensor,
+    name: &str,
     kind: Activation,
     estimate: fn(f64) -> f64,
 ) -> Result<TensorData> {
     use crate::ops::arithmetic::exact_sum::{activation_value_f32, activation_values};
     use crate::ops::map::{outputs_per_task, par_out_chunks};
-    let missing = || MinitensorError::internal_error("bessel: dtype does not match the data");
+    let missing = || MinitensorError::internal_error("dtype does not match the data");
     let tensor = tensor.contiguous()?;
     match tensor.dtype() {
         DataType::Float32 => {
@@ -1277,100 +1113,76 @@ fn bessel_values(
             ))
         }
         other => Err(MinitensorError::invalid_operation(format!(
-            "{kind:?} needs a floating-point tensor, got {other:?}"
+            "{name} needs a floating-point tensor, got {other:?}"
         ))),
     }
+}
+
+/// `g I_1'(x)` from the plain series, for the float32 kernel: `I_0 - I_1 /
+/// x`, at least half of `I_0`, so that the difference keeps all but a digit
+/// of the series' and is within some 40 float64 ulps; `1/2` below 2^-500,
+/// the next term under 2^-1000 of it; past the crossover the asymptotic
+/// series' forms times `exp(|x|)`; and for a zero `g`, a zero of its sign,
+/// the slope being at least a half where its float64 may have overflowed.
+fn plain_slope_one(x: f64, g: f64) -> f64 {
+    let t = x.abs();
+    if g == 0.0 && !t.is_nan() {
+        return g;
+    }
+    if t < 2f64.powi(-500) {
+        return 0.5 * g;
+    }
+    let slope = if t < BESSEL_CROSSOVER {
+        plain_bessel_series(0, t) - plain_bessel_series(1, t) / t
+    } else if t.is_infinite() {
+        f64::INFINITY
+    } else {
+        rescale(
+            t,
+            scaled_bessel_asymptotic(0, t) - scaled_bessel_asymptotic(1, t) / t,
+        )
+    };
+    g * slope
 }
 
 unit_grad_kernel!(
     /// `d/dx I_0(x) = I_1(x)` times the incoming gradient: a float64
     /// gradient by the activation's pairs and whole numbers, and a float32
-    /// one from this float64 form, narrowed once and beside a float32
-    /// halfway point the exact product's float32.
+    /// one from the plain series' float64, within some 14 ulps, narrowed
+    /// once and beside a float32 halfway point the exact product's float32.
+    /// The slope has the sign of `x`, so a zero `g` gives a zero of their
+    /// two signs, where the float64 slope may have overflowed.
     I0_D = Activation::I0,
-    |x, g, _p| g * i1_with(x, bessel_series)
+    |x, g, _p| if g == 0.0 {
+        g * x.signum()
+    } else {
+        g * i1_with(x, plain_bessel_series)
+    }
 );
 unit_grad_kernel!(
-    /// `d/dx I_1(x) = I_0(x) - I_1(x) / x`, and `1/2` at the origin; see
-    /// [`I0_D`].
+    /// `d/dx I_1(x) = I_0(x) - I_1(x) / x`, and `1/2` at the origin; in
+    /// float32 from [`plain_slope_one`]; see [`I0_D`].
     I1_D = Activation::I1,
-    |x, g, _p| if x.is_infinite() {
-        // `inf * (0 - 0)`; the slope grows without bound either way.
-        g * f64::INFINITY
-    } else {
-        g * rescale(x.abs(), i0e_with(x, bessel_series) - scaled_i1_over_x(x))
-    }
+    |x, g, _p| plain_slope_one(x, g)
 );
-/// `g` times the slope of `exp(-|x|) I_order(x)` below the crossover, in
-/// float64: `sign(x) exp(-t) (I_1(t) - I_0(t))` for order zero and
-/// `exp(-t) (I_0(t) - I_1(t) / t - I_1(t))` for order one, `t = |x|`, from
-/// both series and `exp(-t)` as pairs, rounded once.
-///
-/// The terms agree to `2t` parts in one as `t` nears the crossover, and as
-/// the difference of `i1e` and `i0e` each rounded the slope was a hundred
-/// ulps out there; order one's also crosses zero by `t = 1.54`, where it had
-/// no digit right. In pairs each is within 2^-95 of its terms.
-#[inline(always)]
-fn scaled_bessel_slope<const FMA: bool>(order: u32, x: f64, g: f64) -> f64 {
-    use crate::ops::arithmetic::extended::exp_pair;
-    let t = x.abs();
-    if t == 0.0 {
-        // Order zero's kink, whose one-sided slopes are -1 and 1; order
-        // one's `I_1(t) / t` is its limit, 1/2.
-        return if order == 0 { 0.0 * g } else { 0.5 * g };
-    }
-    let parts = |order: u32| {
-        let (high, low) = bessel_series_parts::<FMA>(order, t);
-        Pair(high, 0.0).add(Pair(low, 0.0))
-    };
-    let (zero, one) = (parts(0), parts(1));
-    let inner = if order == 0 {
-        one.add(zero.neg())
-    } else {
-        zero.add(one.div::<FMA>(Pair(t, 0.0)).neg()).add(one.neg())
-    };
-    let slope = exp_pair::<FMA>(Pair(-t, 0.0)).mul::<FMA>(inner);
-    let slope = if order == 0 && x < 0.0 {
-        slope.neg()
-    } else {
-        slope
-    };
-    slope.times_rounded::<FMA>(g)
-}
-
 unit_grad_kernel!(
-    /// `d/dx [exp(-|x|) I_0(x)] = i1e(x) - sign(x) i0e(x)`; past the
-    /// crossover, the asymptotic series' own slope, odd as `i0e` is even. See
-    /// [`I0_D`].
+    /// `d/dx [exp(-|x|) I_0(x)] = i1e(x) - sign(x) i0e(x)`, and at the kink
+    /// at the origin zero: in float32 from the activation's pair unsettled,
+    /// within some 2^-94 of the exact product, the plain series' difference
+    /// cancelling by as much as `2|x|`; see [`I0_D`].
     I0E_D = Activation::I0e,
-    |x, g, _p| if x.abs() >= BESSEL_CROSSOVER {
-        g * direction(x) * scaled_bessel_asymptotic_slope(0, x.abs())
-    } else {
-        let order = 0;
-        crate::ops::arithmetic::extended::fused!(
-            scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
-        )
-    }
+    |x, g, _p| bessel_slope_estimate(x, g, Activation::I0e)
 );
 unit_grad_kernel!(
-    /// `d/dx [exp(-|x|) I_1(x)] = i0e(x) - i1e(x)/x - sign(x) i1e(x)`; past
-    /// the crossover, the asymptotic series' own slope, even as `i1e` is odd,
-    /// and about its zero near 1.5451 its series there. See [`I0_D`].
+    /// `d/dx [exp(-|x|) I_1(x)] = i0e(x) - i1e(x)/x - sign(x) i1e(x)`, which
+    /// also crosses zero near 1.5451; see [`I0E_D`].
     I1E_D = Activation::I1e,
-    |x, g, _p| if x.abs() >= BESSEL_CROSSOVER {
-        g * scaled_bessel_asymptotic_slope(1, x.abs())
-    } else if let Some(slope) = crate::ops::activation::slope_zeros::I1E.near(x.abs()) {
-        g * slope
-    } else {
-        let order = 1;
-        crate::ops::arithmetic::extended::fused!(
-            scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
-        )
-    }
+    |x, g, _p| bessel_slope_estimate(x, g, Activation::I1e)
 );
 
-/// One of the four Bessel functions over a tensor, an integer one widened.
-fn bessel(
+/// One of the special functions with an activation of its own over a
+/// tensor, as [`rounded_values`] takes it, an integer one widened.
+fn rounded_unit(
     tensor: &Tensor,
     name: &'static str,
     kind: Activation,
@@ -1380,15 +1192,16 @@ fn bessel(
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, bessel(&widened, name, kind, estimate, grad));
+        let wide = rounded_unit(&widened, name, kind, estimate, grad);
+        return crate::ops::util::narrowed(tensor, wide);
     }
-    let values = bessel_values(tensor, kind, estimate)?;
+    let values = rounded_values(tensor, name, kind, estimate)?;
     unary_unit_from_data_called(tensor, name, values, grad, [0.0; 2])
 }
 
 /// `i0(input)`, the modified Bessel function of the first kind, order zero.
 pub fn i0(tensor: &Tensor) -> Result<Tensor> {
-    bessel(
+    rounded_unit(
         tensor,
         "i0",
         Activation::I0,
@@ -1399,7 +1212,7 @@ pub fn i0(tensor: &Tensor) -> Result<Tensor> {
 
 /// `i1(input)`, the modified Bessel function of the first kind, order one.
 pub fn i1(tensor: &Tensor) -> Result<Tensor> {
-    bessel(
+    rounded_unit(
         tensor,
         "i1",
         Activation::I1,
@@ -1410,7 +1223,7 @@ pub fn i1(tensor: &Tensor) -> Result<Tensor> {
 
 /// `i0e(input)`, `exp(-|x|) i0(x)`.
 pub fn i0e(tensor: &Tensor) -> Result<Tensor> {
-    bessel(
+    rounded_unit(
         tensor,
         "i0e",
         Activation::I0e,
@@ -1421,7 +1234,7 @@ pub fn i0e(tensor: &Tensor) -> Result<Tensor> {
 
 /// `i1e(input)`, `exp(-|x|) i1(x)`.
 pub fn i1e(tensor: &Tensor) -> Result<Tensor> {
-    bessel(
+    rounded_unit(
         tensor,
         "i1e",
         Activation::I1e,
@@ -1592,51 +1405,6 @@ pub fn erfcx(tensor: &Tensor) -> Result<Tensor> {
 
 // --- erfinv ----------------------------------------------------------------
 
-/// The inverse of `erf` over a whole tensor, infinite at `±1` and NaN past
-/// them, each value the float nearest the exact one: in float64 by
-/// `Activation::Erfinv` -- one Newton step on `erf` from AS241's estimate,
-/// its residual a pair, settled by a bound and in whole numbers where the
-/// bound cannot say -- and in float32 AS241's estimate, within some four
-/// float64 ulps, narrowed once, and beside a float32 halfway point the exact
-/// value's float32. The estimate and a float64 Newton step, and in float32
-/// the estimate alone, left a sixth of the float64 values an ulp out.
-fn erfinv_values(tensor: &Tensor) -> Result<TensorData> {
-    use crate::ops::arithmetic::exact_sum::{activation_value_f32, activation_values};
-    use crate::ops::map::{outputs_per_task, par_out_chunks};
-    let missing = || MinitensorError::internal_error("erfinv: dtype does not match the data");
-    let tensor = tensor.contiguous()?;
-    match tensor.dtype() {
-        DataType::Float32 => {
-            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
-            let mut out = vec![0f32; input.len()];
-            par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
-                for (cell, &x) in block.iter_mut().zip(&input[offset..]) {
-                    *cell =
-                        crate::ops::simd::narrowed_near(erf_inverse_estimate(f64::from(x)), || {
-                            activation_value_f32(x, Activation::Erfinv)
-                        });
-                }
-            });
-            Ok(TensorData::from_vec::<f32>(
-                out,
-                DataType::Float32,
-                tensor.device(),
-            ))
-        }
-        DataType::Float64 => {
-            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
-            Ok(TensorData::from_vec::<f64>(
-                activation_values(input, Activation::Erfinv),
-                DataType::Float64,
-                tensor.device(),
-            ))
-        }
-        other => Err(MinitensorError::invalid_operation(format!(
-            "erfinv needs a floating-point tensor, got {other:?}"
-        ))),
-    }
-}
-
 unit_grad_kernel!(
     /// `d/dx erfinv(x) = (sqrt(pi) / 2) exp(erfinv(x)^2)` times the incoming
     /// gradient, `Activation::Erfinv`'s slope: a float64 gradient by the
@@ -1671,15 +1439,22 @@ fn erfinv_slope(x: f64, g: f64, inverse: impl Fn(f64) -> f64) -> f64 {
     }
 }
 
-/// The inverse error function on `[-1, 1]`.
+/// The inverse error function on `[-1, 1]`, infinite at `±1` and NaN past
+/// them, each value the float nearest the exact one: in float64 one Newton
+/// step on `erf` from AS241's estimate, its residual a pair, settled by a
+/// bound and in whole numbers where the bound cannot say, and in float32
+/// AS241's estimate, within some four float64 ulps, narrowed once and
+/// checked against the float32 halfway points. The estimate and a float64
+/// Newton step, and in float32 the estimate alone, left a sixth of the
+/// float64 values an ulp out.
 pub fn erfinv(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, erfinv(&widened));
-    }
-    let values = erfinv_values(tensor)?;
-    unary_unit_from_data_called(tensor, "erfinv", values, ERFINV_D, [0.0; 2])
+    rounded_unit(
+        tensor,
+        "erfinv",
+        Activation::Erfinv,
+        erf_inverse_estimate,
+        ERFINV_D,
+    )
 }
 
 #[cfg(test)]
@@ -2187,22 +1962,20 @@ mod tests {
             (1, 29.5, 469968885416.2773),
             (1, 0.25, 0.12597910894546793),
         ];
+        let at =
+            |op: fn(&Tensor) -> Result<Tensor>, x: f64| wide(&op(&f64_tensor(vec![x])).unwrap())[0];
         for (order, x, want) in cases {
-            let got: f64 = if order == 0 {
-                i0_scalar(x)
-            } else {
-                i1_scalar(x)
-            };
+            let got = at(if order == 0 { i0 } else { i1 }, x);
             assert_eq!(
                 got.to_bits(),
                 f64::to_bits(want),
                 "I_{order}({x}) = {got}, wanted {want}"
             );
         }
-        assert_eq!(i0_scalar(f64::INFINITY), f64::INFINITY);
-        assert_eq!(i0_scalar(f64::NEG_INFINITY), f64::INFINITY);
-        assert_eq!(i1_scalar(f64::NEG_INFINITY), f64::NEG_INFINITY);
-        assert!(i1_scalar(-0.0).is_sign_negative() && i1e_scalar(-0.0).is_sign_negative());
+        assert_eq!(at(i0, f64::INFINITY), f64::INFINITY);
+        assert_eq!(at(i0, f64::NEG_INFINITY), f64::INFINITY);
+        assert_eq!(at(i1, f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert!(at(i1, -0.0).is_sign_negative() && at(i1e, -0.0).is_sign_negative());
     }
 
     #[test]
@@ -2215,12 +1988,10 @@ mod tests {
             (1, 170.0183838313482, 0.030528213722980924),
             (1, -96.5, -0.04045292334307893),
         ];
+        let at =
+            |op: fn(&Tensor) -> Result<Tensor>, x: f64| wide(&op(&f64_tensor(vec![x])).unwrap())[0];
         for (order, x, want) in cases {
-            let got = if order == 0 {
-                i0e_scalar(x)
-            } else {
-                i1e_scalar(x)
-            };
+            let got = at(if order == 0 { i0e } else { i1e }, x);
             assert_eq!(
                 got.to_bits(),
                 f64::to_bits(want),
@@ -2229,13 +2000,13 @@ mod tests {
         }
         // Past where `exp(x)` overflows, and short of where they do.
         for (got, want) in [
-            (i0_scalar(710.0), 3.345334558619656e306),
-            (i1_scalar(-712.5), -4.0654371450013245e307),
+            (at(i0, 710.0), 3.345334558619656e306),
+            (at(i1, -712.5), -4.0654371450013245e307),
         ] {
             assert!((got - want).abs() <= 3e-16 * want.abs(), "{got} vs {want}");
         }
-        assert_eq!(i0_scalar(714.0), f64::INFINITY);
-        assert_eq!(i0e_scalar(f64::INFINITY), 0.0);
+        assert_eq!(at(i0, 714.0), f64::INFINITY);
+        assert_eq!(at(i0e, f64::INFINITY), 0.0);
     }
 
     /// `I_v(t)` by its defining series in extended range, for a reference the
@@ -2274,12 +2045,14 @@ mod tests {
             let scale = (-t).exp();
             let (zero, one) = (bessel_reference(0, t), bessel_reference(1, t));
             let sign = if x < 0.0 { -1.0 } else { 1.0 };
+            let at =
+                |op: fn(&Tensor) -> Result<Tensor>| wide(&op(&f64_tensor(vec![x])).unwrap())[0];
             assert!(
-                (i0e_scalar(x) - zero * scale).abs() <= 1e-14 * (zero * scale),
+                (at(i0e) - zero * scale).abs() <= 1e-14 * (zero * scale),
                 "i0e at {x}"
             );
             assert!(
-                (i1e_scalar(x) - sign * one * scale).abs() <= 1e-14 * (one * scale).max(1e-300),
+                (at(i1e) - sign * one * scale).abs() <= 1e-14 * (one * scale).max(1e-300),
                 "i1e at {x}"
             );
         }
@@ -2438,7 +2211,7 @@ mod tests {
         // and comparing points a whisker apart would measure the function's own
         // slope instead -- which at thirty is enough to swamp the agreement.
         for order in [0_u32, 1] {
-            let series = bessel_series(order, BESSEL_CROSSOVER) * (-BESSEL_CROSSOVER).exp();
+            let series = plain_bessel_series(order, BESSEL_CROSSOVER) * (-BESSEL_CROSSOVER).exp();
             let asymptotic = scaled_bessel_asymptotic(order, BESSEL_CROSSOVER);
             assert!(
                 (series - asymptotic).abs() <= 1e-14 * series.abs(),
@@ -2452,9 +2225,10 @@ mod tests {
         // Which is the point of choosing one: the answer must not depend on
         // where a data-dependent stopping rule happened to stop. Two arguments
         // a billionth apart differ by the function's slope and nothing else.
-        let slope = i1e_scalar(BESSEL_CROSSOVER) - i0e_scalar(BESSEL_CROSSOVER);
-        let below = i0e_scalar(BESSEL_CROSSOVER + 1e-9);
-        let above = i0e_scalar(BESSEL_CROSSOVER + 3e-9);
+        let scaled = scaled_bessel_asymptotic;
+        let slope = scaled(1, BESSEL_CROSSOVER) - scaled(0, BESSEL_CROSSOVER);
+        let below = scaled(0, BESSEL_CROSSOVER + 1e-9);
+        let above = scaled(0, BESSEL_CROSSOVER + 3e-9);
         assert!(
             ((above - below) - 2e-9 * slope).abs() <= 1e-16,
             "{below:?} to {above:?} against a slope of {slope:?}"
@@ -2654,10 +2428,10 @@ mod tests {
         }
     }
 
-    /// The float32 Bessel values narrow the plain series against the halfway
-    /// check's slack of 1024 float64 ulps: across the float32 inputs from
-    /// zero to beyond where `I_0` overflows float32, every 65521st, each
-    /// stays within 64 of the nearest float64.
+    /// The float32 Bessel values and slopes narrow their float64 estimates
+    /// against the halfway check's slack of 1024 float64 ulps: across the
+    /// float32 inputs from zero to beyond where `I_0` overflows float32,
+    /// every 65521st, each stays within 64 of the nearest float64.
     #[test]
     fn bessel_estimates_are_within_the_float32_slack() {
         let inputs: Vec<f64> = (0..0x42c8_0000u32)
@@ -2684,6 +2458,22 @@ mod tests {
                 assert!(
                     apart <= 64,
                     "{kind:?}({x:e}): {got:e} is {apart} ulps from {want:e}"
+                );
+            }
+            let grad = match kind {
+                Activation::I0 => I0_D,
+                Activation::I1 => I1_D,
+                Activation::I0e => I0E_D,
+                _ => I1E_D,
+            };
+            let ones = vec![1.0; inputs.len()];
+            let slopes = crate::ops::arithmetic::exact_sum::activation_slopes(&inputs, &ones, kind);
+            for (&x, &want) in inputs.iter().zip(&slopes) {
+                let got = (grad.1)(x, 1.0, [0.0; 2]);
+                let apart = (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+                assert!(
+                    apart <= 64,
+                    "{kind:?}'({x:e}): {got:e} is {apart} ulps from {want:e}"
                 );
             }
         }

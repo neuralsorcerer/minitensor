@@ -143,7 +143,8 @@ one_copy! {
 /// `(p, n, share)`: the value or slope, as `slope` says, of `I_v` -- or with
 /// `scaled` of `e^-|x| I_v(x)` -- at `t = |x|`, from zero and finite, without
 /// the sign an odd one takes from `x`, as `p 2^n` within a relative `share`
-/// of it; or None for an unscaled one past 1000, infinite.
+/// of it; or None for an unscaled one past 1000, whose value is infinite and
+/// whose slope is near `e^t / sqrt(2 pi t)`, which [`far_size`] measures.
 ///
 /// `I_1`'s factor `t / 2` is `t` at 2^-1, exact for the subnormals too, and
 /// below 2^-500 `t 2^600` at 2^-601, which keeps the product where
@@ -239,6 +240,12 @@ fn magnitude_inner<const FMA: bool>(
     Some((value.mul::<FMA>(rise), n, share))
 }
 
+/// About `log2` of `e^t / sqrt(2 pi t)`, the size of the unscaled slopes
+/// past 1000: within far less than [`far_product`]'s margins of their own.
+fn far_size(t: f64) -> f64 {
+    t * LOG2_E.0 - 0.5 * (std::f64::consts::TAU * t).log2()
+}
+
 /// Whether the value, or the slope, of order `order` takes the sign of `x`:
 /// `I_1` and its scaled form are odd, and so are the slopes of the even
 /// ones.
@@ -273,11 +280,13 @@ pub(super) fn bessel_value<const FMA: bool>(x: f64, order: usize, scaled: bool) 
 }
 
 /// `g` times the slope of `I_v`, or with `scaled` of `e^-|x| I_v(x)`,
-/// settled: at the infinities `g` times their limits, `+-inf` and `-0`; at
-/// zero `g / 2` for order one, and for order zero `g I_1(x)`, a zero signed as
-/// `x`, or for the scaled one the kink between -1 and 1, a zero; and from
-/// [`magnitude`] by its bound, with the sign of `x` for the slopes of the
-/// even ones.
+/// settled: NaN beside a NaN; at the infinities `g` times their limits,
+/// `+-inf` and `-0`; at zero `g / 2` for order one, and for order zero `g
+/// I_1(x)`, a zero signed as `x`, or for the scaled one the kink between -1
+/// and 1, a zero; from [`magnitude`] by its bound, with the sign of `x` for
+/// the slopes of the even ones; and for the unscaled ones past 1000 the
+/// product's infinity or zero where it lies far outside the floats, and the
+/// whole numbers between, where a small `g` brings it back into range.
 #[inline(always)]
 pub(super) fn bessel_slope<const FMA: bool>(
     x: f64,
@@ -291,6 +300,9 @@ pub(super) fn bessel_slope<const FMA: bool>(
     } else {
         1.0
     };
+    if t.is_nan() {
+        return Some(x + g);
+    }
     if t.is_infinite() {
         return Some(if scaled { -0.0 } else { f64::INFINITY } * sign * g);
     }
@@ -302,7 +314,7 @@ pub(super) fn bessel_slope<const FMA: bool>(
         });
     }
     let Some((p, n, share)) = magnitude::<FMA>(t, order, scaled, true) else {
-        return Some(f64::INFINITY * sign * g);
+        return far_product(g, far_size(t), sign);
     };
     times_scaled::<FMA>(p, n, sign * g, share)
 }
@@ -312,6 +324,31 @@ fn half_of(t: f64) -> Wide {
     let mut half = Wide::of(t);
     half.e -= 1;
     half
+}
+
+/// `g` times the slope as [`bessel_slope`] takes it, from [`magnitude`]
+/// unsettled, with fused multiply-adds where the CPU has them: within some
+/// 2^-94 of the exact product, which a float32 slope is narrowed from.
+pub(super) fn slope_estimate(x: f64, g: f64, order: usize, scaled: bool) -> f64 {
+    let t = x.abs();
+    if !t.is_finite() || t == 0.0 {
+        return bessel_slope::<false>(x, g, order, scaled).unwrap_or(f64::NAN);
+    }
+    let sign = if odd(order, true) {
+        1f64.copysign(x)
+    } else {
+        1.0
+    };
+    let parts = if super::super::fused() || cfg!(target_arch = "aarch64") {
+        magnitude::<true>(t, order, scaled, true)
+    } else {
+        magnitude::<false>(t, order, scaled, true)
+    };
+    let Some((p, n, _)) = parts else {
+        return far_product(g, far_size(t), sign).unwrap_or(f64::INFINITY * sign * g);
+    };
+    let half = n / 2;
+    p.0 * (sign * g) * power_of_two(half) * power_of_two(n - half)
 }
 
 /// `(S, W)` of [`series`] to `l` limbs, as wide as it takes: every term
@@ -432,7 +469,8 @@ pub(super) fn exact_bessel(x: f64, order: usize, scaled: bool, round: Quotient) 
 /// whole numbers for a finite `x` other than zero: the slopes of
 /// [`magnitude`] from [`series_wide`] and [`asymptotic_wide`], the scaled
 /// ones' two parts left to the total, which takes them as wide as their
-/// cancellation needs.
+/// cancellation needs; the unscaled ones' series to [`FAR`], past which no
+/// `g` brings them back into range.
 pub(super) fn exact_bessel_slope(
     x: f64,
     g: f64,
@@ -441,7 +479,7 @@ pub(super) fn exact_bessel_slope(
     round: Quotient,
 ) -> f64 {
     let t = x.abs();
-    if !t.is_finite() || t == 0.0 || (!scaled && t > 1000.0) {
+    if !t.is_finite() || t == 0.0 || (!scaled && t >= FAR) {
         return bessel_slope::<false>(x, g, order, scaled).unwrap_or(f64::NAN);
     }
     let sign = if odd(order, true) {

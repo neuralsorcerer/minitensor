@@ -240,17 +240,6 @@ impl Pair {
         Pair::normal(q, rest.0 / other.0)
     }
 
-    /// `self * g` rounded once, for a finite `self`: the product of the
-    /// leading part beside its exact error and the trailing part's product.
-    #[inline(always)]
-    pub(crate) fn times_rounded<const FMA: bool>(self, g: f64) -> f64 {
-        let p = self.0 * g;
-        if p == 0.0 || !p.is_finite() {
-            return p;
-        }
-        p + (error_of::<FMA>(self.0, g, p) + self.1 * g)
-    }
-
     /// Times a power of two, exactly while both parts stay normal.
     fn scaled(self, power: f64) -> Pair {
         Pair(self.0 * power, self.1 * power)

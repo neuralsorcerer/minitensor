@@ -231,6 +231,21 @@ def test_far_out_and_among_the_subnormals():
             assert _same(b, _nearest(Fraction(w) * slope, "float64")), (name, v, w, b)
 
 
+def test_plain_slopes_past_their_overflow_times_a_small_gradient():
+    # Past 714 `i0` and `i1` are infinite, but their slopes times a small
+    # enough gradient are floats again, out to about 1458; and times zero,
+    # zero.
+    xs = [1200.0, -1200.0, 1400.0, 900.0, 1200.0, 1460.0]
+    g = [1e-300, 1e-300, 2.0**-1074, 1e-100, 0.0, 2.0**-1074]
+    for name in ["i0", "i1"]:
+        tensor = mt.Tensor(np.array(xs), dtype="float64", requires_grad=True)
+        getattr(mt, name)(tensor).backward(mt.Tensor(np.array(g), dtype="float64"))
+        got = tensor.grad.numpy().tolist()
+        for v, w, b in zip(xs, g, got):
+            want = _nearest(Fraction(w) * _exact(name, v)[1], "float64")
+            assert _same(b, want), (name, v, w, b, want)
+
+
 def test_halfway_between_zero_and_the_least_subnormal():
     # `I_1(x)` lies just above `x / 2`, and `e^-|x| I_1(x)` just below it.
     xs = mt.Tensor(np.array([5e-324, -5e-324]), dtype="float64")
