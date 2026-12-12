@@ -307,6 +307,79 @@ pub(crate) fn reduce_arg_along_dim_par<T, Better, Short>(
     );
 }
 
+/// An order-reversing involution, so that one fold serves both directions:
+/// a minimum is the maximum of the mirrored values, mirrored back. A float
+/// is mirrored by a product with -1 -- negation, exact, which keeps a NaN a
+/// NaN and `-0.0 == 0.0`, and a multiplication the float lanes of an AVX
+/// build vectorize where an integer one on the bits does not -- and an
+/// integer by its complement, which reverses two's complement order without
+/// overflowing. Every comparison of mirrored values is the opposite
+/// comparison of the originals, so the same element wins either way and the
+/// answers are those of a fold of each direction's own, to the bit; the
+/// fold is compiled once rather than once a direction.
+trait Mirror: Copy {
+    /// What mirrors a value, or leaves it alone.
+    type Mask: Copy;
+    /// The least value, where a maximum's fold starts.
+    const LEAST: Self;
+    /// The mask for a minimum where `min`, and for a maximum otherwise.
+    fn mask(min: bool) -> Self::Mask;
+    /// The value mirrored by `mask`.
+    fn mirrored(self, mask: Self::Mask) -> Self;
+}
+
+macro_rules! mirror_float {
+    ($ty:ty) => {
+        impl Mirror for $ty {
+            type Mask = $ty;
+            const LEAST: Self = <$ty>::NEG_INFINITY;
+            #[inline(always)]
+            fn mask(min: bool) -> $ty {
+                if min { -1.0 } else { 1.0 }
+            }
+            #[inline(always)]
+            fn mirrored(self, mask: $ty) -> Self {
+                self * mask
+            }
+        }
+    };
+}
+
+macro_rules! mirror_int {
+    ($ty:ty) => {
+        impl Mirror for $ty {
+            type Mask = $ty;
+            const LEAST: Self = <$ty>::MIN;
+            #[inline(always)]
+            fn mask(min: bool) -> $ty {
+                -<$ty>::from(min)
+            }
+            #[inline(always)]
+            fn mirrored(self, mask: $ty) -> Self {
+                self ^ mask
+            }
+        }
+    };
+}
+
+mirror_float!(f32);
+mirror_float!(f64);
+mirror_int!(i32);
+mirror_int!(i64);
+
+/// A kernel's two directions by name, each a call of the one build that
+/// takes the direction.
+macro_rules! directions {
+    ($shared:ident: $max:ident, $min:ident) => {
+        pub(crate) fn $max(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+            $shared(tensor, result_data, false)
+        }
+        pub(crate) fn $min(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+            $shared(tensor, result_data, true)
+        }
+    };
+}
+
 /// `nan{min,max}_all_{f32,f64}`: the whole-tensor NaN-skipping extremum.
 ///
 /// The lane-blocked shape of [`super::sum_prod`]'s `float_extremum_all!`, with
@@ -324,23 +397,27 @@ pub(crate) fn reduce_arg_along_dim_par<T, Better, Short>(
 /// The identity is a value the data can hold, and that is what the flag is
 /// for: a slice of nothing but `-inf` answers `-inf`, and a slice of nothing
 /// but NaN answers NaN, and the extremum alone cannot tell those apart.
+///
+/// A minimum is the maximum of the values mirrored; see [`Mirror`].
 macro_rules! nan_extremum_all_entry {
-    ($name:ident, $accessor:ident, $accessor_mut:ident, $ty:ty, $tyname:literal, $identity:expr, $better:tt, $lanes:expr) => {
-        pub(crate) fn $name(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    ($name:ident, $accessor:ident, $accessor_mut:ident, $ty:ty, $tyname:literal, $lanes:expr) => {
+        #[inline(never)]
+        fn $name(tensor: &Tensor, result_data: &mut TensorData, min: bool) -> Result<()> {
             const LANES: usize = $lanes;
+            type Mask = <$ty as Mirror>::Mask;
 
             /// One chunk's extremum and whether it saw a real value. See
             /// `super::sum_prod`'s `float_extremum_all!` for why the body is
             /// written once and inlined into a second compilation.
             #[inline(always)]
-            fn body(chunk: &[$ty]) -> ($ty, bool) {
-                let mut bests = [$identity; LANES];
+            fn body(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
+                let mut bests = [<$ty>::LEAST; LANES];
                 let mut reals = [0u32; LANES];
                 let mut blocks = chunk.chunks_exact(LANES);
                 for block in &mut blocks {
                     for lane in 0..LANES {
-                        let v = block[lane];
-                        if v $better bests[lane] {
+                        let v = block[lane].mirrored(mask);
+                        if v > bests[lane] {
                             bests[lane] = v;
                         }
                         // `as u32` rather than a bool `|=`: keeps the lane
@@ -349,16 +426,17 @@ macro_rules! nan_extremum_all_entry {
                         reals[lane] |= (v == v) as u32;
                     }
                 }
-                let mut best: $ty = $identity;
+                let mut best: $ty = <$ty>::LEAST;
                 let mut real = 0u32;
                 for lane in 0..LANES {
-                    if bests[lane] $better best {
+                    if bests[lane] > best {
                         best = bests[lane];
                     }
                     real |= reals[lane];
                 }
                 for &v in blocks.remainder() {
-                    if v $better best {
+                    let v = v.mirrored(mask);
+                    if v > best {
                         best = v;
                     }
                     real |= (v == v) as u32;
@@ -368,30 +446,31 @@ macro_rules! nan_extremum_all_entry {
 
             #[cfg(target_arch = "x86_64")]
             #[target_feature(enable = "avx")]
-            fn body_avx(chunk: &[$ty]) -> ($ty, bool) {
-                body(chunk)
+            fn body_avx(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
+                body(chunk, mask)
             }
 
             #[inline]
-            fn fold_chunk(chunk: &[$ty]) -> ($ty, bool) {
+            fn fold_chunk(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
                 #[cfg(target_arch = "x86_64")]
                 if crate::ops::simd::simd_capabilities().avx {
                     // SAFETY: `detect` confirmed avx on this CPU.
-                    return unsafe { body_avx(chunk) };
+                    return unsafe { body_avx(chunk, mask) };
                 }
-                body(chunk)
+                body(chunk, mask)
             }
 
             let data = tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!("Failed to get ", $tyname, " slice"))
             })?;
 
+            let mask = <$ty as Mirror>::mask(min);
             let (value, has_real) = par_fold_chunks(
                 data,
                 MINMAX_CHUNK,
-                ($identity, false),
-                &|_, chunk| fold_chunk(chunk),
-                &|a, b| (if b.0 $better a.0 { b.0 } else { a.0 }, a.1 | b.1),
+                (<$ty>::LEAST, false),
+                &|_, chunk| fold_chunk(chunk, mask),
+                &|a, b| (if b.0 > a.0 { b.0 } else { a.0 }, a.1 | b.1),
             );
 
             let result_slice = result_data.$accessor_mut().ok_or_else(|| {
@@ -402,24 +481,34 @@ macro_rules! nan_extremum_all_entry {
                 ))
             })?;
 
-            result_slice[0] = if has_real { value } else { <$ty>::NAN };
+            result_slice[0] = if has_real {
+                value.mirrored(mask)
+            } else {
+                <$ty>::NAN
+            };
             Ok(())
         }
     };
 }
 
 nan_extremum_all_entry!(
-    nanmax_all_f32, as_f32_slice, as_f32_slice_mut, f32, "f32", f32::NEG_INFINITY, >, 16
+    nan_extremum_all_f32,
+    as_f32_slice,
+    as_f32_slice_mut,
+    f32,
+    "f32",
+    16
 );
 nan_extremum_all_entry!(
-    nanmax_all_f64, as_f64_slice, as_f64_slice_mut, f64, "f64", f64::NEG_INFINITY, >, 8
+    nan_extremum_all_f64,
+    as_f64_slice,
+    as_f64_slice_mut,
+    f64,
+    "f64",
+    8
 );
-nan_extremum_all_entry!(
-    nanmin_all_f32, as_f32_slice, as_f32_slice_mut, f32, "f32", f32::INFINITY, <, 16
-);
-nan_extremum_all_entry!(
-    nanmin_all_f64, as_f64_slice, as_f64_slice_mut, f64, "f64", f64::INFINITY, <, 8
-);
+directions!(nan_extremum_all_f32: nanmax_all_f32, nanmin_all_f32);
+directions!(nan_extremum_all_f64: nanmax_all_f64, nanmin_all_f64);
 /// The first position in `data` where `test` holds, asked a block at a time.
 ///
 /// The per-lane test accumulates into one flag rather than branching, which is
@@ -497,21 +586,26 @@ fn locate_first<T: Copy>(data: &[T], test: impl Fn(T) -> bool) -> Option<usize> 
 /// values go to the lower index, which is what a forward search returns
 /// without being asked. Signed zeros fall out of it too, `-0.0 == 0.0` being
 /// true, so whichever came first is found first.
+///
+/// A minimum is the maximum of the values mirrored, `$min` a direction known
+/// at run time; see [`Mirror`]. The extremum the fold carries is mirrored,
+/// and mirrored back for the search.
 macro_rules! arg_lane_fold {
-    ($data:expr, $ty:ty, $identity:expr, $better:tt, $lanes:expr, $nan:expr) => {{
+    ($data:expr, $ty:ty, $lanes:expr, $nan:expr, $min:expr) => {{
         const LANES: usize = $lanes;
+        type Mask = <$ty as Mirror>::Mask;
 
         /// Pass one: the extremum and whether a NaN is present, with no
         /// positions. This is `sum_prod`'s `float_extremum_all!` body.
         #[inline(always)]
-        fn body(chunk: &[$ty]) -> ($ty, bool) {
-            let mut bests = [$identity; LANES];
+        fn body(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
+            let mut bests = [<$ty>::LEAST; LANES];
             let mut nans = [0u32; LANES];
             let mut blocks = chunk.chunks_exact(LANES);
             for block in &mut blocks {
                 for lane in 0..LANES {
-                    let v = block[lane];
-                    if v $better bests[lane] {
+                    let v = block[lane].mirrored(mask);
+                    if v > bests[lane] {
                         bests[lane] = v;
                     }
                     if $nan {
@@ -519,16 +613,17 @@ macro_rules! arg_lane_fold {
                     }
                 }
             }
-            let mut best: $ty = $identity;
+            let mut best: $ty = <$ty>::LEAST;
             let mut nan = 0u32;
             for lane in 0..LANES {
-                if bests[lane] $better best {
+                if bests[lane] > best {
                     best = bests[lane];
                 }
                 nan |= nans[lane];
             }
             for &v in blocks.remainder() {
-                if v $better best {
+                let v = v.mirrored(mask);
+                if v > best {
                     best = v;
                 }
                 if $nan {
@@ -540,29 +635,29 @@ macro_rules! arg_lane_fold {
 
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "avx")]
-        fn body_avx(chunk: &[$ty]) -> ($ty, bool) {
-            body(chunk)
+        fn body_avx(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
+            body(chunk, mask)
         }
 
         #[inline]
-        fn fold_chunk(chunk: &[$ty]) -> ($ty, bool) {
+        fn fold_chunk(chunk: &[$ty], mask: Mask) -> ($ty, bool) {
             #[cfg(target_arch = "x86_64")]
             if crate::ops::simd::simd_capabilities().avx {
                 // SAFETY: `detect` confirmed avx on this CPU.
-                return unsafe { body_avx(chunk) };
+                return unsafe { body_avx(chunk, mask) };
             }
-            body(chunk)
+            body(chunk, mask)
         }
 
+        let mask = <$ty as Mirror>::mask($min);
         par_fold_chunks(
             $data,
             MINMAX_CHUNK,
-            (usize::MAX, $identity, usize::MAX),
+            (usize::MAX, <$ty>::LEAST, usize::MAX),
             &|offset, chunk| {
-                let (best, nan) = fold_chunk(chunk);
+                let (best, nan) = fold_chunk(chunk, mask);
                 let nan_at = if nan {
-                    locate_first(chunk, |v: $ty| v != v)
-                        .map_or(usize::MAX, |at| offset + at)
+                    locate_first(chunk, |v: $ty| v != v).map_or(usize::MAX, |at| offset + at)
                 } else {
                     usize::MAX
                 };
@@ -572,14 +667,14 @@ macro_rules! arg_lane_fold {
                 let best_at = if nan_at != usize::MAX {
                     usize::MAX
                 } else {
-                    locate_first(chunk, |v: $ty| v == best)
-                        .map_or(usize::MAX, |at| offset + at)
+                    let target = best.mirrored(mask);
+                    locate_first(chunk, |v: $ty| v == target).map_or(usize::MAX, |at| offset + at)
                 };
                 (nan_at, best, best_at)
             },
             &|a, b| {
                 let nan = a.0.min(b.0);
-                if b.1 $better a.1 || (a.1 == b.1 && b.2 < a.2) {
+                if b.1 > a.1 || (a.1 == b.1 && b.2 < a.2) {
                     (nan, b.1, b.2)
                 } else {
                     (nan, a.1, a.2)
@@ -604,13 +699,14 @@ macro_rules! arg_lane_fold {
 /// still scanned: a slow answer on a pathological input, for a fast one on
 /// every ordinary one.
 macro_rules! arg_extremum_all_lanes {
-    ($name:ident, $accessor:ident, $ty:ty, $tyname:literal, $identity:expr, $better:tt, $lanes:expr, $nan:expr) => {
-        pub(crate) fn $name(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    ($name:ident, $accessor:ident, $ty:ty, $tyname:literal, $lanes:expr, $nan:expr) => {
+        #[inline(never)]
+        fn $name(tensor: &Tensor, result_data: &mut TensorData, min: bool) -> Result<()> {
             let data = tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!("Failed to get ", $tyname, " slice"))
             })?;
 
-            let (nan_at, _, best_at) = arg_lane_fold!(data, $ty, $identity, $better, $lanes, $nan);
+            let (nan_at, _, best_at) = arg_lane_fold!(data, $ty, $lanes, $nan, min);
 
             let index = if nan_at != usize::MAX {
                 nan_at
@@ -643,19 +739,20 @@ macro_rules! arg_extremum_all_lanes {
 /// slice is all NaN and has no index to report. Both come from one
 /// short-circuiting scan, which only runs in that degenerate case.
 macro_rules! nanarg_extremum_all_lanes {
-    ($name:ident, $accessor:ident, $ty:ty, $tyname:literal, $identity:expr, $better:tt, $lanes:expr, $what:literal) => {
-        pub(crate) fn $name(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    ($name:ident, $accessor:ident, $ty:ty, $tyname:literal, $lanes:expr) => {
+        #[inline(never)]
+        fn $name(tensor: &Tensor, result_data: &mut TensorData, min: bool) -> Result<()> {
             let data = tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!("Failed to get ", $tyname, " slice"))
             })?;
 
-            let (_, _, best_at) = arg_lane_fold!(data, $ty, $identity, $better, $lanes, false);
+            let (_, _, best_at) = arg_lane_fold!(data, $ty, $lanes, false, min);
 
             let index = match best_at {
                 usize::MAX => data.iter().position(|v| !v.is_nan()).ok_or_else(|| {
-                    MinitensorError::invalid_operation(concat!(
-                        $what,
-                        ": a slice of all-NaN values has no index to report"
+                    MinitensorError::invalid_operation(format!(
+                        "{}: a slice of all-NaN values has no index to report",
+                        if min { "nanargmin" } else { "nanargmax" }
                     ))
                 })?,
                 found => found,
@@ -697,30 +794,21 @@ macro_rules! arg_extremum_all_bool {
     };
 }
 
-arg_extremum_all_lanes!(argmax_all_f32, as_f32_slice, f32, "f32", f32::NEG_INFINITY, >, 16, true);
-arg_extremum_all_lanes!(argmax_all_f64, as_f64_slice, f64, "f64", f64::NEG_INFINITY, >, 8, true);
-arg_extremum_all_lanes!(argmax_all_i32, as_i32_slice, i32, "i32", i32::MIN, >, 16, false);
-arg_extremum_all_lanes!(argmax_all_i64, as_i64_slice, i64, "i64", i64::MIN, >, 8, false);
+arg_extremum_all_lanes!(arg_extremum_all_f32, as_f32_slice, f32, "f32", 16, true);
+arg_extremum_all_lanes!(arg_extremum_all_f64, as_f64_slice, f64, "f64", 8, true);
+arg_extremum_all_lanes!(arg_extremum_all_i32, as_i32_slice, i32, "i32", 16, false);
+arg_extremum_all_lanes!(arg_extremum_all_i64, as_i64_slice, i64, "i64", 8, false);
+directions!(arg_extremum_all_f32: argmax_all_f32, argmin_all_f32);
+directions!(arg_extremum_all_f64: argmax_all_f64, argmin_all_f64);
+directions!(arg_extremum_all_i32: argmax_all_i32, argmin_all_i32);
+directions!(arg_extremum_all_i64: argmax_all_i64, argmin_all_i64);
 arg_extremum_all_bool!(argmax_all_bool, true);
-
-arg_extremum_all_lanes!(argmin_all_f32, as_f32_slice, f32, "f32", f32::INFINITY, <, 16, true);
-arg_extremum_all_lanes!(argmin_all_f64, as_f64_slice, f64, "f64", f64::INFINITY, <, 8, true);
-arg_extremum_all_lanes!(argmin_all_i32, as_i32_slice, i32, "i32", i32::MAX, <, 16, false);
-arg_extremum_all_lanes!(argmin_all_i64, as_i64_slice, i64, "i64", i64::MAX, <, 8, false);
 arg_extremum_all_bool!(argmin_all_bool, false);
 
-nanarg_extremum_all_lanes!(
-    nanargmax_all_f32, as_f32_slice, f32, "f32", f32::NEG_INFINITY, >, 16, "nanargmax"
-);
-nanarg_extremum_all_lanes!(
-    nanargmax_all_f64, as_f64_slice, f64, "f64", f64::NEG_INFINITY, >, 8, "nanargmax"
-);
-nanarg_extremum_all_lanes!(
-    nanargmin_all_f32, as_f32_slice, f32, "f32", f32::INFINITY, <, 16, "nanargmin"
-);
-nanarg_extremum_all_lanes!(
-    nanargmin_all_f64, as_f64_slice, f64, "f64", f64::INFINITY, <, 8, "nanargmin"
-);
+nanarg_extremum_all_lanes!(nanarg_extremum_all_f32, as_f32_slice, f32, "f32", 16);
+nanarg_extremum_all_lanes!(nanarg_extremum_all_f64, as_f64_slice, f64, "f64", 8);
+directions!(nanarg_extremum_all_f32: nanargmax_all_f32, nanargmin_all_f32);
+directions!(nanarg_extremum_all_f64: nanargmax_all_f64, nanargmin_all_f64);
 
 /// Fold one contiguous float row to its extremum, propagating NaN.
 ///
@@ -743,21 +831,24 @@ nanarg_extremum_all_lanes!(
 ///
 /// With `$nan` false the NaN flag is not kept and a NaN is simply skipped --
 /// no comparison against one is true -- which is the NaN-skipping extremum.
+///
+/// A minimum is the maximum of the values mirrored by `mask`, mirrored back;
+/// see [`Mirror`].
 macro_rules! float_extremum_row {
-    ($name:ident, $ty:ty, $identity:expr, $better:tt, $lanes:expr) => {
-        float_extremum_row!($name, $ty, $identity, $better, $lanes, true);
+    ($name:ident, $ty:ty, $lanes:expr) => {
+        float_extremum_row!($name, $ty, $lanes, true);
     };
-    ($name:ident, $ty:ty, $identity:expr, $better:tt, $lanes:expr, $nan:expr) => {
+    ($name:ident, $ty:ty, $lanes:expr, $nan:expr) => {
         #[inline]
-        fn $name(row: &[$ty]) -> $ty {
+        fn $name(row: &[$ty], mask: <$ty as Mirror>::Mask) -> $ty {
             const LANES: usize = $lanes;
-            let mut bests = [$identity; LANES];
+            let mut bests = [<$ty>::LEAST; LANES];
             let mut nans = [0u32; LANES];
             let mut blocks = row.chunks_exact(LANES);
             for block in &mut blocks {
                 for lane in 0..LANES {
-                    let v = block[lane];
-                    if v $better bests[lane] {
+                    let v = block[lane].mirrored(mask);
+                    if v > bests[lane] {
                         bests[lane] = v;
                     }
                     // `as u32` rather than a bool `|=`: keeps the lane update
@@ -767,35 +858,36 @@ macro_rules! float_extremum_row {
                     }
                 }
             }
-            let mut best: $ty = $identity;
+            let mut best: $ty = <$ty>::LEAST;
             let mut nan = 0u32;
             for lane in 0..LANES {
-                if bests[lane] $better best {
+                if bests[lane] > best {
                     best = bests[lane];
                 }
                 nan |= nans[lane];
             }
             for &v in blocks.remainder() {
-                if v $better best {
+                let v = v.mirrored(mask);
+                if v > best {
                     best = v;
                 }
                 if $nan {
                     nan |= (v != v) as u32;
                 }
             }
-            if nan != 0 { <$ty>::NAN } else { best }
+            if nan != 0 {
+                <$ty>::NAN
+            } else {
+                best.mirrored(mask)
+            }
         }
     };
 }
 
-float_extremum_row!(max_row_f32, f32, f32::NEG_INFINITY, >, 8);
-float_extremum_row!(min_row_f32, f32, f32::INFINITY, <, 8);
-float_extremum_row!(max_row_f64, f64, f64::NEG_INFINITY, >, 4);
-float_extremum_row!(min_row_f64, f64, f64::INFINITY, <, 4);
-float_extremum_row!(max_row_skip_f32, f32, f32::NEG_INFINITY, >, 8, false);
-float_extremum_row!(min_row_skip_f32, f32, f32::INFINITY, <, 8, false);
-float_extremum_row!(max_row_skip_f64, f64, f64::NEG_INFINITY, >, 4, false);
-float_extremum_row!(min_row_skip_f64, f64, f64::INFINITY, <, 4, false);
+float_extremum_row!(extremum_row_f32, f32, 8);
+float_extremum_row!(extremum_row_f64, f64, 4);
+float_extremum_row!(extremum_row_skip_f32, f32, 8, false);
+float_extremum_row!(extremum_row_skip_f64, f64, 4, false);
 
 /// The value and first index of the extremum of each contiguous row of
 /// `input`, `dim_size` elements long: the indexed reduction along the last
@@ -815,23 +907,29 @@ float_extremum_row!(min_row_skip_f64, f64, f64::INFINITY, <, 4, false);
 /// `nan_aware` skips NaN; an all-NaN row then reports NaN at index 0.
 /// Otherwise a NaN wins and the first one is reported. A row nothing is found
 /// in is empty and reports the seed at index 0, as the walk did.
+///
+/// The minimum where `min`, as the maximum of the values mirrored; see
+/// [`Mirror`].
 macro_rules! float_arg_rows {
-    ($name:ident, $ty:ty, $seed:expr, $better:tt, $fold:ident, $skip:ident) => {
+    ($name:ident, $ty:ty, $fold:ident, $skip:ident) => {
+        #[inline(never)]
         pub(crate) fn $name(
             input: &[$ty],
             values: &mut [$ty],
             indices: &mut [i64],
             dim_size: usize,
             nan_aware: bool,
+            min: bool,
         ) {
+            let mask = <$ty as Mirror>::mask(min);
             // The extremum of one contiguous run, its position relative to
             // the run; `None` when the run holds nothing to report.
             let run_arg = |run: &[$ty]| -> Option<($ty, usize)> {
                 let at = if nan_aware {
-                    let best = $skip(run);
+                    let best = $skip(run, mask);
                     locate_first(run, |v: $ty| v == best)
                 } else {
-                    let best = $fold(run);
+                    let best = $fold(run, mask);
                     if best.is_nan() {
                         locate_first(run, |v: $ty| v != v)
                     } else {
@@ -840,7 +938,11 @@ macro_rules! float_arg_rows {
                 };
                 at.map(|at| (run[at], at))
             };
-            let empty = if nan_aware { <$ty>::NAN } else { $seed };
+            let empty = if nan_aware {
+                <$ty>::NAN
+            } else {
+                <$ty>::LEAST.mirrored(mask)
+            };
 
             // A few very long rows: cut each into bands of `ARG_BAND_LEN`, so
             // the pool has something to share, and keep the first of the
@@ -855,14 +957,14 @@ macro_rules! float_arg_rows {
                     run_arg(&input[from..to]).map(|(v, at)| (v, band * ARG_BAND_LEN + at))
                 });
                 let beats = |v: $ty, best: $ty| {
+                    let wins = v.mirrored(mask) > best.mirrored(mask);
                     if nan_aware {
-                        v $better best
+                        wins
                     } else {
-                        (v != v && best == best) || v $better best
+                        (v != v && best == best) || wins
                     }
                 };
-                for (row, (value, index)) in values.iter_mut().zip(indices.iter_mut()).enumerate()
-                {
+                for (row, (value, index)) in values.iter_mut().zip(indices.iter_mut()).enumerate() {
                     let mut best: Option<($ty, usize)> = None;
                     for &found in winners[row * bands..(row + 1) * bands].iter().flatten() {
                         if best.is_none_or(|(b, _)| beats(found.0, b)) {
@@ -891,38 +993,8 @@ macro_rules! float_arg_rows {
     };
 }
 
-float_arg_rows!(
-    argmax_rows_f32,
-    f32,
-    f32::NEG_INFINITY,
-    >,
-    max_row_f32,
-    max_row_skip_f32
-);
-float_arg_rows!(
-    argmin_rows_f32,
-    f32,
-    f32::INFINITY,
-    <,
-    min_row_f32,
-    min_row_skip_f32
-);
-float_arg_rows!(
-    argmax_rows_f64,
-    f64,
-    f64::NEG_INFINITY,
-    >,
-    max_row_f64,
-    max_row_skip_f64
-);
-float_arg_rows!(
-    argmin_rows_f64,
-    f64,
-    f64::INFINITY,
-    <,
-    min_row_f64,
-    min_row_skip_f64
-);
+float_arg_rows!(arg_rows_f32, f32, extremum_row_f32, extremum_row_skip_f32);
+float_arg_rows!(arg_rows_f64, f64, extremum_row_f64, extremum_row_skip_f64);
 
 /// The extremum of each column of `outer` slabs of `(len, inner)` rows: the
 /// value-only reduction along any axis but the last, for a float dtype.
@@ -1154,7 +1226,7 @@ fn extremum_along_dim(
     let is_max = which == Extremum::Max;
 
     macro_rules! float_arm {
-        ($accessor:ident, $mut_accessor:ident, $ty:ty, $tyname:literal, $row_max:ident, $row_min:ident) => {{
+        ($accessor:ident, $mut_accessor:ident, $ty:ty, $tyname:literal, $row:ident) => {{
             let input = tensor.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error(concat!("Failed to get ", $tyname, " slice"))
             })?;
@@ -1174,11 +1246,11 @@ fn extremum_along_dim(
             // contiguous run and can go through the vectorized row fold rather
             // than the general strided walk.
             if layout.inner == 1 {
-                let dim_size = layout.dim_size;
+                let (dim_size, mask) = (layout.dim_size, <$ty as Mirror>::mask(!is_max));
                 par_out_chunks(output, outputs_per_task(dim_size), &|start, chunk| {
                     for (offset, out) in chunk.iter_mut().enumerate() {
                         let row = &input[(start + offset) * dim_size..][..dim_size];
-                        *out = if is_max { $row_max(row) } else { $row_min(row) };
+                        *out = $row(row, mask);
                     }
                 });
             } else if layout.inner > 1 {
@@ -1234,22 +1306,12 @@ fn extremum_along_dim(
     }
 
     match tensor.dtype() {
-        DataType::Float32 => float_arm!(
-            as_f32_slice,
-            as_f32_slice_mut,
-            f32,
-            "f32",
-            max_row_f32,
-            min_row_f32
-        ),
-        DataType::Float64 => float_arm!(
-            as_f64_slice,
-            as_f64_slice_mut,
-            f64,
-            "f64",
-            max_row_f64,
-            min_row_f64
-        ),
+        DataType::Float32 => {
+            float_arm!(as_f32_slice, as_f32_slice_mut, f32, "f32", extremum_row_f32)
+        }
+        DataType::Float64 => {
+            float_arm!(as_f64_slice, as_f64_slice_mut, f64, "f64", extremum_row_f64)
+        }
         DataType::Int32 => int_arm!(as_i32_slice, as_i32_slice_mut, i32, "i32"),
         DataType::Int64 => int_arm!(as_i64_slice, as_i64_slice_mut, i64, "i64"),
         DataType::Bool => {
