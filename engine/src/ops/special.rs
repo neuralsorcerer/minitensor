@@ -1604,23 +1604,63 @@ pub fn erfcx(tensor: &Tensor) -> Result<Tensor> {
 
 // --- erfinv ----------------------------------------------------------------
 
-/// The inverse of `erf` on `[-1, 1]`, infinite at the endpoints.
-///
-/// Outside that interval there is nothing to invert, and NaN says so. A
-/// float32 argument takes the estimate without the Newton step that float64
-/// needs, which changes no float32 answer and is four times faster; see
-/// [`crate::ops::gaussian::erf_inverse_estimate`].
-const ERFINV: UnitKernel = {
-    fn narrow(x: f32, _p: UnitParams<f32>) -> f32 {
-        erf_inverse_estimate(f64::from(x)) as f32
+/// The inverse of `erf` over a whole tensor, infinite at `±1` and NaN past
+/// them, each value the float nearest the exact one: in float64 by
+/// `Activation::Erfinv` -- one Newton step on `erf` from AS241's estimate,
+/// its residual a pair, settled by a bound and in whole numbers where the
+/// bound cannot say -- and in float32 AS241's estimate, within some four
+/// float64 ulps, narrowed once, and beside a float32 halfway point the exact
+/// value's float32. The estimate and a float64 Newton step, and in float32
+/// the estimate alone, left a sixth of the float64 values an ulp out.
+fn erfinv_values(tensor: &Tensor) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::{activation_value_f32, activation_values};
+    use crate::ops::map::{outputs_per_task, par_out_chunks};
+    let missing = || MinitensorError::internal_error("erfinv: dtype does not match the data");
+    let tensor = tensor.contiguous()?;
+    match tensor.dtype() {
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
+            let mut out = vec![0f32; input.len()];
+            par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
+                for (cell, &x) in block.iter_mut().zip(&input[offset..]) {
+                    *cell =
+                        crate::ops::simd::narrowed_near(erf_inverse_estimate(f64::from(x)), || {
+                            activation_value_f32(x, Activation::Erfinv)
+                        });
+                }
+            });
+            Ok(TensorData::from_vec::<f32>(
+                out,
+                DataType::Float32,
+                tensor.device(),
+            ))
+        }
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
+            Ok(TensorData::from_vec::<f64>(
+                activation_values(input, Activation::Erfinv),
+                DataType::Float64,
+                tensor.device(),
+            ))
+        }
+        other => Err(MinitensorError::invalid_operation(format!(
+            "erfinv needs a floating-point tensor, got {other:?}"
+        ))),
     }
-    fn wide(x: f64, _p: UnitParams<f64>) -> f64 {
-        erf_inv(x)
-    }
-    (narrow, wide)
-};
-/// `d/dx erfinv(x) = (sqrt(pi) / 2) exp(erfinv(x)^2)`, from
-/// differentiating `erf(erfinv(x)) = x`.
+}
+
+unit_grad_kernel!(
+    /// `d/dx erfinv(x) = (sqrt(pi) / 2) exp(erfinv(x)^2)` times the incoming
+    /// gradient, `Activation::Erfinv`'s slope: a float64 gradient by the
+    /// pairs and the whole numbers, and a float32 one from [`erfinv_slope`]
+    /// in float64, within a few ulps, narrowed once and beside a float32
+    /// halfway point the exact product's float32.
+    ERFINV_D = Activation::Erfinv,
+    |x, g, _p| erfinv_slope(x, g, erf_inv)
+);
+
+/// `g d/dx erfinv(x)` in float64, within a few ulps: from differentiating
+/// `erf(erfinv(x)) = x`.
 ///
 /// `exp(y^2)` multiplies the relative error of `y` by `2 y^2`, so near the
 /// ends, where `y` is five or six, `erfinv`'s own ulp came out as thirty or
@@ -1628,18 +1668,6 @@ const ERFINV: UnitKernel = {
 /// `erfcx(y) / erfc(y)`, and `erfc(y)` is `1 - |x|`, which is exact there:
 /// `erfcx` changes with `y` only as `1/y` does, so `y`'s error passes
 /// through it unamplified. Below a half `y^2` is under a quarter.
-const ERFINV_D: UnitGradKernel = {
-    fn narrow(x: f32, g: f32, _p: UnitParams<f32>) -> f32 {
-        erfinv_slope(f64::from(x), f64::from(g), erf_inverse_estimate) as f32
-    }
-    fn wide(x: f64, g: f64, _p: UnitParams<f64>) -> f64 {
-        erfinv_slope(x, g, erf_inv)
-    }
-    (narrow, wide)
-};
-
-/// [`ERFINV_D`]'s body, with the inverse it is built on as a parameter: the
-/// float32 slope needs only the estimate, as the value does.
 #[inline(always)]
 fn erfinv_slope(x: f64, g: f64, inverse: impl Fn(f64) -> f64) -> f64 {
     let magnitude = x.abs();
@@ -1662,7 +1690,8 @@ pub fn erfinv(tensor: &Tensor) -> Result<Tensor> {
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
         return crate::ops::util::narrowed(tensor, erfinv(&widened));
     }
-    unary_unit_called(tensor, "erfinv", ERFINV, ERFINV_D, [0.0; 2])
+    let values = erfinv_values(tensor)?;
+    unary_unit_from_data_called(tensor, "erfinv", values, ERFINV_D, [0.0; 2])
 }
 
 #[cfg(test)]
@@ -2614,6 +2643,27 @@ mod tests {
             1e-7,
             "against central differences",
         );
+    }
+
+    /// The float32 values narrow AS241's estimate against the halfway check's
+    /// slack of 1024 float64 ulps: across the float32 inputs from zero to
+    /// one, every 4093rd of them, it stays within 16 of the nearest float64.
+    #[test]
+    fn erfinv_estimate_is_within_the_float32_slack() {
+        let inputs: Vec<f64> = (0..0x3f80_0000u32)
+            .step_by(4093)
+            .map(|bits| f64::from(f32::from_bits(bits)))
+            .collect();
+        let nearest =
+            crate::ops::arithmetic::exact_sum::activation_values(&inputs, Activation::Erfinv);
+        for (&x, &want) in inputs.iter().zip(&nearest) {
+            let got = erf_inverse_estimate(x);
+            let apart = (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+            assert!(
+                apart <= 16,
+                "erfinv({x:e}): {got:e} is {apart} ulps from {want:e}"
+            );
+        }
     }
 
     #[test]

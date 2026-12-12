@@ -109,6 +109,8 @@ pub(crate) enum Activation {
     Logit,
     /// `sin(π x) / (π x)`, one at zero.
     Sinc,
+    /// The inverse of `erf` on `[-1, 1]`, infinite at the ends.
+    Erfinv,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -181,6 +183,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Cbrt => cbrt_value::<FMA>(x),
         Activation::Logit => logit_value::<FMA>(x),
         Activation::Sinc => sinc_value::<FMA>(x),
+        Activation::Erfinv => erfinv_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -1324,6 +1327,10 @@ fn sinc_slope_at<const FMA: bool>(x: f64, g: f64) -> f64 {
 mod cube;
 use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
 
+#[path = "exact_erfinv.rs"]
+mod inverse_erf;
+use inverse_erf::{erfinv_slope, erfinv_value, exact_erfinv, exact_erfinv_slope};
+
 #[path = "exact_pow.rs"]
 mod power;
 use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
@@ -1972,6 +1979,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         }
         Activation::Logit => exact_logit(x, round),
         Activation::Sinc => exact_sinc(x, round),
+        Activation::Erfinv => exact_erfinv(x, round),
     }
 }
 
@@ -2018,12 +2026,19 @@ fn gauss_ratio_wide(m: f64, slope: bool, l: usize) -> Wide {
 /// 27.4, after some 3000 roundings each below 2^-64(l - 1) of its result,
 /// and the exponential's and the constant's.
 fn erf_wide(m: f64, l: usize) -> Wide {
-    let square = Wide::of(m).times(&Wide::of(m), l + 1);
+    erf_wide_at(&Wide::of(m), m, l)
+}
+
+/// [`erf_wide`] of a number `m` that need not be a float, near the float
+/// `near`, which places the exponential's reduction and where the series
+/// may stop: a halfway point between two floats, for `erfinv`.
+fn erf_wide_at(m: &Wide, near: f64, l: usize) -> Wide {
+    let square = m.times(m, l + 1);
     let mut twice = square.clone();
     twice.e += 1;
-    let mut value = exp_neg(&square, m * m, l)
-        .times(&gauss_sum_wide(&twice, 2.0 * m * m, l), l)
-        .times(&Wide::of(m), l)
+    let mut value = exp_neg(&square, near * near, l)
+        .times(&gauss_sum_wide(&twice, 2.0 * near * near, l), l)
+        .times(m, l)
         .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
     value.e += 1;
     value
@@ -2286,6 +2301,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Cbrt => cbrt_slope::<FMA>(x, g),
         Activation::Logit => logit_slope::<FMA>(x, g),
         Activation::Sinc => sinc_slope::<FMA>(x, g),
+        Activation::Erfinv => erfinv_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3181,6 +3197,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         }
         Activation::Cbrt => exact_cbrt_slope(x, g, round),
         Activation::Sinc => exact_sinc_slope(x, g, round),
+        Activation::Erfinv => exact_erfinv_slope(x, g, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3432,7 +3449,19 @@ mod tests {
             1e-200,
             2.5e15 + 0.5,
         ];
-        let cases: [(Activation, &[f64]); 33] = [
+        let inverses = [
+            0.3,
+            -0.5,
+            0.9,
+            -0.999,
+            0.999_977_909_503_001_4,
+            1.0 - power_of_two(-53),
+            1e-5,
+            -1e-300,
+            5e-324,
+            0.0,
+        ];
+        let cases: [(Activation, &[f64]); 34] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3475,6 +3504,7 @@ mod tests {
             (Activation::Cbrt, &roots),
             (Activation::Logit, &odds),
             (Activation::Sinc, &waves),
+            (Activation::Erfinv, &inverses),
         ];
         let gradients = [
             f64::MAX,
@@ -3519,6 +3549,56 @@ mod tests {
             assert!(left.abs() <= 2f64.powi(-104), "1/{k}: {left:e}");
             assert!(reciprocal.1.abs() <= reciprocal.0 * 2f64.powi(-53));
         }
+    }
+
+    /// `erfinv` from its pairs, in both builds, is the whole numbers' value:
+    /// either side of 3, where `erf`'s series gives way to `erfc`'s fraction,
+    /// beside one, either side of where it turns linear, and among the
+    /// subnormals.
+    #[test]
+    fn erfinv_values_are_the_whole_numbers_values() {
+        let xs = [
+            0.3,
+            -0.75,
+            0.5,
+            0.842_700_792_949_714_9,
+            0.999_977_909_503_001_4,
+            0.999_977_909_503_001_5,
+            0.9999,
+            1.0 - power_of_two(-53),
+            -(1.0 - power_of_two(-52)),
+            power_of_two(-499) * 1.5,
+            power_of_two(-500),
+            1e-300,
+            -5e-324,
+        ];
+        for x in xs {
+            let want = exact(x, Activation::Erfinv, nearest_f64);
+            let mut builds = vec![value::<false>(x, Activation::Erfinv)];
+            if super::super::fused() {
+                // SAFETY: the fused build runs only where the CPU has the
+                // fused multiply-add, which `fused` has seen.
+                builds.push(unsafe { fused_value(x, Activation::Erfinv) });
+            }
+            for got in builds {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "erfinv({x:e}) = {got:e}, wanted {want:e}"
+                );
+            }
+        }
+        for (x, want) in [
+            (0.0, 0.0f64),
+            (-0.0, -0.0),
+            (1.0, f64::INFINITY),
+            (-1.0, f64::NEG_INFINITY),
+        ] {
+            let got = value::<false>(x, Activation::Erfinv);
+            assert_eq!(got.to_bits(), want.to_bits(), "{x}");
+        }
+        assert!(value::<false>(1.5, Activation::Erfinv).is_nan());
+        assert!(value::<false>(f64::NAN, Activation::Erfinv).is_nan());
     }
 
     /// `sinc` from its pairs, in both builds, is the whole numbers' value:

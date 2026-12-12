@@ -2784,10 +2784,20 @@ assert row_std.shape == (2, 3)
   float64 that product is the float nearest the exact one.
 - `erfinv(input)` — the inverse of `erf` on `[-1, 1]`, infinite at the
   endpoints. Anything outside that interval gives NaN: `erf` never reaches
-  there, so nothing inverts to it. Its slope is `sqrt(pi)/2 exp(y**2)` for
-  `y = erfinv(x)`, taken from `|x| = 1/2` on as `sqrt(pi)/2 erfcx(y) / (1 - |x|)`,
-  the same value: the exponential multiplies the relative error of `y` by
-  `2 y**2`, and `erfcx` does not.
+  there, so nothing inverts to it. Each value is the float nearest its exact
+  value, in both dtypes: one Newton step on `erf(y) = |x|` from AS241's
+  estimate, its residual a pair -- `erf`'s series, or past `y = 3` `erfc`'s
+  fraction against `1 - |x|`, which is exact there -- settled by a bound on
+  what the step may lack; where the bound cannot say, the float whose
+  neighbouring halfway points have `erf` either side of `|x|`, each compared
+  in whole numbers. A float32 value is AS241's estimate narrowed once,
+  checked against the float32 halfway points. With the estimate and a
+  float64 Newton step a sixth of the float64 values were an ulp out. Its
+  slope, `sqrt(pi)/2 exp(y**2)` for `y = erfinv(x)`, times the incoming
+  gradient, is the float nearest its exact value too: from the pair `y`,
+  squared and exponentiated as a pair, and in whole numbers where that does
+  not settle. Formed from a float64 `y`, the exponential multiplied its
+  error by `2 y**2`, and half the float64 gradients were out.
 - `exp2(input)` — `2 ** x` from a base-2 exponential, not as
   `exp(x * log(2))`: in the input's own width that rounds the exponent before
   using it, which costs the last few bits of every answer and all of them for

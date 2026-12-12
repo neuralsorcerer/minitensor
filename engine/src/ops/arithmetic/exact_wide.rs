@@ -8,7 +8,7 @@
 //! the slopes whose pairs of floats may not say which value is nearest, and
 //! the exponentials and logarithms they take.
 
-use super::{Exact, Output, Total, product_error, product_of, shifted, subtract};
+use super::{Exact, Output, Total, at_least, product_error, product_of, shifted, subtract};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 
 /// `log 2`'s third float64, past [`LN_2`]'s two, which leave out 2^-164.
@@ -91,6 +91,19 @@ impl Wide {
             rest = current % u128::from(n);
         }
         Self::cut(m, self.e - 64 * pad as i64, l)
+    }
+
+    /// Whether it is larger than `other`: the higher leading bit, or at the
+    /// same one the first limb that differs, both aligned to the lower
+    /// power of two.
+    pub(super) fn exceeds(&self, other: &Self) -> bool {
+        if self.top() != other.top() {
+            return self.top() > other.top();
+        }
+        let base = self.e.min(other.e);
+        let a = shifted(&self.m, (self.e - base) as usize);
+        let b = shifted(&other.m, (other.e - base) as usize);
+        !at_least(&b, &a)
     }
 
     /// The sum, or with `minus` the difference from the larger `self`; a term
