@@ -126,6 +126,8 @@ pub(crate) enum Activation {
     Lgamma,
     /// `Γ'(x) / Γ(x)`, `lgamma`'s slope.
     Digamma,
+    /// `polygamma(order, x)`, the `order`-th derivative of `digamma`.
+    Polygamma { order: u32 },
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -206,6 +208,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Erfcx => erfcx_value::<FMA>(x),
         Activation::Lgamma => lgamma_value::<FMA>(x),
         Activation::Digamma => digamma_value::<FMA>(x),
+        Activation::Polygamma { order } => polygamma_value::<FMA>(order, x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -290,6 +293,11 @@ pub(crate) fn gamma_estimate(x: f64, g: f64, kind: Activation, slope: bool) -> f
         _ => Gamma::Trigamma,
     };
     gamma::estimate(x, g, which)
+}
+
+/// `g polygamma(order, x)` from the pairs unsettled, as [`gamma_estimate`].
+pub(crate) fn polygamma_estimate(order: u32, x: f64, g: f64) -> f64 {
+    gamma::polygamma_estimate(order, x, g)
 }
 
 /// `atan2(y, x)` of two float64s, the float nearest the exact angle: from
@@ -1395,7 +1403,10 @@ use scaled_erfc::{erfcx_slope, erfcx_value, exact_erfcx, exact_erfcx_slope};
 
 #[path = "exact_gamma.rs"]
 mod gamma;
-use gamma::{Gamma, digamma_slope, digamma_value, exact_gamma, lgamma_slope, lgamma_value};
+use gamma::{
+    Gamma, digamma_slope, digamma_value, exact_gamma, exact_polygamma, lgamma_slope, lgamma_value,
+    polygamma_slope, polygamma_value,
+};
 
 #[path = "exact_pow.rs"]
 mod power;
@@ -2074,6 +2085,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Erfcx => exact_erfcx(x, round),
         Activation::Lgamma => exact_gamma(x, 1.0, Gamma::Log, round),
         Activation::Digamma => exact_gamma(x, 1.0, Gamma::Psi, round),
+        Activation::Polygamma { order } => exact_polygamma(order, x, 1.0, round),
     }
 }
 
@@ -2408,6 +2420,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Erfcx => erfcx_slope::<FMA>(x, g),
         Activation::Lgamma => lgamma_slope::<FMA>(x, g),
         Activation::Digamma => digamma_slope::<FMA>(x, g),
+        Activation::Polygamma { order } => polygamma_slope::<FMA>(order, x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3311,6 +3324,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Erfcx => exact_erfcx_slope(x, g, round),
         Activation::Lgamma => exact_gamma(x, g, Gamma::Psi, round),
         Activation::Digamma => exact_gamma(x, g, Gamma::Trigamma, round),
+        Activation::Polygamma { order } => exact_polygamma(order + 1, x, g, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3609,7 +3623,8 @@ mod tests {
             -1e-300,
             5e-324,
         ];
-        let cases: [(Activation, &[f64]); 41] = [
+        let polygammas = [0.001, 0.5, 3.3, 55.9, 56.1, 1e10, 1e300, 5e-324];
+        let cases: [(Activation, &[f64]); 43] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3660,6 +3675,8 @@ mod tests {
             (Activation::Erfcx, &erfcxs),
             (Activation::Lgamma, &gammas),
             (Activation::Digamma, &gammas),
+            (Activation::Polygamma { order: 2 }, &polygammas),
+            (Activation::Polygamma { order: 9 }, &polygammas),
         ];
         let gradients = [
             f64::MAX,
@@ -3813,6 +3830,36 @@ mod tests {
                         got.to_bits(),
                         want.to_bits(),
                         "{kind:?}({x:e}) = {got:e}, wanted {want:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `polygamma` of orders from two from its pairs, in both builds, is the
+    /// whole numbers' value: either side of where the pairs' sum gives way to
+    /// the series alone, at the highest order, and where the value leaves the
+    /// floats' range at both ends.
+    #[test]
+    fn polygamma_values_are_the_whole_numbers_values() {
+        let xs = [
+            0.001, 0.5, 1.0, 3.3, 55.9, 56.1, 389.9, 390.1, 1e10, 1e300, 5e-324,
+        ];
+        for order in [2, 3, 7, 30, 100, 169] {
+            let kind = Activation::Polygamma { order };
+            for x in xs {
+                let want = exact(x, kind, nearest_f64);
+                let mut builds = vec![value::<false>(x, kind)];
+                if super::super::fused() {
+                    // SAFETY: the fused build runs only where the CPU has the
+                    // fused multiply-add, which `fused` has seen.
+                    builds.push(unsafe { fused_value(x, kind) });
+                }
+                for got in builds {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "polygamma({order}, {x:e}) = {got:e}, wanted {want:e}"
                     );
                 }
             }

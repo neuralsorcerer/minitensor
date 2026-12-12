@@ -95,7 +95,7 @@ pub(crate) fn activation_chain_grad(
 }
 
 /// The units whose float64 slope [`activation_slopes`] rounds once.
-fn exact_unit(name: &str) -> Option<Activation> {
+fn exact_unit(name: &str, params: UnitParams<f64>) -> Option<Activation> {
     match name {
         "mish" => Some(Activation::Mish),
         "logsigmoid" => Some(Activation::LogSigmoid),
@@ -112,6 +112,9 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "erfcx" => Some(Activation::Erfcx),
         "lgamma" => Some(Activation::Lgamma),
         "digamma" => Some(Activation::Digamma),
+        "polygamma" => Some(Activation::Polygamma {
+            order: params[0] as u32,
+        }),
         _ => None,
     }
 }
@@ -426,7 +429,7 @@ where
 {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         if self.input.dtype() == DataType::Float64
-            && let Some(kind) = exact_unit(self.name)
+            && let Some(kind) = exact_unit(self.name, self.params)
         {
             let eps = self.params[0];
             let grad = if kind == Activation::Logit && !eps.is_nan() {

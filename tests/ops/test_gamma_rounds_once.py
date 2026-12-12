@@ -105,9 +105,34 @@ def _reference(kind, x):
         return total + sum(1 / (s * s) for s in steps)
 
 
+def _zeta(s, x):
+    """``zeta(s, x)`` of a positive float in 80-digit decimals: the sum to
+    past ``2s + 60``, and the Euler-Maclaurin series there."""
+    with localcontext() as context:
+        context.prec = 80
+        x = Decimal(x)
+        n = max(0, math.ceil(2 * s + 60 - float(x)))
+        w = x + n
+        total = sum(1 / (x + k) ** s for k in range(n))
+        total += 1 / (w ** (s - 1) * (s - 1)) + 1 / (2 * w**s)
+        rising = Decimal(s)
+        for j in range(1, 30):
+            total += _dec(B[j] / math.factorial(2 * j)) * rising / w ** (s + 2 * j - 1)
+            rising *= (s + 2 * j - 1) * (s + 2 * j)
+        return total
+
+
+def _polygamma(n, x):
+    """``polygamma(n, x) = (-1)^(n+1) n! zeta(n + 1, x)`` in decimals."""
+    with localcontext() as context:
+        context.prec = 80
+        return (-1) ** (n + 1) * math.factorial(n) * _zeta(n + 1, x)
+
+
 def _nearest_f32(value):
     """The float32 nearest a decimal, a tie to the even one."""
-    a = np.float32(float(value))
+    with np.errstate(over="ignore"):
+        a = np.float32(float(value))
     if not np.isfinite(a):
         return a
     below = Decimal(float(a))
@@ -252,3 +277,34 @@ def test_int32_arguments_round_once():
     for k, value in zip(n, got.numpy()):
         want = _nearest_f32(_reference("lgamma", float(k)))
         assert value.view(np.uint32) == want.view(np.uint32), (int(k), value, want)
+
+
+POLYGAMMA_POINTS = [1e-5, 0.3, 1.0, 2.5, 7.75, 55.9, 56.1, 140.0, 1e6, 3.5e10]
+
+
+@pytest.mark.parametrize("order", [2, 3, 6, 17, 60, 169])
+def test_polygamma_values_and_gradients_are_the_nearest_floats(order):
+    t = mt.Tensor(np.array(POLYGAMMA_POINTS), dtype="float64", requires_grad=True)
+    out = mt.polygamma(order, t)
+    gs = [1.0, -2.5, 3e-100, 7e99, -0.75]
+    g = [gs[i % len(gs)] for i in range(len(POLYGAMMA_POINTS))]
+    out.backward(mt.Tensor(np.array(g), dtype="float64"))
+    values, grads = out.detach().numpy(), t.grad.numpy()
+    for x, gi, value, grad in zip(POLYGAMMA_POINTS, g, values, grads):
+        want = float(_polygamma(order, x))
+        assert value == want, f"polygamma({order}, {x!r}) = {value!r}, wanted {want!r}"
+        want = float(Decimal(gi) * _polygamma(order + 1, x))
+        assert (
+            grad == want
+        ), f"d polygamma({order}, {x!r}) * {gi} = {grad!r}, wanted {want!r}"
+
+
+@pytest.mark.parametrize("order", [2, 5, 30])
+def test_float32_polygamma_is_the_nearest_float32(order):
+    xs = np.array(POLYGAMMA_POINTS, dtype=np.float32)
+    got = mt.polygamma(order, mt.Tensor(xs, dtype="float32")).numpy()
+    for x, value in zip(xs, got):
+        want = _nearest_f32(_polygamma(order, float(x)))
+        assert value.view(np.uint32) == want.view(
+            np.uint32
+        ), f"polygamma({order}, {float(x)!r}) = {value!r}, wanted {want!r}"

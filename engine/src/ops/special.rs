@@ -26,7 +26,9 @@ use crate::{
         UnitGradKernel, UnitKernel, UnitParams, unary_unit_called, unary_unit_from_data_called,
         unit_grad_kernel, unit_kernel,
     },
-    ops::arithmetic::exact_sum::{Activation, bessel_slope_estimate, gamma_estimate},
+    ops::arithmetic::exact_sum::{
+        Activation, bessel_slope_estimate, gamma_estimate, polygamma_estimate,
+    },
     tensor::{DataType, Tensor},
 };
 use libm::erfc;
@@ -36,49 +38,6 @@ use libm::erfc;
 // truncated-normal sampler.
 use crate::ops::gaussian::{erf_inverse as erf_inv, erf_inverse_estimate};
 use std::f64::consts::{FRAC_2_SQRT_PI, LN_2};
-
-/// Defines a [`UnitKernel`] from a single `f64` body, with the `f32` arm
-/// widening, evaluating there, and rounding once at the end.
-///
-/// The functions below that reach for this one are the ones whose kernel comes
-/// from a library that only offers `f64`. Rounding a correctly-rounded `f64`
-/// answer down to `f32` is within half an ulp of the `f32` answer, which is
-/// better than a native `f32` implementation of a special function usually
-/// manages, so this is the accurate arm rather than a fallback.
-macro_rules! wide_kernel {
-    ($(#[$meta:meta])* $name:ident, |$x:pat_param, $p:pat_param| $body:expr) => {
-        $(#[$meta])*
-        const $name: UnitKernel = {
-            #[inline(always)]
-            fn wide($x: f64, $p: UnitParams<f64>) -> f64 {
-                $body
-            }
-            #[inline(always)]
-            fn narrow(x: f32, p: UnitParams<f32>) -> f32 {
-                wide(x as f64, [p[0] as f64, p[1] as f64]) as f32
-            }
-            (narrow, wide)
-        };
-    };
-}
-
-/// [`wide_kernel!`] for a chain rule, which also takes the incoming gradient.
-macro_rules! wide_grad_kernel {
-    ($(#[$meta:meta])* $name:ident, |$x:pat_param, $g:pat_param, $p:pat_param| $body:expr) => {
-        $(#[$meta])*
-        const $name: UnitGradKernel = {
-            #[inline(always)]
-            fn wide($x: f64, $g: f64, $p: UnitParams<f64>) -> f64 {
-                $body
-            }
-            #[inline(always)]
-            fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
-                wide(x as f64, g as f64, [p[0] as f64, p[1] as f64]) as f32
-            }
-            (narrow, wide)
-        };
-    };
-}
 
 // --- cbrt ------------------------------------------------------------------
 
@@ -393,132 +352,6 @@ unit_grad_kernel!(
     |x, g, _p| gamma_estimate(x, g, Activation::Digamma, true)
 );
 
-/// The Bernoulli numbers `B_2j` for `j = 1..=7`, which are the coefficients of
-/// the Euler-Maclaurin expansion below and the only constants it needs.
-const BERNOULLI: [f64; 7] = [
-    1.0 / 6.0,
-    -1.0 / 30.0,
-    1.0 / 42.0,
-    -1.0 / 30.0,
-    5.0 / 66.0,
-    -691.0 / 2730.0,
-    7.0 / 6.0,
-];
-
-/// Where the recurrence stops and the expansion below takes over, for a zeta
-/// of order `s`.
-///
-/// Where the first term the expansion drops falls under 2^-56 of its leading
-/// one, from 12.9 at order two to 201 at order a hundred. The expansion's
-/// terms carry a rising factorial in `s`, so the argument has to lead the
-/// order; `s + 7`, which this was, left that term at 1e-13 for order eleven,
-/// 600 ulps of `polygamma(10, x)`.
-fn expansion_threshold(s: f64) -> f64 {
-    2.0 * s + 12.0
-}
-
-/// `zeta(s, a)` divided by `a^-s`, for an `a` already large enough, by
-/// Euler-Maclaurin.
-///
-/// The expansion is
-/// `a^(1-s)/(s-1) + 1/(2 a^s) + sum_j B_2j/(2j)! (s)_(2j-1) a^-(s+2j-1)`,
-/// where `(s)_m` is the rising factorial. Dividing it by the scale of its
-/// leading term leaves every term of order one, which is the point: at a high
-/// order, `a^-s` underflows long before the answer does, and the factorial in
-/// front of it would have restored the scale had there been anything left to
-/// restore. Kept apart, the two are combined in the exponent instead.
-fn hurwitz_bracket(s: f64, a: f64) -> f64 {
-    let mut total = a / (s - 1.0) + 0.5;
-    let mut rising = s;
-    let mut factorial = 1.0;
-    for (index, bernoulli) in BERNOULLI.iter().enumerate() {
-        let two_j = 2.0 * (index as f64 + 1.0);
-        factorial *= two_j * (two_j - 1.0);
-        total += bernoulli / factorial * rising * a.powf(-(two_j - 1.0));
-        rising *= (s + two_j - 1.0) * (s + two_j);
-    }
-    total
-}
-
-/// `n!` for `n` up to 170, the last that is finite, as the double nearest it.
-///
-/// Built once, with each product's rounding carried: a hundred plain
-/// multiplications leave it several ulps out, and every `polygamma` element
-/// used to multiply it out again for itself.
-fn factorial(n: u32) -> f64 {
-    static TABLE: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = vec![1.0, 1.0];
-        let (mut high, mut low) = (1.0f64, 0.0f64);
-        for k in 2..=170u32 {
-            let k = f64::from(k);
-            let product = high * k;
-            // The rounding of `high * k`, exactly; `mul_add` cannot overflow
-            // where splitting the factors in halves would, near the top.
-            low = high.mul_add(k, -product) + low * k;
-            high = product;
-            table.push(high + low);
-        }
-        table
-    })[n as usize]
-}
-
-/// `polygamma(order, x)` for an order of one or more and a positive argument:
-/// `(-1)^(n+1) n! zeta(n + 1, x)`, by the recurrence up to
-/// [`expansion_threshold`] and the expansion past it, summed from the far end
-/// with every rounding carried.
-///
-/// Each term is `n! (x + k)^-s`, and three things about it decide the error.
-/// `x + k` rounds, and raised to the power that comes out `s` times over, so it
-/// is taken as a sum and the rounding it leaves, `hi + lo`, and the term is
-/// `hi^-s (1 - s lo / hi)`. The power is `powf`, rounded about once. And `n!`
-/// goes in as `(n! hi^(-s/2)) hi^(-s/2)`, which underflows only where the
-/// answer does: `hi^-s` alone vanishes long before `n! hi^-s`.
-///
-/// What this replaced scaled every term by `|x|^-s` and restored the scale as
-/// `exp(lgamma(s) - s ln x)`. The ratios in the sum carried their rounding `s`
-/// times and the exponential its argument's, and between them `polygamma` was
-/// 27 ulps out at order three and 600 at order ten; it is now within four.
-fn polygamma_series(order: u32, x: f64) -> f64 {
-    let sign = if order.is_multiple_of(2) { -1.0 } else { 1.0 };
-    let s = f64::from(order + 1);
-    let factorial = factorial(order);
-    let threshold = expansion_threshold(s);
-    let steps = if x < threshold {
-        (threshold - x).ceil()
-    } else {
-        0.0
-    };
-    // `n! (x + k)^-s`, times `scale` before the second half of the power.
-    // The tail's scale is the expansion's bracket, near `x / (s - 1)` and so
-    // large exactly where the power is small: applied after it, the product
-    // went subnormal first and came back 1e-7 out from 5.8e-308.
-    let term = |k: f64, scale: f64| {
-        let hi = x + k;
-        let back = hi - x;
-        let lo = (x - (hi - back)) + (k - back);
-        let half = hi.powf(-0.5 * s);
-        ((factorial * half) * scale) * half * (1.0 - s * lo / hi)
-    };
-    let mut total = term(steps, hurwitz_bracket(s, x + steps));
-    let mut carried = 0.0;
-    let mut k = steps - 1.0;
-    while k >= 0.0 {
-        let next = term(k, 1.0);
-        let sum = total + next;
-        let back = sum - total;
-        carried += (total - (sum - back)) + (next - back);
-        total = sum;
-        k -= 1.0;
-    }
-    // An infinite answer -- `x` so small its first term overflows -- is the
-    // answer, and its compensation `inf - inf`.
-    if total.is_infinite() {
-        return sign * total;
-    }
-    sign * (total + carried)
-}
-
 /// The largest order this can carry.
 ///
 /// `polygamma` is `(-1)^(n+1) n! zeta(n + 1, x)`, so the factorial has to be
@@ -526,56 +359,6 @@ fn polygamma_series(order: u32, x: f64) -> f64 {
 /// `170!` is the last that fits a double, so `169` is the last order whose
 /// derivative is still computable.
 pub const POLYGAMMA_MAX_ORDER: u32 = 169;
-
-/// `polygamma(order, x)`, the `order`-th derivative of [`digamma`].
-///
-/// `(-1)^(n+1) n! zeta(n + 1, x)`, with the Hurwitz zeta split the way every
-/// implementation splits it: walk the argument up by the recurrence until the
-/// asymptotic expansion has converged, then evaluate it there.
-///
-/// Orders zero and one are `digamma` and `trigamma`, each the float nearest
-/// its exact value, by routes that also hold below zero.
-fn polygamma_scalar(order: u32, x: f64) -> f64 {
-    use crate::ops::arithmetic::exact_sum::{activation_slopes, activation_values};
-    match order {
-        0 => return activation_values(&[x], Activation::Digamma)[0],
-        1 => return activation_slopes(&[x], &[1.0], Activation::Digamma)[0],
-        _ => {}
-    }
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    // The sign is the one the limit takes from the right, which is what
-    // `digamma` and `trigamma` already answer at their own poles.
-    let sign = if order.is_multiple_of(2) { -1.0 } else { 1.0 };
-    if x == 0.0 {
-        // Locally `(-1)^(n+1) n! / x^(n+1)`: an even order is an odd power of
-        // `x`, whose sign the signed zero carries; an odd order is an even
-        // power, the same infinity from either side.
-        let side = if order.is_multiple_of(2) && x.is_sign_negative() {
-            -1.0
-        } else {
-            1.0
-        };
-        return side * sign * f64::INFINITY;
-    }
-    if x < 0.0 {
-        // Above order one the negative half is not computed, and NaN says so
-        // rather than returning digits that are not there. Walking the
-        // recurrence up from a negative argument sums terms that are enormous
-        // beside the answer and alternate in sign: at order six and `x = -10.5`
-        // that already costs eight digits, and by `x = -100.5` there is nothing
-        // left. What avoids it is the reflection formula, and for a general
-        // order that needs the `n`-th derivative of the cotangent -- a
-        // polynomial in `cot(pi x)` whose coefficients overflow well before the
-        // orders here do.
-        //
-        // Orders zero and one keep the whole line, because `digamma` and
-        // `trigamma` reach it by routes this one does not have.
-        return f64::NAN;
-    }
-    polygamma_series(order, x)
-}
 
 /// `log |gamma(input)|`, element-wise, each value the float nearest the
 /// exact one: see [`rounded_values`], the float32 values narrowed from the
@@ -602,13 +385,14 @@ pub fn digamma(tensor: &Tensor) -> Result<Tensor> {
     )
 }
 
-/// `trigamma` of each element of a floating-point tensor, the float nearest
-/// the exact value: `digamma`'s slope at a unit gradient, which
-/// `activation_slopes` rounds once, and a float32 narrowed from the pairs
-/// unsettled.
-fn trigamma_values(tensor: &Tensor) -> Result<TensorData> {
-    use crate::ops::arithmetic::exact_sum::{activation_slope_f32, activation_slopes};
+/// `polygamma(order, x)` of each element of a floating-point tensor, the
+/// float nearest the exact value: a float64 rounded once by
+/// `activation_values`, and a float32 narrowed once from the pairs
+/// unsettled, in whole numbers beside a float32 halfway point.
+fn polygamma_values(tensor: &Tensor, order: u32) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::{activation_value_f32, activation_values};
     use crate::ops::map::{outputs_per_task, par_out_chunks};
+    let kind = Activation::Polygamma { order };
     let missing = || MinitensorError::internal_error("dtype does not match the data");
     let tensor = tensor.contiguous()?;
     match tensor.dtype() {
@@ -617,10 +401,8 @@ fn trigamma_values(tensor: &Tensor) -> Result<TensorData> {
             let mut out = vec![0f32; input.len()];
             par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
                 for (cell, &x) in block.iter_mut().zip(&input[offset..]) {
-                    let wide = gamma_estimate(f64::from(x), 1.0, Activation::Digamma, true);
-                    *cell = crate::ops::simd::narrowed_near(wide, || {
-                        activation_slope_f32(x, 1.0, Activation::Digamma)
-                    });
+                    let wide = polygamma_estimate(order, f64::from(x), 1.0);
+                    *cell = crate::ops::simd::narrowed_near(wide, || activation_value_f32(x, kind));
                 }
             });
             Ok(TensorData::from_vec::<f32>(
@@ -631,9 +413,8 @@ fn trigamma_values(tensor: &Tensor) -> Result<TensorData> {
         }
         DataType::Float64 => {
             let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
-            let ones = vec![1.0; input.len()];
             Ok(TensorData::from_vec::<f64>(
-                activation_slopes(input, &ones, Activation::Digamma),
+                activation_values(input, kind),
                 DataType::Float64,
                 tensor.device(),
             ))
@@ -644,20 +425,33 @@ fn trigamma_values(tensor: &Tensor) -> Result<TensorData> {
     }
 }
 
-wide_kernel!(
-    /// `polygamma(order, x)`, with the order carried as a parameter.
-    POLYGAMMA,
-    |x, p| polygamma_scalar(p[0] as u32, x)
-);
-wide_grad_kernel!(
-    /// `d/dx polygamma(n, x) = polygamma(n + 1, x)`.
-    ///
-    /// The derivative of a polygamma is the next one, so the chain rule needs
-    /// no second formula and no finite difference -- which is also why the
-    /// order is capped one below where the factorial stops fitting.
-    POLYGAMMA_D,
-    |x, g, p| g * polygamma_scalar(p[0] as u32 + 1, x)
-);
+/// `d/dx polygamma(n, x) = polygamma(n + 1, x)` times the incoming gradient,
+/// the order carried as a parameter.
+///
+/// The derivative of a polygamma is the next one, so the chain rule needs no
+/// second formula and no finite difference -- which is also why the order is
+/// capped one below where the factorial stops fitting. A float64 product is
+/// rounded once by `activation_slopes`, through the autograd's exact route;
+/// a float32 one narrowed once from the pairs unsettled, in whole numbers
+/// beside a float32 halfway point.
+const POLYGAMMA_D: UnitGradKernel = {
+    fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
+        let order = p[0] as u32;
+        let wide = polygamma_estimate(order + 1, f64::from(x), f64::from(g));
+        crate::ops::simd::narrowed_near(wide, || {
+            crate::ops::arithmetic::exact_sum::activation_slope_f32(
+                x,
+                g,
+                Activation::Polygamma { order },
+            )
+        })
+    }
+    fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
+        let kind = Activation::Polygamma { order: p[0] as u32 };
+        crate::ops::arithmetic::exact_sum::activation_slopes(&[x], &[g], kind)[0]
+    }
+    (narrow, wide)
+};
 
 /// `polygamma(order, input)`, the `order`-th derivative of `digamma`.
 ///
@@ -675,22 +469,19 @@ pub fn polygamma(order: i64, tensor: &Tensor) -> Result<Tensor> {
              double, got {order}"
         )));
     }
-    // Orders zero and one are `digamma` and `trigamma`, each the float
-    // nearest its exact value; their gradients are the next order's.
-    match order {
-        0 if tensor.dtype().is_float() => digamma(tensor),
-        1 => {
-            let values = trigamma_values(tensor)?;
-            unary_unit_from_data_called(tensor, "polygamma", values, POLYGAMMA_D, [1.0, 0.0])
-        }
-        _ => unary_unit_called(
-            tensor,
-            "polygamma",
-            POLYGAMMA,
-            POLYGAMMA_D,
-            [order as f64, 0.0],
-        ),
+    // Order zero is `digamma` itself, its gradient `trigamma`'s.
+    if order == 0 && tensor.dtype().is_float() {
+        return digamma(tensor);
     }
+    let order = order as u32;
+    let values = polygamma_values(tensor, order)?;
+    unary_unit_from_data_called(
+        tensor,
+        "polygamma",
+        values,
+        POLYGAMMA_D,
+        [f64::from(order), 0.0],
+    )
 }
 
 // --- the modified Bessel functions of the first kind ------------------------
@@ -1284,6 +1075,10 @@ mod tests {
 
     fn trigamma_of(x: f64) -> f64 {
         activation_slopes(&[x], &[1.0], Activation::Digamma)[0]
+    }
+
+    fn polygamma_of(order: u32, x: f64) -> f64 {
+        activation_values(&[x], Activation::Polygamma { order })[0]
     }
     use crate::test_support::vector;
     use crate::{
@@ -2079,19 +1874,19 @@ mod tests {
     fn polygamma_agrees_with_the_two_orders_that_have_their_own_route() {
         // Orders 0 and 1 are `digamma` and `trigamma`; the general path has to
         // be the same function, or the family has a seam in it.
-        for &x in &[0.25_f64, 0.5, 1.0, 2.5, 7.0, 40.0] {
-            assert_eq!(polygamma_scalar(0, x), digamma_of(x));
-            let want = trigamma_of(x);
-            assert!((polygamma_series(1, x) - want).abs() <= 1e-14 * want);
+        for &x in &[0.25_f64, 0.5, 1.0, 2.5, 7.0, 40.0, -2.5] {
+            assert_eq!(polygamma_of(0, x), digamma_of(x));
+            assert_eq!(polygamma_of(1, x), trigamma_of(x));
         }
     }
 
-    /// Orders and arguments where the scaled sum was tens to hundreds of ulps
-    /// out -- the middle of the range at high order, and the edge of
+    /// Orders and arguments where a scaled float64 sum was tens to hundreds
+    /// of ulps out -- the middle of the range at high order, and the edge of
     /// underflow, where the tail went subnormal before its bracket was
-    /// applied. References are 200-bit values at the doubles passed.
+    /// applied. References are the floats nearest 200-bit values at the
+    /// doubles passed.
     #[test]
-    fn polygamma_is_within_a_few_ulps_at_every_order() {
+    fn polygamma_is_the_nearest_float_at_every_order() {
         let cases = [
             (3, 12.0883, 0.0012804458934699784),
             (5, 9.5, 0.0004002927721168353),
@@ -2103,12 +1898,7 @@ mod tests {
             (169, 25.0, 9.573800601666352e+66),
         ];
         for (order, x, want) in cases {
-            let got: f64 = polygamma_scalar(order, x);
-            let ulps = (got - want).abs() / (want.abs() * f64::EPSILON / 2.0);
-            assert!(
-                ulps <= 8.0,
-                "polygamma({order}, {x}) = {got}, wanted {want} ({ulps} half-ulps)"
-            );
+            assert_eq!(polygamma_of(order, x), want, "polygamma({order}, {x})");
         }
     }
 
@@ -2116,12 +1906,10 @@ mod tests {
     fn polygamma_matches_its_closed_forms() {
         // `polygamma(n, 1) = (-1)^(n+1) n! zeta(n + 1)`, and the zeta values at
         // small integers are known exactly.
-        let zeta_3 = 1.202_056_903_159_594_3;
-        let zeta_4 = std::f64::consts::PI.powi(4) / 90.0;
-        let zeta_5 = 1.036_927_755_143_37;
-        assert!((polygamma_scalar(2, 1.0) - (-2.0 * zeta_3)).abs() < 1e-14);
-        assert!((polygamma_scalar(3, 1.0) - (6.0 * zeta_4)).abs() < 1e-13);
-        assert!((polygamma_scalar(4, 1.0) - (-24.0 * zeta_5)).abs() < 1e-12);
+        // The floats nearest `-2 zeta(3)`, `6 zeta(4)` and `-24 zeta(5)`.
+        assert_eq!(polygamma_of(2, 1.0), -2.404_113_806_319_188_5);
+        assert_eq!(polygamma_of(3, 1.0), 6.493_939_402_266_829);
+        assert_eq!(polygamma_of(4, 1.0), -24.886_266_123_440_88);
 
         // The recurrence, which the walk uses and so cannot itself be right by
         // accident: `polygamma(n, x + 1) = polygamma(n, x) + (-1)^n n! / x^(n+1)`.
@@ -2130,8 +1918,8 @@ mod tests {
             let sign = if order.is_multiple_of(2) { 1.0 } else { -1.0 };
             for &x in &[0.3_f64, 1.7, 5.5, 30.0] {
                 let term = factorial / x.powi(order as i32 + 1);
-                let stepped = polygamma_scalar(order, x + 1.0);
-                let expected = polygamma_scalar(order, x) + sign * term;
+                let stepped = polygamma_of(order, x + 1.0);
+                let expected = polygamma_of(order, x) + sign * term;
                 // The two sides of the recurrence cancel almost entirely for a
                 // small `x`, so the error that matters is measured against what
                 // cancelled rather than against the little that survived.
@@ -2147,27 +1935,27 @@ mod tests {
     fn polygamma_takes_the_sign_of_the_limit_from_the_right_at_a_pole() {
         // Which is what `digamma` and `trigamma` already answer at theirs, and
         // is the only sign the two sides agree on for an odd order.
-        assert_eq!(polygamma_scalar(2, 0.0), f64::NEG_INFINITY);
-        assert_eq!(polygamma_scalar(3, 0.0), f64::INFINITY);
-        assert_eq!(polygamma_scalar(0, 0.0), f64::NEG_INFINITY);
-        assert_eq!(polygamma_scalar(1, -1.0), f64::INFINITY);
-        assert!(polygamma_scalar(4, f64::NAN).is_nan());
+        assert_eq!(polygamma_of(2, 0.0), f64::NEG_INFINITY);
+        assert_eq!(polygamma_of(3, 0.0), f64::INFINITY);
+        assert_eq!(polygamma_of(0, 0.0), f64::NEG_INFINITY);
+        assert_eq!(polygamma_of(1, -1.0), f64::INFINITY);
+        assert!(polygamma_of(4, f64::NAN).is_nan());
     }
 
     #[test]
     fn above_order_one_the_negative_half_says_nan_rather_than_guessing() {
         for &x in &[-0.5_f64, -1.0, -10.5, -1.0e6] {
-            assert!(polygamma_scalar(2, x).is_nan(), "at {x}");
-            assert!(polygamma_scalar(7, x).is_nan(), "at {x}");
+            assert!(polygamma_of(2, x).is_nan(), "at {x}");
+            assert!(polygamma_of(7, x).is_nan(), "at {x}");
         }
         // Orders zero and one reach the negative half by routes the general one
         // does not have, and keep it.
         assert!(trigamma_of(-1.0e9 + 0.5).is_finite());
-        assert!(polygamma_scalar(1, -0.5).is_finite());
-        assert!(polygamma_scalar(0, -0.5).is_finite());
+        assert!(polygamma_of(1, -0.5).is_finite());
+        assert!(polygamma_of(0, -0.5).is_finite());
         // Zero itself is the pole, not the negative half.
-        assert_eq!(polygamma_scalar(2, 0.0), f64::NEG_INFINITY);
-        assert_eq!(polygamma_scalar(3, 0.0), f64::INFINITY);
+        assert_eq!(polygamma_of(2, 0.0), f64::NEG_INFINITY);
+        assert_eq!(polygamma_of(3, 0.0), f64::INFINITY);
     }
 
     #[test]
@@ -2176,8 +1964,8 @@ mod tests {
         assert!(polygamma(-1, &tensor).is_err());
         assert!(polygamma(POLYGAMMA_MAX_ORDER as i64 + 1, &tensor).is_err());
         // At the cap both the value and its derivative are still finite.
-        assert!(polygamma_scalar(POLYGAMMA_MAX_ORDER, 1.0).is_finite());
-        assert!(polygamma_scalar(POLYGAMMA_MAX_ORDER + 1, 1.0).is_finite());
+        assert!(polygamma_of(POLYGAMMA_MAX_ORDER, 1.0).is_finite());
+        assert!(polygamma_of(POLYGAMMA_MAX_ORDER + 1, 1.0).is_finite());
     }
 
     #[test]
@@ -2187,7 +1975,7 @@ mod tests {
         }
         let values = [0.4, 1.0, 2.5, 9.0];
         let analytic = gradient(second, &values);
-        let expected: Vec<f64> = values.iter().map(|&v| polygamma_scalar(3, v)).collect();
+        let expected: Vec<f64> = values.iter().map(|&v| polygamma_of(3, v)).collect();
         assert_close(&analytic, &expected, 1e-14, "polygamma gradient");
         assert_close(
             &analytic,

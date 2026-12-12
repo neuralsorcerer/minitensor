@@ -30,8 +30,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-use super::trig::alternating;
+use super::trig::{alternating, pair_of};
 use super::*;
 use crate::ops::arithmetic::extended::{PI, sin_cos_pi};
 
@@ -229,11 +230,12 @@ fn gamma_inner<const FMA: bool>(x: f64, which: Gamma) -> (Pair, i32, f64) {
             PAIR_ERROR,
         );
     }
-    let (value, size) = if x > 0.0 {
-        positive::<FMA>(x, which)
-    } else {
-        reflected::<FMA>(x, which)
-    };
+    // Below zero reflected to `-x`, its value at `-x` taken first: one copy
+    // of the recurrence and the series in each build.
+    let (mut value, mut size) = positive::<FMA>(x.abs(), which);
+    if x < 0.0 {
+        (value, size) = reflected::<FMA>(x, which, value, size);
+    }
     (value, 0, PAIR_ERROR * size / value.0.abs())
 }
 
@@ -337,13 +339,13 @@ fn positive<const FMA: bool>(y: f64, which: Gamma) -> (Pair, f64) {
 }
 
 /// `which` of a negative `x` from [`TINY`] down that is not a whole number,
-/// reflected to `-x`, as a pair, and the sum of the sizes of its terms.
+/// reflected to `-x`, given `rest`, its value at `-x`, and the sizes of the
+/// terms that adds, `size`: as a pair, and the sum of the sizes of its terms.
 #[inline(always)]
-fn reflected<const FMA: bool>(x: f64, which: Gamma) -> (Pair, f64) {
+fn reflected<const FMA: bool>(x: f64, which: Gamma, rest: Pair, size: f64) -> (Pair, f64) {
     // `x` less the nearest whole number is exact; `sin(πx)` and `cos(πx)`
     // are its own up to a sign that cancels in each use.
     let (sine, cosine) = sin_cos_pi::<FMA>(x - x.round());
-    let (rest, size) = positive::<FMA>(-x, which);
     match which {
         Gamma::Log => {
             // `log π - log |x sin(πx)| - lgamma(-x)`.
@@ -802,6 +804,322 @@ pub(super) fn exact_gamma(x: f64, g: f64, which: Gamma, round: Quotient) -> f64 
         };
     }
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| put_gamma(x, which, g, l, put);
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
+// --- polygamma ---------------------------------------------------------------
+
+/// `B_2j / (2j)!` for `j` from one, as pairs: the coefficients of the
+/// Euler-Maclaurin series of the Hurwitz zeta function, which fall by about
+/// `(2π)²` each.
+const EULER_MACLAURIN: [Pair; 24] = [
+    Pair(0.083_333_333_333_333_33, 4.625_929_269_271_485e-18),
+    Pair(-0.001_388_888_888_888_889, 5.300_543_954_373_577e-20),
+    Pair(3.306_878_306_878_307e-5, -2.230_071_928_855_766_5e-21),
+    Pair(-8.267_195_767_195_768e-7, 3.457_597_454_003_665e-23),
+    Pair(2.087_675_698_786_81e-8, -1.207_345_059_113_259_9e-24),
+    Pair(-5.284_190_138_687_493e-10, 3.517_096_671_929_869e-27),
+    Pair(1.338_253_653_068_467_9e-11, -2.828_354_019_907_999e-29),
+    Pair(-3.389_680_296_322_582_7e-13, -1.498_692_840_996_429_5e-29),
+    Pair(8.586_062_056_277_845e-15, -6.052_523_743_819_74e-31),
+    Pair(-2.174_868_698_558_062e-16, 4.961_617_782_549_996e-33),
+    Pair(5.509_002_828_360_229_5e-18, -1.498_271_521_944_99e-35),
+    Pair(-1.395_446_468_581_252_2e-19, -1.035_059_049_725_625_1e-35),
+    Pair(3.534_707_039_629_467e-21, 1.894_231_142_684_204e-37),
+    Pair(-8.953_517_427_037_546e-23, -5.728_752_743_153_026e-39),
+    Pair(2.267_952_452_337_683e-24, 1.304_345_846_261_956_3e-40),
+    Pair(-5.744_790_668_872_202e-26, 1.663_242_973_708_004e-43),
+    Pair(1.455_172_475_614_865e-27, -5.613_265_715_443_096e-44),
+    Pair(-3.685_994_940_665_310_3e-29, 1.077_825_641_355_419_7e-45),
+    Pair(9.336_734_257_095_045e-31, -3.934_797_021_073_187_7e-47),
+    Pair(-2.365_022_415_700_63e-32, 2.034_717_093_153_249_4e-49),
+    Pair(5.990_671_762_482_134e-34, 1.626_546_715_817_909_2e-50),
+    Pair(-1.517_454_884_468_290_3e-35, 5.493_014_407_946_745e-52),
+    Pair(3.843_758_125_454_189e-37, -3.685_053_096_067_968e-53),
+    Pair(-9.736_353_072_646_691e-39, 2.258_059_165_188_444e-55),
+];
+
+/// Past this the pairs take `zeta(s, x)` from its Euler-Maclaurin series:
+/// each term there is under `3.3 ((s + 2j) / (2π w))^2j` of the first, under
+/// 2^-112 within [`EULER_MACLAURIN`]'s coefficients.
+fn hurwitz_shift(s: f64) -> f64 {
+    2.0 * s + 50.0
+}
+
+/// `n! = F 2^E` for `n` up to 170, `F` from one to two as a pair: from the
+/// whole number exactly, taken once.
+fn factorial_pair(n: u32) -> (Pair, i32) {
+    static TABLE: OnceLock<Vec<(Pair, i32)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut product = Wide::of(1.0);
+        (0..=170u32)
+            .map(|k| {
+                if k > 1 {
+                    product = product.times(&Wide::of(f64::from(k)), 20);
+                }
+                let e = product.top() - 1;
+                let mut scaled = product.clone();
+                scaled.e -= e;
+                (pair_of(&scaled, false), e as i32)
+            })
+            .collect()
+    })[n as usize]
+}
+
+/// `b^n` for a pair `b` at most one and a whole `n` from one, by squaring:
+/// within some `2n 2^-104` of itself, `b`'s own error counted `n` times.
+#[inline(always)]
+fn power<const FMA: bool>(b: Pair, n: u32) -> Pair {
+    let (mut result, mut base, mut k) = (Pair(1.0, 0.0), b, n);
+    while k > 0 {
+        if k & 1 == 1 {
+            result = result.mul::<FMA>(base);
+        }
+        k >>= 1;
+        if k > 0 {
+            base = base.mul::<FMA>(base);
+        }
+    }
+    result
+}
+
+one_copy! {
+    /// See [`polygamma_inner`].
+    fn polygamma_parts = polygamma_inner(n: u32, x: f64) -> Option<(Pair, i32, f64)>
+}
+
+/// `(p, e, share)`: `polygamma(n, x) = (-1)^(n+1) n! zeta(n + 1, x)` as `p
+/// 2^e` within a relative `share` of it, for an order from two and a positive
+/// finite `x`. Below [`hurwitz_shift`] `zeta(s, x) x^s` is `Σ (x / (x +
+/// k))^s`, the first term one, to `w = x + N` past it, and there the
+/// Euler-Maclaurin series times `(x / w)^s`; past it `zeta(s, x) x^(s - 1)` is
+/// the series alone, `1/(s - 1) + 1/(2x) + ...`. Every term is positive but
+/// the series' alternating ones, which fall from a fraction of its first, so
+/// the bound is relative to the whole: the powers' `2s 2^-104`, and the
+/// rest. None where the series does not fall far enough within its
+/// coefficients, which past the shift it does.
+#[inline(always)]
+fn polygamma_inner<const FMA: bool>(n: u32, x: f64) -> Option<(Pair, i32, f64)> {
+    let s = f64::from(n + 1);
+    let target = hurwitz_shift(s);
+    let steps = if x < target { (target - x).ceil() } else { 0.0 };
+    let at = |k: f64| {
+        let (sum, error) = two_sum(x, k);
+        Pair(sum, error)
+    };
+    let w = at(steps);
+    let inverse = Pair(1.0, 0.0).div::<FMA>(w);
+    let square = inverse.mul::<FMA>(inverse);
+    // `w / (s - 1)`, and the series past its first two terms, `B_2j/(2j)!
+    // (s)_(2j-1) w^(1 - 2j)`, to where a term falls below 2^-112 of that.
+    let lead = w.div::<FMA>(Pair(s - 1.0, 0.0));
+    let (mut tail, mut rising, mut reach) = (Pair(0.0, 0.0), Pair(s, 0.0), inverse);
+    let mut fell = false;
+    for (index, &c) in EULER_MACLAURIN.iter().enumerate() {
+        let term = c.mul::<FMA>(rising).mul::<FMA>(reach);
+        if term.0.abs() < power_of_two(-112) * lead.0 {
+            fell = true;
+            break;
+        }
+        tail = tail.add(term);
+        let a = s + 2.0 * index as f64 + 1.0;
+        rising = rising.mul::<FMA>(Pair(a * (a + 1.0), 0.0));
+        reach = reach.mul::<FMA>(square);
+    }
+    if !fell {
+        return None;
+    }
+    let (m, e) = significand(x);
+    let (bracket, exponent, lifted) = if steps > 0.0 {
+        let mut total = Pair(0.0, 0.0);
+        let mut k = steps - 1.0;
+        while k >= 1.0 {
+            total = total.add(power::<FMA>(Pair(x, 0.0).div::<FMA>(at(k)), n + 1));
+            k -= 1.0;
+        }
+        let ratio = power::<FMA>(Pair(x, 0.0).mul::<FMA>(inverse), n + 1);
+        let rest = ratio.mul::<FMA>(lead.add(Pair(0.5, 0.0)).add(tail));
+        (
+            total.add(rest).add(Pair(1.0, 0.0)),
+            n + 1,
+            -(n as i32 + 1) * e,
+        )
+    } else {
+        let rest = Pair(0.5, 0.0).add(tail).mul::<FMA>(inverse);
+        let first = Pair(1.0, 0.0).div::<FMA>(Pair(s - 1.0, 0.0));
+        (first.add(rest), n, -(n as i32) * e)
+    };
+    // `n! x^-s` or `n! x^(1 - s)`, as `F m^-k 2^(E - k e)`.
+    let (factorial, big) = factorial_pair(n);
+    let scale = power::<FMA>(Pair(1.0, 0.0).div::<FMA>(Pair(m, 0.0)), exponent);
+    let p = factorial.mul::<FMA>(scale).mul::<FMA>(bracket);
+    let p = if n.is_multiple_of(2) { p.neg() } else { p };
+    Some((p, big + lifted, (s + 16.0) * power_of_two(-102)))
+}
+
+/// `polygamma(n, x)` for an order from two where it is not a sum of
+/// [`polygamma_parts`]: NaN at NaN and below zero, which this does not take;
+/// at zero the infinity of `(-1)^(n+1) n! / x^(n+1)` from the side the zero's
+/// sign names, and at `+inf` the zero it falls to.
+fn polygamma_special(n: u32, x: f64) -> Option<f64> {
+    let sign = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
+    if x.is_nan() || x < 0.0 {
+        return Some(f64::NAN);
+    }
+    if x == 0.0 {
+        let side = if n.is_multiple_of(2) && x.is_sign_negative() {
+            -1.0
+        } else {
+            1.0
+        };
+        return Some(side * sign * f64::INFINITY);
+    }
+    (x == f64::INFINITY).then_some(sign * 0.0)
+}
+
+/// `polygamma(order, x)` settled: `digamma` and `trigamma` at orders zero
+/// and one, and past them see [`polygamma_special`] and [`polygamma_parts`].
+#[inline(always)]
+pub(super) fn polygamma_value<const FMA: bool>(order: u32, x: f64) -> Option<f64> {
+    match order {
+        0 => digamma_value::<FMA>(x),
+        1 => digamma_slope::<FMA>(x, 1.0),
+        _ => {
+            if let Some(special) = polygamma_special(order, x) {
+                return Some(special);
+            }
+            let (p, e, share) = polygamma_parts::<FMA>(order, x)?;
+            settle_scaled(p, e, share)
+        }
+    }
+}
+
+/// `g` times the slope of `polygamma(order, x)`, `polygamma(order + 1, x)`,
+/// settled.
+#[inline(always)]
+pub(super) fn polygamma_slope<const FMA: bool>(order: u32, x: f64, g: f64) -> Option<f64> {
+    if order == 0 {
+        return digamma_slope::<FMA>(x, g);
+    }
+    let n = order + 1;
+    if let Some(special) = polygamma_special(n, x) {
+        return Some(g * special);
+    }
+    let (p, e, share) = polygamma_parts::<FMA>(n, x)?;
+    times_scaled::<FMA>(p, e, g, share)
+}
+
+/// `g polygamma(order, x)` from the pairs unsettled, as [`estimate`] takes
+/// `lgamma` and `digamma`: within 2^-50, or NaN.
+pub(super) fn polygamma_estimate(order: u32, x: f64, g: f64) -> f64 {
+    match order {
+        0 => return estimate(x, g, Gamma::Psi),
+        1 => return estimate(x, g, Gamma::Trigamma),
+        _ => {}
+    }
+    if let Some(special) = polygamma_special(order, x) {
+        return g * special;
+    }
+    let parts = if super::super::fused() || cfg!(target_arch = "aarch64") {
+        polygamma_parts::<true>(order, x)
+    } else {
+        polygamma_parts::<false>(order, x)
+    };
+    match parts {
+        Some((p, e, share)) if share <= power_of_two(-50) => {
+            let half = e / 2;
+            (p.0 + p.1) * g * power_of_two(half) * power_of_two(e - half)
+        }
+        _ => f64::NAN,
+    }
+}
+
+/// `b^n` for a positive `b` to `l` limbs, by squaring.
+fn wide_power(b: &Wide, n: u32, l: usize) -> Wide {
+    let (mut result, mut base, mut k) = (Wide::of(1.0), b.clone(), n);
+    while k > 0 {
+        if k & 1 == 1 {
+            result = result.times(&base, l);
+        }
+        k >>= 1;
+        if k > 0 {
+            base = base.times(&base, l);
+        }
+    }
+    result
+}
+
+/// `scale polygamma(n, x)` for an order from two and a positive finite `x`,
+/// to `put` at `l` limbs: `(-1)^(n+1) n!` times `Σ (x + k)^-s` to `w = x + N`
+/// and the Euler-Maclaurin series there, `w^(1-s)/(s - 1) + w^-s/2 + Σ
+/// |B_2j| (s)_(2j-1)/(2j)! w^(1-s-2j)`, its terms of each sign apart, past
+/// where at `l` limbs they fall below 2^-(64 l + 17) of the first within the
+/// Bernoulli numbers kept: under `3.3 ((s + 2j) / (2π w))^2j` of it, below a
+/// quarter's power for `w` from `2 (s + 2J) / π`.
+fn put_polygamma(n: u32, x: f64, scale: f64, l: usize, put: &mut Put<'_>) {
+    let s = n + 1;
+    let m = l + 1;
+    let sign = if n.is_multiple_of(2) { -scale } else { scale };
+    let size = [(scale.abs(), 0)];
+    let target =
+        (2.0 * f64::from(s + 2 * wide_terms(l) as u32) / std::f64::consts::PI).ceil() + 8.0;
+    let steps = if x < target { (target - x).ceil() } else { 0.0 };
+    let factorial = (2..=n).fold(Wide::of(1.0), |p, k| p.times(&Wide::of(f64::from(k)), m));
+    let mut sum = Wide::of(0.0);
+    let mut k = 0.0;
+    while k < steps {
+        let term = wide_power(&reciprocal(&step(x, k, l), m), s, m);
+        sum = sum.plus(&term, false, m);
+        k += 1.0;
+    }
+    let w = Wide::of(x).plus(&Wide::of(steps), false, l + 20);
+    let inverse = reciprocal(&w, m);
+    let lead = wide_power(&inverse, s - 1, m);
+    let first = lead.over(u64::from(s - 1), m);
+    let mut half = lead.times(&inverse, m);
+    half.e -= 1;
+    sum = sum.plus(&first, false, m).plus(&half, false, m);
+    let square = inverse.times(&inverse, m);
+    let (mut ratio, mut reach) = (Wide::of(f64::from(s)).over(2, m), lead.times(&square, m));
+    let mut sums = [Wide::of(0.0), Wide::of(0.0)];
+    let floor = first.top() - 64 * l as i64 - 18;
+    let mut fell = false;
+    for (index, number) in bernoulli_wide(l).iter().enumerate() {
+        let term = number.times(&ratio, m).times(&reach, m);
+        if term.top() < floor {
+            fell = true;
+            break;
+        }
+        sums[index % 2] = sums[index % 2].plus(&term, false, m);
+        let j = index as u64 + 1;
+        let next = (u64::from(s) + 2 * j - 1) * (u64::from(s) + 2 * j);
+        ratio = ratio
+            .times(&Wide::of(next as f64), m)
+            .over((2 * j + 1) * (2 * j + 2), m);
+        reach = reach.times(&square, m);
+    }
+    assert!(
+        fell,
+        "the series falls below its floor within the numbers kept"
+    );
+    put(&factorial.times(&sum, l), &[(sign, 0)], &size);
+    put(&factorial.times(&sums[0], l), &[(sign, 0)], &size);
+    put(&factorial.times(&sums[1], l), &[(-sign, 0)], &size);
+}
+
+/// `g polygamma(order, x)` in whole numbers, rounded by `round`: orders zero
+/// and one by [`exact_gamma`], past them for a positive finite `x` by
+/// [`put_polygamma`], and elsewhere the settled value.
+pub(super) fn exact_polygamma(order: u32, x: f64, g: f64, round: Quotient) -> f64 {
+    match order {
+        0 => return exact_gamma(x, g, Gamma::Psi, round),
+        1 => return exact_gamma(x, g, Gamma::Trigamma, round),
+        _ => {}
+    }
+    if let Some(special) = polygamma_special(order, x) {
+        return g * special;
+    }
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| put_polygamma(order, x, g, l, put);
     settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 

@@ -2857,26 +2857,34 @@ assert row_std.shape == (2, 3)
   its zero at `-1.573`. A float32 value or gradient is narrowed once from the
   pairs, and taken in whole numbers beside a float32 halfway point.
 - `polygamma(order, input)` — the `order`-th derivative of `digamma`, so order
-  0 is `digamma` and order 1 is `trigamma`, each value the float nearest the
-  exact one by the routes of `digamma` and its gradient; the general route
-  agrees with them. Its own derivative is the next order, exactly, with no
-  second formula and no finite difference.
+  0 is `digamma` and order 1 is `trigamma`. Every value, and every gradient
+  -- the next order times the incoming gradient, with no second formula and
+  no finite difference -- is the float nearest the exact one; orders 0 and 1
+  take the routes of `digamma` and its gradient.
 
   `polygamma(n, x)` is `(-1)^(n+1) n! zeta(n+1, x)`, and the two factors sit at
   opposite ends of the range: at order 169 the factorial is `4e304` while the
-  zeta at a large argument is far below the smallest double. The factorial is
-  multiplied into each term of the zeta's sum between two half-powers of it,
-  so nothing underflows before the answer does — `polygamma(169, 1)` is
-  `169!`, and `polygamma(169, 100)` is `5.2e-36`, an ordinary small number,
-  though `100^-170` is not a double at all. Every order is within a few ulps.
+  zeta at a large argument is far below the smallest double. So `zeta(s, x)
+  x^s` is summed instead, `Σ (x / (x + k))^s` from one, every term at most one,
+  up to past `2s + 50`, where the Euler-Maclaurin series takes over -- every
+  term but its small alternating ones positive -- and `n! x^-s` is kept as a
+  pair of floats and a power of two: nothing underflows or overflows before
+  the answer does. `polygamma(169, 1)` is `169! zeta(170)`, and
+  `polygamma(169, 100)` is `5.2e-36`, an ordinary small number, though
+  `100^-170` is not a double at all. The sum is carried in pairs of floats
+  with a bound on what they lack, some `(s + 16) 2^-102` of it; where that
+  does not place the nearest float, the same sums are taken in whole numbers
+  to as many limbs as it takes, where a scaled float64 sum was within a few
+  ulps.
 
   Orders above 1 take non-negative arguments only, and give NaN below zero.
   Reaching a positive argument by the recurrence sums terms that are enormous
   beside the answer and alternate in sign — by order 6 at `x = -100` there is
   nothing left of it — and the reflection formula that avoids that needs the
   `n`-th derivative of the cotangent, whose coefficients overflow well before
-  these orders do. Orders 0 and 1 keep the whole line. The order itself must be at most 169, which is where the
-  factorial in the derivative stops fitting a double.
+  these orders do. Orders 0 and 1 keep the whole line. The order itself must
+  be at most 169, which is where the factorial in the derivative stops
+  fitting a double.
 - `i0(input)`, `i1(input)`, `i0e(input)`, `i1e(input)` — the modified Bessel
   functions of the first kind, orders zero and one, and each scaled by
   `exp(-|x|)`. `i0` and `i1` grow like `exp(x)` and overflow a double a little
