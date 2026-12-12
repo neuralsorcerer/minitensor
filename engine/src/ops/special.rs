@@ -1076,7 +1076,7 @@ fn i1e_with(x: f64, series: impl Fn(u32, f64) -> f64) -> f64 {
 /// they cannot say; in float32 `estimate`'s float64, within some tens of ulps
 /// of the exact value, narrowed once, and beside a float32 halfway point the
 /// exact value's float32. For the special functions with an activation of
-/// their own: `erfinv` and the Bessel functions.
+/// their own: `erfinv`, `erfcx` and the Bessel functions.
 fn rounded_values(
     tensor: &Tensor,
     name: &str,
@@ -1378,29 +1378,30 @@ fn erfcx_derivative(x: f64) -> f64 {
     2.0 * x * erfcx_scalar(x) - FRAC_2_SQRT_PI
 }
 
-wide_kernel!(
-    /// `exp(x^2) erfc(x)`, which stays finite where `erfc` has underflowed.
-    ERFCX,
-    |x, _p| erfcx_scalar(x)
-);
-wide_grad_kernel!(
-    /// `d/dx erfcx(x) = 2 x erfcx(x) - 2/sqrt(pi)`.
-    ///
-    /// From differentiating the product: the `exp(x^2)` contributes the first
-    /// term and `erfc` the second, and the second is a constant because
-    /// `erfc'(x) = -2/sqrt(pi) exp(-x^2)` cancels the scaling exactly.
-    ERFCX_D,
-    |x, g, _p| g * erfcx_derivative(x)
+unit_grad_kernel!(
+    /// `d/dx erfcx(x) = 2 x erfcx(x) - 2/sqrt(pi)` times the incoming
+    /// gradient, from differentiating the product: the `exp(x^2)` gives the
+    /// first term and `erfc` the second, a constant because `erfc'(x) =
+    /// -2/sqrt(pi) exp(-x^2)` cancels the scaling exactly. A float64 gradient
+    /// by the activation's pairs and whole numbers, and a float32 one from
+    /// [`erfcx_derivative`] in float64, within a few ulps, narrowed once and
+    /// beside a float32 halfway point the exact product's float32. The slope
+    /// is never zero and always below it, so a zero `g` at a finite `x`
+    /// gives a zero of the other sign, where the float64 slope may have
+    /// overflowed.
+    ERFCX_D = Activation::Erfcx,
+    |x, g, _p| if g == 0.0 && x.is_finite() {
+        -g
+    } else {
+        g * erfcx_derivative(x)
+    }
 );
 
-/// `erfcx(input)`, `exp(x**2) erfc(x)`.
+/// `erfcx(input)`, `exp(x**2) erfc(x)`, which stays finite where `erfc` has
+/// underflowed; see [`rounded_values`], [`erfcx_scalar`] the float32 values'
+/// estimate, within a few float64 ulps.
 pub fn erfcx(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, erfcx(&widened));
-    }
-    unary_unit_called(tensor, "erfcx", ERFCX, ERFCX_D, [0.0; 2])
+    rounded_unit(tensor, "erfcx", Activation::Erfcx, erfcx_scalar, ERFCX_D)
 }
 
 // --- erfinv ----------------------------------------------------------------
@@ -2476,6 +2477,29 @@ mod tests {
                     "{kind:?}'({x:e}): {got:e} is {apart} ulps from {want:e}"
                 );
             }
+        }
+    }
+
+    /// `erfcx`'s float32 values narrow [`erfcx_scalar`] against the halfway
+    /// check's slack of 1024 float64 ulps: across the float32 inputs of both
+    /// signs, every 65521st, each stays within 16 of the nearest float64.
+    #[test]
+    fn erfcx_estimate_is_within_the_float32_slack() {
+        let inputs: Vec<f64> = (0..0x7f80_0000u32)
+            .step_by(65521)
+            .flat_map(|bits| [bits, bits | 0x8000_0000])
+            .map(|bits| f64::from(f32::from_bits(bits)))
+            .filter(|&x| x > -26.0)
+            .collect();
+        let nearest =
+            crate::ops::arithmetic::exact_sum::activation_values(&inputs, Activation::Erfcx);
+        for (&x, &want) in inputs.iter().zip(&nearest) {
+            let got = erfcx_scalar(x);
+            let apart = (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+            assert!(
+                apart <= 16,
+                "erfcx({x:e}): {got:e} is {apart} ulps from {want:e}"
+            );
         }
     }
 

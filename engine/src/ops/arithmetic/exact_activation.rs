@@ -120,6 +120,8 @@ pub(crate) enum Activation {
     I0e,
     /// `e^-|x| I_1(x)`.
     I1e,
+    /// `e^x² erfc(x)`.
+    Erfcx,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -197,6 +199,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::I1 => bessel_value::<FMA>(x, 1, false),
         Activation::I0e => bessel_value::<FMA>(x, 0, true),
         Activation::I1e => bessel_value::<FMA>(x, 1, true),
+        Activation::Erfcx => erfcx_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -1360,6 +1363,10 @@ use inverse_erf::{erfinv_slope, erfinv_value, exact_erfinv, exact_erfinv_slope};
 mod bessel;
 use bessel::{bessel_slope, bessel_value, exact_bessel, exact_bessel_slope};
 
+#[path = "exact_erfcx.rs"]
+mod scaled_erfc;
+use scaled_erfc::{erfcx_slope, erfcx_value, exact_erfcx, exact_erfcx_slope};
+
 #[path = "exact_pow.rs"]
 mod power;
 use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
@@ -1435,19 +1442,31 @@ fn erf_sum<const FMA: bool>(q: Pair) -> Pair {
 /// `(y + 7)^98`, far inside the range.
 #[inline(always)]
 fn erfc_fraction<const FMA: bool>(y: Pair) -> Pair {
+    let (a, b, _) = erfc_chains::<FMA>(y);
+    b.div::<FMA>(a)
+}
+
+/// `(A, B, N)`: [`erfc_fraction`]'s two chains, `F = B / A`, and beside them
+/// `N = A - y B`, the same recurrence from `N_-1 = 1` and `N_0 = 0`, so that
+/// `1 - y F = N / A` with every term of one sign: `erfcx`'s slope.
+#[inline(always)]
+fn erfc_chains<const FMA: bool>(y: Pair) -> (Pair, Pair, Pair) {
     let depth = (20.0 + 700.0 / (y.0 * y.0)).ceil();
     let (mut a, mut a_before) = (y, Pair(1.0, 0.0));
     let (mut b, mut b_before) = (Pair(1.0, 0.0), Pair(0.0, 0.0));
+    let (mut n, mut n_before) = (Pair(0.0, 0.0), Pair(1.0, 0.0));
     let mut k = 1.0;
     while k <= depth {
         let half = Pair(0.5 * k, 0.0);
         let next_a = y.mul::<FMA>(a).add(half.mul::<FMA>(a_before));
         let next_b = y.mul::<FMA>(b).add(half.mul::<FMA>(b_before));
+        let next_n = y.mul::<FMA>(n).add(half.mul::<FMA>(n_before));
         (a_before, a) = (a, next_a);
         (b_before, b) = (b, next_b);
+        (n_before, n) = (n, next_n);
         k += 1.0;
     }
-    b.div::<FMA>(a)
+    (a, b, n)
 }
 
 /// `erf(m)` for `m` from 2^-500 to 3 and its square, `2/√π m e^-m² Σ
@@ -2017,6 +2036,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::I1 => exact_bessel(x, 1, false, round),
         Activation::I0e => exact_bessel(x, 0, true, round),
         Activation::I1e => exact_bessel(x, 1, true, round),
+        Activation::Erfcx => exact_erfcx(x, round),
     }
 }
 
@@ -2348,6 +2368,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::I1 => bessel_slope::<FMA>(x, g, 1, false),
         Activation::I0e => bessel_slope::<FMA>(x, g, 0, true),
         Activation::I1e => bessel_slope::<FMA>(x, g, 1, true),
+        Activation::Erfcx => erfcx_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3248,6 +3269,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::I1 => exact_bessel_slope(x, g, 1, false, round),
         Activation::I0e => exact_bessel_slope(x, g, 0, true, round),
         Activation::I1e => exact_bessel_slope(x, g, 1, true, round),
+        Activation::Erfcx => exact_erfcx_slope(x, g, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3527,7 +3549,10 @@ mod tests {
             -f64::MAX,
             -1e-310,
         ];
-        let cases: [(Activation, &[f64]); 38] = [
+        let erfcxs = [
+            0.3, -2.5, 2.9999, 3.0, 10.0, 27.4, 27.6, 1e10, 1e300, -26.0, -27.0, 5e-324,
+        ];
+        let cases: [(Activation, &[f64]); 39] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3575,6 +3600,7 @@ mod tests {
             (Activation::I1, &bessels),
             (Activation::I0e, &bessels),
             (Activation::I1e, &bessels),
+            (Activation::Erfcx, &erfcxs),
         ];
         let gradients = [
             f64::MAX,
@@ -3679,6 +3705,56 @@ mod tests {
         // `e^-x I_1` below.
         assert_eq!(at(-5e-324, Activation::I1), (-5e-324f64).to_bits());
         assert_eq!(at(5e-324, Activation::I1e), 0f64.to_bits());
+    }
+
+    /// `erfcx` from its pairs, in both builds, is the whole numbers' value:
+    /// either side of 3, where the series gives way to the fraction, and of
+    /// 27.5, where the fraction gives way to the asymptotic series, past
+    /// where its next terms are under 2^-119 of the first, and below zero to
+    /// where it overflows.
+    #[test]
+    fn erfcx_values_are_the_whole_numbers_values() {
+        let xs = [
+            0.3,
+            -0.5,
+            1.0,
+            2.9999,
+            3.0,
+            8.0,
+            27.4999,
+            27.5,
+            100.0,
+            2f64.powi(60),
+            1e300,
+            f64::MAX,
+            -3.0,
+            -10.0,
+            -26.6,
+            -26.7,
+            1e-300,
+            -5e-324,
+        ];
+        for x in xs {
+            let want = exact(x, Activation::Erfcx, nearest_f64);
+            let mut builds = vec![value::<false>(x, Activation::Erfcx)];
+            if super::super::fused() {
+                // SAFETY: the fused build runs only where the CPU has the
+                // fused multiply-add, which `fused` has seen.
+                builds.push(unsafe { fused_value(x, Activation::Erfcx) });
+            }
+            for got in builds {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "erfcx({x:e}) = {got:e}, wanted {want:e}"
+                );
+            }
+        }
+        let at = |x: f64| value::<false>(x, Activation::Erfcx).to_bits();
+        assert_eq!(at(0.0), 1f64.to_bits());
+        assert_eq!(at(f64::INFINITY), 0f64.to_bits());
+        assert_eq!(at(f64::NEG_INFINITY), f64::INFINITY.to_bits());
+        assert_eq!(at(-27.5), f64::INFINITY.to_bits());
     }
 
     /// `erfinv` from its pairs, in both builds, is the whole numbers' value:

@@ -2900,13 +2900,28 @@ assert row_std.shape == (2, 3)
   `0.0188` and `erfcx(1e100)` is `5.6e-101`. Every Gaussian tail computation
   that divides one by another needs it, a Mills ratio being the plainest.
   Its derivative is `2 x erfcx(x) - 2/sqrt(pi)`, where the constant is constant
-  because `erfc`'s own derivative cancels the scaling exactly. From eight on it
-  is an asymptotic series with every rounding carried, correctly rounded to the
-  top of the float range, where the answer is subnormal. Its two terms agree
-  to `2 x**2` parts in one, so from one to eight the derivative is taken from
-  Laplace's continued fraction instead, where nothing cancels, and past eight
-  from the series' tail; from one on it is within three and a half ulps, where
-  subtracted it was up to 250 out by eight.
+  because `erfc`'s own derivative cancels the scaling exactly.
+
+  Each value, and each slope times the incoming gradient, is the float
+  nearest its exact value, in both dtypes. With `E = exp(x**2)` and `T = E
+  erf(x)`, `erfcx(x)` is `E - T`, and at `-x` it is `E + T`, where nothing
+  cancels. Below 3 the pairs take it so, from the series of `T`, every term
+  positive, the bound grown by the cancellation; from 3 to 27.5 it is
+  `erfc`'s continued fraction over `sqrt(pi)`; past that the asymptotic
+  series, alternating, so that what it leaves out is under the first term it
+  leaves out; and below -3 `2E - erfcx(-x)`, `E` as a pair and a power of
+  two, so that it is finite up to where it overflows near -26.6. The slope's
+  two terms agree to `2 x**2` parts in one, so it is taken where nothing
+  cancels: from the fraction, a third chain of one sign beside its two, and
+  past it the series without its first term. Each is settled by a bound on
+  what its pairs may lack, and where the bound cannot say, in whole numbers
+  -- `E - T` as one number, as wide as its cancellation takes, or the
+  series' even and odd terms apart. Below -26.6 the slope times a small
+  enough gradient is a float again, down to near -38. A float32 value and
+  slope are their float64 estimates narrowed once, checked against the
+  float32 halfway points. As a float exponential times a float `erfc` below
+  eight and a fixed twenty terms of the series past it, a sixth of the
+  float64 values were an ulp out, and the slope near half.
 - `logit(input, eps=None)` — `log(x / (1 - x))`, the inverse of `sigmoid`.
   With `eps` the input is first pulled into `[eps, 1 - eps]`, which bounds the
   answer for a probability that has rounded to 0 or 1 and flattens the gradient

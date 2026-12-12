@@ -15,7 +15,8 @@ now put back, and the slope rounds once with the gradient.
 
 `erfcx`'s slope `2x erfcx(x) - 2/sqrt(pi)` is a difference of terms that
 agree to `2x^2` parts in one: up to 250 ulps out below its crossover at 8. It
-is now Laplace's continued fraction from one on, where nothing cancels.
+is now taken where nothing cancels -- beside Laplace's continued fraction, a
+third chain of one sign -- and rounded once.
 """
 
 from __future__ import annotations

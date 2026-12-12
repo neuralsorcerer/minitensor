@@ -109,6 +109,7 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "i1" => Some(Activation::I1),
         "i0e" => Some(Activation::I0e),
         "i1e" => Some(Activation::I1e),
+        "erfcx" => Some(Activation::Erfcx),
         _ => None,
     }
 }

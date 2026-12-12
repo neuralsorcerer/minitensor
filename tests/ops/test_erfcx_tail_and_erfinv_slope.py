@@ -9,8 +9,9 @@
 `erfcx` there is `(1 + tail) / (x sqrt(pi))`, which was three plain roundings
 on a root that was itself an ulp off -- the square root of the rounded `pi`,
 not the rounded root of `pi` -- and came out two ulps out; past about 1e308
-`x sqrt(pi)` overflowed and the answer, a subnormal, was zero. Each rounding is
-carried now, and `x` scaled by a power of two where it has to be.
+`x sqrt(pi)` overflowed and the answer, a subnormal, was zero. Each value is
+now the float nearest its exact value, `x` taken apart from its power of two
+where it has to be.
 
 The slope of `erfinv` is `sqrt(pi)/2 exp(y^2)` for `y = erfinv(x)`, and the
 exponential multiplies the relative error of `y` by `2 y^2`: near the ends,
