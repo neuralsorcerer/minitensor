@@ -1234,75 +1234,72 @@ fn direction(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x.signum() }
 }
 
-/// A Bessel kernel whose float32 arm sums the plain series, which is exact to
-/// float32, and whose float64 arm the one with its roundings carried; `$series`
-/// names whichever it is in the body.
-macro_rules! bessel_kernel {
-    ($(#[$meta:meta])* $name:ident, |$x:ident, $series:ident| $body:expr) => {
-        $(#[$meta])*
-        const $name: UnitKernel = {
-            fn narrow(x: f32, _p: UnitParams<f32>) -> f32 {
-                let $x = f64::from(x);
-                let $series = plain_bessel_series;
-                ($body) as f32
-            }
-            fn wide($x: f64, _p: UnitParams<f64>) -> f64 {
-                let $series = bessel_series;
-                $body
-            }
-            (narrow, wide)
-        };
-    };
+/// `I_0`, `I_1`, `i0e` or `i1e` over a whole tensor, as `kind` says, each
+/// value the float nearest the exact one: in float64 by the activation's
+/// pairs, settled, and in whole numbers where they cannot say; in float32
+/// `estimate`, the plain series' float64 value, within some 13 ulps of the
+/// exact one, narrowed once, and beside a float32 halfway point the exact
+/// value's float32. The power series' float, times a float exponential for
+/// the scaled ones, and the asymptotic series past thirty, left a tenth of
+/// the float64 values an ulp out, and a quarter of the scaled ones.
+fn bessel_values(
+    tensor: &Tensor,
+    kind: Activation,
+    estimate: fn(f64) -> f64,
+) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::{activation_value_f32, activation_values};
+    use crate::ops::map::{outputs_per_task, par_out_chunks};
+    let missing = || MinitensorError::internal_error("bessel: dtype does not match the data");
+    let tensor = tensor.contiguous()?;
+    match tensor.dtype() {
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
+            let mut out = vec![0f32; input.len()];
+            par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
+                for (cell, &x) in block.iter_mut().zip(&input[offset..]) {
+                    *cell = crate::ops::simd::narrowed_near(estimate(f64::from(x)), || {
+                        activation_value_f32(x, kind)
+                    });
+                }
+            });
+            Ok(TensorData::from_vec::<f32>(
+                out,
+                DataType::Float32,
+                tensor.device(),
+            ))
+        }
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
+            Ok(TensorData::from_vec::<f64>(
+                activation_values(input, kind),
+                DataType::Float64,
+                tensor.device(),
+            ))
+        }
+        other => Err(MinitensorError::invalid_operation(format!(
+            "{kind:?} needs a floating-point tensor, got {other:?}"
+        ))),
+    }
 }
 
-/// [`bessel_kernel!`] for the chain rule.
-macro_rules! bessel_grad_kernel {
-    ($(#[$meta:meta])* $name:ident, |$x:ident, $g:ident, $series:ident| $body:expr) => {
-        $(#[$meta])*
-        const $name: UnitGradKernel = {
-            fn narrow(x: f32, g: f32, _p: UnitParams<f32>) -> f32 {
-                let ($x, $g) = (f64::from(x), f64::from(g));
-                let $series = plain_bessel_series;
-                ($body) as f32
-            }
-            fn wide($x: f64, $g: f64, _p: UnitParams<f64>) -> f64 {
-                let $series = bessel_series;
-                $body
-            }
-            (narrow, wide)
-        };
-    };
-}
-
-bessel_kernel!(
-    /// `I_0(x)`, the modified Bessel function of the first kind, order zero.
-    I0,
-    |x, series| i0_with(x, series)
+unit_grad_kernel!(
+    /// `d/dx I_0(x) = I_1(x)` times the incoming gradient: a float64
+    /// gradient by the activation's pairs and whole numbers, and a float32
+    /// one from this float64 form, narrowed once and beside a float32
+    /// halfway point the exact product's float32.
+    I0_D = Activation::I0,
+    |x, g, _p| g * i1_with(x, bessel_series)
 );
-bessel_grad_kernel!(
-    /// `d/dx I_0(x) = I_1(x)`.
-    I0_D,
-    |x, g, series| g * i1_with(x, series)
-);
-bessel_kernel!(
-    /// `I_1(x)`, the modified Bessel function of the first kind, order one.
-    I1,
-    |x, series| i1_with(x, series)
-);
-bessel_grad_kernel!(
-    /// `d/dx I_1(x) = I_0(x) - I_1(x) / x`, and `1/2` at the origin.
-    I1_D,
-    |x, g, series| if x.is_infinite() {
+unit_grad_kernel!(
+    /// `d/dx I_1(x) = I_0(x) - I_1(x) / x`, and `1/2` at the origin; see
+    /// [`I0_D`].
+    I1_D = Activation::I1,
+    |x, g, _p| if x.is_infinite() {
         // `inf * (0 - 0)`; the slope grows without bound either way.
         g * f64::INFINITY
     } else {
-        g * rescale(x.abs(), i0e_with(x, series) - scaled_i1_over_x(x))
+        g * rescale(x.abs(), i0e_with(x, bessel_series) - scaled_i1_over_x(x))
     }
-);
-bessel_kernel!(
-    /// `exp(-|x|) I_0(x)`, which stays under one where `I_0` overflows.
-    I0E,
-    |x, series| i0e_with(x, series)
 );
 /// `g` times the slope of `exp(-|x|) I_order(x)` below the crossover, in
 /// float64: `sign(x) exp(-t) (I_1(t) - I_0(t))` for order zero and
@@ -1341,105 +1338,96 @@ fn scaled_bessel_slope<const FMA: bool>(order: u32, x: f64, g: f64) -> f64 {
     slope.times_rounded::<FMA>(g)
 }
 
-/// `d/dx [exp(-|x|) I_0(x)] = i1e(x) - sign(x) i0e(x)`; past the crossover,
-/// the asymptotic series' own slope, odd as `i0e` is even. Float32 takes the
-/// difference of the two plain series, exact to float32.
-const I0E_D: UnitGradKernel = {
-    fn narrow(x: f32, g: f32, _p: UnitParams<f32>) -> f32 {
-        let (x, g) = (f64::from(x), f64::from(g));
-        (if x.abs() >= BESSEL_CROSSOVER {
-            g * direction(x) * scaled_bessel_asymptotic_slope(0, x.abs())
-        } else {
-            g * (i1e_with(x, plain_bessel_series) - direction(x) * i0e_with(x, plain_bessel_series))
-        }) as f32
+unit_grad_kernel!(
+    /// `d/dx [exp(-|x|) I_0(x)] = i1e(x) - sign(x) i0e(x)`; past the
+    /// crossover, the asymptotic series' own slope, odd as `i0e` is even. See
+    /// [`I0_D`].
+    I0E_D = Activation::I0e,
+    |x, g, _p| if x.abs() >= BESSEL_CROSSOVER {
+        g * direction(x) * scaled_bessel_asymptotic_slope(0, x.abs())
+    } else {
+        let order = 0;
+        crate::ops::arithmetic::extended::fused!(
+            scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
+        )
     }
-    fn wide(x: f64, g: f64, _p: UnitParams<f64>) -> f64 {
-        if x.abs() >= BESSEL_CROSSOVER {
-            g * direction(x) * scaled_bessel_asymptotic_slope(0, x.abs())
-        } else {
-            let order = 0;
-            crate::ops::arithmetic::extended::fused!(
-                scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
-            )
-        }
-    }
-    (narrow, wide)
-};
-bessel_kernel!(
-    /// `exp(-|x|) I_1(x)`.
-    I1E,
-    |x, series| i1e_with(x, series)
 );
-/// `d/dx [exp(-|x|) I_1(x)] = i0e(x) - i1e(x)/x - sign(x) i1e(x)`; past the
-/// crossover, the asymptotic series' own slope, even as `i1e` is odd, and
-/// about its zero near 1.5451 its series there, in either dtype: the plain
-/// difference left a float32 slope there an ulp out.
-const I1E_D: UnitGradKernel = {
-    fn narrow(x: f32, g: f32, _p: UnitParams<f32>) -> f32 {
-        let (x, g) = (f64::from(x), f64::from(g));
-        (if x.abs() >= BESSEL_CROSSOVER {
-            g * scaled_bessel_asymptotic_slope(1, x.abs())
-        } else if let Some(slope) = crate::ops::activation::slope_zeros::I1E.near(x.abs()) {
-            g * slope
-        } else {
-            g * (i0e_with(x, plain_bessel_series)
-                - scaled_i1_over_x(x)
-                - direction(x) * i1e_with(x, plain_bessel_series))
-        }) as f32
+unit_grad_kernel!(
+    /// `d/dx [exp(-|x|) I_1(x)] = i0e(x) - i1e(x)/x - sign(x) i1e(x)`; past
+    /// the crossover, the asymptotic series' own slope, even as `i1e` is odd,
+    /// and about its zero near 1.5451 its series there. See [`I0_D`].
+    I1E_D = Activation::I1e,
+    |x, g, _p| if x.abs() >= BESSEL_CROSSOVER {
+        g * scaled_bessel_asymptotic_slope(1, x.abs())
+    } else if let Some(slope) = crate::ops::activation::slope_zeros::I1E.near(x.abs()) {
+        g * slope
+    } else {
+        let order = 1;
+        crate::ops::arithmetic::extended::fused!(
+            scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
+        )
     }
-    fn wide(x: f64, g: f64, _p: UnitParams<f64>) -> f64 {
-        if x.abs() >= BESSEL_CROSSOVER {
-            g * scaled_bessel_asymptotic_slope(1, x.abs())
-        } else if let Some(slope) = crate::ops::activation::slope_zeros::I1E.near(x.abs()) {
-            g * slope
-        } else {
-            let order = 1;
-            crate::ops::arithmetic::extended::fused!(
-                scaled_bessel_slope(order: u32, x: f64, g: f64) -> f64
-            )
-        }
-    }
-    (narrow, wide)
-};
+);
 
-/// `i0(input)`, the modified Bessel function of the first kind, order zero.
-pub fn i0(tensor: &Tensor) -> Result<Tensor> {
+/// One of the four Bessel functions over a tensor, an integer one widened.
+fn bessel(
+    tensor: &Tensor,
+    name: &'static str,
+    kind: Activation,
+    estimate: fn(f64) -> f64,
+    grad: UnitGradKernel,
+) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, i0(&widened));
+        return crate::ops::util::narrowed(tensor, bessel(&widened, name, kind, estimate, grad));
     }
-    unary_unit_called(tensor, "i0", I0, I0_D, [0.0; 2])
+    let values = bessel_values(tensor, kind, estimate)?;
+    unary_unit_from_data_called(tensor, name, values, grad, [0.0; 2])
+}
+
+/// `i0(input)`, the modified Bessel function of the first kind, order zero.
+pub fn i0(tensor: &Tensor) -> Result<Tensor> {
+    bessel(
+        tensor,
+        "i0",
+        Activation::I0,
+        |x| i0_with(x, plain_bessel_series),
+        I0_D,
+    )
 }
 
 /// `i1(input)`, the modified Bessel function of the first kind, order one.
 pub fn i1(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, i1(&widened));
-    }
-    unary_unit_called(tensor, "i1", I1, I1_D, [0.0; 2])
+    bessel(
+        tensor,
+        "i1",
+        Activation::I1,
+        |x| i1_with(x, plain_bessel_series),
+        I1_D,
+    )
 }
 
 /// `i0e(input)`, `exp(-|x|) i0(x)`.
 pub fn i0e(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, i0e(&widened));
-    }
-    unary_unit_called(tensor, "i0e", I0E, I0E_D, [0.0; 2])
+    bessel(
+        tensor,
+        "i0e",
+        Activation::I0e,
+        |x| i0e_with(x, plain_bessel_series),
+        I0E_D,
+    )
 }
 
 /// `i1e(input)`, `exp(-|x|) i1(x)`.
 pub fn i1e(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, i1e(&widened));
-    }
-    unary_unit_called(tensor, "i1e", I1E, I1E_D, [0.0; 2])
+    bessel(
+        tensor,
+        "i1e",
+        Activation::I1e,
+        |x| i1e_with(x, plain_bessel_series),
+        I1E_D,
+    )
 }
 
 // --- erfcx ------------------------------------------------------------------
@@ -2663,6 +2651,41 @@ mod tests {
                 apart <= 16,
                 "erfinv({x:e}): {got:e} is {apart} ulps from {want:e}"
             );
+        }
+    }
+
+    /// The float32 Bessel values narrow the plain series against the halfway
+    /// check's slack of 1024 float64 ulps: across the float32 inputs from
+    /// zero to beyond where `I_0` overflows float32, every 65521st, each
+    /// stays within 64 of the nearest float64.
+    #[test]
+    fn bessel_estimates_are_within_the_float32_slack() {
+        let inputs: Vec<f64> = (0..0x42c8_0000u32)
+            .step_by(65521)
+            .map(|bits| f64::from(f32::from_bits(bits)))
+            .collect();
+        let kinds = [
+            Activation::I0,
+            Activation::I1,
+            Activation::I0e,
+            Activation::I1e,
+        ];
+        for kind in kinds {
+            let estimate = |x: f64| match kind {
+                Activation::I0 => i0_with(x, plain_bessel_series),
+                Activation::I1 => i1_with(x, plain_bessel_series),
+                Activation::I0e => i0e_with(x, plain_bessel_series),
+                _ => i1e_with(x, plain_bessel_series),
+            };
+            let nearest = crate::ops::arithmetic::exact_sum::activation_values(&inputs, kind);
+            for (&x, &want) in inputs.iter().zip(&nearest) {
+                let got = estimate(x);
+                let apart = (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+                assert!(
+                    apart <= 64,
+                    "{kind:?}({x:e}): {got:e} is {apart} ulps from {want:e}"
+                );
+            }
         }
     }
 

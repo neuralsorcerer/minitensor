@@ -11,7 +11,8 @@ I_1(t))` for `t = |x|` subtract terms that agree to `2t` parts in one as `t`
 nears thirty, where the asymptotic series takes over: formed from `i0e` and
 `i1e` each rounded, a float64 slope was a hundred ulps out there. `i1e'` also
 crosses zero near 1.5451, where it had no digit right. Both series are now
-pairs, and `i1e'` its Taylor series about the zero.
+pairs, and each slope is settled once, by the whole numbers where the pairs'
+bound cannot say.
 """
 
 from __future__ import annotations

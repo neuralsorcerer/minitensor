@@ -12,13 +12,12 @@ and the things they are wanted for do not. A Kaiser window is a ratio of two
 cancel. `i0e` and `i1e` are `exp(-|x|)` times each, which is that cancellation
 done before it can overflow rather than after.
 
-Two series meet at thirty: a power series below, whose terms are all positive
-so nothing cancels, and an asymptotic series above, taken to a fixed sixteen
-terms. Fixed rather than "until the terms stop shrinking", which is the usual
-rule and turns on the last bit of the argument -- two inputs a billionth apart
-would come back differing in the tenth digit. The tests check the values
-against the defining series computed independently here, and check that
-crossing thirty changes nothing.
+Two series meet: a power series below, whose terms are all positive so
+nothing cancels, and an asymptotic series above -- at 45 for the float64
+values, each the float nearest the exact one, and at thirty for the float64
+estimate a float32 value is narrowed from. The tests check the values against
+the defining series computed independently here, and check that crossing
+either meeting point changes nothing.
 """
 
 from __future__ import annotations
@@ -98,12 +97,14 @@ def test_the_zeroth_is_even_and_the_first_is_odd():
     )
 
 
-def test_crossing_the_crossover_changes_nothing_but_the_slope():
-    """Thirty is where the two series meet, and they have to meet smoothly."""
+@pytest.mark.parametrize("point", [30.0, 45.0])
+def test_crossing_the_crossover_changes_nothing_but_the_slope(point):
+    """Where the two series meet, they have to meet smoothly."""
 
-    below = float(F.i0e(_t([29.999999999])).numpy()[0])
-    above = float(F.i0e(_t([30.000000001])).numpy()[0])
-    slope = float(F.i1e(_t([30.0])).numpy()[0]) - float(F.i0e(_t([30.0])).numpy()[0])
+    below = float(F.i0e(_t([point - 1e-9])).numpy()[0])
+    above = float(F.i0e(_t([point + 1e-9])).numpy()[0])
+    at = _t([point])
+    slope = float(F.i1e(at).numpy()[0]) - float(F.i0e(at).numpy()[0])
     assert above - below == pytest.approx(2e-9 * slope, abs=1e-16)
 
 

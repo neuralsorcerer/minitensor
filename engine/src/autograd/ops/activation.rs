@@ -105,6 +105,10 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "logit" => Some(Activation::Logit),
         "sinc" => Some(Activation::Sinc),
         "erfinv" => Some(Activation::Erfinv),
+        "i0" => Some(Activation::I0),
+        "i1" => Some(Activation::I1),
+        "i0e" => Some(Activation::I0e),
+        "i1e" => Some(Activation::I1e),
         _ => None,
     }
 }

@@ -111,6 +111,15 @@ pub(crate) enum Activation {
     Sinc,
     /// The inverse of `erf` on `[-1, 1]`, infinite at the ends.
     Erfinv,
+    /// `I_0(x)`, the modified Bessel function of the first kind of order
+    /// zero.
+    I0,
+    /// `I_1(x)`, of order one.
+    I1,
+    /// `e^-|x| I_0(x)`.
+    I0e,
+    /// `e^-|x| I_1(x)`.
+    I1e,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -184,6 +193,10 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Logit => logit_value::<FMA>(x),
         Activation::Sinc => sinc_value::<FMA>(x),
         Activation::Erfinv => erfinv_value::<FMA>(x),
+        Activation::I0 => bessel_value::<FMA>(x, 0, false),
+        Activation::I1 => bessel_value::<FMA>(x, 1, false),
+        Activation::I0e => bessel_value::<FMA>(x, 0, true),
+        Activation::I1e => bessel_value::<FMA>(x, 1, true),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -1331,6 +1344,10 @@ use cube::{cbrt_bracket, cbrt_slope, cbrt_value, exact_cbrt_slope};
 mod inverse_erf;
 use inverse_erf::{erfinv_slope, erfinv_value, exact_erfinv, exact_erfinv_slope};
 
+#[path = "exact_bessel.rs"]
+mod bessel;
+use bessel::{bessel_slope, bessel_value, exact_bessel, exact_bessel_slope};
+
 #[path = "exact_pow.rs"]
 mod power;
 use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
@@ -1346,24 +1363,28 @@ const FRAC_1_SQRT_PI: Pair = Pair(0.564_189_583_547_756_3, 7.667_729_806_582_94e
 /// 98 steps.
 const ERF_SPLIT: f64 = 3.0;
 
-/// `1 / k` for the odd `k` from 3 to 131, as pairs within 2^-106 of
-/// themselves: [`erf_sum`]'s divisors, each a product in place of a pair's
-/// division, its two divisions in a row the slowest step of the series.
-/// `1 - h k` is exact for `h` the float nearest `1 / k`: `h k` is `p + e`
-/// exactly, `h` split into halves of 26 and 27 bits whose products with a
-/// `k` of 8 bits are exact, and `1 - p` exact beside one; so the second
-/// part, that over `k`, is rounded once.
+/// `1 / d` for a whole number `d` from 1 to 2^26, as a pair within 2^-106
+/// of itself: `1 - h d` is exact for `h` the float nearest `1 / d`, `h d`
+/// being `p + e` exactly -- `h` split into halves of 26 and 27 bits whose
+/// products with `d` are exact -- and `1 - p` exact beside one; so the
+/// second part, that over `d`, is rounded once. For the series' tables, a
+/// product with each in place of a pair's division, whose two divisions in
+/// a row are the slowest step there is.
+const fn reciprocal_pair(d: f64) -> Pair {
+    let high = 1.0 / d;
+    let spread = 134_217_729.0 * high;
+    let top = spread - (spread - high);
+    let product = high * d;
+    let error = (top * d - product) + (high - top) * d;
+    Pair(high, ((1.0 - product) - error) / d)
+}
+
+/// `1 / k` for the odd `k` from 3 to 131: [`erf_sum`]'s divisors.
 const ODD_RECIPROCALS: [Pair; 65] = {
     let mut table = [Pair(0.0, 0.0); 65];
     let mut index = 0;
     while index < table.len() {
-        let k = (2 * index + 3) as f64;
-        let high = 1.0 / k;
-        let spread = 134_217_729.0 * high;
-        let top = spread - (spread - high);
-        let product = high * k;
-        let error = (top * k - product) + (high - top) * k;
-        table[index] = Pair(high, ((1.0 - product) - error) / k);
+        table[index] = reciprocal_pair((2 * index + 3) as f64);
         index += 1;
     }
     table
@@ -1980,6 +2001,10 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Logit => exact_logit(x, round),
         Activation::Sinc => exact_sinc(x, round),
         Activation::Erfinv => exact_erfinv(x, round),
+        Activation::I0 => exact_bessel(x, 0, false, round),
+        Activation::I1 => exact_bessel(x, 1, false, round),
+        Activation::I0e => exact_bessel(x, 0, true, round),
+        Activation::I1e => exact_bessel(x, 1, true, round),
     }
 }
 
@@ -2259,7 +2284,12 @@ fn slopes<const FMA: bool>(
 /// is not zero, though it may round to one.
 fn slope_is_zero(x: f64, kind: Activation) -> bool {
     match kind {
-        Activation::Tanhshrink | Activation::Cosh | Activation::Cos | Activation::Sinc => x == 0.0,
+        Activation::Tanhshrink
+        | Activation::Cosh
+        | Activation::Cos
+        | Activation::Sinc
+        | Activation::I0
+        | Activation::I0e => x == 0.0,
         Activation::Elu { alpha, scale } => {
             if x > 0.0 {
                 scale.0 == 0.0
@@ -2302,6 +2332,10 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Logit => logit_slope::<FMA>(x, g),
         Activation::Sinc => sinc_slope::<FMA>(x, g),
         Activation::Erfinv => erfinv_slope::<FMA>(x, g),
+        Activation::I0 => bessel_slope::<FMA>(x, g, 0, false),
+        Activation::I1 => bessel_slope::<FMA>(x, g, 1, false),
+        Activation::I0e => bessel_slope::<FMA>(x, g, 0, true),
+        Activation::I1e => bessel_slope::<FMA>(x, g, 1, true),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3198,6 +3232,10 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Cbrt => exact_cbrt_slope(x, g, round),
         Activation::Sinc => exact_sinc_slope(x, g, round),
         Activation::Erfinv => exact_erfinv_slope(x, g, round),
+        Activation::I0 => exact_bessel_slope(x, g, 0, false, round),
+        Activation::I1 => exact_bessel_slope(x, g, 1, false, round),
+        Activation::I0e => exact_bessel_slope(x, g, 0, true, round),
+        Activation::I1e => exact_bessel_slope(x, g, 1, true, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3461,7 +3499,22 @@ mod tests {
             5e-324,
             0.0,
         ];
-        let cases: [(Activation, &[f64]); 34] = [
+        let bessels = [
+            0.3,
+            -2.5,
+            1.5451,
+            10.0,
+            44.9,
+            45.1,
+            100.0,
+            -200.0,
+            5000.0,
+            1e-300,
+            1e300,
+            -f64::MAX,
+            -1e-310,
+        ];
+        let cases: [(Activation, &[f64]); 38] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3505,6 +3558,10 @@ mod tests {
             (Activation::Logit, &odds),
             (Activation::Sinc, &waves),
             (Activation::Erfinv, &inverses),
+            (Activation::I0, &bessels),
+            (Activation::I1, &bessels),
+            (Activation::I0e, &bessels),
+            (Activation::I1e, &bessels),
         ];
         let gradients = [
             f64::MAX,
@@ -3549,6 +3606,66 @@ mod tests {
             assert!(left.abs() <= 2f64.powi(-104), "1/{k}: {left:e}");
             assert!(reciprocal.1.abs() <= reciprocal.0 * 2f64.powi(-53));
         }
+    }
+
+    /// The Bessel functions from their pairs, in both builds, are the whole
+    /// numbers' values: either side of where the power series gives way to
+    /// the asymptotic one, beside where `I_0` and `I_1` overflow, past where
+    /// the scaled ones' whole numbers turn asymptotic, and at the ends.
+    #[test]
+    fn bessel_values_are_the_whole_numbers_values() {
+        let xs = [
+            0.3,
+            -2.5,
+            1.5451,
+            10.0,
+            44.99,
+            45.0,
+            45.01,
+            -100.0,
+            700.0,
+            713.9,
+            2979.0,
+            2981.0,
+            -1e6,
+            1e300,
+            f64::MAX,
+            5e-324,
+        ];
+        let kinds = [
+            Activation::I0,
+            Activation::I1,
+            Activation::I0e,
+            Activation::I1e,
+        ];
+        for kind in kinds {
+            for x in xs {
+                let want = exact(x, kind, nearest_f64);
+                let mut builds = vec![value::<false>(x, kind)];
+                if super::super::fused() {
+                    // SAFETY: the fused build runs only where the CPU has the
+                    // fused multiply-add, which `fused` has seen.
+                    builds.push(unsafe { fused_value(x, kind) });
+                }
+                for got in builds {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{kind:?}({x:e}) = {got:e}, wanted {want:e}"
+                    );
+                }
+            }
+        }
+        let at = |x: f64, kind: Activation| value::<false>(x, kind).to_bits();
+        assert_eq!(at(0.0, Activation::I0), 1f64.to_bits());
+        assert_eq!(at(-0.0, Activation::I1e), (-0.0f64).to_bits());
+        assert_eq!(at(1000.0, Activation::I0), f64::INFINITY.to_bits());
+        assert_eq!(at(-1000.0, Activation::I1), f64::NEG_INFINITY.to_bits());
+        assert_eq!(at(f64::NEG_INFINITY, Activation::I1e), (-0.0f64).to_bits());
+        // Halfway between zero and the least subnormal, `I_1` lies above and
+        // `e^-x I_1` below.
+        assert_eq!(at(-5e-324, Activation::I1), (-5e-324f64).to_bits());
+        assert_eq!(at(5e-324, Activation::I1e), 0f64.to_bits());
     }
 
     /// `erfinv` from its pairs, in both builds, is the whole numbers' value:

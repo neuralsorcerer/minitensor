@@ -2868,24 +2868,30 @@ assert row_std.shape == (2, 3)
   can overflow rather than after. `i0` differentiates to `i1`, and `i1` to
   `i0 - i1/x`, which is `1/2` at the origin where the quotient is not.
 
-  A power series below thirty, where the terms are all positive so nothing
-  cancels, and an asymptotic series above it taken to a fixed sixteen terms.
-  Fixed rather than stopped where the terms turn, which is the usual rule and
-  makes the truncation depend on the last bit of the argument — two inputs a
-  billionth apart would then differ in the tenth digit. Both series are summed
-  with their roundings carried, so the scaled forms are within about half an
-  ulp everywhere, and `i0` and `i1` below thirty; above it those are the scaled
-  forms times `exp(|x|)`, within an ulp and a half, and finite up to 713.99
-  where `exp(|x|)` alone overflows at 709.78.
-
-  The scaled forms' slopes, `sign(x) (i1e - i0e)` and `i0e - i1e/x - sign(x)
-  i1e`, subtract terms that agree to `2|x|` parts in one as `|x|` nears thirty:
-  below it both series are taken as pairs, unrounded, and `exp(-|x|)` with
-  them, so each slope rounds once and is within about half an ulp -- formed
-  from the rounded scaled values it was a hundred ulps out by thirty. `i1e`'s
-  slope also crosses zero at `|x| = 1.5451`, and about it is its Taylor series
-  there, within an ulp and a half. Above thirty each is the asymptotic series'
-  own slope.
+  Each value, and each slope times the incoming gradient, is the float
+  nearest its exact value, in both dtypes. Below 45 the power series in
+  pairs, every term positive so nothing cancels, times `exp(-|x|)` as a pair
+  for the scaled forms; past it the asymptotic series of `sqrt(2 pi |x|)
+  exp(-|x|) I(x)`, whose terms past the first are of one sign for both
+  orders, in pairs to where they fall under 2^-107, over `sqrt(2 pi |x|)` and
+  for `i0` and `i1` times `exp(|x|)` as a pair and a power of two, so that
+  they are finite up to 713.99, where they themselves overflow. Each is
+  settled by a bound on what its pairs may lack, and where the bound cannot
+  say, the same series in whole numbers. The slopes are the series' own
+  combinations, term by term: `i1`'s below 45 a series of positive terms,
+  and the scaled forms', `sign(x) (i1e - i0e)` and `i0e - i1e/x - sign(x)
+  i1e`, there the differences of the pairs, which cancel by as much as
+  `2|x|` parts in one -- and about `i1e`'s slope's zero near 1.5451 without
+  end, where the whole numbers take over -- and past it the asymptotic
+  series' differences, term by term, each of one sign. A float32 value is a
+  plainer float64 estimate -- the power series below thirty and a fixed
+  sixteen terms of the asymptotic one past it, within some 13 float64 ulps
+  -- narrowed once and checked against the float32 halfway points, and a
+  float32 slope its float64 form likewise. The power series' float, times a
+  float exponential for the scaled forms, and a fixed sixteen terms of the
+  asymptotic series past thirty, left a tenth of `i0`'s and `i1`'s float64
+  values an ulp out, a quarter of the scaled forms', and a quarter to a half
+  of `i0`'s and `i1`'s gradients.
 - `erfcx(input)` — `exp(x**2) erfc(x)`. `erfc` underflows to zero a little past
   26 and `exp(x**2)` overflows a little past 26.6, so above there the product is
   `inf * 0` — while the value it reaches for is ordinary: `erfcx(30)` is
