@@ -102,8 +102,50 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "tanhshrink" => Some(Activation::Tanhshrink),
         "exp2" => Some(Activation::Exp2),
         "cbrt" => Some(Activation::Cbrt),
+        "logit" => Some(Activation::Logit),
         _ => None,
     }
+}
+
+/// [`activation_grad_f64`] for `logit` clamped into `[eps, 1 - eps]`: zero
+/// where the clamp took over, as the unit's own kernel has it, where the
+/// output does not vary with the input -- those positions taken at a half
+/// with a zero gradient, whose product is that zero.
+fn clamped_logit_grad_f64(saved: &Tensor, grad_output: &Tensor, eps: f64) -> Result<Tensor> {
+    let (Some(x), Some(g)) = (
+        saved.data().as_f64_slice(),
+        grad_output.data().as_f64_slice(),
+    ) else {
+        return Err(MinitensorError::type_mismatch(
+            format!("{:?}", saved.dtype()),
+            format!("{:?}", grad_output.dtype()),
+        ));
+    };
+    if g.len() != x.len() {
+        return Err(MinitensorError::shape_mismatch(
+            grad_output.shape().dims().to_vec(),
+            saved.shape().dims().to_vec(),
+        ));
+    }
+    let outside = |x: f64| x < eps || x > 1.0 - eps;
+    let points: Vec<f64> = x
+        .iter()
+        .map(|&x| if outside(x) { 0.5 } else { x })
+        .collect();
+    let grads: Vec<f64> = (x.iter().zip(g))
+        .map(|(&x, &g)| if outside(x) { 0.0 } else { g })
+        .collect();
+    Ok(Tensor::new(
+        Arc::new(TensorData::from_vec::<f64>(
+            activation_slopes(&points, &grads, Activation::Logit),
+            DataType::Float64,
+            saved.device(),
+        )),
+        saved.shape().clone(),
+        DataType::Float64,
+        saved.device(),
+        false,
+    ))
 }
 
 impl GradientFunction for SoftplusBackward {
@@ -377,7 +419,12 @@ where
         if self.input.dtype() == DataType::Float64
             && let Some(kind) = exact_unit(self.name)
         {
-            let grad = activation_grad_f64(&self.input, grad_output, kind)?;
+            let eps = self.params[0];
+            let grad = if kind == Activation::Logit && !eps.is_nan() {
+                clamped_logit_grad_f64(&self.input, grad_output, eps)?
+            } else {
+                activation_grad_f64(&self.input, grad_output, kind)?
+            };
             return Ok(single(self.input_id, grad));
         }
         let narrow_params = [self.params[0] as f32, self.params[1] as f32];

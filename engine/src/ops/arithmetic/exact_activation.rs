@@ -105,6 +105,8 @@ pub(crate) enum Activation {
     Acos,
     /// `∛x`, the real cube root.
     Cbrt,
+    /// `log(x / (1 - x))`, the inverse of the sigmoid.
+    Logit,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -175,6 +177,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Sin | Activation::Cos | Activation::Tan => trig_value::<FMA>(x, kind),
         Activation::Atan | Activation::Asin | Activation::Acos => arc_value::<FMA>(x, kind),
         Activation::Cbrt => cbrt_value::<FMA>(x),
+        Activation::Logit => logit_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -195,6 +198,23 @@ pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
         return exact(x, kind, nearest_f32) as f32;
     }
     wide as f32
+}
+
+/// `kind` of each float32 `input`, given as float64s, the float32 nearest
+/// the exact value: the float64 nearest it narrowed once, which is that
+/// float32 but where the float64 lies halfway between two float32s, and
+/// there the whole numbers' rounding to float32 itself.
+pub(crate) fn activation_values_f32(input: &[f64], kind: Activation) -> Vec<f32> {
+    let wide = activation_values(input, kind);
+    (wide.iter().zip(input))
+        .map(|(&value, &x)| {
+            if halfway_f32(value) {
+                exact(x, kind, nearest_f32) as f32
+            } else {
+                value as f32
+            }
+        })
+        .collect()
 }
 
 /// `g f'(x)` of two float32s, the float32 nearest the exact product: the
@@ -1158,6 +1178,60 @@ fn atanh_value<const FMA: bool>(x: f64) -> Option<f64> {
     settle(Pair(0.5 * value.0, 0.5 * value.1), 2f64.powi(-94)).map(|v| v.copysign(x))
 }
 
+/// `log(x / (1 - x))` as a pair, settled. From a quarter to three quarters
+/// the ratio is near one, and its logarithm would keep little of the
+/// answer: `log1p((2x - 1) / (1 - x))` there, `2x - 1` exact and `1 - x` a
+/// two-sum's pair. Below a quarter `log x - log1p(-x)`, `log x` at least
+/// `log 4` in size and `log1p(-x)` below a fifth of that, and above three
+/// quarters the same at `1 - x`, exact, negated. NaN outside `[0, 1]`, and
+/// the infinities at its ends.
+#[inline(always)]
+fn logit_value<const FMA: bool>(x: f64) -> Option<f64> {
+    if !(0.0..=1.0).contains(&x) {
+        return Some(f64::NAN);
+    }
+    if x == 0.0 || x == 1.0 {
+        return Some(if x == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    if (0.25..=0.75).contains(&x) {
+        let (d, rest) = two_sum(1.0, -x);
+        let ratio = Pair(2.0 * x - 1.0, 0.0).div::<FMA>(Pair(d, rest));
+        return settle(ln_1p_pair::<FMA>(ratio), power_of_two(-94));
+    }
+    let (y, sign) = if x > 0.5 { (1.0 - x, -1.0) } else { (x, 1.0) };
+    let (m, k) = split_near_one(y);
+    let tail = ln_1p_pair::<FMA>(Pair(m - 1.0, 0.0));
+    let below = ln_1p_pair::<FMA>(Pair(-y, 0.0));
+    let whole = Pair(f64::from(k), 0.0)
+        .mul::<FMA>(LN_2)
+        .add(tail)
+        .add(below.neg());
+    let size = f64::from(k).abs() * LN_2.0 + tail.0.abs() + below.0.abs();
+    let (value, rest) = two_sum(sign * whole.0, sign * whole.1);
+    <f64 as Output>::settle(value, rest, size * power_of_two(-94) + power_of_two(-1068))
+}
+
+/// `log(x / (1 - x))` in whole numbers, for `x` in `(0, 1)`: `log x -
+/// log(1 - x)`, `1 - x` exact as a pair, each `k log 2 + log1p(u)` for the
+/// argument `2^k (1 + u)`, as [`exact_atanh`] takes its two. A half, where
+/// the two are alike, is an exact zero.
+fn exact_logit(x: f64, round: Quotient) -> f64 {
+    let (d, rest) = two_sum(1.0, -x);
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (k, u) = split_log(&Wide::of(x), l);
+        let (j, v) = split_log(&Wide::pair(Pair(d, rest), 0, l + 1), l);
+        let k = (k - j) as f64;
+        put(&log_2_wide(l), &[(k, 0)], &[(k.abs(), 0)]);
+        put(&log1p_wide(&u, l), &[(1.0, 0)], &[(1.0, 0)]);
+        put(&log1p_wide(&v, l), &[(-1.0, 0)], &[(1.0, 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
 /// `$name::<FMA>` as one copy for each build of its callers rather than one
 /// at each call site, the fused one compiled with the fused multiply-add as
 /// theirs are -- [`exp_split`]'s arrangement -- for a long path that inlined
@@ -1820,6 +1894,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
                 &[one],
             )
         }
+        Activation::Logit => exact_logit(x, round),
     }
 }
 
@@ -2132,6 +2207,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Sin | Activation::Cos | Activation::Tan => trig_slope::<FMA>(x, g, kind),
         Activation::Atan | Activation::Asin | Activation::Acos => arc_slope::<FMA>(x, g, kind),
         Activation::Cbrt => cbrt_slope::<FMA>(x, g),
+        Activation::Logit => logit_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -2592,6 +2668,23 @@ fn atanh_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     settle(Pair(g, 0.0).div::<FMA>(divisor), 2f64.powi(-99))
 }
 
+/// `g / (x (1 - x))`, `1 - x` exact as a pair: one quotient, settled. An
+/// infinity at zero and at one, a zero at an infinite `x`, and the whole
+/// numbers where `g` or the product leaves the pairs' range.
+#[inline(always)]
+fn logit_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
+    let (d, rest) = two_sum(1.0, -x);
+    if x == 0.0 || d == 0.0 || !x.is_finite() || g == 0.0 {
+        return Some(g / (x * d));
+    }
+    let within = |v: f64| v.abs() > power_of_two(-900) && v.abs() < power_of_two(900);
+    if !(within(g) && within(x) && within(d)) {
+        return None;
+    }
+    let divisor = Pair(x, 0.0).mul::<FMA>(Pair(d, rest));
+    settle(Pair(g, 0.0).div::<FMA>(divisor), power_of_two(-99))
+}
+
 one_copy! {
     /// `g erf'(x) = g 2/√π e^-x²`, `x²` exact as a pair, settled as `p 2^n`;
     /// a zero of `g`'s sign past 38.3 in size and at an infinity, the slope
@@ -3009,6 +3102,15 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         Activation::Cbrt => exact_cbrt_slope(x, g, round),
+        // `g / (x (1 - x))`, one quotient of exact totals.
+        Activation::Logit => {
+            let (d, rest) = two_sum(1.0, -x);
+            let divisor = [([x, d, 1.0, 1.0], 0), ([x, rest, 1.0, 1.0], 0)];
+            round(
+                Total::of_scaled(&[([g, 1.0, 1.0, 1.0], 0)]),
+                Total::of_scaled(&divisor),
+            )
+        }
     }
 }
 
@@ -3235,7 +3337,8 @@ mod tests {
             -1e-300,
         ];
         let roots = [0.3, -2.0, 8.0, -27.0, 1e-300, -1e300, 5e-324, f64::MAX];
-        let cases: [(Activation, &[f64]); 31] = [
+        let odds = [0.3, 0.7, 1e-5, 1.0 - 1e-5, 1e-300, 5e-324, 2.0, -0.5, 1e300];
+        let cases: [(Activation, &[f64]); 32] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3276,6 +3379,7 @@ mod tests {
             (Activation::Asin, &sines),
             (Activation::Acos, &sines),
             (Activation::Cbrt, &roots),
+            (Activation::Logit, &odds),
         ];
         let gradients = [
             f64::MAX,
@@ -3308,6 +3412,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `logit` from its pairs, in the build with the fused multiply-add and
+    /// in the one without, is the whole numbers' value: either side of the
+    /// quarter marks where its forms meet, beside a half, where the answer
+    /// is tiny, next to both ends and among the subnormals.
+    #[test]
+    fn logit_values_are_the_whole_numbers_values() {
+        let step =
+            |x: f64, up: bool| f64::from_bits(if up { x.to_bits() + 1 } else { x.to_bits() - 1 });
+        let mut xs = vec![
+            0.3,
+            0.7,
+            0.1,
+            0.9,
+            1e-5,
+            1.0 - 1e-5,
+            1e-300,
+            power_of_two(-1074),
+            power_of_two(-1022),
+            1.0 - power_of_two(-53),
+            power_of_two(-53),
+        ];
+        for mark in [0.25, 0.5, 0.75] {
+            xs.extend([mark, step(mark, true), step(mark, false)]);
+        }
+        for x in xs {
+            let want = exact(x, Activation::Logit, nearest_f64);
+            let mut builds = vec![value::<false>(x, Activation::Logit)];
+            if super::super::fused() {
+                // SAFETY: the fused build runs only where the CPU has the
+                // fused multiply-add, which `fused` has seen.
+                builds.push(unsafe { fused_value(x, Activation::Logit) });
+            }
+            for got in builds {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "logit({x:e}) = {got:e}, wanted {want:e}"
+                );
+            }
+        }
+        assert_eq!(value::<false>(0.5, Activation::Logit).to_bits(), 0);
+        assert_eq!(exact(0.5, Activation::Logit, nearest_f64).to_bits(), 0);
     }
 
     #[cfg(target_arch = "x86_64")]

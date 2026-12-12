@@ -2889,7 +2889,14 @@ assert row_std.shape == (2, 3)
   With `eps` the input is first pulled into `[eps, 1 - eps]`, which bounds the
   answer for a probability that has rounded to 0 or 1 and flattens the gradient
   there; without it those give infinities and anything outside `[0, 1]` gives
-  NaN.
+  NaN. Each value is the float nearest the exact logit of the clamped input,
+  and each gradient the float nearest `g / (x (1 - x))`, zero where the clamp
+  took over: pairs of floats settled by a bound -- through `log1p` of the
+  ratio's distance from one between a quarter and three quarters, where the
+  ratio is near one -- and whole numbers where the bound cannot say. A float32
+  input is clamped at its own width and its float64 value narrowed once, the
+  exact value's float32 where that lies halfway between two. As a quotient and
+  a logarithm, each rounded, a quarter of the float64 values were an ulp out.
 - `sin`, `cos`, `tan` — each float64 value is the float nearest the exact
   one, and so is each float64 gradient, `g cos(x)`, `-g sin(x)` and
   `g / cos²(x)`. `x` is reduced by `pi / 2` in three floats below 2^30 and

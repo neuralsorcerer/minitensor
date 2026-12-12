@@ -123,7 +123,7 @@ unit_grad_kernel!(
 /// its exact residual, settled by a bound, and where the bound cannot say,
 /// the float whose neighbouring halfway points' cubes enclose `x`, compared
 /// exactly. `f64::cbrt` it replaces was an ulp out at one input in a few
-/// thousand, and NumPy's vectorized `cbrt` at one in 150.
+/// thousand.
 pub fn cbrt(tensor: &Tensor) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
@@ -204,84 +204,95 @@ pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
 
 // --- logit -----------------------------------------------------------------
 
-/// `log(x / (1 - x))`, the inverse of `sigmoid`, taken two ways depending on
-/// where the input sits.
-///
-/// The ratio is near one when `x` is near a half, and its logarithm then keeps
-/// almost none of the answer: 1.1e-11 measured there against a 40-digit
-/// reference, where the same quantity is a rounding anywhere else. On
-/// `[1/4, 3/4]` the identity `logit(x) = 2 * atanh(2x - 1)` moves the problem
-/// to `atanh` near zero, where it is not one -- and `2x - 1` is exact across
-/// exactly that interval, since `2x` lands in `[1/2, 3/2]` where subtracting
-/// one takes nothing away. Substituting the `log1p` form of `atanh` collapses
-/// the identity to a single logarithm, so the accurate branch costs what the
-/// inaccurate one did.
-///
-/// Outside that interval the direct form is the accurate one and the identity
-/// is not: `2x - 1` rounds to exactly -1 as `x` approaches zero, and every
-/// digit of a small `x` goes with it.
-#[inline(always)]
-fn logit_of(z: f64) -> f64 {
-    if (z - 0.5).abs() <= 0.25 {
-        ((2.0 * z - 1.0) / (1.0 - z)).ln_1p()
-    } else {
-        (z / (1.0 - z)).ln()
+/// `d/dx logit(x) = 1 / (x(1 - x))` times the incoming gradient, and zero
+/// wherever the clamp took over: there the output does not vary with the
+/// input at all. A float64 slope is `Activation::Logit`'s, rounded once,
+/// which the backward takes it to; a float32 one the float64 quotient,
+/// within a few ulps of the exact one, narrowed once, and the exact
+/// quotient's float32 beside a float32 halfway point.
+const LOGIT_D: UnitGradKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
+        if !p[0].is_nan() && (x < p[0] || x > 1.0 - p[0]) {
+            return 0.0;
+        }
+        let wide = wide(f64::from(x), f64::from(g), [f64::NAN; 2]);
+        crate::ops::simd::narrowed_near(wide, || {
+            crate::ops::arithmetic::exact_sum::activation_slope_f32(x, g, Activation::Logit)
+        })
     }
-}
-
-/// [`logit_of`] behind the clamp.
-///
-/// `p[0]` is the clamp: inputs are pulled into `[eps, 1 - eps]` first, so a
-/// probability that has reached 0 or 1 by rounding gives a large finite number
-/// instead of an infinity. A NaN there means no clamp was asked for -- there
-/// is no epsilon that is not a number -- and then an input outside `[0, 1]`
-/// gives NaN, as the formula says it should.
-///
-/// A float32 input is clamped at its own width, where the gradient tests the
-/// same bounds, and its logarithm then taken in float64 and rounded once: in
-/// float32 the quotient and the logarithm each rounded, and the answer was
-/// up to 2.7 ulps out. Float64 needs neither of the two forms there. The
-/// float32 nearest a half other than a half is `2^-25` from it, where the
-/// answer is `2^-23` and the quotient's rounding, `2^-53` of the answer's
-/// argument, is a billionth of the answer -- so the direct form is exact to
-/// float32 everywhere, and costs one logarithm and no branch.
-const LOGIT: UnitKernel = {
-    fn narrow(x: f32, p: UnitParams<f32>) -> f32 {
-        let z = f64::from(if p[0].is_nan() {
-            x
-        } else {
-            x.clamp(p[0], 1.0 - p[0])
-        });
-        (z / (1.0 - z)).ln() as f32
-    }
-    fn wide(x: f64, p: UnitParams<f64>) -> f64 {
-        let z = if p[0].is_nan() {
-            x
-        } else {
-            x.clamp(p[0], 1.0 - p[0])
-        };
-        logit_of(z)
-    }
-    (narrow, wide)
-};
-unit_grad_kernel!(
-    /// `d/dx logit(x) = 1 / (x(1 - x))`, and zero wherever the clamp took
-    /// over: there the output does not vary with the input at all.
-    LOGIT_D,
-    |x, g, p| {
+    #[inline(always)]
+    fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
         if !p[0].is_nan() && (x < p[0] || x > 1.0 - p[0]) {
             0.0
         } else {
             g / (x * (1.0 - x))
         }
     }
-);
+    (narrow, wide)
+};
+
+/// Each value's logit, clamped first, the float nearest the exact value:
+/// in float64 by `Activation::Logit`, from pairs settled by a bound and in
+/// whole numbers where the bound cannot say; a float32 clamped at its own
+/// width, where its gradient tests the same bounds, and its float64 value
+/// narrowed once, the exact value's float32 where that lies halfway
+/// between two.
+fn logit_values(tensor: &Tensor, clamp: f64) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::{activation_values, activation_values_f32};
+    let missing = || MinitensorError::internal_error("logit: dtype does not match the data");
+    match tensor.dtype() {
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
+            let eps = clamp as f32;
+            let clamped: Vec<f64> = (input.iter())
+                .map(|&x| {
+                    f64::from(if clamp.is_nan() {
+                        x
+                    } else {
+                        x.clamp(eps, 1.0 - eps)
+                    })
+                })
+                .collect();
+            Ok(TensorData::from_vec::<f32>(
+                activation_values_f32(&clamped, Activation::Logit),
+                DataType::Float32,
+                tensor.device(),
+            ))
+        }
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
+            let values = if clamp.is_nan() {
+                activation_values(input, Activation::Logit)
+            } else {
+                let clamped: Vec<f64> = (input.iter())
+                    .map(|&x| x.clamp(clamp, 1.0 - clamp))
+                    .collect();
+                activation_values(&clamped, Activation::Logit)
+            };
+            Ok(TensorData::from_vec::<f64>(
+                values,
+                DataType::Float64,
+                tensor.device(),
+            ))
+        }
+        other => Err(MinitensorError::invalid_operation(format!(
+            "logit is only supported for floating point tensors, got {other}"
+        ))),
+    }
+}
 
 /// `log(input / (1 - input))`, the inverse of `sigmoid`.
 ///
 /// `eps` clamps the input into `[eps, 1 - eps]` before the logarithm, which
 /// bounds the result for a probability that has rounded to 0 or 1. Without it
 /// those give infinities, and anything outside `[0, 1]` gives NaN.
+///
+/// Each value is the float nearest the exact logit of the clamped input,
+/// and each float64 gradient the float nearest `g / (x (1 - x))`. Taken as
+/// `log(x / (1 - x))`, or through `log1p` near a half, the quotient and the
+/// logarithm each rounded, and a quarter of the float64 values were an ulp
+/// out.
 pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
     // An integer argument widens rather than being refused: none of these has
     // an integer answer, and refusing one would only make every caller cast first.
@@ -300,7 +311,8 @@ pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
         }
         Some(eps) => eps,
     };
-    unary_unit_called(tensor, "logit", LOGIT, LOGIT_D, [clamp, 0.0])
+    let values = logit_values(tensor, clamp)?;
+    unary_unit_from_data_called(tensor, "logit", values, LOGIT_D, [clamp, 0.0])
 }
 
 // --- sinc ------------------------------------------------------------------
@@ -1992,17 +2004,21 @@ mod tests {
         assert!((got[2] + EULER_MASCHERONI + 2.0 * 2f64.ln()).abs() < 1e-13);
     }
 
-    /// Values from a 40-digit evaluation, chosen to land on each of the three
-    /// routes and on both sides of each seam between them: inside the root
-    /// series and just outside it, either side of the asymptotic threshold,
-    /// far out where the expansion alone answers, and on the reflected half.
+    /// `logit` of a float64 under a clamp of `eps`, NaN for none, as the op
+    /// takes it.
+    fn logit_at(x: f64, eps: f64) -> f64 {
+        let z = if eps.is_nan() {
+            x
+        } else {
+            x.clamp(eps, 1.0 - eps)
+        };
+        crate::ops::arithmetic::exact_sum::activation_values(&[z], Activation::Logit)[0]
+    }
+
     /// Values from a 40-digit evaluation at the doubles listed, straddling the
-    /// quarter marks where the two forms meet and reaching both ends, where
-    /// the identity the middle uses would have lost everything.
+    /// quarter marks where the forms meet and reaching both ends, each within
+    /// half an ulp.
     #[test]
-    // The bound is four parts in 1e16 of the platform's `ln` and `ln_1p`,
-    // whose precision Rust leaves unspecified and Miri perturbs on purpose.
-    #[cfg_attr(miri, ignore = "Miri adds error to ln and ln_1p")]
     fn logit_matches_a_high_precision_reference_on_both_forms() {
         const CASES: [(f64, f64); 12] = [
             (1e-12, -27.63102111592755),
@@ -2018,16 +2034,15 @@ mod tests {
             (0.9, 2.1972245773362196),
             (0.999999, 13.815509557935018),
         ];
-        let kernel = LOGIT.1;
         for (x, want) in CASES {
-            let got = kernel(x, [f64::NAN, 0.0]);
+            let got = logit_at(x, f64::NAN);
             if want == 0.0 {
                 assert_eq!(got, 0.0, "logit({x}) = {got}");
                 continue;
             }
             let relative = ((got - want) / want).abs();
             assert!(
-                relative < 4e-16,
+                relative < 1.2e-16,
                 "logit({x}) = {got}, wanted {want} (relative {relative:e})"
             );
         }
@@ -2038,16 +2053,15 @@ mod tests {
     /// tolerance excludes by five orders. The identity has no such ratio.
     #[test]
     fn logit_keeps_its_digits_next_to_a_half() {
-        let kernel = LOGIT.1;
         for (x, want) in [
             (0.4999, -0.0004000000053332894),
             (0.5001, 0.0004000000053332894),
             (0.49999999, -3.999999997894577e-08),
         ] {
-            let got = kernel(x, [f64::NAN, 0.0]);
+            let got = logit_at(x, f64::NAN);
             let relative = ((got - want) / want).abs();
             assert!(
-                relative < 1e-14,
+                relative < 1.2e-16,
                 "logit({x}) = {got}, wanted {want} (relative {relative:e})"
             );
         }
@@ -2056,22 +2070,21 @@ mod tests {
     /// The ends, past them, and the clamp that exists to keep the ends finite.
     #[test]
     fn logit_answers_at_the_ends_and_under_the_clamp() {
-        let kernel = LOGIT.1;
-        assert_eq!(kernel(0.0, [f64::NAN, 0.0]), f64::NEG_INFINITY);
-        assert_eq!(kernel(1.0, [f64::NAN, 0.0]), f64::INFINITY);
-        assert!(kernel(1.5, [f64::NAN, 0.0]).is_nan());
-        assert!(kernel(-0.5, [f64::NAN, 0.0]).is_nan());
-        assert!(kernel(f64::NAN, [f64::NAN, 0.0]).is_nan());
+        assert_eq!(logit_at(0.0, f64::NAN), f64::NEG_INFINITY);
+        assert_eq!(logit_at(1.0, f64::NAN), f64::INFINITY);
+        assert!(logit_at(1.5, f64::NAN).is_nan());
+        assert!(logit_at(-0.5, f64::NAN).is_nan());
+        assert!(logit_at(f64::NAN, f64::NAN).is_nan());
         // With a clamp the ends come back finite, at the logit of the clamp
         // bounds themselves. Those are not opposite numbers and the answers
         // are not either: `1 - 1e-6` is not a double, so `1 - (1 - 1e-6)` is
         // 1.0000000000287557e-6 rather than the `1e-6` at the other end. Each
         // side is checked against its own 40-digit value instead.
         for (bound, want) in [(0.0, -13.815509557963773), (1.0, 13.815509557935018)] {
-            let got = kernel(bound, [1e-6, 0.0]);
+            let got = logit_at(bound, 1e-6);
             let relative = ((got - want) / want).abs();
             assert!(
-                relative < 4e-16,
+                relative < 1.2e-16,
                 "clamped logit({bound}) = {got}, wanted {want} (relative {relative:e})"
             );
         }
