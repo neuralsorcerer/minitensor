@@ -188,7 +188,9 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
 #[inline(never)]
 pub(crate) fn activation_value_f32(x: f32, kind: Activation) -> f32 {
     let x = f64::from(x);
-    let wide = value::<false>(x, kind);
+    // Through the float64 path, as `activation_slope_f32` goes, rather than a
+    // third build of every kernel for these rare lanes.
+    let wide = activation_values(&[x], kind)[0];
     if halfway_f32(wide) {
         return exact(x, kind, nearest_f32) as f32;
     }
