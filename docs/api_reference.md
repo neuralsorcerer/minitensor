@@ -4389,6 +4389,26 @@ than being damped from nothing. `nesterov=True` requires
 `dampening=0` — the lookahead `grad + momentum * buf` is only the right
 extrapolation when `buf` accumulated the undamped gradient.
 
+Each `SGD` step stores, for every element, the float nearest the exact value
+of its formula in the values stored before it, rounded once:
+
+```text
+buf   = momentum * buf + (1 - dampening) * (grad + weight_decay * param)
+param = param - lr * buf                                              (momentum)
+param = param - lr * (grad + weight_decay * param + momentum * buf)   (nesterov)
+param = param - lr * (grad + weight_decay * param)                    (no momentum)
+```
+
+with `buf = grad + weight_decay * param` on the first step and the new `buf`
+in the parameter's step. A float32 parameter takes the hyperparameters as the
+float64s they were given rather than narrowed to float32 first: `lr=0.01` is
+the float64 `0.01`, a hair above 1/100, where the float32 one lies below it.
+A `weight_decay` of zero has no term at all, so an infinite parameter stays
+infinite rather than meeting `0 * inf`. A step whose exact value is zero is a
+negative zero only where every product in its formula, the parentheses
+multiplied out, is one; a step that rounds to zero keeps the sign of its
+exact value.
+
 `NAdam` (Dozat, 2016) is Adam with Nesterov momentum: the step uses the momentum
 the *next* iterate will carry rather than the current one, so it begins
 decelerating before overshooting rather than after. Its momentum coefficient is
