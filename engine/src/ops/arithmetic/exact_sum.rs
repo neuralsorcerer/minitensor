@@ -284,8 +284,9 @@ pub(crate) trait Output: Target + Send + Sync + PartialEq {
     /// never close enough for float64.
     const PLAIN: bool;
     /// The value nearest every number within `bound` of `value + rest`, when
-    /// that is one value; `value + rest` is a two-sum's pair, so `value` is
-    /// the float64 nearest it. A zero bound always settles a finite pair.
+    /// that is one value, a zero of one sign; `value + rest` is a two-sum's
+    /// pair, so `value` is the float64 nearest it. A zero bound always
+    /// settles a finite pair.
     fn settle(value: f64, rest: f64, bound: f64) -> Option<Self>;
     /// [`Output::settle`] without branches, for lanes advanced side by
     /// side: the value and whether the bound settles it, a halfway point
@@ -492,8 +493,15 @@ impl Output for f32 {
         let room = |gap: f64| gap * (1.0 - 1.0 / (1u64 << 40) as f64);
         let clear =
             (toward + bound < room(up - magnitude)) & (bound - toward < room(magnitude - down));
+        // A zero, which the bound may carry across zero to the other sign,
+        // only where every number within it lies on `value`'s side, or the
+        // pair is exact: products of float32s far below the least subnormal
+        // cancelled to a positive zero where their exact sum was negative.
+        // The difference is rounded, but monotonically, so it is short of
+        // `magnitude` only where the exact one is.
+        let one_sign = (bits != 0) | (bound - toward < magnitude) | (bound == 0.0);
         let signed = f32::from_bits(narrow.to_bits() | (sign >> 32) as u32);
-        (signed, (narrow < f32::MAX) & clear)
+        (signed, (narrow < f32::MAX) & clear & one_sign)
     }
 
     fn past_halfway(value: f64, rest: f64, bound: f64) -> Option<Self> {
@@ -8089,6 +8097,30 @@ mod tests {
 
     fn exact_sum(values: &[f64]) -> f64 {
         Total::of(values).map_or_else(|special| special, |total| total.rounded())
+    }
+
+    /// A float32 zero settles only where its sign is certain: every number
+    /// within the bound on one side of zero, or the pair exact.
+    #[test]
+    fn float32_zeros_settle_with_their_signs() {
+        let tiny = 2f64.powi(-180);
+        let negative_zero = (-0.0f32).to_bits();
+        // The bound reaches past zero: neither zero is certain.
+        assert!(!<f32 as Output>::settle_lanes(tiny, 0.0, 4.0 * tiny).1);
+        assert!(!<f32 as Output>::settle_lanes(0.0, 0.0, tiny).1);
+        assert_eq!(<f32 as Output>::settle(-tiny, 0.0, 4.0 * tiny), None);
+        // Short of zero on one side: that side's zero.
+        let (zero, clear) = <f32 as Output>::settle_lanes(-4.0 * tiny, 0.0, tiny);
+        assert!(clear && zero.to_bits() == negative_zero);
+        let (zero, clear) = <f32 as Output>::settle_lanes(4.0 * tiny, 0.0, tiny);
+        assert!(clear && zero.to_bits() == 0);
+        // An exact pair: its own zero.
+        let (zero, clear) = <f32 as Output>::settle_lanes(-0.0, 0.0, 0.0);
+        assert!(clear && zero.to_bits() == negative_zero);
+        assert_eq!(
+            <f32 as Output>::settle(-0.0, 0.0, 0.0).map(f32::to_bits),
+            Some(negative_zero)
+        );
     }
 
     #[test]
