@@ -12,7 +12,8 @@ cancel. Taken in float64 the answer next to a zero was what the terms
 rounded: `lgamma` 16% low at the float nearest its zero at -2.457, `digamma`
 1.8e15 ulps out next to its zero at -1.573, and away from the zeros both missed
 by hundreds to thousands of ulps. The terms are now carried in pairs of
-float64s, and in triples where the pair's bound does not settle the answer.
+float64s, and in whole numbers, to as many bits as it takes, where the pair's
+bound does not settle the answer.
 
 The references are the float64s nearest the exact values, worked out to 200
 bits.
@@ -200,7 +201,8 @@ def test_the_floats_either_side_of_each_zero_keep_every_digit(function, points):
 )
 def test_float32_rounds_the_same_values(function, points):
     # A float32 argument is the same number in float64; its answer is the
-    # float64 one rounded once more, within one float32 ulp of the exact.
+    # float32 nearest the exact value, which is the float64 one rounded once
+    # more wherever that does not lie on a float32 halfway point.
     x = np.array([p for p, _ in points], dtype=np.float32)
     got = getattr(mt, function)(mt.tensor(x)).numpy()
     want = getattr(mt, function)(mt.tensor(x.astype(np.float64))).numpy()

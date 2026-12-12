@@ -122,6 +122,10 @@ pub(crate) enum Activation {
     I1e,
     /// `e^x² erfc(x)`.
     Erfcx,
+    /// `log |Γ(x)|`.
+    Lgamma,
+    /// `Γ'(x) / Γ(x)`, `lgamma`'s slope.
+    Digamma,
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -200,6 +204,8 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::I0e => bessel_value::<FMA>(x, 0, true),
         Activation::I1e => bessel_value::<FMA>(x, 1, true),
         Activation::Erfcx => erfcx_value::<FMA>(x),
+        Activation::Lgamma => lgamma_value::<FMA>(x),
+        Activation::Digamma => digamma_value::<FMA>(x),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -271,6 +277,19 @@ pub(crate) fn bessel_slope_estimate(x: f64, g: f64, kind: Activation) -> f64 {
         _ => (1, true),
     };
     bessel::slope_estimate(x, g, order, scaled)
+}
+
+/// `lgamma` or `digamma` of `x`, or with `slope` `g` times its slope, from
+/// the pairs unsettled: within 2^-50 of the exact value, or NaN where their
+/// bound does not hold it so close, which a float32 narrowing takes to the
+/// whole numbers.
+pub(crate) fn gamma_estimate(x: f64, g: f64, kind: Activation, slope: bool) -> f64 {
+    let which = match (kind, slope) {
+        (Activation::Lgamma, false) => Gamma::Log,
+        (Activation::Lgamma, true) | (_, false) => Gamma::Psi,
+        _ => Gamma::Trigamma,
+    };
+    gamma::estimate(x, g, which)
 }
 
 /// `atan2(y, x)` of two float64s, the float nearest the exact angle: from
@@ -1374,6 +1393,10 @@ use bessel::{bessel_slope, bessel_value, exact_bessel, exact_bessel_slope};
 mod scaled_erfc;
 use scaled_erfc::{erfcx_slope, erfcx_value, exact_erfcx, exact_erfcx_slope};
 
+#[path = "exact_gamma.rs"]
+mod gamma;
+use gamma::{Gamma, digamma_slope, digamma_value, exact_gamma, lgamma_slope, lgamma_value};
+
 #[path = "exact_pow.rs"]
 mod power;
 use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
@@ -1716,7 +1739,12 @@ fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
 /// iteration from that, which squares its error at each step, as
 /// [`log1p_wide`] takes its reciprocal.
 fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
-    let (two, mut inverse) = (Wide::of(2.0), Wide::of(estimate));
+    inverse_from(d, Wide::of(estimate), l)
+}
+
+/// [`inverse_wide`] from `start`, within a half of `1 / d`.
+fn inverse_from(d: &Wide, mut inverse: Wide, l: usize) -> Wide {
+    let two = Wide::of(2.0);
     for _ in 0..(64 * l).ilog2() + 2 {
         let product = d.times(&inverse, l);
         inverse = inverse.times(&two.plus(&product, true, l), l);
@@ -2044,6 +2072,8 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::I0e => exact_bessel(x, 0, true, round),
         Activation::I1e => exact_bessel(x, 1, true, round),
         Activation::Erfcx => exact_erfcx(x, round),
+        Activation::Lgamma => exact_gamma(x, 1.0, Gamma::Log, round),
+        Activation::Digamma => exact_gamma(x, 1.0, Gamma::Psi, round),
     }
 }
 
@@ -2376,6 +2406,8 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::I0e => bessel_slope::<FMA>(x, g, 0, true),
         Activation::I1e => bessel_slope::<FMA>(x, g, 1, true),
         Activation::Erfcx => erfcx_slope::<FMA>(x, g),
+        Activation::Lgamma => lgamma_slope::<FMA>(x, g),
+        Activation::Digamma => digamma_slope::<FMA>(x, g),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3277,6 +3309,8 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::I0e => exact_bessel_slope(x, g, 0, true, round),
         Activation::I1e => exact_bessel_slope(x, g, 1, true, round),
         Activation::Erfcx => exact_erfcx_slope(x, g, round),
+        Activation::Lgamma => exact_gamma(x, g, Gamma::Psi, round),
+        Activation::Digamma => exact_gamma(x, g, Gamma::Trigamma, round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3559,7 +3593,23 @@ mod tests {
         let erfcxs = [
             0.3, -2.5, 2.9999, 3.0, 10.0, 27.4, 27.6, 1e10, 1e300, -26.0, -27.0, 5e-324,
         ];
-        let cases: [(Activation, &[f64]); 39] = [
+        let gammas = [
+            0.3,
+            1.461_632_144_968_362_2,
+            2.5,
+            15.9,
+            16.0,
+            1e10,
+            1e300,
+            -0.3,
+            -2.457_024_738_220_800_6,
+            -0.504_083_008_264_455_4,
+            -100.25,
+            9.3e-10,
+            -1e-300,
+            5e-324,
+        ];
+        let cases: [(Activation, &[f64]); 41] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3608,6 +3658,8 @@ mod tests {
             (Activation::I0e, &bessels),
             (Activation::I1e, &bessels),
             (Activation::Erfcx, &erfcxs),
+            (Activation::Lgamma, &gammas),
+            (Activation::Digamma, &gammas),
         ];
         let gradients = [
             f64::MAX,
@@ -3712,6 +3764,59 @@ mod tests {
         // `e^-x I_1` below.
         assert_eq!(at(-5e-324, Activation::I1), (-5e-324f64).to_bits());
         assert_eq!(at(5e-324, Activation::I1e), 0f64.to_bits());
+    }
+
+    /// `lgamma` and `digamma` from their pairs, in both builds, are the whole
+    /// numbers' values: either side of where the pairs' recurrence stops, at
+    /// the zeros' nearest floats -- one and two, `digamma`'s root, and the
+    /// zeros left of zero -- in the series about zero and past where
+    /// `lgamma` is taken as `p 2^n`, and at the ends of the range.
+    #[test]
+    fn gamma_values_are_the_whole_numbers_values() {
+        let xs = [
+            0.3,
+            1.0 + power_of_two(-30),
+            1.0 - power_of_two(-53),
+            2.0 + power_of_two(-51),
+            1.461_632_144_968_362_2,
+            15.9,
+            16.0,
+            33.3,
+            1e10,
+            8.452_712_498_170_644e270,
+            2.5e305,
+            2.6e305,
+            -0.3,
+            -2.457_024_738_220_800_6,
+            -2.747_682_646_727_412_7,
+            -0.504_083_008_264_455_4,
+            -1.573_498_473_162_390_4,
+            -4_503_599_627_370_495.5,
+            9.3e-10,
+            -9.3e-10,
+            1e-300,
+            5e-324,
+            -5e-324,
+            1e-308,
+        ];
+        for kind in [Activation::Lgamma, Activation::Digamma] {
+            for x in xs {
+                let want = exact(x, kind, nearest_f64);
+                let mut builds = vec![value::<false>(x, kind)];
+                if super::super::fused() {
+                    // SAFETY: the fused build runs only where the CPU has the
+                    // fused multiply-add, which `fused` has seen.
+                    builds.push(unsafe { fused_value(x, kind) });
+                }
+                for got in builds {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{kind:?}({x:e}) = {got:e}, wanted {want:e}"
+                    );
+                }
+            }
+        }
     }
 
     /// `erfcx` from its pairs, in both builds, is the whole numbers' value:

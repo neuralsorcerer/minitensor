@@ -2827,32 +2827,40 @@ assert row_std.shape == (2, 3)
   `u = pi x`, where it is a series in `u^2`, and again near the slope's zeros
   away from it, where `tan(pi x) = pi x`; formed as float64 there the slope
   was up to 7e14 ulps out.
-- `lgamma(input)`, `digamma(input)` — `log |gamma(x)|` and its derivative.
+- `lgamma(input)`, `digamma(input)` — `log |gamma(x)|` and its derivative,
+  each value the float nearest the exact one, and each gradient, `g
+  digamma(x)` and `g trigamma(x)`, the float nearest the exact product.
   `lgamma` is finite where `gamma` overflows: `gamma(200)` is past the top of
-  float64 and `lgamma(200)` is 858. `digamma` differentiates to `trigamma`,
-  which the library computes itself. At zero, `digamma` is `-inf` and `+inf`
-  for `0.0` and `-0.0`, the side the signed zero was reached from; at a
-  negative integer its two sides go to opposite infinities and nothing names
-  one, so the answer is NaN.
+  float64 and `lgamma(200)` is 858. It is `+inf` at the poles, the integers
+  from zero down, and exactly zero at one and two. At zero, `digamma` is
+  `-inf` and `+inf` for `0.0` and `-0.0`, the side the signed zero was
+  reached from; at a negative integer its two sides go to opposite
+  infinities and nothing names one, so the answer is NaN, as it is at
+  `-inf`, where the poles crowd together. `trigamma` is NaN at `-inf` too,
+  and `+inf` at each pole, which it rises to from both sides.
 
-  Left of zero both are reflected -- `digamma(x) = digamma(-x) - 1/x -
-  pi cot(pi x)`, `lgamma(x) = ln pi - ln |x sin(pi x)| - lgamma(-x)` -- with
-  the terms carried in pairs of float64s, about 106 bits. Between each pair of
-  negative integers both functions cross zero, and there the terms cancel: in
-  float64 `lgamma` was 16% low at the float nearest its zero at `-2.457` and
-  `digamma` `1.8e15` ulps out next to its zero at `-1.573`, and away from the
-  zeros both missed by up to thousands of ulps. The pair carries a bound on
-  what it rounds, `2^-96` of its terms' magnitude, and where that bound
-  places the float nearest the answer, that is the answer; next to a zero,
-  where the answer can be `1e-16` against terms of size one, it does not,
-  and the terms are taken again in triples, about 159 bits. Every answer
-  measured left of zero, at the floats either side of each zero too, is the
-  float nearest the exact value. A negative argument costs about a
-  microsecond.
+  Above zero each is moved up by its recurrence to where Stirling's series,
+  or its derivative, has fallen far enough before it turns; left of zero
+  each is reflected -- `lgamma(x) = ln pi - ln |x sin(pi x)| - lgamma(-x)`,
+  `digamma(x) = digamma(-x) - 1/x - pi cot(pi x)` and `trigamma(x) = pi^2 /
+  sin^2(pi x) + 1/x^2 - trigamma(-x)` -- and below `2^-30` in size each is
+  its series about zero. The terms are carried in pairs of float64s, about
+  106 bits, with a bound measured against their sizes. Where that bound does
+  not place the nearest float -- next to the zeros of `lgamma` at one and two
+  and between each pair of negative integers, and of `digamma` at `1.4616`
+  and left of zero, where the answer can be `1e-16` against terms of size
+  one -- the terms are taken again in whole numbers, to as many bits as it
+  takes, the series' Bernoulli numbers from the tangent numbers. Through
+  float64 formulas a third of `lgamma`'s values and a fifth of `digamma`'s
+  were an ulp or more from the nearest float; `lgamma` was 16% low at the
+  float nearest its zero at `-2.457` and `digamma` `1.8e15` ulps out next to
+  its zero at `-1.573`. A float32 value or gradient is narrowed once from the
+  pairs, and taken in whole numbers beside a float32 halfway point.
 - `polygamma(order, input)` — the `order`-th derivative of `digamma`, so order
-  0 is `digamma` and order 1 is `trigamma`; both are computed by their own
-  routes and the general one agrees with them. Its own derivative is the next
-  order, exactly, with no second formula and no finite difference.
+  0 is `digamma` and order 1 is `trigamma`, each value the float nearest the
+  exact one by the routes of `digamma` and its gradient; the general route
+  agrees with them. Its own derivative is the next order, exactly, with no
+  second formula and no finite difference.
 
   `polygamma(n, x)` is `(-1)^(n+1) n! zeta(n+1, x)`, and the two factors sit at
   opposite ends of the range: at order 169 the factorial is `4e304` while the

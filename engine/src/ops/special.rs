@@ -26,7 +26,7 @@ use crate::{
         UnitGradKernel, UnitKernel, UnitParams, unary_unit_called, unary_unit_from_data_called,
         unit_grad_kernel, unit_kernel,
     },
-    ops::arithmetic::exact_sum::{Activation, bessel_slope_estimate},
+    ops::arithmetic::exact_sum::{Activation, bessel_slope_estimate, gamma_estimate},
     tensor::{DataType, Tensor},
 };
 use libm::erfc;
@@ -35,9 +35,7 @@ use libm::erfc;
 // lower tail. It replaced `statrs`, whose only other use was the
 // truncated-normal sampler.
 use crate::ops::gaussian::{erf_inverse as erf_inv, erf_inverse_estimate};
-use std::f64::consts::{FRAC_2_SQRT_PI, LN_2, PI};
-
-mod reflection;
+use std::f64::consts::{FRAC_2_SQRT_PI, LN_2};
 
 /// Defines a [`UnitKernel`] from a single `f64` body, with the `f32` arm
 /// widening, evaluating there, and rounding once at the end.
@@ -380,41 +378,19 @@ pub fn sinc(tensor: &Tensor) -> Result<Tensor> {
 
 // --- lgamma and digamma ----------------------------------------------------
 
-wide_kernel!(
-    /// `log |gamma(x)|`, which stays finite where `gamma` itself overflows:
-    /// `gamma(200)` is past the top of float64 and its logarithm is 857.
-    LGAMMA,
-    |x, _p| lgamma_scalar(x)
+unit_grad_kernel!(
+    /// `d/dx log |gamma(x)| = digamma(x)` times the incoming gradient, from
+    /// the pairs of `exact_gamma` unsettled: within 2^-50 of the exact
+    /// product, narrowed once, and taken in whole numbers beside a float32
+    /// halfway point or where the pairs' bound is looser than that.
+    LGAMMA_D = Activation::Lgamma,
+    |x, g, _p| gamma_estimate(x, g, Activation::Lgamma, true)
 );
-
-/// `log |gamma(x)|`.
-///
-/// Below minus one, away from the poles, by the reflection formula carried
-/// past float64's precision: in float64 its terms cancel next to each zero
-/// `lgamma` has there -- two between each pair of integers, out to where
-/// they come closer to the integers than a float64 can -- and the answer was
-/// what they rounded, 16% low at the float nearest the zero at -2.457 and up
-/// to 17000 ulps out across (-3, -2). Elsewhere `libm`'s, within a few ulps.
-fn lgamma_scalar(x: f64) -> f64 {
-    if x < -1.0 && x.floor() != x {
-        return reflection::lgamma_reflected(x);
-    }
-    libm::lgamma(x)
-}
-wide_grad_kernel!(
-    /// `d/dx log gamma(x) = digamma(x)`, which is the definition of digamma.
-    LGAMMA_D,
-    |x, g, _p| g * digamma_scalar(x)
-);
-wide_kernel!(
-    /// `digamma(x)`, the logarithmic derivative of the gamma function.
-    DIGAMMA,
-    |x, _p| digamma_scalar(x)
-);
-wide_grad_kernel!(
-    /// `d/dx digamma(x) = trigamma(x)`.
-    DIGAMMA_D,
-    |x, g, _p| g * trigamma(x)
+unit_grad_kernel!(
+    /// `d/dx digamma(x) = trigamma(x)` times the incoming gradient, as
+    /// [`LGAMMA_D`].
+    DIGAMMA_D = Activation::Digamma,
+    |x, g, _p| gamma_estimate(x, g, Activation::Digamma, true)
 );
 
 /// The Bernoulli numbers `B_2j` for `j = 1..=7`, which are the coefficients of
@@ -543,226 +519,6 @@ fn polygamma_series(order: u32, x: f64) -> f64 {
     sign * (total + carried)
 }
 
-// --- digamma ---------------------------------------------------------------
-
-/// The positive root of `digamma`, in two pieces.
-///
-/// `1.4616...` is not a double, and near the root the subtraction is the whole
-/// answer: `x - 1.4616321449683622` throws away the 9.5e-17 that double
-/// misses, against a difference that may itself be of that size. Taking the
-/// missing part off separately keeps it.
-const DIGAMMA_ROOT_HI: f64 = 1.4616321449683622;
-const DIGAMMA_ROOT_LO: f64 = 9.549995429965697e-17;
-
-/// Where the series below is used: from just under one to two, so that every
-/// other positive argument below [`DIGAMMA_ASYMPTOTIC_MIN`] reaches it in one
-/// step up or in steps down.
-///
-/// A narrower window around the root left the arguments either side of it to
-/// walk up to the asymptotic expansion, adding a dozen negative reciprocals
-/// to a positive total of about 2.5 -- a subtraction that cost 14 ulps next
-/// to one and two. Stepping down instead adds positive reciprocals to a value
-/// on the window, and stepping from below adds one, so nothing cancels. Forty
-/// terms hold the series to 2 ulps across it; its radius of convergence is
-/// the root's distance to the pole at zero.
-const DIGAMMA_SERIES_LOW: f64 = 0.92;
-const DIGAMMA_SERIES_HIGH: f64 = 2.0;
-
-/// Above this the asymptotic expansion below has converged; below it the
-/// recurrence steps down to the series window.
-///
-/// Measured against the expansion's term count: stopping earlier leaves the
-/// expansion to do more than an asymptotic series can -- nine terms at a
-/// threshold of six measure an order of magnitude worse than six at twelve.
-const DIGAMMA_ASYMPTOTIC_MIN: f64 = 12.0;
-
-/// `digamma` on `[0.92, 2]`, as a Taylor series in `d = x - root` about its
-/// positive root.
-///
-/// The root is where every other route fails: `digamma` is zero there, so any
-/// method that reaches it by subtracting two quantities of size one loses
-/// every digit the answer has. The series has no such subtraction -- it is
-/// built around the zero.
-///
-/// The leading `d` stays outside the polynomial, as it does in `atan_poly`,
-/// so the relative accuracy survives as `d -> 0`.
-fn digamma_at_root(d: f64) -> f64 {
-    let mut s = -1.7443695117727745e-07;
-    s = s * d + 2.549626552021554e-07;
-    s = s * d + -3.7266161283438227e-07;
-    s = s * d + 5.446941930669446e-07;
-    s = s * d + -7.96142543124197e-07;
-    s = s * d + 1.1636675363548843e-06;
-    s = s * d + -1.7008538854332607e-06;
-    s = s * d + 2.486022733129538e-06;
-    s = s * d + -3.6336507898010456e-06;
-    s = s * d + 5.3110609208898636e-06;
-    s = s * d + -7.762817668462094e-06;
-    s = s * d + 1.134638458466385e-05;
-    s = s * d + -1.6584242271854135e-05;
-    s = s * d + 2.424006611860132e-05;
-    s = s * d + -3.5430070947659604e-05;
-    s = s * d + 5.178575795222081e-05;
-    s = s * d + -7.569179582195066e-05;
-    s = s * d + 0.0001106337276874741;
-    s = s * d + -0.00016170622091974803;
-    s = s * d + 0.00023635601564027053;
-    s = s * d + -0.0003454680251063077;
-    s = s * d + 0.000504953265834602;
-    s = s * d + -0.0007380709389960052;
-    s = s * d + 0.0010788252019162967;
-    s = s * d + -0.0015769367714301972;
-    s = s * d + 0.002305126326734928;
-    s = s * d + -0.003369801655439328;
-    s = s * d + 0.004926781395729853;
-    s = s * d + -0.007204534386356869;
-    s = s * d + 0.010538791616612175;
-    s = s * d + -0.01542476590494896;
-    s = s * d + 0.022597648232218104;
-    s = s * d + -0.03316112647484736;
-    s = s * d + 0.04880428816414311;
-    s = s * d + -0.07219956125645471;
-    s = s * d + 0.10782405069126237;
-    s = s * d + -0.16394270544240652;
-    s = s * d + 0.258499760955651;
-    s = s * d + -0.4427631689835921;
-    s = s * d + 0.9676722454476212;
-    s * d
-}
-
-/// `digamma(x) - ln(x) + 1/(2x)` for `x` above [`DIGAMMA_ASYMPTOTIC_MIN`],
-/// as the Bernoulli series in `1/x^2`.
-///
-/// Six terms, which is what the threshold above asks for.
-fn digamma_asymptotic(x: f64) -> f64 {
-    let inverse_square = 1.0 / (x * x);
-    let mut s = 0.021_092_796_092_796_094;
-    s = s * inverse_square - 0.007_575_757_575_757_576;
-    s = s * inverse_square + 0.004_166_666_666_666_667;
-    s = s * inverse_square - 0.003_968_253_968_253_968;
-    s = s * inverse_square + 0.008_333_333_333_333_333;
-    s = s * inverse_square - 0.083_333_333_333_333_33;
-    x.ln() - 0.5 / x + s * inverse_square
-}
-
-/// Below this magnitude `digamma(x)` of a negative `x` is `-1/x` rounded:
-/// `2^-500`.
-const TINY_DIGAMMA: f64 = 3.054_936_363_499_605e-151;
-
-/// `digamma(x)`, the logarithmic derivative of the gamma function.
-///
-/// Three routes, because no one of them holds everywhere. The negative half
-/// reflects, so a large negative argument is one step rather than a million
-/// of them, the same way [`trigamma`] handles it -- its terms carried in pairs
-/// of float64s, because between each pair of negative integers `digamma`
-/// crosses zero and there they cancel: in float64 the answer next to the zero
-/// at -1.573 was 1.8e15 ulps out, and anywhere left of zero up to 1900. The
-/// neighbourhood of the
-/// positive root gets its own series, because that is where any other route
-/// has nothing left to be accurate about, and the series is made wide enough
-/// that every positive argument below the asymptotic expansion reaches it by
-/// the recurrence without a subtraction: one step up from below it, steps
-/// down from above, adding reciprocals of the same sign as the answer. The
-/// worst of it is 2.4 ulps, where it was 14 walking up to the expansion.
-///
-/// The route this replaces -- `statrs`'s -- had no root case, and paid for it:
-/// 7.2e-10 relative within a thousandth of the root against the 2.5e-16 here,
-/// and 1.3e-14 on `(1.6, 6)` against 2e-16.
-fn digamma_scalar(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x == f64::NEG_INFINITY {
-        // Not a pole but an accumulation of them: `digamma` has one at every
-        // non-positive integer, so it has no limit out that way. Tested for
-        // before the pole check below, which `floor` would otherwise let
-        // through as one.
-        return f64::NAN;
-    }
-    if x == 0.0 {
-        // `-1/x` near zero, and a signed zero says which side it was reached
-        // from: `-inf` above, `+inf` below.
-        return if x.is_sign_negative() {
-            f64::INFINITY
-        } else {
-            f64::NEG_INFINITY
-        };
-    }
-    if x < 0.0 && x.floor() == x {
-        // A negative integer is a simple pole whose two sides go to opposite
-        // infinities, and an integer carries no sign to choose between them --
-        // so there is no value, and NaN says so. Answering `-inf`, the limit
-        // from the right only, claimed a side the argument never named.
-        return f64::NAN;
-    }
-    if x < 0.0 {
-        if x > -TINY_DIGAMMA {
-            // `-1/x - gamma + O(x)`, where `gamma` is far below half an ulp of
-            // `1/x`, and the reflection's reciprocals would overflow.
-            return -1.0 / x;
-        }
-        // Reflected, its terms carried past float64's precision: they cancel
-        // next to the zero `digamma` has between each pair of negative
-        // integers, and in float64 the answer there was what they rounded.
-        return reflection::digamma_reflected(x);
-    }
-
-    if x >= DIGAMMA_ASYMPTOTIC_MIN {
-        return digamma_asymptotic(x);
-    }
-    if x < DIGAMMA_SERIES_LOW {
-        // `digamma(x) = digamma(x + 1) - 1/x`, with `x + 1` on the window.
-        // Its distance to the root is taken from `x` itself, since one less
-        // than the root is exact and `x + 1` would round `x`.
-        return digamma_at_root((x - (DIGAMMA_ROOT_HI - 1.0)) - DIGAMMA_ROOT_LO) - 1.0 / x;
-    }
-    if x <= DIGAMMA_SERIES_HIGH {
-        return digamma_at_root((x - DIGAMMA_ROOT_HI) - DIGAMMA_ROOT_LO);
-    }
-    // `digamma(x) = digamma(x - n) + 1/(x - 1) + ... + 1/(x - n)`, with
-    // `x - n` in `[1, 2)`. Every `x - k` is exact here -- `x` is a multiple of
-    // its own ulp, which is fine enough below twelve -- and the terms are
-    // added smallest first, each rounding carried in a two-sum.
-    let steps = x.floor() - 1.0;
-    let (mut total, mut carried) = (
-        digamma_at_root(((x - steps) - DIGAMMA_ROOT_HI) - DIGAMMA_ROOT_LO),
-        0.0,
-    );
-    let mut k = 1.0;
-    while k <= steps {
-        let term = 1.0 / (x - k);
-        let sum = total + term;
-        let back = sum - total;
-        carried += (total - (sum - back)) + (term - back);
-        total = sum;
-        k += 1.0;
-    }
-    total + carried
-}
-
-/// `trigamma(x)`, the derivative of [`digamma`].
-///
-/// The negative half is reflected rather than walked, which is what keeps a
-/// large negative argument a single step instead of a million of them:
-/// `trigamma(x) + trigamma(1 - x) = pi^2 / sin^2(pi x)`, and `1 - x` is above
-/// one for every negative `x`, so this recurses exactly once.
-fn trigamma(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x <= 0.0 && x.floor() == x {
-        // Double poles at the non-positive integers: locally `1/(x - n)^2`,
-        // which rises to `+inf` from both sides rather than changing sign.
-        return f64::INFINITY;
-    }
-    if x < 0.0 {
-        // `sin(pi x)^2` has period one; reduced as in `digamma_scalar`.
-        let sine = (PI * (x - x.round())).sin();
-        return PI * PI / (sine * sine) - trigamma(1.0 - x);
-    }
-    polygamma_series(1, x)
-}
-
 /// The largest order this can carry.
 ///
 /// `polygamma` is `(-1)^(n+1) n! zeta(n + 1, x)`, so the factorial has to be
@@ -777,12 +533,13 @@ pub const POLYGAMMA_MAX_ORDER: u32 = 169;
 /// implementation splits it: walk the argument up by the recurrence until the
 /// asymptotic expansion has converged, then evaluate it there.
 ///
-/// Orders zero and one come from `digamma` and `trigamma`, which are the same
-/// function with a better route for negative arguments.
+/// Orders zero and one are `digamma` and `trigamma`, each the float nearest
+/// its exact value, by routes that also hold below zero.
 fn polygamma_scalar(order: u32, x: f64) -> f64 {
+    use crate::ops::arithmetic::exact_sum::{activation_slopes, activation_values};
     match order {
-        0 => return digamma_scalar(x),
-        1 => return trigamma(x),
+        0 => return activation_values(&[x], Activation::Digamma)[0],
+        1 => return activation_slopes(&[x], &[1.0], Activation::Digamma)[0],
         _ => {}
     }
     if x.is_nan() {
@@ -820,24 +577,71 @@ fn polygamma_scalar(order: u32, x: f64) -> f64 {
     polygamma_series(order, x)
 }
 
-/// `log |gamma(input)|`, element-wise.
+/// `log |gamma(input)|`, element-wise, each value the float nearest the
+/// exact one: see [`rounded_values`], the float32 values narrowed from the
+/// pairs unsettled.
 pub fn lgamma(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, lgamma(&widened));
-    }
-    unary_unit_called(tensor, "lgamma", LGAMMA, LGAMMA_D, [0.0; 2])
+    rounded_unit(
+        tensor,
+        "lgamma",
+        Activation::Lgamma,
+        |x| gamma_estimate(x, 1.0, Activation::Lgamma, false),
+        LGAMMA_D,
+    )
 }
 
-/// `digamma(input)`, the derivative of `lgamma`.
+/// `digamma(input)`, the derivative of `lgamma`, each value the float nearest
+/// the exact one, as [`lgamma`].
 pub fn digamma(tensor: &Tensor) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, digamma(&widened));
+    rounded_unit(
+        tensor,
+        "digamma",
+        Activation::Digamma,
+        |x| gamma_estimate(x, 1.0, Activation::Digamma, false),
+        DIGAMMA_D,
+    )
+}
+
+/// `trigamma` of each element of a floating-point tensor, the float nearest
+/// the exact value: `digamma`'s slope at a unit gradient, which
+/// `activation_slopes` rounds once, and a float32 narrowed from the pairs
+/// unsettled.
+fn trigamma_values(tensor: &Tensor) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::{activation_slope_f32, activation_slopes};
+    use crate::ops::map::{outputs_per_task, par_out_chunks};
+    let missing = || MinitensorError::internal_error("dtype does not match the data");
+    let tensor = tensor.contiguous()?;
+    match tensor.dtype() {
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
+            let mut out = vec![0f32; input.len()];
+            par_out_chunks(&mut out, outputs_per_task(1), &|offset, block| {
+                for (cell, &x) in block.iter_mut().zip(&input[offset..]) {
+                    let wide = gamma_estimate(f64::from(x), 1.0, Activation::Digamma, true);
+                    *cell = crate::ops::simd::narrowed_near(wide, || {
+                        activation_slope_f32(x, 1.0, Activation::Digamma)
+                    });
+                }
+            });
+            Ok(TensorData::from_vec::<f32>(
+                out,
+                DataType::Float32,
+                tensor.device(),
+            ))
+        }
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
+            let ones = vec![1.0; input.len()];
+            Ok(TensorData::from_vec::<f64>(
+                activation_slopes(input, &ones, Activation::Digamma),
+                DataType::Float64,
+                tensor.device(),
+            ))
+        }
+        other => Err(MinitensorError::invalid_operation(format!(
+            "polygamma is only supported for floating point tensors, got {other}"
+        ))),
     }
-    unary_unit_called(tensor, "digamma", DIGAMMA, DIGAMMA_D, [0.0; 2])
 }
 
 wide_kernel!(
@@ -871,13 +675,22 @@ pub fn polygamma(order: i64, tensor: &Tensor) -> Result<Tensor> {
              double, got {order}"
         )));
     }
-    unary_unit_called(
-        tensor,
-        "polygamma",
-        POLYGAMMA,
-        POLYGAMMA_D,
-        [order as f64, 0.0],
-    )
+    // Orders zero and one are `digamma` and `trigamma`, each the float
+    // nearest its exact value; their gradients are the next order's.
+    match order {
+        0 if tensor.dtype().is_float() => digamma(tensor),
+        1 => {
+            let values = trigamma_values(tensor)?;
+            unary_unit_from_data_called(tensor, "polygamma", values, POLYGAMMA_D, [1.0, 0.0])
+        }
+        _ => unary_unit_called(
+            tensor,
+            "polygamma",
+            POLYGAMMA,
+            POLYGAMMA_D,
+            [order as f64, 0.0],
+        ),
+    }
 }
 
 // --- the modified Bessel functions of the first kind ------------------------
@@ -1461,6 +1274,17 @@ pub fn erfinv(tensor: &Tensor) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::arithmetic::exact_sum::{activation_slopes, activation_values};
+    use std::f64::consts::PI;
+
+    /// `digamma` and `trigamma` of one float64, as the ops round them.
+    fn digamma_of(x: f64) -> f64 {
+        activation_values(&[x], Activation::Digamma)[0]
+    }
+
+    fn trigamma_of(x: f64) -> f64 {
+        activation_slopes(&[x], &[1.0], Activation::Digamma)[0]
+    }
     use crate::test_support::vector;
     use crate::{
         autograd::backward_collect,
@@ -1775,12 +1599,12 @@ mod tests {
     }
 
     #[test]
-    fn digamma_matches_a_high_precision_reference_on_every_route() {
-        // Each reference is the 40-digit value *at the double the test passes*,
-        // not at the real number that rounds to it. Near the root those are
-        // different questions: a step of one ulp in the argument moves the
-        // answer by 2e-16, which against a value of 1e-6 is a relative 2e-10
-        // -- four orders larger than the error being measured.
+    fn digamma_is_the_float_nearest_a_high_precision_reference() {
+        // Each reference is the float nearest the 40-digit value *at the
+        // double the test passes*, not at the real number that rounds to it.
+        // Near the root those are different questions: a step of one ulp in
+        // the argument moves the answer by 2e-16, which against a value of
+        // 1e-6 is a relative 2e-10.
         const CASES: [(f64, f64); 11] = [
             (1.4616331449683622, 9.67671802512691e-07),
             (1.4615321449683623, -9.677165243504987e-05),
@@ -1795,21 +1619,16 @@ mod tests {
             (-0.3, 2.113309779635399),
         ];
         for (x, want) in CASES {
-            let got = digamma_scalar(x);
-            let relative = ((got - want) / want).abs();
-            assert!(
-                relative < 4e-15,
-                "digamma({x}) = {got}, wanted {want} (relative {relative:e})"
-            );
+            assert_eq!(digamma_of(x), want, "digamma({x})");
         }
     }
 
-    /// Either side of the series window, where walking up to the asymptotic
-    /// expansion added a dozen negative reciprocals to a total of about 2.5:
-    /// 13 ulps at 1.054 and 14 at 1.999. References are 200-bit values at
-    /// the doubles passed.
+    /// Where a float64 route once walked up to the asymptotic expansion,
+    /// adding a dozen negative reciprocals to a total of about 2.5: 13 ulps
+    /// out at 1.054 and 14 at 1.999. References are the floats nearest
+    /// 200-bit values at the doubles passed.
     #[test]
-    fn digamma_is_within_a_few_ulps_either_side_of_the_series() {
+    fn digamma_is_the_nearest_float_across_the_unit_interval() {
         let cases = [
             (1.05363, -0.492296380827151),
             (1.99887, 0.42205530147762477),
@@ -1823,18 +1642,14 @@ mod tests {
             (11.5, 2.3982391295357814),
         ];
         for (x, want) in cases {
-            let got: f64 = digamma_scalar(x);
-            let ulps = (got - want).abs() / (want.abs() * f64::EPSILON / 2.0);
-            assert!(
-                ulps <= 6.0,
-                "digamma({x}) = {got}, wanted {want} ({ulps} half-ulps)"
-            );
+            assert_eq!(digamma_of(x), want, "digamma({x})");
         }
     }
 
     /// Next to a negative pole the reflection's cotangent is the whole
     /// answer, and it used to be taken of `pi * x` rounded: 2e-11 relative
-    /// within 7e-5 of `-20`. References from 300-bit arithmetic.
+    /// within 7e-5 of `-20`. References are the floats nearest 300-bit
+    /// values.
     #[test]
     fn digamma_and_trigamma_keep_their_digits_next_to_a_pole() {
         let cases = [
@@ -1844,24 +1659,16 @@ mod tests {
             (-7.5, 2.08009081757942, 9.744766282170433),
         ];
         for (x, psi, psi1) in cases {
-            let got = digamma_scalar(x);
-            assert!(
-                (got - psi).abs() <= 4e-16 * psi.abs(),
-                "digamma({x}) = {got}, want {psi}"
-            );
-            let got = trigamma(x);
-            assert!(
-                (got - psi1).abs() <= 4e-16 * psi1.abs(),
-                "trigamma({x}) = {got}, want {psi1}"
-            );
+            assert_eq!(digamma_of(x), psi, "digamma({x})");
+            assert_eq!(trigamma_of(x), psi1, "trigamma({x})");
         }
     }
 
-    /// The first two are a thousandth and a millionth from the root, where
-    /// `digamma` is small and any route that reaches it by subtracting two
-    /// quantities of size one has nothing left. The series built around the
-    /// zero has no such subtraction; the implementation this replaced was
-    /// out by 7e-10 here, which this tolerance excludes by four orders.
+    /// A millionth and a ten-thousandth from the root, where `digamma` is
+    /// small and any route that reaches it by subtracting two quantities of
+    /// size one in float64 has nothing left: one was out by 7e-10 here. The
+    /// pairs' bound grows with the cancellation, and next to the root the
+    /// whole numbers answer.
     #[test]
     fn digamma_keeps_its_digits_next_to_the_root() {
         const ROOT: f64 = 1.4616321449683622;
@@ -1869,15 +1676,10 @@ mod tests {
             (1e-6, 9.67671802512691e-07),
             (-1e-4, -9.677165243504987e-05),
         ] {
-            let got = digamma_scalar(ROOT + offset);
-            let relative = ((got - want) / want).abs();
-            assert!(
-                relative < 1e-13,
-                "digamma(root {offset:+e}) = {got}, wanted {want} (relative {relative:e})"
-            );
+            assert_eq!(digamma_of(ROOT + offset), want, "digamma(root {offset:+e})");
         }
-        // And the root itself is smaller than any value either side of it.
-        assert!(digamma_scalar(ROOT).abs() < 1e-15);
+        // The float nearest the root, 9.5e-17 below it.
+        assert_eq!(digamma_of(ROOT), -9.241_265_521_729_427e-17);
     }
 
     /// `psi(x + 1) = psi(x) + 1/x` has to hold across the seams as well as
@@ -1901,8 +1703,8 @@ mod tests {
             12.0001,
             40.0,
         ] {
-            let stepped = digamma_scalar(x + 1.0);
-            let expected = digamma_scalar(x) + 1.0 / x;
+            let stepped = digamma_of(x + 1.0);
+            let expected = digamma_of(x) + 1.0 / x;
             let relative = ((stepped - expected) / expected).abs();
             assert!(
                 relative < 2e-14,
@@ -1917,37 +1719,37 @@ mod tests {
     #[test]
     fn digamma_answers_at_the_poles_and_beyond_them() {
         // Zero is reached from the side its sign names.
-        assert_eq!(digamma_scalar(0.0), f64::NEG_INFINITY);
-        assert_eq!(digamma_scalar(-0.0), f64::INFINITY);
+        assert_eq!(digamma_of(0.0), f64::NEG_INFINITY);
+        assert_eq!(digamma_of(-0.0), f64::INFINITY);
         // A negative integer names no side, and the two disagree.
         for pole in [-1.0, -2.0, -50.0, -1e300] {
-            assert!(digamma_scalar(pole).is_nan(), "at {pole}");
+            assert!(digamma_of(pole).is_nan(), "at {pole}");
         }
         // Either side of a negative pole is still finite and of opposite sign.
-        assert!(digamma_scalar(-1.0 - 1e-9) > 1e8);
-        assert!(digamma_scalar(-1.0 + 1e-9) < -1e8);
-        assert!(digamma_scalar(f64::NAN).is_nan());
-        assert!(digamma_scalar(f64::NEG_INFINITY).is_nan());
-        assert_eq!(digamma_scalar(f64::INFINITY), f64::INFINITY);
+        assert!(digamma_of(-1.0 - 1e-9) > 1e8);
+        assert!(digamma_of(-1.0 + 1e-9) < -1e8);
+        assert!(digamma_of(f64::NAN).is_nan());
+        assert!(digamma_of(f64::NEG_INFINITY).is_nan());
+        assert_eq!(digamma_of(f64::INFINITY), f64::INFINITY);
         // Just above zero the pole is approached from the right, as -1/x.
-        assert!(digamma_scalar(1e-300) < -1e299);
+        assert!(digamma_of(1e-300) < -1e299);
     }
 
     #[test]
     fn trigamma_matches_its_closed_forms() {
         let sixth_of_pi_squared = PI * PI / 6.0;
-        assert!((trigamma(1.0) - sixth_of_pi_squared).abs() < 1e-14);
+        assert!((trigamma_of(1.0) - sixth_of_pi_squared).abs() < 1e-14);
         // psi'(x+1) = psi'(x) - 1/x^2.
-        assert!((trigamma(2.0) - (sixth_of_pi_squared - 1.0)).abs() < 1e-14);
-        assert!((trigamma(0.5) - PI * PI / 2.0).abs() < 1e-13);
+        assert!((trigamma_of(2.0) - (sixth_of_pi_squared - 1.0)).abs() < 1e-14);
+        assert!((trigamma_of(0.5) - PI * PI / 2.0).abs() < 1e-13);
         // Reflection: psi'(-1/2) + psi'(3/2) = pi^2 / sin^2(-pi/2) = pi^2.
-        assert!((trigamma(-0.5) - (PI * PI / 2.0 + 4.0)).abs() < 1e-12);
+        assert!((trigamma_of(-0.5) - (PI * PI / 2.0 + 4.0)).abs() < 1e-12);
         // Large arguments go straight to the expansion.
-        assert!((trigamma(100.0) - 0.010_050_166_663_333_571).abs() < 1e-15);
+        assert!((trigamma_of(100.0) - 0.010_050_166_663_333_571).abs() < 1e-15);
         // The poles.
-        assert_eq!(trigamma(0.0), f64::INFINITY);
-        assert_eq!(trigamma(-3.0), f64::INFINITY);
-        assert!(trigamma(f64::NAN).is_nan());
+        assert_eq!(trigamma_of(0.0), f64::INFINITY);
+        assert_eq!(trigamma_of(-3.0), f64::INFINITY);
+        assert!(trigamma_of(f64::NAN).is_nan());
     }
 
     /// Below the crossover the series is summed with every rounding carried:
@@ -2278,8 +2080,9 @@ mod tests {
         // Orders 0 and 1 are `digamma` and `trigamma`; the general path has to
         // be the same function, or the family has a seam in it.
         for &x in &[0.25_f64, 0.5, 1.0, 2.5, 7.0, 40.0] {
-            assert!((polygamma_scalar(0, x) - digamma_scalar(x)).abs() < 1e-15);
-            assert!((polygamma_scalar(1, x) - trigamma(x)).abs() <= 1e-14 * trigamma(x).abs());
+            assert_eq!(polygamma_scalar(0, x), digamma_of(x));
+            let want = trigamma_of(x);
+            assert!((polygamma_series(1, x) - want).abs() <= 1e-14 * want);
         }
     }
 
@@ -2359,7 +2162,7 @@ mod tests {
         }
         // Orders zero and one reach the negative half by routes the general one
         // does not have, and keep it.
-        assert!(trigamma(-1.0e9 + 0.5).is_finite());
+        assert!(trigamma_of(-1.0e9 + 0.5).is_finite());
         assert!(polygamma_scalar(1, -0.5).is_finite());
         assert!(polygamma_scalar(0, -0.5).is_finite());
         // Zero itself is the pole, not the negative half.
@@ -2398,7 +2201,7 @@ mod tests {
     fn digamma_differentiates_to_trigamma() {
         let values = [0.4, 1.0, 3.5, 9.0];
         let analytic = gradient(digamma, &values);
-        let expected: Vec<f64> = values.iter().map(|&v| trigamma(v)).collect();
+        let expected: Vec<f64> = values.iter().map(|&v| trigamma_of(v)).collect();
         assert_close(&analytic, &expected, 1e-14, "digamma gradient");
         assert_close(
             &analytic,

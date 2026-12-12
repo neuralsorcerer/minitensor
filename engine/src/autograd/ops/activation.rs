@@ -110,6 +110,8 @@ fn exact_unit(name: &str) -> Option<Activation> {
         "i0e" => Some(Activation::I0e),
         "i1e" => Some(Activation::I1e),
         "erfcx" => Some(Activation::Erfcx),
+        "lgamma" => Some(Activation::Lgamma),
+        "digamma" => Some(Activation::Digamma),
         _ => None,
     }
 }
