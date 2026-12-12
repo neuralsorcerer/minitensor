@@ -1339,40 +1339,75 @@ const FRAC_1_SQRT_PI: Pair = Pair(0.564_189_583_547_756_3, 7.667_729_806_582_94e
 /// 98 steps.
 const ERF_SPLIT: f64 = 3.0;
 
+/// `1 / k` for the odd `k` from 3 to 131, as pairs within 2^-106 of
+/// themselves: [`erf_sum`]'s divisors, each a product in place of a pair's
+/// division, its two divisions in a row the slowest step of the series.
+/// `1 - h k` is exact for `h` the float nearest `1 / k`: `h k` is `p + e`
+/// exactly, `h` split into halves of 26 and 27 bits whose products with a
+/// `k` of 8 bits are exact, and `1 - p` exact beside one; so the second
+/// part, that over `k`, is rounded once.
+const ODD_RECIPROCALS: [Pair; 65] = {
+    let mut table = [Pair(0.0, 0.0); 65];
+    let mut index = 0;
+    while index < table.len() {
+        let k = (2 * index + 3) as f64;
+        let high = 1.0 / k;
+        let spread = 134_217_729.0 * high;
+        let top = spread - (spread - high);
+        let product = high * k;
+        let error = (top * k - product) + (high - top) * k;
+        table[index] = Pair(high, ((1.0 - product) - error) / k);
+        index += 1;
+    }
+    table
+};
+
 /// `Σ q^n / (2n + 1)!!` for a pair `q` from zero to 18: every term positive
 /// and `q / (2n + 1)` of the one before, to where one past `2q`, after which
-/// each is under half the one before, falls below 2^-106 of the sum. Each
-/// term is within `2n` roundings of its own and the sum within as many more,
-/// some 2^-96.4 of it in all.
+/// each is under half the one before, falls below 2^-106 of the sum -- by
+/// `k = 129` at 18. Each term is within `2n` roundings and `n` reciprocals
+/// of its own and the sum within as many more, some 2^-96.4 of it in all.
 #[inline(always)]
 fn erf_sum<const FMA: bool>(q: Pair) -> Pair {
     let (mut term, mut sum) = (Pair(1.0, 0.0), Pair(1.0, 0.0));
     let mut k = 3.0;
-    loop {
-        term = term.mul::<FMA>(q).div::<FMA>(Pair(k, 0.0));
+    for reciprocal in ODD_RECIPROCALS {
+        term = term.mul::<FMA>(q).mul::<FMA>(reciprocal);
         sum = sum.add(term);
         if k > 2.0 * q.0 && term.0 <= sum.0 * 2f64.powi(-106) {
-            return sum;
+            break;
         }
         k += 2.0;
     }
+    sum
 }
 
 /// `1 / (y + 1/2 / (y + 1 / (y + 3/2 / ...)))`, which is `erfc(y) e^y² √π`,
-/// for a pair `y` of 3 or more: the fraction to depth `20 + 700 / y^2`, at
-/// most 98, from the bottom up. Measured against the whole fraction from 3 to
-/// 27.5 that leaves out under 2^-106.4 of it, and every step's division and
-/// addition are of positive numbers, which keep the roundings to some
-/// 2^-97 of it.
+/// for a pair `y` of 3 or more: the fraction to depth `n = 20 + 700 / y^2`,
+/// at most 98, as `B_n / A_n`, its convergent from the recurrence `A_k = y
+/// A_(k-1) + (k/2) A_(k-2)` from `A_-1 = 1`, `A_0 = y`, and `B` from `0`
+/// and `1` -- the products and sums of two chains side by side and one
+/// division, where the fraction from the bottom up took a division a step.
+/// Measured against the whole fraction from 3 to 27.5 that leaves out under
+/// 2^-106.4 of it. Every term is positive, so each step adds at most three
+/// roundings to the larger relative error of the two before, and the
+/// quotient is within some 2^-95.8 of the fraction; `A` stays below
+/// `(y + 7)^98`, far inside the range.
 #[inline(always)]
 fn erfc_fraction<const FMA: bool>(y: Pair) -> Pair {
-    let mut k = (20.0 + 700.0 / (y.0 * y.0)).ceil();
-    let mut v = y;
-    while k >= 1.0 {
-        v = y.add(Pair(0.5 * k, 0.0).div::<FMA>(v));
-        k -= 1.0;
+    let depth = (20.0 + 700.0 / (y.0 * y.0)).ceil();
+    let (mut a, mut a_before) = (y, Pair(1.0, 0.0));
+    let (mut b, mut b_before) = (Pair(1.0, 0.0), Pair(0.0, 0.0));
+    let mut k = 1.0;
+    while k <= depth {
+        let half = Pair(0.5 * k, 0.0);
+        let next_a = y.mul::<FMA>(a).add(half.mul::<FMA>(a_before));
+        let next_b = y.mul::<FMA>(b).add(half.mul::<FMA>(b_before));
+        (a_before, a) = (a, next_a);
+        (b_before, b) = (b, next_b);
+        k += 1.0;
     }
-    Pair(1.0, 0.0).div::<FMA>(v)
+    b.div::<FMA>(a)
 }
 
 /// `erf(m)` for `m` from 2^-500 to 3 and its square, `2/√π m e^-m² Σ
@@ -1388,7 +1423,7 @@ fn erf_below<const FMA: bool>(m: f64, square: Pair) -> Pair {
 }
 
 /// `erfc(m)` for `m` from 3 to 6 and its square, `e^-m² / √π` times the
-/// fraction: within some 2^-96 of itself.
+/// fraction: within some 2^-95.5 of itself.
 #[inline(always)]
 fn erfc_above<const FMA: bool>(m: f64, square: Pair) -> Pair {
     let decay = exp_pair::<FMA>(square.neg());
@@ -3471,6 +3506,18 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Each of `erf`'s reciprocals is `1 / k` within 2^-106 of it: `h k - 1`
+    /// with one rounding, some 2^-107, against the second part's `l k`.
+    #[test]
+    fn odd_reciprocals_are_within_a_pair_of_their_values() {
+        for (index, reciprocal) in ODD_RECIPROCALS.iter().enumerate() {
+            let k = (2 * index + 3) as f64;
+            let left = reciprocal.0.mul_add(k, -1.0) + reciprocal.1 * k;
+            assert!(left.abs() <= 2f64.powi(-104), "1/{k}: {left:e}");
+            assert!(reciprocal.1.abs() <= reciprocal.0 * 2f64.powi(-53));
         }
     }
 
