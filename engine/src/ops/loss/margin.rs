@@ -157,6 +157,7 @@ pub fn cosine_similarity(x1: &Tensor, x2: &Tensor, dim: isize, eps: f64) -> Resu
         a: a.detach(),
         b: b.detach(),
         weights: None,
+        count: 1,
         axis,
         floor: eps,
         shapes: [x1.shape().clone(), x2.shape().clone()],
@@ -521,33 +522,40 @@ pub fn cosine_embedding_loss(
             target.shape().dims()
         )));
     }
-    // Each pair's term and the factor its cosine's gradient takes in it, from
-    // the cosine and its complement, with one gradient for them all.
+    // Each pair's term -- or for a sum or a mean their total -- and the
+    // factor its cosine's gradient takes in it, each rounded once, with the
+    // count the total is taken over.
     let floor = 1e-8;
+    let count = divisor_of(reduction, pairs.iter().product())?.map(|divisor| divisor as u64);
     let needs_grad = manual_backward_needed(&[x1, x2]);
-    let (a, b, terms, weights) = {
+    let (a, b, loss, weights) = {
         let _guard = NoGradGuard::new();
         let (a, b, _) = align(x1, x2)?;
-        let (terms, weights) =
-            crate::ops::reduction::cosine_embedding_slices(&a, &b, target, dim, (floor, margin))?;
-        (a, b, terms, weights)
+        let (loss, weights) = crate::ops::reduction::cosine_embedding_slices(
+            &a,
+            &b,
+            target,
+            dim,
+            (floor, margin),
+            count,
+        )?;
+        (a, b, loss, weights)
     };
-    let terms = if needs_grad {
-        let grad_fn = Arc::new(CosineSimilarityBackward {
-            a: a.detach(),
-            b: b.detach(),
-            weights: Some(weights),
-            axis: dim,
-            floor,
-            shapes: [x1.shape().clone(), x2.shape().clone()],
-            input_ids: [x1.id(), x2.id()],
-            input_requires_grad: [x1.requires_grad(), x2.requires_grad()],
-        });
-        with_grad_fn(terms.requires_grad_(true), grad_fn)?
-    } else {
-        terms
-    };
-    reduce_loss(terms, reduction)
+    if !needs_grad {
+        return Ok(loss);
+    }
+    let grad_fn = Arc::new(CosineSimilarityBackward {
+        a: a.detach(),
+        b: b.detach(),
+        weights: Some(weights),
+        count: count.unwrap_or(1),
+        axis: dim,
+        floor,
+        shapes: [x1.shape().clone(), x2.shape().clone()],
+        input_ids: [x1.id(), x2.id()],
+        input_requires_grad: [x1.requires_grad(), x2.requires_grad()],
+    });
+    with_grad_fn(loss.requires_grad_(true), grad_fn)
 }
 
 /// `max(0, d(anchor, positive) - d(anchor, negative) + margin)`.

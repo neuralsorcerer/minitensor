@@ -423,98 +423,107 @@ pub fn cosine_slices(a: &Tensor, b: &Tensor, dim: usize, eps: f64) -> Result<Ten
     ))
 }
 
-/// Each pair's term of `cosine_embedding_loss` along `dim`, and the factor
-/// its cosine's gradient takes in it: where its target is one, `1 - cos` and
-/// -1; elsewhere `max(0, cos - margin)`, and 1 where that is not flat --
-/// zero where it is, NaN where the cosine is. Each norm is floored at `eps`
-/// as the dtype holds it, as [`cosine_slices`] floors it.
-///
-/// `1 - cos` is formed so that where the two lie almost along each other it
-/// cancels nothing, as `1 - cos` of the rounded cosine did -- all of it, in
-/// float32, once the cosine was within `2^-25` of one: where the cosine `c`
-/// is positive it is `|r|^2 / (|b|^2 (1 + c))` for `r` the part of `b` at
-/// right angles to `a`, which [`across`] forms whole; where it is
-/// not, there is nothing to cancel. Where a floor holds a norm up, the cosine
-/// is `s c` for `s` the floors' share, and its complement `(1 - s) + s (1 -
-/// c)`. `cos - margin` is the cosine of the pair's sums less the margin. In
-/// float64 and rounded once. `a` and `b` share a shape and a float dtype,
-/// and `target` has the result's, which drops `dim`.
+/// Each pair's term of `cosine_embedding_loss` along `dim` -- or for a
+/// `count` their total over it, a scalar -- and the factor its cosine's
+/// gradient takes in it: where its target is one, `1 - cos` and -1;
+/// elsewhere `max(0, cos - margin)`, and 1 where that lies above zero
+/// exactly -- zero where it does not, NaN where the cosine is. Each norm is
+/// floored at `eps` as the dtype holds it, as [`cosine_slices`] floors it.
+/// Each term, and a total, is the float nearest its exact value; see
+/// `arithmetic::exact_sum::embedding_losses`. `a` and `b` share a shape and
+/// a float dtype, and `target` has the terms', which drops `dim`.
 pub(crate) fn cosine_embedding_slices(
     a: &Tensor,
     b: &Tensor,
     target: &Tensor,
     dim: usize,
     (eps, margin): (f64, f64),
+    count: Option<u64>,
 ) -> Result<(Tensor, Vec<f64>)> {
+    use crate::ops::arithmetic::exact_sum::{Embedding, Nearest, embedding_losses};
     let (a, b, len, inner, kept) = cosine_operands(a, b, dim, "cosine_embedding_slices")?;
-    let count = kept.iter().product::<usize>();
+    let pairs = kept.iter().product::<usize>();
     let missing = || MinitensorError::internal_error("cosine_embedding_slices: a float slice");
     let target = target.contiguous()?;
-    let target: Vec<f64> = match target.dtype() {
-        DataType::Float32 => target
-            .data()
-            .as_f32_slice()
-            .map(|t| t.iter().map(|&v| f64::from(v)).collect()),
-        _ => target.data().as_f64_slice().map(<[f64]>::to_vec),
-    }
-    .ok_or_else(missing)?;
-    if target.len() != count {
+    let target = wide_slice(&target).ok_or_else(missing)?;
+    if target.len() != pairs {
         return Err(missing());
     }
-    let mut terms = vec![0.0f64; count];
-    if a.dtype() == DataType::Float32 {
-        let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
-        let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        embedding_pairs(x, y, &target, &mut terms, (len, inner), (eps, margin));
-    } else {
-        let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
-        let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        embedding_pairs(x, y, &target, &mut terms, (len, inner), (eps, margin));
-    }
-    let weights = terms
-        .iter()
-        .zip(&target)
-        .map(|(&term, &t)| {
-            if t == 1.0 {
-                -1.0
-            } else if term > 0.0 {
-                1.0
-            } else if term.is_nan() {
-                f64::NAN
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let data = if a.dtype() == DataType::Float32 {
-        let narrow = terms.iter().map(|&v| v as f32).collect();
-        TensorData::from_vec::<f32>(narrow, a.dtype(), a.device())
-    } else {
-        TensorData::from_vec::<f64>(terms, a.dtype(), a.device())
-    };
-    let terms = Tensor::new(
-        Arc::new(data),
-        Shape::new(kept),
-        a.dtype(),
-        a.device(),
-        false,
+    let (x, y) = (
+        wide_slice(&a).ok_or_else(missing)?,
+        wide_slice(&b).ok_or_else(missing)?,
     );
+    let (x, y) = (rows_of(&x, (len, inner)), rows_of(&y, (len, inner)));
+    let float32 = a.dtype() == DataType::Float32;
+    let floor = if float32 { f64::from(eps as f32) } else { eps };
+    let embedding = Embedding {
+        margin,
+        floor: if floor > 0.0 { floor } else { 0.0 },
+    };
+    let nearest = if float32 {
+        Nearest::of::<f32>()
+    } else {
+        Nearest::of::<f64>()
+    };
+    let (values, weights) =
+        embedding_losses(embedding, (&x, &y), &target, (pairs, len), count, nearest);
+    let shape = if count.is_some() {
+        Shape::scalar()
+    } else {
+        Shape::new(kept)
+    };
+    let data = if float32 {
+        TensorData::from_vec::<f32>(
+            values.iter().map(|&v| v as f32).collect(),
+            a.dtype(),
+            a.device(),
+        )
+    } else {
+        TensorData::from_vec::<f64>(values, a.dtype(), a.device())
+    };
+    let terms = Tensor::new(Arc::new(data), shape, a.dtype(), a.device(), false);
     Ok((terms, weights))
+}
+
+/// A float tensor's values, contiguous, in float64.
+fn wide_slice(tensor: &Tensor) -> Option<Vec<f64>> {
+    match tensor.dtype() {
+        DataType::Float32 => (tensor.data().as_f32_slice())
+            .map(|values| values.iter().map(|&v| f64::from(v)).collect()),
+        _ => tensor.data().as_f64_slice().map(<[f64]>::to_vec),
+    }
+}
+
+/// `values` laid out `[outer, len, inner]` as the rows along `len`, one
+/// after another, `[outer, inner, len]`.
+fn rows_of(values: &[f64], (len, inner): (usize, usize)) -> Vec<f64> {
+    if inner == 1 {
+        return values.to_vec();
+    }
+    let mut rows = Vec::with_capacity(values.len());
+    for block in values.chunks(len * inner) {
+        for i in 0..inner {
+            rows.extend((0..len).map(|k| block[k * inner + i]));
+        }
+    }
+    rows
 }
 
 /// The gradient of the cosine of each pair of slices of `a` and `b` along
 /// `dim` -- in `a` where `which` is 0 and in `b` where it is 1 -- times
-/// `grad`, one value a pair, laid out as the cosines are: for `a` it is
-/// `g (b - (a . b / |a|^2) a) / (A B)`, `A` and `B` the norms floored at
-/// `eps`, and `b` alone where `a`'s norm is under its floor and so does not
-/// move the cosine's denominator. The difference is [`across`]'s,
-/// formed whole, where as `b / (A B) - c a / A^2` it was two terms that all
-/// but cancel for slices that lie almost along each other. In float64 and
-/// rounded once; the result has `a`'s shape.
+/// `grad`, one value a pair, over `count`, laid out as the cosines are: for
+/// `a` it is `F (b - (a . b / |a|^2) a) / (A B)`, `F` the incoming gradient
+/// over the count and `A` and `B` the norms floored at `eps`, and `F b /
+/// (A B)` where `a`'s norm is under its floor and so does not move the
+/// cosine's denominator. Each is the float nearest its exact value, the
+/// difference formed whole where as `b / (A B) - c a / A^2` it was two
+/// terms that all but cancel for slices that lie almost along each other;
+/// see `arithmetic::exact_sum::cosine_row_slopes`. The result has `a`'s
+/// shape.
 pub(crate) fn cosine_gradient_slices(
     a: &Tensor,
     b: &Tensor,
-    grad: &[f64],
+    (grad, count): (&[f64], u64),
     dim: usize,
     eps: f64,
     which: usize,
@@ -531,12 +540,12 @@ pub(crate) fn cosine_gradient_slices(
         let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
         let out = data.as_f32_slice_mut().ok_or_else(missing)?;
         let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        gradient_pairs(x, y, grad, out, (len, inner), eps, which);
+        gradient_pairs(x, y, (grad, count), out, (len, inner), eps, which);
     } else {
         let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
         let out = data.as_f64_slice_mut().ok_or_else(missing)?;
         let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        gradient_pairs(x, y, grad, out, (len, inner), eps, which);
+        gradient_pairs(x, y, (grad, count), out, (len, inner), eps, which);
     }
     Ok(Tensor::new(
         Arc::new(data),
@@ -676,7 +685,7 @@ fn normalized_slope(
         }
         return;
     }
-    let Some(pair) = CosinePair::new(x, g, 0.0) else {
+    let Some(pair) = CosinePair::new(x, g) else {
         unbounded_slope(x, g, scale, out);
         return;
     };
@@ -839,60 +848,21 @@ fn cosine_operands(
     Ok((a, b, len, inner, kept))
 }
 
-/// [`cosine_embedding_slices`]' terms of `a` and `b` laid out
-/// `[outer, len, inner]`, against `target`, into `out`, both laid out
-/// `[outer, inner]`.
-fn embedding_pairs<T: Element + Output>(
-    a: &[T],
-    b: &[T],
-    target: &[f64],
-    out: &mut [f64],
-    (len, inner): (usize, usize),
-    (eps, margin): (f64, f64),
-) {
-    let floor = T::narrow(eps).widen();
-    let per_task = (TASK / len.max(1)).max(1);
-    // Gated on the entries each pair reads, not the one value it writes.
-    let gate = (PAR_THRESHOLD / 8).div_ceil(len.max(1));
-    par_out_chunks_gated(out, per_task, gate, &|start, o| {
-        let mut room = vec![0.0f64; 3 * len];
-        let (x, rest) = room.split_at_mut(len);
-        let (y, scratch) = rest.split_at_mut(len);
-        for (i, slot) in o.iter_mut().enumerate() {
-            let slice = start + i;
-            let base = slice / inner * len * inner + slice % inner;
-            for k in 0..len {
-                x[k] = a[base + k * inner].wide();
-                y[k] = b[base + k * inner].wide();
-            }
-            *slot = match CosinePair::new(x, y, floor) {
-                Some(pair) if target[slice] == 1.0 => pair.complement(x, y, scratch),
-                Some(pair) => {
-                    let over = pair.cosine() - margin;
-                    if over > 0.0 || over.is_nan() {
-                        over
-                    } else {
-                        0.0
-                    }
-                }
-                None => f64::NAN,
-            };
-        }
-    });
-}
-
 /// [`cosine_gradient_slices`] of `a` and `b` laid out `[outer, len, inner]`
 /// into `out`, laid out as they are, `grad` laid out `[outer, inner]`.
 fn gradient_pairs<T: Element + Output>(
     a: &[T],
     b: &[T],
-    grad: &[f64],
+    (grad, count): (&[f64], u64),
     out: &mut [T],
     (len, inner): (usize, usize),
     eps: f64,
     which: usize,
 ) {
+    use crate::ops::arithmetic::exact_sum::{Nearest, cosine_row_slopes};
     let floor = T::narrow(eps).widen();
+    let floor = if floor > 0.0 { floor } else { 0.0 };
+    let nearest = Nearest::of::<T>();
     let block = len * inner;
     if block == 0 {
         return;
@@ -908,21 +878,11 @@ fn gradient_pairs<T: Element + Output>(
             let at = outer * block;
             for i in 0..inner {
                 let g = grad[outer * inner + i];
-                if g == 0.0 {
-                    // Nothing comes back through this pair: a flat term's.
-                    for k in 0..len {
-                        o[i + k * inner] = T::narrow(0.0);
-                    }
-                    continue;
-                }
                 for k in 0..len {
                     x[k] = a[at + i + k * inner].wide();
                     y[k] = b[at + i + k * inner].wide();
                 }
-                match CosinePair::new(x, y, floor) {
-                    Some(pair) => pair.slope(which, x, y, g, slope),
-                    None => slope.fill(f64::NAN),
-                }
+                cosine_row_slopes((x, y), floor, (g, count), which, nearest, slope);
                 for (k, &value) in slope.iter().enumerate() {
                     o[i + k * inner] = T::narrow(value);
                 }
@@ -931,101 +891,34 @@ fn gradient_pairs<T: Element + Output>(
     });
 }
 
-/// A pair of slices' sums for their cosine, in float64, each slice scaled
-/// by a power of two that keeps its sum of squares inside the range: each
-/// norm, and each floored at the floor as it is scaled, the dot and the
-/// sums of squares. Their cosine, complement and gradients are formed from
-/// the scaled slices and these.
+/// A pair of slices' sums, in float64, each slice scaled by a power of two
+/// that keeps its sum of squares inside the range: each norm, the dot and
+/// the sums of squares, from which a gradient is formed with the scaled
+/// slices.
 struct CosinePair {
     shifts: [i32; 2],
     /// The sums of squares and the dot, each as a pair `hi + lo`.
     squares: [(f64, f64); 2],
     dot: (f64, f64),
     norms: [f64; 2],
-    lengths: [f64; 2],
-    /// Whether each norm is above its floor, and so moves the cosine's
-    /// denominator.
-    moving: [bool; 2],
 }
 
 impl CosinePair {
     /// The pair's sums, `a` and `b` scaled in place; `None` where either
-    /// holds a NaN or an infinity, whose cosine is NaN.
+    /// holds a NaN or an infinity.
     #[inline(never)]
-    fn new(a: &mut [f64], b: &mut [f64], floor: f64) -> Option<Self> {
+    fn new(a: &mut [f64], b: &mut [f64]) -> Option<Self> {
         let shifts = [into_range(a)?, into_range(b)?];
         let (a, b) = (&*a, &*b);
         let [squares_a, squares_b, dot] =
             fused!(pair_sums(a: &[f64], b: &[f64]) -> [(f64, f64); 3]);
         let squares = [squares_a, squares_b];
-        let norms = [squares[0].0.sqrt(), squares[1].0.sqrt()];
-        let floors = [
-            times_power_of_two(floor, shifts[0]),
-            times_power_of_two(floor, shifts[1]),
-        ];
         Some(Self {
             shifts,
             squares,
             dot,
-            norms,
-            lengths: [norms[0].max(floors[0]), norms[1].max(floors[1])],
-            moving: [norms[0] > floors[0], norms[1] > floors[1]],
+            norms: [squares[0].0.sqrt(), squares[1].0.sqrt()],
         })
-    }
-
-    /// The cosine, of the pair's sums: within an ulp or two of float64.
-    fn cosine(&self) -> f64 {
-        let ([na, nb], [la, lb]) = (self.norms, self.lengths);
-        if na == 0.0 || nb == 0.0 {
-            return if la > 0.0 && lb > 0.0 { 0.0 } else { f64::NAN };
-        }
-        (self.dot.0 + self.dot.1) / (la * lb)
-    }
-
-    /// `1 - cos`; see [`cosine_embedding_slices`].
-    #[inline(never)]
-    fn complement(&self, a: &[f64], b: &[f64], scratch: &mut [f64]) -> f64 {
-        let ([na, nb], [la, lb]) = (self.norms, self.lengths);
-        if na == 0.0 || nb == 0.0 {
-            // A zero dot: the cosine is zero over a floored norm, and NaN
-            // over none.
-            return if la > 0.0 && lb > 0.0 { 1.0 } else { f64::NAN };
-        }
-        let cosine = self.dot.0 / (na * nb);
-        let share = (na / la) * (nb / lb);
-        if cosine <= 0.0 {
-            return 1.0 - share * cosine;
-        }
-        let across = across(a, b, self.squares[0], self.dot, scratch);
-        let rest = across / (self.squares[1].0 * (1.0 + cosine));
-        if share == 1.0 {
-            rest
-        } else {
-            (1.0 - share) + share * rest
-        }
-    }
-
-    /// `g` times the cosine's gradient in slice `which` of `(a, b)`, into
-    /// `out`; see [`cosine_gradient_slices`]. The scaled slices give it as
-    /// the other's part at right angles to this one over the scaled
-    /// lengths, times the power of two this one was scaled by. `g` is taken
-    /// as `m 2^e`, `m` in `[1, 2)`, so that no product on the way to an
-    /// entry leaves the range where the entry does not.
-    #[inline(never)]
-    fn slope(&self, which: usize, a: &[f64], b: &[f64], g: f64, out: &mut [f64]) {
-        let (this, other) = if which == 0 { (a, b) } else { (b, a) };
-        if self.moving[which] {
-            across(this, other, self.squares[which], self.dot, out);
-        } else {
-            out.copy_from_slice(other);
-        }
-        let e = if g.is_finite() && g != 0.0 {
-            binary_exponent(g.abs())
-        } else {
-            0
-        };
-        let factor = libm::scalbn(g, -e) / (self.lengths[0] * self.lengths[1]);
-        times_scaled(out, factor, self.shifts[which] + e);
     }
 }
 
@@ -1140,12 +1033,6 @@ pub(super) fn binary_exponent(x: f64) -> i32 {
 fn powers_of_two(k: i32) -> [f64; 2] {
     let half = k / 2;
     [2f64.powi(half), 2f64.powi(k - half)]
-}
-
-/// `x 2^k`; see [`powers_of_two`].
-fn times_power_of_two(x: f64, k: i32) -> f64 {
-    let [low, high] = powers_of_two(k);
-    x * low * high
 }
 
 /// [`cosine_slices`] of `a` and `b` laid out `[outer, len, inner]`, along

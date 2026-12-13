@@ -112,6 +112,10 @@ pub(crate) use self::terms::{Term, terms_lane, terms_rounded};
 mod scatter;
 pub(crate) use self::scatter::{Scatter, add_scattered, add_scattered_rows, multiply_scattered};
 
+#[path = "exact_cosine.rs"]
+mod cosine_terms;
+pub(crate) use self::cosine_terms::{Embedding, cosine_row_slopes, embedding_losses};
+
 #[path = "exact_triplet.rs"]
 mod triplet;
 pub(crate) use self::triplet::{Measure, Triplet, triplet_losses, triplet_slopes};
@@ -6031,6 +6035,39 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
     {
         return value;
     }
+    match measured(a, b, floor, scratch) {
+        Measured::Exactly(value) => T::narrow(value),
+        Measured::Long => exact_cosine(a, b, floor),
+        Measured::Carried(scaled) => {
+            let (lost, below) = edges(a, b, floor);
+            (scaled.settled::<T, FMA>(lost, floor, below))
+                .unwrap_or_else(|| exact_cosine(a, b, floor))
+        }
+    }
+}
+
+/// What the carried sums say of two vectors' cosine.
+pub(super) enum Measured {
+    /// It is this: NaN, or a zero.
+    Exactly(f64),
+    /// Their carried sums, for [`Scaled::quotient`].
+    Carried(Scaled),
+    /// Too long for the carried sums: whole numbers only.
+    Long,
+}
+
+/// The carried dot and sums of squares of `a` and `b` -- over the values as
+/// they stand where the sums of squares are far inside the range, or else
+/// over copies in `scratch` scaled by powers of two, which leave the cosine
+/// where it is, to bring each largest magnitude into `[1, 2)` -- or what the
+/// cosine is without them: NaN for a NaN or an infinity among the values,
+/// and for a zero vector with no `floor`, a zero for an exactly zero dot.
+pub(super) fn measured<I: Element>(
+    a: &[I],
+    b: &[I],
+    floor: f64,
+    scratch: &mut (Vec<f64>, Vec<f64>),
+) -> Measured {
     let range = f64::from_bits((1023 - 800) << 52)..=f64::from_bits((1023 + 800) << 52);
     let direct = (a.len() < 1 << 40)
         .then(|| (I::carried_dot(a, a), I::carried_dot(b, b)))
@@ -6038,7 +6075,7 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
             range.contains(&(squares_a.sum + squares_a.error))
                 && range.contains(&(squares_b.sum + squares_b.error))
         });
-    let carried = match direct {
+    match direct {
         Some((squares_a, squares_b)) => {
             let dot = I::carried_dot(a, b);
             // The dot is exactly zero where nothing was dropped from it and
@@ -6049,27 +6086,27 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
                     .zip(b)
                     .all(|(x, y)| whole_product(x.wide(), y.wide()))
             {
-                return T::narrow(0.0);
+                return Measured::Exactly(0.0);
             }
-            Scaled {
+            Measured::Carried(Scaled {
                 dot,
                 squares: [squares_a, squares_b],
                 scales: [(1.0, 1.0); 2],
-            }
+            })
         }
         None => {
             if a.len() >= 1 << 40 {
-                return exact_cosine(a, b, floor);
+                return Measured::Long;
             }
             let (largest_a, special_a) = largest(a);
             let (largest_b, special_b) = largest(b);
             if special_a || special_b {
-                return T::narrow(f64::NAN);
+                return Measured::Exactly(f64::NAN);
             }
             if largest_a == 0.0 || largest_b == 0.0 {
                 // A zero vector: a zero dot, over a floored norm or over
                 // nothing.
-                return T::narrow(if floor > 0.0 { 0.0 } else { f64::NAN });
+                return Measured::Exactly(if floor > 0.0 { 0.0 } else { f64::NAN });
             }
             let (left, right) = scratch;
             let shift_a = scaled_into(a, largest_a, left);
@@ -6086,22 +6123,29 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
                         p.wide() == 0.0 || q.wide() == 0.0 || (x * y).abs() >= 2f64.powi(-968)
                     })
             {
-                return T::narrow(0.0);
+                return Measured::Exactly(0.0);
             }
-            Scaled {
+            Measured::Carried(Scaled {
                 dot,
                 squares: [f64::carried_dot(left, left), f64::carried_dot(right, right)],
                 scales: [shift_a, shift_b],
-            }
+            })
         }
-    };
-    // What the small values could add, their bits or their products'
-    // errors lost among the subnormals.
+    }
+}
+
+/// What small values could add to each of `a`'s and `b`'s carried sums,
+/// their bits or their products' errors lost among the subnormals; and
+/// whether each norm lies below `floor`, exactly.
+pub(super) fn edges<'a, I: Element>(
+    a: &'a [I],
+    b: &'a [I],
+    floor: f64,
+) -> (f64, impl Fn(usize) -> bool + 'a) {
     let lost = a.len() as f64 * f64::from_bits(4);
-    let below = |which: usize| below_floor(if which == 0 { a } else { b }, false, floor, false);
-    carried
-        .settled::<T, FMA>(lost, floor, below)
-        .unwrap_or_else(|| exact_cosine(a, b, floor))
+    let below =
+        move |which: usize| below_floor(if which == 0 { a } else { b }, false, floor, false);
+    (lost, below)
 }
 
 /// The carried dot and sums of squares of two vectors, each scaled by a
@@ -6115,10 +6159,24 @@ pub(super) struct Scaled {
 
 impl Scaled {
     /// The cosine of the two vectors these carry, when the bounds settle
-    /// it: their dot over their norms, each floored at `floor`, `below(k)`
-    /// saying exactly whether the `k`-th norm lies below it where the
-    /// bounds cannot, and `lost` what small values may have left out of each
-    /// carried total.
+    /// it; see [`Scaled::quotient`].
+    #[inline(always)]
+    pub(super) fn settled<T: Output, const FMA: bool>(
+        self,
+        lost: f64,
+        floor: f64,
+        below: impl Fn(usize) -> bool,
+    ) -> Option<T> {
+        let cosine = self.quotient::<FMA>(lost, floor, below)?;
+        let (value, rest) = cosine.value;
+        T::settle(value, rest, value.abs() * cosine.bound)
+    }
+
+    /// The cosine of the two vectors these carry as a pair, and the pairs it
+    /// is formed from: their dot over their norms, each floored at `floor`,
+    /// `below(k)` saying exactly whether the `k`-th norm lies below it where
+    /// the bounds cannot, and `lost` what small values may have left out of
+    /// each carried total. `None` where the bounds cannot say.
     ///
     /// Each norm is `n1 + n2` within its bound, or the floor scaled as its
     /// vector was, exactly; the dot `d1 + d2` within its slack. The product
@@ -6129,13 +6187,13 @@ impl Scaled {
     /// bounds, each held under `2^-40` so that their products are covered
     /// by a factor `1 + 2^-37`.
     #[inline(always)]
-    pub(super) fn settled<T: Output, const FMA: bool>(
-        self,
+    pub(super) fn quotient<const FMA: bool>(
+        &self,
         lost: f64,
         floor: f64,
         below: impl Fn(usize) -> bool,
-    ) -> Option<T> {
-        let norm = |squares: Carried, scale: (f64, f64), which: usize| -> Option<(f64, f64, f64)> {
+    ) -> Option<Cosine> {
+        let length = |squares: Carried, scale: (f64, f64), which: usize| {
             let squares = Carried {
                 slack: squares.slack + lost,
                 ..squares
@@ -6157,14 +6215,15 @@ impl Scaled {
                 below(which)
             };
             if !below {
-                return Some((norm, rest, bound));
+                return Some(((norm, rest, bound), false));
             }
             // The floor scaled exactly, and far enough inside the range for
             // the quotient's remainders.
-            (limit >= 2f64.powi(-400) && limit <= 2f64.powi(400)).then_some((limit, 0.0, 0.0))
+            (limit >= 2f64.powi(-400) && limit <= 2f64.powi(400))
+                .then_some(((limit, 0.0, 0.0), true))
         };
-        let (n1, n2, bound_a) = norm(self.squares[0], self.scales[0], 0)?;
-        let (m1, m2, bound_b) = norm(self.squares[1], self.scales[1], 1)?;
+        let ((n1, n2, bound_a), floored_a) = length(self.squares[0], self.scales[0], 0)?;
+        let ((m1, m2, bound_b), floored_b) = length(self.squares[1], self.scales[1], 1)?;
         let (d1, d2) = two_sum(self.dot.sum, self.dot.error);
         // Clear of underflow in the remainders below, and not zero.
         let clear = d1.abs() >= 2f64.powi(-900);
@@ -6200,11 +6259,34 @@ impl Scaled {
         if !ordinary {
             return None;
         }
-        let bound = value.abs()
-            * (parts * (1.0 + 2f64.powi(-37)) + 2f64.powi(-99))
-            * (1.0 + 2f64.powi(-40));
-        T::settle(value, rest, bound)
+        let pair = |carried: Carried| {
+            let (high, low) = two_sum(carried.sum, carried.error);
+            (high, low, carried.slack + lost)
+        };
+        Some(Cosine {
+            dot: pair(self.dot),
+            squares: [pair(self.squares[0]), pair(self.squares[1])],
+            lengths: [(n1, n2, bound_a), (m1, m2, bound_b)],
+            floored: [floored_a, floored_b],
+            value: (value, rest),
+            bound: (parts * (1.0 + 2f64.powi(-37)) + 2f64.powi(-99)) * (1.0 + 2f64.powi(-40)),
+        })
     }
+}
+
+/// Two vectors' cosine as [`Scaled::quotient`] carries it, in the terms of
+/// the vectors as they were scaled: the dot and each sum of squares as a
+/// two-sum's pair with its slack, each length -- the norm or its floor -- as
+/// a pair with its bound, which norms the floor holds up, and the cosine as
+/// a two-sum's pair within a relative `bound` of the exact one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cosine {
+    pub(super) dot: (f64, f64, f64),
+    pub(super) squares: [(f64, f64, f64); 2],
+    pub(super) lengths: [(f64, f64, f64); 2],
+    pub(super) floored: [bool; 2],
+    pub(super) value: (f64, f64),
+    pub(super) bound: f64,
 }
 
 /// Whether a carried total is exactly what it carries, and that is zero.

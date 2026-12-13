@@ -992,6 +992,9 @@ pub struct CosineSimilarityBackward {
     /// -1 where a pair is similar, 1 where a dissimilar pair's cosine is
     /// above the margin and 0 where its term is flat.
     pub weights: Option<Vec<f64>>,
+    /// What the incoming gradient is divided by: a mean's count of pairs,
+    /// and one for anything else, divided exactly inside each slope.
+    pub count: u64,
     pub axis: usize,
     pub floor: f64,
     /// The operands' own shapes, which their gradients are summed back to.
@@ -1031,7 +1034,12 @@ impl GradientFunction for CosineSimilarityBackward {
                 continue;
             }
             let full = reduction::cosine_gradient_slices(
-                &self.a, &self.b, &up, self.axis, self.floor, which,
+                &self.a,
+                &self.b,
+                (&up, self.count),
+                self.axis,
+                self.floor,
+                which,
             )?;
             let grad = reduce_gradient_for_broadcasting(&full, &self.shapes[which])?;
             accumulate_grad(&mut gradients, self.input_ids[which], grad)?;
