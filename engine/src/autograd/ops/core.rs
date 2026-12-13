@@ -674,13 +674,14 @@ impl GradientFunction for MulBackward {
                 continue;
             }
             let other = other.detach();
-            let grad = match gathered_gradient(grad_output, &other, None, operand.shape())? {
-                Some(grad) => grad,
-                None => {
-                    let term = arithmetic::mul(grad_output, &other)?;
-                    reduce_gradient_for_broadcasting(&term, operand.shape())?
-                }
-            };
+            let grad =
+                match gathered_gradient(grad_output, &other, Gathered::Factor, operand.shape())? {
+                    Some(grad) => grad,
+                    None => {
+                        let term = arithmetic::mul(grad_output, &other)?;
+                        reduce_gradient_for_broadcasting(&term, operand.shape())?
+                    }
+                };
             accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
         }
 
@@ -692,21 +693,41 @@ impl GradientFunction for MulBackward {
     }
 }
 
-/// The gradient of a product or a quotient in an operand of `shape` that
-/// they broadcast, each element of it gathered from the positions it was
-/// read at and rounded once: for a factor, the dot of `grad_output` with
-/// the `other` factor; for a `divisor`, which is one value at all of them,
-/// minus that dot with the numerator `other` over its square. None where the
-/// three do not share one float dtype, and for a factor not broadcast, whose
-/// gradient is a product rounded once already.
+/// What an operand's gradient gathers in [`gathered_gradient`].
+#[derive(Clone, Copy)]
+enum Gathered<'a> {
+    /// A factor's: the dot of the incoming gradient with the other factor.
+    Factor,
+    /// A divisor's: minus that dot with the numerator over its square.
+    Divisor(&'a Tensor),
+    /// A modulus' divisor's: minus the incoming gradient times the whole
+    /// quotient, the floored one where the flag is set.
+    Modulus(&'a Tensor, bool),
+}
+
+/// The gradient of a product, a quotient or a modulus in an operand of
+/// `shape` that they broadcast, each element of it gathered from the
+/// positions it was read at and rounded once: for a factor, the dot of
+/// `grad_output` with the `other` factor; for a divisor, which is one value
+/// at all of them, minus that dot with the numerator `other` over its
+/// square, or for a modulus minus the incoming gradient times the exact
+/// whole quotient of `other` by it. None where the three do not share one
+/// float dtype, and for a factor not broadcast, whose gradient is a product
+/// rounded once already.
 #[inline(never)]
 fn gathered_gradient(
     grad_output: &Tensor,
     other: &Tensor,
-    divisor: Option<&Tensor>,
+    kind: Gathered<'_>,
     shape: &Shape,
 ) -> Result<Option<Tensor>> {
-    use crate::ops::arithmetic::exact_sum::{divisor_slopes, dot_f32, dot_f64, group_dots};
+    use crate::ops::arithmetic::exact_sum::{
+        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes,
+    };
+    let divisor = match kind {
+        Gathered::Factor => None,
+        Gathered::Divisor(divisor) | Gathered::Modulus(divisor, _) => Some(divisor),
+    };
     let (dtype, device) = (grad_output.dtype(), grad_output.device());
     let same = |tensor: &Tensor| tensor.dtype() == dtype;
     let float = matches!(dtype, DataType::Float32 | DataType::Float64);
@@ -759,9 +780,14 @@ fn gathered_gradient(
                 g.data().$slice().ok_or_else(bad)?,
                 b.data().$slice().ok_or_else(bad)?,
             );
-            let values = match &y {
-                Some(y) => divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run),
-                None => group_dots((g, b), (run, shape.numel()), $dot),
+            let values = match (&y, kind) {
+                (Some(y), Gathered::Modulus(_, floored)) => {
+                    modulus_slopes((g, b), y.data().$slice().ok_or_else(bad)?, (run, floored))
+                }
+                (Some(y), _) => {
+                    divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run)
+                }
+                (None, _) => group_dots((g, b), (run, shape.numel()), $dot),
             };
             TensorData::from_vec(values, dtype, device)
         }};
@@ -806,8 +832,12 @@ impl GradientFunction for DivBackward {
         // d/dy(x/y) = -x/y^2, rounded once however y broadcasts.
         if self.input_requires_grad[1] {
             let lhs = self.lhs.detach();
-            let rhs_grad = match gathered_gradient(grad_output, &lhs, Some(&rhs), self.rhs.shape())?
-            {
+            let rhs_grad = match gathered_gradient(
+                grad_output,
+                &lhs,
+                Gathered::Divisor(&rhs),
+                self.rhs.shape(),
+            )? {
                 Some(grad) => grad,
                 None => {
                     let grad_over_rhs = arithmetic::div(grad_output, &rhs)?;
@@ -837,6 +867,8 @@ pub struct RemainderBackward {
     /// How the forward rounded its quotient: floored for `remainder`,
     /// truncated for `fmod`. The two ops agree on `d/dx` and differ only here.
     pub quotient: fn(&Tensor, &Tensor) -> Result<Tensor>,
+    /// Whether that quotient is the floored one.
+    pub floored: bool,
 }
 
 impl GradientFunction for RemainderBackward {
@@ -850,11 +882,21 @@ impl GradientFunction for RemainderBackward {
             let lhs_grad = reduce_gradient_for_broadcasting(grad_output, self.lhs.shape())?;
             accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
         }
+        // Over a shared float dtype, each element of the divisor's gradient
+        // is minus the sum of the incoming gradient times the exact whole
+        // quotient, rounded once however the divisor broadcasts.
         if self.input_requires_grad[1] {
-            let quotient = (self.quotient)(&self.lhs.detach(), &self.rhs.detach())?;
-            let rhs_term = arithmetic::mul(grad_output, &quotient)?;
-            let rhs_term = arithmetic::neg(&rhs_term)?;
-            let rhs_grad = reduce_gradient_for_broadcasting(&rhs_term, self.rhs.shape())?;
+            let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
+            let kind = Gathered::Modulus(&rhs, self.floored);
+            let rhs_grad = match gathered_gradient(grad_output, &lhs, kind, self.rhs.shape())? {
+                Some(grad) => grad,
+                None => {
+                    let quotient = (self.quotient)(&lhs, &rhs)?;
+                    let rhs_term = arithmetic::mul(grad_output, &quotient)?;
+                    let rhs_term = arithmetic::neg(&rhs_term)?;
+                    reduce_gradient_for_broadcasting(&rhs_term, self.rhs.shape())?
+                }
+            };
             accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
         }
 

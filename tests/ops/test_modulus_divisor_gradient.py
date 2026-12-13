@@ -1,0 +1,136 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the Apache-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""The gradient of ``fmod`` and ``remainder`` in the divisor is minus the
+incoming gradient times the whole quotient each takes -- truncated for
+``fmod``, floored for ``remainder`` -- and over a divisor that broadcasts,
+the sum of those, each the float nearest its exact value.
+
+The truncated quotient was the rounded division's: ``1 / 0.1`` is ``10`` in
+float64, where ``fmod(1, 0.1)`` takes nine tenths and leaves the tenth, so
+the slope came back as ``-10`` in place of ``-9``. And over a broadcast
+divisor the terms were rounded and then added.
+"""
+
+import math
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+import minitensor as mt
+
+DTYPES = ["float32", "float64"]
+
+
+def _nearest(value, dtype):
+    exact = Fraction(value)
+    if dtype == "float64":
+        return float(exact)
+    a = np.float32(float(exact))
+    toward = np.float32(np.inf) if exact > Fraction(float(a)) else np.float32(-np.inf)
+    b = np.nextafter(a, toward)
+    ea, eb = abs(exact - Fraction(float(a))), abs(exact - Fraction(float(b)))
+    if ea != eb:
+        return float(a if ea < eb else b)
+    return float(a if int(a.view(np.uint32)) % 2 == 0 else b)
+
+
+def _quotient(x, y, floored):
+    exact = Fraction(float(x)) / Fraction(float(y))
+    return math.floor(exact) if floored else int(exact)
+
+
+OPS = [(mt.fmod, False), (mt.remainder, True)]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("op, floored", OPS)
+def test_quotients_that_the_division_rounds_onto_a_whole_number(dtype, op, floored):
+    # Each of these divisions rounds to a whole number its exact quotient
+    # lies just below or just above.
+    cases = [(1.0, 0.1), (-1.0, 0.1), (1.0, -0.1), (0.7, 0.1), (3.0, 0.3), (5.0, 0.7)]
+    for x, y in cases:
+        x, y = float(np.dtype(dtype).type(x)), float(np.dtype(dtype).type(y))
+        a = mt.tensor([x], dtype=dtype, requires_grad=True)
+        b = mt.tensor([y], dtype=dtype, requires_grad=True)
+        op(a, b).sum().backward()
+        want = _nearest(-_quotient(x, y, floored), dtype)
+        assert b.grad.tolist() == [want], (x, y, b.grad.tolist())
+        assert a.grad.tolist() == [1.0]
+        mt.clear_autograd_graph()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("op, floored", OPS)
+@pytest.mark.parametrize("shape", [(1, 7), (5, 1), (1, 1), ()])
+def test_a_broadcast_divisor_takes_its_sum_rounded_once(dtype, op, floored, shape):
+    rng = np.random.default_rng(61)
+    for trial in range(6):
+        x = (rng.standard_normal((5, 7)) * 40).astype(dtype)
+        y = (rng.uniform(0.05, 3.0, shape) * rng.choice([-1, 1], shape)).astype(dtype)
+        g = rng.standard_normal((5, 7)).astype(dtype)
+        a = mt.tensor(x.tolist(), dtype=dtype, requires_grad=True)
+        b = mt.tensor(np.asarray(y).tolist(), dtype=dtype, requires_grad=True)
+        op(a, b).backward(mt.tensor(g.tolist(), dtype=dtype))
+        got = np.asarray(b.grad.tolist(), dtype=np.float64)
+        mt.clear_autograd_graph()
+        full = np.broadcast_to(y, x.shape)
+        sums = {}
+        for index in np.ndindex(*x.shape):
+            # The divisor's element this position reads.
+            key = tuple(0 if n == 1 else i for i, n in zip(index, shape))
+            term = Fraction(float(g[index])) * _quotient(x[index], full[index], floored)
+            sums[key] = sums.get(key, 0) - term
+        want = np.zeros(np.shape(y))
+        for key, total in sums.items():
+            want[key] = _nearest(total, dtype)
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("op, floored", OPS)
+def test_quotients_past_the_floats_whole_numbers(op, floored):
+    # Quotients past 2^53, which a float may not hold: the slope is formed
+    # from the exact remainder, as minus the incoming gradient times
+    # `(x - r) / y`.
+    x = np.array([1e300, -3.7e200, 2.0**80 + 2.0**28, 9.0e15], dtype=np.float64)
+    y = np.array([3.0], dtype=np.float64)
+    g = np.array([0.5, 1.25, -2.0, 3.0], dtype=np.float64)
+    a = mt.tensor(x.tolist(), dtype="float64", requires_grad=True)
+    b = mt.tensor(y.tolist(), dtype="float64", requires_grad=True)
+    op(a, b).backward(mt.tensor(g.tolist(), dtype="float64"))
+    total = -sum(
+        Fraction(float(gi)) * _quotient(xi, 3.0, floored) for gi, xi in zip(g, x)
+    )
+    assert b.grad.tolist() == [_nearest(total, "float64")]
+
+
+@pytest.mark.parametrize("op, floored", OPS)
+def test_special_divisors_and_dividends(op, floored):
+    # A zero divisor or an infinite dividend leaves the remainder NaN and so
+    # the slope; an infinite divisor takes no whole quotient but for the
+    # floored remainder of a negative dividend, which takes minus one.
+    a = mt.tensor([1.0, 2.0, -3.0, float("inf")], dtype="float64", requires_grad=True)
+    b = mt.tensor(
+        [0.0, float("inf"), float("inf"), 2.0], dtype="float64", requires_grad=True
+    )
+    op(a, b).sum().backward()
+    got = b.grad.tolist()
+    assert math.isnan(got[0]) and math.isnan(got[3])
+    assert got[1] == 0.0
+    assert got[2] == (1.0 if floored else 0.0)
+
+
+@pytest.mark.parametrize("op, floored", OPS)
+def test_an_integer_dividend_beside_a_float_divisor(op, floored):
+    a = mt.tensor([10, -10, 7, 1], dtype="int32")
+    b = mt.tensor([0.1, 0.1, -0.7, 3.0], dtype="float64", requires_grad=True)
+    op(a, b).sum().backward()
+    want = [
+        -_quotient(x, y, floored)
+        for x, y in zip([10, -10, 7, 1], [0.1, 0.1, -0.7, 3.0])
+    ]
+    assert b.grad.tolist() == [float(w) for w in want]

@@ -3192,7 +3192,14 @@ assert row_std.shape == (2, 3)
   with one correction step between them — the quotient rounds towards zero
   instead of towards negative infinity, in the value and in `d/dy` alike.
   Integer operands stay integral for both, and both are differentiable for
-  float dtypes.
+  float dtypes: `d/dx` is one, and `d/dy` minus the whole quotient each takes,
+  exact -- from the exact remainder `r` as `(x - r) / y`, where the rounded
+  division's quotient could round onto the next whole number (`1 / 0.1` is
+  `10` in float64, where `fmod(1, 0.1)` takes nine tenths) -- so that each
+  entry of a divisor's gradient, over all the positions a broadcast divisor
+  reaches, is the float nearest minus the sum of the incoming gradient times
+  those quotients. A zero divisor or an infinite dividend, whose remainder
+  is NaN, gives a NaN slope.
 - `bitwise_and` / `&`, `bitwise_or` / `|`, `bitwise_xor` / `^`,
   `bitwise_not` / `~` — bit operations on integers, the matching truth table on
   bools; rejected for floats. A bool paired with an integer promotes to that

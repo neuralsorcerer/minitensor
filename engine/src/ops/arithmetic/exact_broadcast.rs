@@ -16,8 +16,13 @@
 //! -- and rounded once, in whole numbers where the bound does not settle it.
 //! The divisor's gradient with a second factor in place of the square is
 //! `kl_div`'s in its prediction, `-t g / (p n)`.
+//!
+//! A modulus' divisor gathers minus the incoming gradient times the whole
+//! quotient its convention takes: each quotient exact, from the exact
+//! remainder, and the sum rounded once.
 
 use super::{Carried, Element, Output, Total, ratio_settled, two_sum};
+use crate::ops::arithmetic::extended::error_of;
 use std::mem::MaybeUninit;
 
 /// For each of `groups` runs of `run` positions, `a` and `b` laid out a run
@@ -146,6 +151,126 @@ fn ratios<T: Element + Output, const FMA: bool>(
         let span = k * run..(k + 1) * run;
         let divisor = (y[k].wide(), factor(y[k].wide()));
         cell.write(negated_ratio::<T, FMA>(&g[span.clone()], &x[span], divisor));
+    }
+}
+
+/// For each of the runs of `run` positions, `g` and `x` laid out a run at a
+/// time, the gradient of `fmod` in its divisor `y[k]` -- or with `floored`
+/// of `remainder` -- `-(Σ g q)` over the run, `q` the whole quotient the
+/// convention takes, the value of `T` nearest it: each `q` exact, and each
+/// product with it split exactly and carried; where the bound cannot say,
+/// or a quotient reaches `2^50`, in whole numbers. A value that is not
+/// finite, or a zero divisor, makes the formula's: NaN where the dividend is
+/// infinite or the divisor zero, whose remainder is NaN.
+pub(crate) fn modulus_slopes<T: Element + Output>(
+    (g, x): (&[T], &[T]),
+    y: &[T],
+    (run, floored): (usize, bool),
+) -> Vec<T> {
+    grouped(y.len(), run, |k| {
+        let span = k * run..(k + 1) * run;
+        modulus_slope(&g[span.clone()], &x[span], (y[k].wide(), floored))
+    })
+}
+
+/// The whole quotient of `x` by `y` that `fmod` takes, or with `floored`
+/// `remainder`: from the exact remainder `r`, `(x - r) / y` to the nearest
+/// whole number -- exact while the quotient lies below `2^51`, where the
+/// two roundings on the way cannot carry it a half from that number -- and
+/// one less where the floored remainder takes `y` in. NaN where the
+/// remainder is.
+fn whole_quotient(x: f64, (y, floored): (f64, bool)) -> f64 {
+    if !x.is_finite() || y == 0.0 || y.is_nan() {
+        return f64::NAN;
+    }
+    let rest = x % y;
+    let q = ((x - rest) / y).round();
+    if floored && rest != 0.0 && (rest < 0.0) != (y < 0.0) {
+        q - 1.0
+    } else {
+        q
+    }
+}
+
+/// What a part of a run carries: its terms' total, and whether a term is not
+/// finite, every one is an exact zero, and every product is exact as split.
+type Scan = (Carried, bool, bool, bool);
+
+/// One run of [`modulus_slopes`], a long one in parts side by side, their
+/// totals merged in order.
+fn modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
+    let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
+    let ordinary = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
+    let scan = |start: usize, part: &[T]| -> Scan {
+        let mut total = Carried::default();
+        let (mut special, mut zeros, mut clear) = (false, true, true);
+        for (&a, &b) in part.iter().zip(&x[start..]) {
+            let (a, q) = (a.wide(), whole_quotient(b.wide(), how));
+            special |= !a.is_finite() || q.is_nan();
+            // A zero factor makes an exact zero; any other product is exact
+            // only where its error splits off exactly.
+            let zero = a == 0.0 || q == 0.0;
+            zeros &= zero;
+            let p = if zero { 0.0 } else { a * q };
+            clear &= q.abs() < 2f64.powi(50) && (zero || ordinary(p));
+            let error = if zero {
+                0.0
+            } else {
+                error_of::<false>(a, q, p)
+            };
+            total = (total.merge(exactly(p))).merge(exactly(error));
+        }
+        (total, special, zeros, clear)
+    };
+    let combine = |(t, s, z, c): Scan, (u, r, w, d): Scan| (t.merge(u), s | r, z & w, c & d);
+    let start = (Carried::default(), false, true, true);
+    let (total, special, zeros, clear) =
+        crate::ops::map::par_fold_chunks(g, 1 << 15, start, &scan, &combine);
+    if special || zeros {
+        // The formula's: NaN or an infinity, or a zero signed as the sum of
+        // its terms' zeros -- `-g q`, but for a zero `g` beside a quotient
+        // too large for a float, zero signed as the two are.
+        let term = |a: f64, q: f64| -(a * if a == 0.0 { q.clamp(-1.0, 1.0) } else { q });
+        let terms = pairs().map(|(a, b)| term(a, whole_quotient(b, how)));
+        return T::narrow(terms.sum::<f64>());
+    }
+    let (value, rest) = two_sum(total.sum, total.error);
+    match (clear && ordinary(value)).then(|| T::settle(-value, -rest, total.slack)) {
+        Some(Some(settled)) => settled,
+        _ => exact_modulus_slope(g, x, how),
+    }
+}
+
+/// [`modulus_slope`] in whole numbers: `-(Σ g q)` from the exact quotients,
+/// and past `2^50`, where a quotient may not be a float, as `Σ (g r - g x)
+/// / y` for the exact remainder `r`, with `g y` beside it where the floored
+/// one took `y` in.
+#[cold]
+#[inline(never)]
+fn exact_modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
+    let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
+    let total = |products: Vec<(f64, f64)>| Total::of_products(products).expect("finite values");
+    if pairs().all(|(_, b)| whole_quotient(b, how).abs() < 2f64.powi(50)) {
+        return total(pairs().map(|(a, b)| (-a, whole_quotient(b, how))).collect()).rounded();
+    }
+    let (y, floored) = how;
+    let mut products = Vec::new();
+    for (a, b) in pairs() {
+        let rest = b % y;
+        products.extend([(-a, b), (a, rest)]);
+        if floored && rest != 0.0 && (rest < 0.0) != (y < 0.0) {
+            products.push((a, y));
+        }
+    }
+    total(products).quotient(total(vec![(y, 1.0)]))
+}
+
+/// An exact value carried as itself.
+fn exactly(value: f64) -> Carried {
+    Carried {
+        sum: value,
+        error: 0.0,
+        slack: 0.0,
     }
 }
 
