@@ -512,7 +512,17 @@ fn value_slice<T: Element + Output, const FMA: bool>(
                     .is_none()
         });
         if !pending.is_empty() {
-            exact_log_targets(z, d, m, top, kept, pending, (-1.0, 1.0, 0.0), out);
+            exact_log_targets(
+                Width::of::<T>(),
+                &|j| z[j].wide(),
+                d,
+                m,
+                top,
+                kept,
+                pending,
+                (-1.0, 1.0, 0.0),
+                &mut |c, v| out[c] = T::narrow(v),
+            );
         }
         return;
     }
@@ -539,7 +549,16 @@ fn value_slice<T: Element + Output, const FMA: bool>(
         zeros.clear();
         zeros.resize(n, 0.0);
         let one = Total::of_wide(std::iter::once(1.0)).unwrap_or_else(|_| unreachable!());
-        exact_dense_logits(d, zeros, kept, pending, &one, (1.0, 1.0), out);
+        exact_dense_logits(
+            Width::of::<T>(),
+            d,
+            zeros,
+            kept,
+            pending,
+            &one,
+            (1.0, 1.0),
+            &mut |c, v| out[c] = T::narrow(v),
+        );
     }
 }
 
@@ -842,7 +861,15 @@ fn slice<T: Element + Output, const FMA: bool>(
     }
     if !cold.is_empty() {
         let kept: Vec<usize> = (0..n).filter(|&j| shares(j)).collect();
-        exact_slice(z, d, g, &kept, cold, out);
+        exact_slice(
+            Width::of::<T>(),
+            &|j| z[j].wide(),
+            d,
+            g,
+            &kept,
+            cold,
+            &mut |c, v| out[c] = T::narrow(v),
+        );
     }
 }
 
@@ -1383,7 +1410,15 @@ fn log_slice<T: Element + Output, const FMA: bool>(
         cold.push(c);
     }
     if !cold.is_empty() {
-        exact_log_slice(d, g, kept, cold, &known.unwrap_or_else(exactly), out);
+        exact_log_slice(
+            Width::of::<T>(),
+            d,
+            g,
+            kept,
+            cold,
+            &known.unwrap_or_else(exactly),
+            &mut |c, v| out[c] = T::narrow(v),
+        );
     }
 }
 
@@ -1482,13 +1517,14 @@ fn log_limits<T: Element + Output>(g: &[f64], z: &[T], m: f64, out: &mut [T]) {
 /// `e_c` where `G` is above zero, and the other way where it is below.
 #[cold]
 #[inline(never)]
-fn exact_log_slice<T: Element + Output>(
+fn exact_log_slice(
+    width: Width,
     d: &[(f64, f64)],
     g: &[f64],
     kept: &[usize],
     pending: &[usize],
     total: &Total,
-    out: &mut [T],
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let mut pending = pending.to_vec();
     for level in 0..=LIMBS.len() {
@@ -1550,8 +1586,7 @@ fn exact_log_slice<T: Element + Output>(
                         .into_iter()
                         .map(|(part, place)| ([-part, 1.0, 1.0, 1.0], place)),
                 );
-                let value: T = Total::of_scaled(&numerator).quotient(divisor);
-                value
+                width.round(Total::of_scaled(&numerator), divisor)
             };
             // The corners `(R_lo, e_hi)` and `(R_hi, e_lo)`, between which
             // it lies whichever sign `G` has.
@@ -1559,12 +1594,12 @@ fn exact_log_slice<T: Element + Output>(
                 corner(&low, &e_low, &e_high),
                 corner(&high, &e_high, &e_low),
             ];
-            if ends[0].widen().to_bits() == ends[1].widen().to_bits() {
-                out[c] = ends[0];
+            if ends[0].to_bits() == ends[1].to_bits() {
+                out(c, ends[0]);
                 return false;
             }
             if last {
-                out[c] = corner(&center, &e_mid, &e_mid);
+                out(c, corner(&center, &e_mid, &e_mid));
                 return false;
             }
             true
@@ -2078,7 +2113,17 @@ fn dense_row<T: Element + Output, const FMA: bool>(
                 .is_none()
         });
         if !pending.is_empty() {
-            exact_log_targets(z, d, m, top, kept, pending, (g, count, epsilon), out);
+            exact_log_targets(
+                Width::of::<T>(),
+                &|j| z[j].wide(),
+                d,
+                m,
+                top,
+                kept,
+                pending,
+                (g, count, epsilon),
+                &mut |c, v| out[c] = T::narrow(v),
+            );
         }
     }
     let Some(out) = gz.as_deref_mut().filter(|_| !cold.is_empty()) else {
@@ -2177,7 +2222,16 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     });
     if !cold.is_empty() {
         let whole = Total::of_wide(targets.iter().copied()).unwrap_or_else(|_| unreachable!());
-        exact_dense_logits(d, targets, kept, cold, &whole, (g, count), out);
+        exact_dense_logits(
+            Width::of::<T>(),
+            d,
+            targets,
+            kept,
+            cold,
+            &whole,
+            (g, count),
+            &mut |c, v| out[c] = T::narrow(v),
+        );
     }
 }
 
@@ -2209,15 +2263,16 @@ pub(super) fn log1p_wide_any(rest: &Wide, l: usize) -> Wide {
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn exact_log_targets<T: Element + Output>(
-    z: &[T],
+fn exact_log_targets(
+    width: Width,
+    z: &dyn Fn(usize) -> f64,
     d: &[(f64, f64)],
     m: f64,
     top: Option<usize>,
     kept: &[usize],
     pending: &[usize],
     (g, count, epsilon): (f64, f64, f64),
-    out: &mut [T],
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let mut pending = pending.to_vec();
     let others: Vec<usize> = kept.iter().copied().filter(|&j| Some(j) != top).collect();
@@ -2256,7 +2311,7 @@ fn exact_log_targets<T: Element + Output>(
                     .collect();
                 if d[c].0 == f64::MIN {
                     terms.push(([m, g, 1.0, 1.0], 0));
-                    terms.push(([-z[c].wide(), g, 1.0, 1.0], 0));
+                    terms.push(([-z(c), g, 1.0, 1.0], 0));
                 } else {
                     terms.push(([-d[c].0, g, 1.0, 1.0], 0));
                     terms.push(([-d[c].1, g, 1.0, 1.0], 0));
@@ -2268,23 +2323,24 @@ fn exact_log_targets<T: Element + Output>(
                         .collect();
                     terms.extend(smoothed);
                 }
-                let value: T = Total::of_scaled(&terms)
-                    .quotient(Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]));
-                value
+                width.round(
+                    Total::of_scaled(&terms),
+                    Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]),
+                )
             };
             let [low, high] = [value(&logs[0], -1.0), value(&logs[1], 1.0)];
-            if low.widen().to_bits() == high.widen().to_bits() {
-                out[c] = low;
+            if low.to_bits() == high.to_bits() {
+                out(c, low);
                 return false;
             }
             // The exact one is above zero times `g`, and below the upper end:
             // where that rounds to a zero, so does it.
-            if high.widen() == 0.0 {
-                out[c] = T::narrow(0.0 * g);
+            if high == 0.0 {
+                out(c, 0.0 * g);
                 return false;
             }
             if last {
-                out[c] = value(&logs[2], 0.0);
+                out(c, value(&logs[2], 0.0));
                 return false;
             }
             true
@@ -2302,14 +2358,16 @@ fn exact_log_targets<T: Element + Output>(
 /// Past the last level, the value at the exponentials themselves.
 #[cold]
 #[inline(never)]
-fn exact_dense_logits<T: Element + Output>(
+#[allow(clippy::too_many_arguments)]
+fn exact_dense_logits(
+    width: Width,
     d: &[(f64, f64)],
     targets: &[f64],
     kept: &[usize],
     pending: &[usize],
     whole: &Total,
     (g, count): (f64, f64),
-    out: &mut [T],
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let mut pending = pending.to_vec();
     for level in 0..=LIMBS.len() {
@@ -2374,7 +2432,7 @@ fn exact_dense_logits<T: Element + Output>(
                 let below = times(divisor, Total::of_scaled(&[([count, 1.0, 1.0, 1.0], 0)]));
                 let numerator = Total::of_scaled(&numerator);
                 let zero = sign(&numerator).is_none();
-                let value: T = numerator.quotient(below);
+                let value = width.round(numerator, below);
                 (value, zero)
             };
             let ends = [
@@ -2384,21 +2442,46 @@ fn exact_dense_logits<T: Element + Output>(
             if ends[0].1 && ends[1].1 {
                 // Both corners exact zeros: `p_c` is known exactly, and the
                 // slope is a zero, `+0` times `g`.
-                out[c] = T::narrow(0.0 * g);
+                out(c, 0.0 * g);
                 return false;
             }
-            if ends[0].0.widen().to_bits() == ends[1].0.widen().to_bits() {
-                out[c] = ends[0].0;
+            if ends[0].0.to_bits() == ends[1].0.to_bits() {
+                out(c, ends[0].0);
                 return false;
             }
             if last {
-                out[c] = corner(&center, &e_mid, &e_mid).0;
+                out(c, corner(&center, &e_mid, &e_mid).0);
                 return false;
             }
             true
         });
         if pending.is_empty() {
             return;
+        }
+    }
+}
+
+/// The width the whole-number paths round to: each is compiled once, for
+/// both, and hands back the float64 that holds the float32 exactly where the
+/// output is float32 -- which a float32's `narrow` takes back unchanged.
+#[derive(Clone, Copy)]
+struct Width {
+    single: bool,
+}
+
+impl Width {
+    fn of<T: Output>() -> Self {
+        Width {
+            single: T::DIGITS == 24,
+        }
+    }
+
+    /// `numerator / divisor`, rounded to this width.
+    fn round(self, numerator: Total, divisor: Total) -> f64 {
+        if self.single {
+            f64::from(numerator.quotient::<f32>(divisor))
+        } else {
+            numerator.quotient::<f64>(divisor)
         }
     }
 }
@@ -2532,13 +2615,14 @@ fn widened(value: &Wide, spread: Option<(f64, i64)>) -> Total {
 /// total of at least one, and each gradient's own `e_c` down to 2^-4296.
 #[cold]
 #[inline(never)]
-fn exact_slice<T: Element + Output>(
-    z: &[T],
+fn exact_slice(
+    width: Width,
+    z: &dyn Fn(usize) -> f64,
     d: &[(f64, f64)],
     g: &[f64],
     kept: &[usize],
     pending: &[usize],
-    out: &mut [T],
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let mut pending = pending.to_vec();
     for level in 0..=LIMBS.len() {
@@ -2602,12 +2686,8 @@ fn exact_slice<T: Element + Output>(
             };
             let (under, over) = (bound(-1.0), bound(1.0));
             let round = |e: Total, n: &Total, divisor: &Total, zero: f64| {
-                let value: T = times(e, n.clone()).quotient(divisor.clone());
-                if value.widen() == 0.0 {
-                    T::narrow(zero)
-                } else {
-                    value
-                }
+                let value = width.round(times(e, n.clone()), divisor.clone());
+                if value == 0.0 { zero } else { value }
             };
             let ends = match (sign(&under), sign(&over)) {
                 (Some(false), _) => Some([
@@ -2621,14 +2701,14 @@ fn exact_slice<T: Element + Output>(
                 _ => None,
             };
             if let Some([first, second]) = ends
-                && first.widen().to_bits() == second.widen().to_bits()
+                && first.to_bits() == second.to_bits()
             {
-                out[c] = first;
+                out(c, first);
                 return false;
             }
             let center = Total::of_scaled(&numerator);
             if ends.is_none() && sign(&center).is_none() && vanishes(z, g, kept, c) {
-                out[c] = T::narrow(0.0);
+                out(c, 0.0);
                 return false;
             }
             if last {
@@ -2637,7 +2717,7 @@ fn exact_slice<T: Element + Output>(
                 } else {
                     0.0
                 };
-                out[c] = round(widened(&own, None), &center, &middle, zero);
+                out(c, round(widened(&own, None), &center, &middle, zero));
                 return false;
             }
             true
@@ -2651,16 +2731,14 @@ fn exact_slice<T: Element + Output>(
 /// Whether `N_c = sum_j (g_c - g_j) e^(z_j - m)` is an exact zero: the
 /// exponentials of distinct numbers are independent over the rationals, so
 /// it is where `g_c - g_j`, summed over the entries of each value, is.
-fn vanishes<T: Element>(z: &[T], g: &[f64], kept: &[usize], c: usize) -> bool {
+fn vanishes(z: &dyn Fn(usize) -> f64, g: &[f64], kept: &[usize], c: usize) -> bool {
     let mut order = kept.to_vec();
-    order.sort_by(|&a, &b| z[a].wide().total_cmp(&z[b].wide()));
-    order
-        .chunk_by(|&a, &b| z[a].wide() == z[b].wide())
-        .all(|group| {
-            let terms: Vec<_> = group
-                .iter()
-                .flat_map(|&j| [([g[c], 1.0, 1.0, 1.0], 0), ([-g[j], 1.0, 1.0, 1.0], 0)])
-                .collect();
-            sign_of(&terms).is_none()
-        })
+    order.sort_by(|&a, &b| z(a).total_cmp(&z(b)));
+    order.chunk_by(|&a, &b| z(a) == z(b)).all(|group| {
+        let terms: Vec<_> = group
+            .iter()
+            .flat_map(|&j| [([g[c], 1.0, 1.0, 1.0], 0), ([-g[j], 1.0, 1.0, 1.0], 0)])
+            .collect();
+        sign_of(&terms).is_none()
+    })
 }
