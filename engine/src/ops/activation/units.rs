@@ -28,16 +28,18 @@ use std::sync::Arc;
 /// Up to two scalar parameters, in the working width.
 pub type UnitParams<T> = [T; 2];
 
-/// An activation's value kernel, in both float widths.
+/// An activation's value kernel, in both float widths. Both take the
+/// parameters as the float64s given: a float32 kernel that compares against
+/// one, or computes with it, answers for that number and not its float32.
 pub type UnitKernel = (
-    fn(f32, UnitParams<f32>) -> f32,
+    fn(f32, UnitParams<f64>) -> f32,
     fn(f64, UnitParams<f64>) -> f64,
 );
 
 /// An activation's chain rule, `(input, grad_out, params) -> grad_in`, in both
-/// float widths.
+/// float widths, the parameters as [`UnitKernel`] takes them.
 pub type UnitGradKernel = (
-    fn(f32, f32, UnitParams<f32>) -> f32,
+    fn(f32, f32, UnitParams<f64>) -> f32,
     fn(f64, f64, UnitParams<f64>) -> f64,
 );
 
@@ -89,13 +91,16 @@ pub(crate) fn unary_unit_from_data_called(
 }
 
 /// Defines one [`UnitKernel`] from a single body, instantiated at both widths.
-/// The body has to typecheck as `f32` and as `f64`, so it may not name either.
+/// The body has to typecheck as `f32` and as `f64`, so it may not name either;
+/// its float32 copy sees the parameters narrowed, which only a kernel that
+/// does not depend on them may.
 macro_rules! unit_kernel {
     ($(#[$meta:meta])* $name:ident, |$x:pat_param, $p:pat_param| $body:expr) => {
         $(#[$meta])*
         const $name: UnitKernel = {
             #[inline(always)]
-            fn narrow($x: f32, $p: UnitParams<f32>) -> f32 {
+            fn narrow($x: f32, params: UnitParams<f64>) -> f32 {
+                let $p: UnitParams<f32> = params.map(|v| v as f32);
                 $body
             }
             #[inline(always)]
@@ -118,8 +123,8 @@ macro_rules! unit_grad_kernel {
             // each step of the body rounded, and the incoming gradient's
             // product again.
             #[inline(always)]
-            fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
-                wide(f64::from(x), f64::from(g), p.map(f64::from)) as f32
+            fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+                wide(f64::from(x), f64::from(g), p) as f32
             }
             #[inline(always)]
             fn wide($x: f64, $g: f64, $p: UnitParams<f64>) -> f64 {
@@ -136,8 +141,8 @@ macro_rules! unit_grad_kernel {
             // once; beside a float32 halfway point, the exact product's
             // float32.
             #[inline(always)]
-            fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
-                let wide = wide(f64::from(x), f64::from(g), p.map(f64::from));
+            fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+                let wide = wide(f64::from(x), f64::from(g), p);
                 $crate::ops::simd::narrowed_near(wide, || {
                     $crate::ops::arithmetic::exact_sum::activation_slope_f32(x, g, $kind)
                 })
@@ -169,24 +174,50 @@ macro_rules! stable_sigmoid {
 
 // --- hardtanh, and relu6 on top of it --------------------------------------
 
-unit_kernel!(
-    /// `x` clamped to `[p[0], p[1]]`. NaN survives, as it does for `clamp`.
-    HARDTANH,
-    |x, p| if x < p[0] {
-        p[0]
-    } else if x > p[1] {
-        p[1]
-    } else {
-        x
+/// `x` clamped to `[p[0], p[1]]`, a bound the float nearest it. NaN
+/// survives, as it does for `clamp`. A float32 `x` is compared with the
+/// bounds themselves: against their float32s, an `x` that a bound had
+/// rounded onto from below counted as on that bound, not past it.
+const HARDTANH: UnitKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, p: UnitParams<f64>) -> f32 {
+        let wide = f64::from(x);
+        if wide < p[0] {
+            p[0] as f32
+        } else if wide > p[1] {
+            p[1] as f32
+        } else {
+            x
+        }
     }
-);
-unit_grad_kernel!(
-    /// Flat outside the bounds, so the gradient is the incoming one strictly
-    /// inside them and zero elsewhere -- the endpoints included, where the
-    /// one-sided derivatives disagree.
-    HARDTANH_D,
-    |x, g, p| if x > p[0] && x < p[1] { g } else { 0.0 }
-);
+    #[inline(always)]
+    fn wide(x: f64, p: UnitParams<f64>) -> f64 {
+        if x < p[0] {
+            p[0]
+        } else if x > p[1] {
+            p[1]
+        } else {
+            x
+        }
+    }
+    (narrow, wide)
+};
+
+/// Flat outside the bounds, so the gradient is the incoming one strictly
+/// inside them and zero elsewhere -- the endpoints included, where the
+/// one-sided derivatives disagree; a float32 `x` against the bounds given.
+const HARDTANH_D: UnitGradKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+        let wide = f64::from(x);
+        if wide > p[0] && wide < p[1] { g } else { 0.0 }
+    }
+    #[inline(always)]
+    fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
+        if x > p[0] && x < p[1] { g } else { 0.0 }
+    }
+    (narrow, wide)
+};
 
 // --- hardsigmoid and hardswish ---------------------------------------------
 
@@ -201,7 +232,7 @@ unit_grad_kernel!(
 /// settled by a bound.
 const HARDSIGMOID: UnitKernel = {
     #[inline(always)]
-    fn narrow(x: f32, _p: UnitParams<f32>) -> f32 {
+    fn narrow(x: f32, _p: UnitParams<f64>) -> f32 {
         if x <= -3.0 {
             0.0
         } else if x >= 3.0 {
@@ -249,7 +280,7 @@ unit_grad_kernel!(
 /// answer was nearly two ulps out.
 const HARDSWISH: UnitKernel = {
     #[inline(always)]
-    fn narrow(x: f32, _p: UnitParams<f32>) -> f32 {
+    fn narrow(x: f32, _p: UnitParams<f64>) -> f32 {
         if x <= -3.0 {
             0.0
         } else if x >= 3.0 {
@@ -309,39 +340,102 @@ unit_grad_kernel!(
 
 // --- threshold and softshrink ----------------------------------------------
 
-unit_kernel!(
-    /// `x` where it exceeds `p[0]`, the replacement `p[1]` elsewhere. Asked
-    /// as `x <= p[0]` so that NaN, which fails every comparison, is passed
-    /// through rather than replaced.
-    THRESHOLD,
-    |x, p| if x <= p[0] { p[1] } else { x }
-);
-unit_grad_kernel!(
-    /// The replacement does not depend on `x`, so nothing flows through it.
-    THRESHOLD_D,
-    |x, g, p| if x > p[0] { g } else { 0.0 }
-);
-
-unit_kernel!(
-    /// Shrinks towards zero by `p[0]`, and flattens the band `[-p[0], p[0]]`.
-    /// Unlike `hardshrink` this is continuous: it subtracts the threshold
-    /// rather than leaving the value where it was.
-    SOFTSHRINK,
-    |x, p| if x.abs() <= p[0] {
-        0.0
-    } else if x > 0.0 {
-        x - p[0]
-    } else {
-        // The band test is the one NaN fails, so NaN arrives here and stays
-        // NaN, where testing the two sides first sent it to the zero between.
-        x + p[0]
+/// `x` where it exceeds `p[0]`, the replacement `p[1]` elsewhere, the float
+/// nearest it. Asked as `x <= p[0]` so that NaN, which fails every
+/// comparison, is passed through rather than replaced; a float32 `x` against
+/// the threshold given, which its float32 may have rounded onto `x`.
+const THRESHOLD: UnitKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, p: UnitParams<f64>) -> f32 {
+        if f64::from(x) <= p[0] { p[1] as f32 } else { x }
     }
-);
-unit_grad_kernel!(
-    /// A unit slope outside the band, zero inside it.
-    SOFTSHRINK_D,
-    |x, g, p| if x > p[0] || x < -p[0] { g } else { 0.0 }
-);
+    #[inline(always)]
+    fn wide(x: f64, p: UnitParams<f64>) -> f64 {
+        if x <= p[0] { p[1] } else { x }
+    }
+    (narrow, wide)
+};
+
+/// The replacement does not depend on `x`, so nothing flows through it.
+const THRESHOLD_D: UnitGradKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+        if f64::from(x) > p[0] { g } else { 0.0 }
+    }
+    #[inline(always)]
+    fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
+        if x > p[0] { g } else { 0.0 }
+    }
+    (narrow, wide)
+};
+
+/// The float32 nearest `a + b`: their float64 sum rounded to odd at its last
+/// bit -- the bit set where the sum's exact remainder is not zero -- and
+/// narrowed once, which rounds as the exact sum does.
+#[inline(always)]
+fn sum_f32(a: f64, b: f64) -> f32 {
+    let sum = a + b;
+    let back = sum - a;
+    let rest = (a - (sum - back)) + (b - back);
+    if rest == 0.0 || !rest.is_finite() || sum.to_bits() & 1 == 1 {
+        return sum as f32;
+    }
+    let bits = sum.to_bits();
+    let odd = if (rest > 0.0) == (sum > 0.0) {
+        bits + 1
+    } else {
+        bits - 1
+    };
+    f64::from_bits(odd) as f32
+}
+
+/// Shrinks towards zero by `p[0]`, and flattens the band `[-p[0], p[0]]`.
+/// Unlike `hardshrink` this is continuous: it subtracts the threshold rather
+/// than leaving the value where it was. The difference is the float nearest
+/// the exact one: a float32's taken with the threshold given, not its
+/// float32, and rounded once.
+const SOFTSHRINK: UnitKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, p: UnitParams<f64>) -> f32 {
+        let wide = f64::from(x);
+        if wide.abs() <= p[0] {
+            0.0
+        } else if wide > 0.0 {
+            sum_f32(wide, -p[0])
+        } else {
+            // NaN fails the band test and arrives here, and stays NaN.
+            sum_f32(wide, p[0])
+        }
+    }
+    #[inline(always)]
+    fn wide(x: f64, p: UnitParams<f64>) -> f64 {
+        if x.abs() <= p[0] {
+            0.0
+        } else if x > 0.0 {
+            x - p[0]
+        } else {
+            // The band test is the one NaN fails, so NaN arrives here and
+            // stays NaN, where testing the two sides first sent it to the
+            // zero between.
+            x + p[0]
+        }
+    }
+    (narrow, wide)
+};
+
+/// A unit slope outside the band, zero inside it.
+const SOFTSHRINK_D: UnitGradKernel = {
+    #[inline(always)]
+    fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+        let wide = f64::from(x);
+        if wide > p[0] || wide < -p[0] { g } else { 0.0 }
+    }
+    #[inline(always)]
+    fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
+        if x > p[0] || x < -p[0] { g } else { 0.0 }
+    }
+    (narrow, wide)
+};
 
 // --- tanhshrink, mish, celu, logsigmoid ------------------------------------
 
@@ -397,7 +491,7 @@ fn tanhshrink_wide(x: f64) -> f64 {
 /// [`tanhshrink_wide`].
 const TANHSHRINK: UnitKernel = {
     #[inline(always)]
-    fn narrow(x: f32, _p: UnitParams<f32>) -> f32 {
+    fn narrow(x: f32, _p: UnitParams<f64>) -> f32 {
         tanhshrink_wide(x as f64) as f32
     }
     #[inline(always)]
@@ -423,7 +517,7 @@ unit_grad_kernel!(
 /// is evaluated in float64, for the reason the value is.
 const MISH_D: UnitGradKernel = {
     #[inline(always)]
-    fn narrow(x: f32, g: f32, _p: UnitParams<f32>) -> f32 {
+    fn narrow(x: f32, g: f32, _p: UnitParams<f64>) -> f32 {
         crate::ops::simd::mish_backward_f32(x, g)
     }
     #[inline(always)]
@@ -468,7 +562,7 @@ fn unit_forward_data<VN, VW>(
     params: UnitParams<f64>,
 ) -> Result<TensorData>
 where
-    VN: Fn(f32, UnitParams<f32>) -> f32 + Copy + Send + Sync,
+    VN: Fn(f32, UnitParams<f64>) -> f32 + Copy + Send + Sync,
     VW: Fn(f64, UnitParams<f64>) -> f64 + Copy + Send + Sync,
 {
     match tensor.dtype() {
@@ -476,9 +570,8 @@ where
             let input = tensor.data().as_f32_slice().ok_or_else(|| {
                 MinitensorError::internal_error("Failed to get f32 slice from input tensor")
             })?;
-            let narrow_params = [params[0] as f32, params[1] as f32];
             Ok(TensorData::from_vec::<f32>(
-                unary_map(input, move |v| narrow(v, narrow_params)),
+                unary_map(input, move |v| narrow(v, params)),
                 DataType::Float32,
                 tensor.device(),
             ))
@@ -510,9 +603,9 @@ pub(crate) fn unary_unit_with<VN, VW, GN, GW>(
     params: UnitParams<f64>,
 ) -> Result<Tensor>
 where
-    VN: Fn(f32, UnitParams<f32>) -> f32 + Copy + Send + Sync,
+    VN: Fn(f32, UnitParams<f64>) -> f32 + Copy + Send + Sync,
     VW: Fn(f64, UnitParams<f64>) -> f64 + Copy + Send + Sync,
-    GN: Fn(f32, f32, UnitParams<f32>) -> f32 + Copy + Send + Sync + 'static,
+    GN: Fn(f32, f32, UnitParams<f64>) -> f32 + Copy + Send + Sync + 'static,
     GW: Fn(f64, f64, UnitParams<f64>) -> f64 + Copy + Send + Sync + 'static,
 {
     let output_data = unit_forward_data(tensor, name, value.0, value.1, params)?;
@@ -533,7 +626,7 @@ pub(crate) fn unary_unit_from_data_with<GN, GW>(
     params: UnitParams<f64>,
 ) -> Result<Tensor>
 where
-    GN: Fn(f32, f32, UnitParams<f32>) -> f32 + Copy + Send + Sync + 'static,
+    GN: Fn(f32, f32, UnitParams<f64>) -> f32 + Copy + Send + Sync + 'static,
     GW: Fn(f64, f64, UnitParams<f64>) -> f64 + Copy + Send + Sync + 'static,
 {
     let output = Tensor::new(

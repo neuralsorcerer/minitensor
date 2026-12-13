@@ -2960,9 +2960,14 @@ assert row_std.shape == (2, 3)
   took over: pairs of floats settled by a bound -- through `log1p` of the
   ratio's distance from one between a quarter and three quarters, where the
   ratio is near one -- and whole numbers where the bound cannot say. A float32
-  input is clamped at its own width and its float64 value narrowed once, the
-  exact value's float32 where that lies halfway between two. As a quotient and
-  a logarithm, each rounded, a quarter of the float64 values were an ulp out.
+  input's float64 value is narrowed once, the exact value's float32 where that
+  lies halfway between two. As a quotient and a logarithm, each rounded, a
+  quarter of the float64 values were an ulp out. The clamp's bounds are exact:
+  past `1 - eps` the value is `logit(1 - eps) = -logit(eps)`, and an input lies
+  past it where `1 - x < eps`. With `1 - eps` first rounded to the input's
+  width, the logit there moved by its slope, `1 / eps` and more: with
+  `eps=1e-6` a float32 answered 13.8023 in place of 13.8155, some 14,000 ulps,
+  and a float64 some 4,000.
 - `sin`, `cos`, `tan` — each float64 value is the float nearest the exact
   one, and so is each float64 gradient, `g cos(x)`, `-g sin(x)` and
   `g / cos²(x)`. `x` is reduced by `pi / 2` in three floats below 2^30 and
@@ -3051,6 +3056,9 @@ assert row_std.shape == (2, 3)
   the linear `x` wherever `beta * x` exceeds it, and its gradient of one;
   without one there is no cut-over, because none is needed. A fixed 20 took
   the tail where float64 still tells the two apart, 2e-9 off just above it.
+  `beta` and `threshold` are the float64s given at either width: a float32
+  softplus took their float32s, which answered for another `beta` than its
+  gradient did -- 390 of 2000 values off with `beta=0.1`.
 - `gelu`, `elu`, `selu`, `silu`. `gelu` keeps its digits in the
   negative tail, where it is a small number. Its exact form, `x Phi(x)`, is
   the float nearest the exact value in float64 and float32 alike, and so is
@@ -3105,12 +3113,20 @@ assert row_std.shape == (2, 3)
   of floats, and in whole numbers about the zero where the pair cannot say.
 - `hardshrink(input, lambd=0.5)` — zeroes the band `[-lambd, lambd]` and
   leaves the rest where it is; `softshrink(input, lambd=0.5)` zeroes the same
-  band but subtracts `lambd` from the rest, so it stays continuous
+  band but subtracts `lambd` from the rest, so it stays continuous, each
+  difference the float nearest the exact one
 - `tanhshrink(input)` — `x - tanh(x)`
 - `threshold(input, threshold, value)` — `x` where it exceeds `threshold`,
   the constant `value` elsewhere
 - `hardtanh(input, min_val=-1.0, max_val=1.0)`, and `relu6(input)` for the
   `[0, 6]` case that quantized networks use
+- Their parameters are the float64s given at either width. A float32 input
+  is compared with `lambd`, `threshold` and the bounds themselves, not with
+  their float32s, which a parameter like `0.1` rounds up onto the float32
+  just past it: that one value was zeroed or replaced, or its gradient
+  dropped, where it lies outside the band or past the threshold. `softshrink`
+  subtracts the exact `lambd` and rounds once, where its float32 minus the
+  float32 `lambd` left 45 of 2000 values an ulp off with `lambd=0.1`.
 - `hardsigmoid(input)`, `hardswish(input)` — `sigmoid` and `silu` with the
   exponential replaced by three straight lines, for the same reason:
   `(x + 3) / 6` and `x (x + 3) / 6` between -3 and 3. Each value is the float

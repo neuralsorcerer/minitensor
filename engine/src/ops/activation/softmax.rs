@@ -381,7 +381,7 @@ pub(crate) fn relu_i64(
 
 pub(crate) fn hardshrink_f32(
     tensor: &Tensor,
-    lambd: f32,
+    lambd: f64,
     store_mask: bool,
 ) -> Result<(TensorData, Option<Vec<bool>>)> {
     let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
@@ -393,14 +393,15 @@ pub(crate) fn hardshrink_f32(
     // every finite input, but for NaN the complement is false on both sides
     // and would zero the NaN; testing the dead zone leaves NaN in the `else`
     // branch so it passes through, matching the rest of minitensor's
-    // elementwise ops.
-    let out = unary_map(
-        input_data,
-        |v: f32| {
-            if v >= -lambd && v <= lambd { 0.0 } else { v }
-        },
-    );
-    let mask = store_mask.then(|| unary_map(input_data, |v: f32| !(v >= -lambd && v <= lambd)));
+    // elementwise ops. Each float32 is compared with the float64 `lambd`
+    // given: against its float32, a value that `lambd` had rounded onto
+    // from below was zeroed where it lies outside the band.
+    let inside = move |v: f32| {
+        let wide = f64::from(v);
+        wide >= -lambd && wide <= lambd
+    };
+    let out = unary_map(input_data, move |v: f32| if inside(v) { 0.0 } else { v });
+    let mask = store_mask.then(|| unary_map(input_data, move |v: f32| !inside(v)));
     Ok((
         TensorData::from_vec::<f32>(out, DataType::Float32, tensor.device()),
         mask,

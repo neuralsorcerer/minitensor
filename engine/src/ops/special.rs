@@ -168,8 +168,8 @@ pub fn exp2(tensor: &Tensor) -> Result<Tensor> {
 /// quotient's float32 beside a float32 halfway point.
 const LOGIT_D: UnitGradKernel = {
     #[inline(always)]
-    fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
-        if !p[0].is_nan() && (x < p[0] || x > 1.0 - p[0]) {
+    fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
+        if clamped_at(f64::from(x), p[0]).is_some() {
             return 0.0;
         }
         let wide = wide(f64::from(x), f64::from(g), [f64::NAN; 2]);
@@ -179,7 +179,7 @@ const LOGIT_D: UnitGradKernel = {
     }
     #[inline(always)]
     fn wide(x: f64, g: f64, p: UnitParams<f64>) -> f64 {
-        if !p[0].is_nan() && (x < p[0] || x > 1.0 - p[0]) {
+        if clamped_at(x, p[0]).is_some() {
             0.0
         } else {
             g / (x * (1.0 - x))
@@ -188,46 +188,81 @@ const LOGIT_D: UnitGradKernel = {
     (narrow, wide)
 };
 
+/// Where logit's clamp to `[eps, 1 - eps]` takes over: `Some(false)` below
+/// `eps`, `Some(true)` past `1 - eps` taken exactly -- from a half up `1 - x`
+/// is exact, and `x > 1 - eps` is `1 - x < eps` -- and `None` between, or
+/// for a NaN `eps`, no clamp at all.
+#[inline(always)]
+pub(crate) fn clamped_at(x: f64, eps: f64) -> Option<bool> {
+    if x < eps {
+        Some(false)
+    } else if x > 0.5 && 1.0 - x < eps {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The logits of `input` clamped into `[eps, 1 - eps]`: `logit(eps)` below
+/// the lower bound and `logit(1 - eps) = -logit(eps)` past the upper, each the
+/// float nearest the exact value, as `clamped` -- the logits of the points
+/// given, the clamped ones as a half -- rounds them. A bound rounded to the
+/// float nearest it first, `1 - eps` most of all, moved the logit there by
+/// its slope, `1 / eps` and more: `1 - 1e-6` as a float32 is `1 - 1.013e-6`,
+/// whose logit is 0.013 short.
+fn clamped_logits<T: Copy + std::ops::Sub<Output = T> + From<f32>>(
+    input: &[f64],
+    eps: f64,
+    clamped: &dyn Fn(&[f64]) -> Vec<T>,
+) -> Vec<T> {
+    let points: Vec<f64> = (input.iter())
+        .map(|&x| match clamped_at(x, eps) {
+            Some(_) => 0.5,
+            None => x,
+        })
+        .collect();
+    let mut values = clamped(&points);
+    if eps.is_nan() {
+        return values;
+    }
+    let lower = clamped(&[eps])[0];
+    let zero = T::from(0.0);
+    for (value, &x) in values.iter_mut().zip(input) {
+        match clamped_at(x, eps) {
+            Some(false) => *value = lower,
+            Some(true) => *value = zero - lower,
+            None => {}
+        }
+    }
+    values
+}
+
 /// Each value's logit, clamped first, the float nearest the exact value:
 /// in float64 by `Activation::Logit`, from pairs settled by a bound and in
-/// whole numbers where the bound cannot say; a float32 clamped at its own
-/// width, where its gradient tests the same bounds, and its float64 value
-/// narrowed once, the exact value's float32 where that lies halfway
-/// between two.
+/// whole numbers where the bound cannot say, and a float32's float64 value
+/// narrowed once, the exact value's float32 where that lies halfway between
+/// two; with the clamp's bounds exact, as [`clamped_logits`] takes them.
 fn logit_values(tensor: &Tensor, clamp: f64) -> Result<TensorData> {
     use crate::ops::arithmetic::exact_sum::{activation_values, activation_values_f32};
     let missing = || MinitensorError::internal_error("logit: dtype does not match the data");
     match tensor.dtype() {
         DataType::Float32 => {
             let input = tensor.data().as_f32_slice().ok_or_else(missing)?;
-            let eps = clamp as f32;
-            let clamped: Vec<f64> = (input.iter())
-                .map(|&x| {
-                    f64::from(if clamp.is_nan() {
-                        x
-                    } else {
-                        x.clamp(eps, 1.0 - eps)
-                    })
-                })
-                .collect();
+            let wide: Vec<f64> = input.iter().map(|&x| f64::from(x)).collect();
             Ok(TensorData::from_vec::<f32>(
-                activation_values_f32(&clamped, Activation::Logit),
+                clamped_logits(&wide, clamp, &|points| {
+                    activation_values_f32(points, Activation::Logit)
+                }),
                 DataType::Float32,
                 tensor.device(),
             ))
         }
         DataType::Float64 => {
             let input = tensor.data().as_f64_slice().ok_or_else(missing)?;
-            let values = if clamp.is_nan() {
-                activation_values(input, Activation::Logit)
-            } else {
-                let clamped: Vec<f64> = (input.iter())
-                    .map(|&x| x.clamp(clamp, 1.0 - clamp))
-                    .collect();
-                activation_values(&clamped, Activation::Logit)
-            };
             Ok(TensorData::from_vec::<f64>(
-                values,
+                clamped_logits(input, clamp, &|points| {
+                    activation_values(points, Activation::Logit)
+                }),
                 DataType::Float64,
                 tensor.device(),
             ))
@@ -250,24 +285,6 @@ fn logit_values(tensor: &Tensor, clamp: f64) -> Result<TensorData> {
 /// logarithm each rounded, and a quarter of the float64 values were an ulp
 /// out.
 pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: none of these has
-    // an integer answer, and refusing one would only make every caller cast first.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        // The logit of the clamped input, its float32 taken exactly where
-        // the float64 lies halfway between two.
-        let clamped = match eps {
-            Some(eps) if (0.0..=0.5).contains(&eps) => {
-                crate::ops::activation::clip(&widened, Some(eps), Some(1.0 - eps))?
-            }
-            _ => widened.clone(),
-        };
-        return crate::ops::util::narrowed_as(
-            tensor,
-            &clamped,
-            logit(&widened, eps),
-            Activation::Logit,
-        );
-    }
     let clamp = match eps {
         None => f64::NAN,
         // A NaN eps is refused along with the out-of-range ones: it compares
@@ -280,6 +297,31 @@ pub fn logit(tensor: &Tensor, eps: Option<f64>) -> Result<Tensor> {
         }
         Some(eps) => eps,
     };
+    // An integer argument widens rather than being refused: none of these has
+    // an integer answer, and refusing one would only make every caller cast first.
+    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
+        if tensor.dtype() != DataType::Int32 {
+            return logit(&widened, eps);
+        }
+        // An int32's float32 logits from the exact integers, rounded once.
+        let input = widened.data().as_f64_slice().ok_or_else(|| {
+            MinitensorError::internal_error("logit: dtype does not match the data")
+        })?;
+        let values = clamped_logits(input, clamp, &|points| {
+            crate::ops::arithmetic::exact_sum::activation_values_f32(points, Activation::Logit)
+        });
+        return Ok(Tensor::new(
+            std::sync::Arc::new(TensorData::from_vec::<f32>(
+                values,
+                DataType::Float32,
+                tensor.device(),
+            )),
+            tensor.shape().clone(),
+            DataType::Float32,
+            tensor.device(),
+            false,
+        ));
+    }
     let values = logit_values(tensor, clamp)?;
     unary_unit_from_data_called(tensor, "logit", values, LOGIT_D, [clamp, 0.0])
 }
@@ -448,7 +490,7 @@ fn polygamma_values(tensor: &Tensor, order: u32) -> Result<TensorData> {
 /// a float32 one narrowed once from the pairs unsettled, in whole numbers
 /// beside a float32 halfway point.
 const POLYGAMMA_D: UnitGradKernel = {
-    fn narrow(x: f32, g: f32, p: UnitParams<f32>) -> f32 {
+    fn narrow(x: f32, g: f32, p: UnitParams<f64>) -> f32 {
         let order = p[0] as u32;
         let wide = polygamma_estimate(order + 1, f64::from(x), f64::from(g));
         crate::ops::simd::narrowed_near(wide, || {
@@ -1187,15 +1229,11 @@ mod tests {
     fn an_eps_bounds_the_endpoints_and_flattens_the_gradient_there() {
         let eps = 1e-6;
         let got = wide(&logit(&f64_tensor(vec![0.0, 1.0, 0.5]), Some(eps)).unwrap());
-        // Each endpoint becomes the logit of the bound it was pulled to.
-        let low = eps;
-        let high = 1.0 - eps;
-        assert!((got[0] - (low / (1.0 - low)).ln()).abs() < 1e-12);
-        assert!((got[1] - (high / (1.0 - high)).ln()).abs() < 1e-12);
-        // Which is symmetric about zero, to the precision `1 - eps` survives
-        // at: the bounds are mirror images and the logit is an odd function
-        // about a half.
-        assert!((got[0] + got[1]).abs() < 1e-9);
+        // Each endpoint becomes the logit of the bound it was pulled to, the
+        // upper one `1 - eps` itself: the logit is odd about a half, so the
+        // two are mirror images to the last bit.
+        assert!((got[0] - (eps / (1.0 - eps)).ln()).abs() < 1e-12);
+        assert_eq!(got[1], -got[0]);
         assert_eq!(got[2], 0.0);
 
         let input = f64_tensor(vec![0.0, 0.5, 1.0]).requires_grad_(true);

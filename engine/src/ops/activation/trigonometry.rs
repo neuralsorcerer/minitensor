@@ -786,7 +786,7 @@ pub fn softplus(tensor: &Tensor, beta: f64, threshold: f64) -> Result<Tensor> {
     }
 
     let output_data = match tensor.dtype() {
-        DataType::Float32 => softplus_f32(tensor, beta as f32, threshold as f32)?,
+        DataType::Float32 => softplus_f32(tensor, beta, threshold)?,
         DataType::Float64 => softplus_f64(tensor, beta, threshold)?,
         _ => {
             return Err(MinitensorError::invalid_operation(
@@ -1110,7 +1110,7 @@ pub fn hardshrink(tensor: &Tensor, lambd: f64) -> Result<Tensor> {
     // used previously produced a stray mask under `no_grad`).
     let store_mask = tensor.requires_grad() && crate::autograd::is_grad_enabled();
     let (output_data, mask) = match tensor.dtype() {
-        DataType::Float32 => hardshrink_f32(tensor, lambd as f32, store_mask)?,
+        DataType::Float32 => hardshrink_f32(tensor, lambd, store_mask)?,
         DataType::Float64 => hardshrink_f64(tensor, lambd, store_mask)?,
         _ => {
             return Err(MinitensorError::invalid_operation(

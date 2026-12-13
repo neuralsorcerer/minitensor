@@ -63,6 +63,15 @@ def _logit(x: float, dtype: str) -> float:
     return _nearest(Fraction(value), dtype)
 
 
+def _logit_of(p: Fraction, dtype: str) -> float:
+    """The float nearest `log(p / (1 - p))` for a fraction `p` inside `(0, 1)`."""
+
+    with localcontext() as context:
+        context.prec = 90
+        value = (Decimal(p.numerator) / Decimal(p.denominator - p.numerator)).ln()
+    return _nearest(Fraction(value), dtype)
+
+
 def _slope(x: float, g: float, dtype: str) -> float:
     """The float nearest `g / (x (1 - x))`, for `x` inside `(0, 1)` and a
     finite `g` that is not zero."""
@@ -119,10 +128,18 @@ def test_the_clamp(dtype):
     eps = 1e-6
     xs = np.array([0.0, 1e-9, 0.3, 1.0 - 1e-9, 1.0, 2.0, -1.0], dtype=dtype)
     got = mt.logit(mt.Tensor(xs, dtype=dtype), eps=eps).numpy().tolist()
-    # The bounds at the input's own width, as the op takes them.
-    t = np.dtype(dtype).type
-    low, high = float(t(eps)), float(t(1) - t(eps))
-    want = [_logit(min(max(v, low), high), dtype) for v in xs.tolist()]
+    # The bounds exact: `eps` as given, and `1 - eps` itself, which no float
+    # holds -- rounded to the input's width it moved the logit there by its
+    # slope, `1 / eps` and more.
+    e = Fraction(eps)
+    want = []
+    for v in xs.tolist():
+        if Fraction(v) < e:
+            want.append(_logit_of(e, dtype))
+        elif 1 - Fraction(v) < e:
+            want.append(_logit_of(1 - e, dtype))
+        else:
+            want.append(_logit(v, dtype))
     assert all(map(_same, got, want)), (got, want)
 
 
@@ -151,17 +168,22 @@ def test_gradients_under_the_clamp_and_at_the_ends(dtype):
     t = mt.Tensor(xs, dtype=dtype, requires_grad=True)
     mt.logit(t, eps=eps).backward(mt.Tensor(g, dtype=dtype))
     got = t.grad.numpy().tolist()
-    # Zero where the clamp took over, whatever the incoming gradient; the
-    # bounds themselves are inside.
-    v = xs.tolist()
+    # Zero where the clamp took over, whatever the incoming gradient, the
+    # bounds taken exactly: a bound is inside, but a float32 `0.01` lies
+    # below `0.01` itself and a float32 `0.99` past `1 - 0.01`, so both are
+    # under the clamp where their float64s are not.
+    e = Fraction(eps)
+
+    def clamped(x: float) -> bool:
+        return Fraction(x) < e or 1 - Fraction(x) < e
+
     want = [
-        0.0,
-        _slope(v[1], -3.0, dtype),
-        0.0,
-        _slope(v[3], 1.0, dtype),
-        _slope(v[4], 1.0, dtype),
+        0.0 if clamped(x) else _slope(x, w, dtype)
+        for x, w in zip(xs.tolist(), g.tolist())
     ]
     assert all(map(_same, got, want)), (got, want)
+    ends = [float(xs[3]), float(xs[4])]
+    assert [clamped(x) for x in ends] == [dtype == "float32"] * 2
     # Without a clamp the ends' slopes are infinite, signed as the gradient.
     t = mt.Tensor(np.array([0.0, 1.0], dtype=dtype), dtype=dtype, requires_grad=True)
     mt.logit(t).backward(mt.Tensor(np.array([-1.0, 2.0], dtype=dtype), dtype=dtype))

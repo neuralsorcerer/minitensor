@@ -139,7 +139,7 @@ fn clamped_logit_grad_f64(saved: &Tensor, grad_output: &Tensor, eps: f64) -> Res
             saved.shape().dims().to_vec(),
         ));
     }
-    let outside = |x: f64| x < eps || x > 1.0 - eps;
+    let outside = |x: f64| crate::ops::special::clamped_at(x, eps).is_some();
     let points: Vec<f64> = x
         .iter()
         .map(|&x| if outside(x) { 0.5 } else { x })
@@ -424,7 +424,7 @@ pub struct ActivationUnitBackward<N, W> {
 
 impl<N, W> GradientFunction for ActivationUnitBackward<N, W>
 where
-    N: Fn(f32, f32, UnitParams<f32>) -> f32 + Copy + Send + Sync,
+    N: Fn(f32, f32, UnitParams<f64>) -> f32 + Copy + Send + Sync,
     W: Fn(f64, f64, UnitParams<f64>) -> f64 + Copy + Send + Sync,
 {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
@@ -439,15 +439,14 @@ where
             };
             return Ok(single(self.input_id, grad));
         }
-        let narrow_params = [self.params[0] as f32, self.params[1] as f32];
-        let wide_params = self.params;
+        let params = self.params;
         let (narrow, wide) = (self.narrow, self.wide);
         let grad = unary_chain_grad(
             &self.input,
             grad_output,
             self.name,
-            move |x: f32, gout: f32| narrow(x, gout, narrow_params),
-            move |x: f64, gout: f64| wide(x, gout, wide_params),
+            move |x: f32, gout: f32| narrow(x, gout, params),
+            move |x: f64, gout: f64| wide(x, gout, params),
         )?;
         Ok(single(self.input_id, grad))
     }

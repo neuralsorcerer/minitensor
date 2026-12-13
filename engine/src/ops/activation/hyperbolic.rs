@@ -714,8 +714,10 @@ pub(crate) fn atanh_f64(tensor: &Tensor) -> Result<TensorData> {
 /// Vectorized. `log1p(exp(beta*x))/beta`, each value the float32 nearest the
 /// exact one, with the linear tail above `threshold` selected per block
 /// rather than per element.
-pub(crate) fn softplus_f32(tensor: &Tensor, beta: f32, threshold: f32) -> Result<TensorData> {
-    let (beta, threshold) = (beta as f64, threshold as f64);
+/// `softplus` of a float32 tensor with the float64 `beta` and `threshold`
+/// given -- not their float32s, which answered for a different `beta` than
+/// the gradient, and moved where the threshold falls.
+pub(crate) fn softplus_f32(tensor: &Tensor, beta: f64, threshold: f64) -> Result<TensorData> {
     // SAFETY: one `F32Kernel` method call; see `map_f32_kernel`.
     unsafe {
         map_f32_kernel(tensor, |kernel, src, dst| {
