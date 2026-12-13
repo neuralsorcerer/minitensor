@@ -1544,6 +1544,7 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
+pub(crate) use power::{share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);

@@ -33,6 +33,48 @@ const SMALL: f64 = f64::from_bits((1023 - 900) << 52);
 /// the subnormals, and its slope is formed exactly.
 const SCALED: f64 = f64::from_bits((1023 - 960) << 52);
 
+/// `g x / hypot(x, y)`, `hypot`'s slope in `x` times `g`: the 2-norm's slope
+/// of the pair `(x, y)` as [`norm_slopes`] takes it, the value of `T`
+/// nearest it, and a zero at the origin.
+pub(crate) fn hypot_slope<I: Element, T: Output>(x: I, y: I, g: f64) -> T {
+    if let Some(slope) = hypot_slope_pair(x.wide(), y.wide(), g) {
+        return slope;
+    }
+    let mut out = [T::narrow(0.0), T::narrow(0.0)];
+    norm_slopes((&[x, y], None), 0.0, g, false, &mut out);
+    let [slope, _] = out;
+    slope
+}
+
+/// [`hypot_slope`] as pairs, for operands and a gradient far inside the
+/// range and `x` not zero: the sum of the squares split exactly, its root a
+/// pair from one correction by the residual, `g x` exactly over it, and the
+/// slope settled by a bound -- within some 2^-98 of itself, and 2^-92
+/// allowed. `None` where that cannot say.
+fn hypot_slope_pair<T: Output>(x: f64, y: f64, g: f64) -> Option<T> {
+    use crate::ops::arithmetic::extended::{Pair, error_of};
+    let inside = |v: f64| (2f64.powi(-480)..=2f64.powi(480)).contains(&v.abs());
+    if !(inside(x) && (y == 0.0 || inside(y)) && inside(g)) {
+        return None;
+    }
+    let square = |v: f64| {
+        let p = v * v;
+        Pair(p, error_of::<false>(v, v, p))
+    };
+    let sum = square(x).add(square(y));
+    let root = sum.0.sqrt();
+    let back = root * root;
+    let residual = (sum.0 - back) - error_of::<false>(root, root, back) + sum.1;
+    let (high, low) = two_sum(root, residual / (2.0 * root));
+    let gx = g * x;
+    let slope = Pair(gx, error_of::<false>(g, x, gx)).div::<false>(Pair(high, low));
+    let (value, rest) = two_sum(slope.0, slope.1);
+    if !(value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960)) {
+        return None;
+    }
+    T::settle(value, rest, value.abs() * 2f64.powi(-92))
+}
+
 /// [`norm_slopes`] of each row of `a` -- and of `b` -- `len` long, at the
 /// row's incoming gradient in `grad`: whole rows to a task, and a long
 /// row's slopes spread across the pool.

@@ -266,6 +266,152 @@ pub(super) fn rational_power_wide(x: f64, (n, d): (u64, u64), l: usize) -> Wide 
     power
 }
 
+/// `x log y` for a finite `x` other than zero and a positive finite `y`
+/// other than one, the value of `T` nearest it: `log y` as a pair, the sum
+/// of `k log 2` and `log1p(m - 1)` for `y = m 2^k`, times `x` and settled
+/// by a bound; where the bound cannot say, or the product lies far out, in
+/// whole numbers, `log y` from [`log_wide`] to as many limbs as it takes.
+/// `log y` is transcendental, and so is its product with a float other than
+/// zero: never a float or a halfway point.
+///
+/// The pair is within some 2^-96 of `log y`: within `√2` of one `log1p`
+/// from one Newton step, which keeps its relative accuracy however small
+/// `y - 1` is, and elsewhere `k log 2` at least twice the `log1p` beside
+/// it. The product adds some 2^-104, and the bound allows 2^-90. Between
+/// 2^-960 and 2^960 the product's parts are exact, its splits clear of
+/// both overflow and the subnormals.
+pub(crate) fn xlogy_of<T: Output>(x: f64, y: f64) -> T {
+    let log = super::super::divergence::ln_pair(Pair(y, 0.0), false);
+    let product = Pair(x, 0.0).mul::<false>(log);
+    let (value, rest) = two_sum(product.0, product.1);
+    let ordinary = value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960);
+    if ordinary && let Some(settled) = T::settle(value, rest, value.abs() * 2f64.powi(-90)) {
+        return settled;
+    }
+    T::narrow(exact_xlogy(x, y, rounding::<T>()))
+}
+
+/// [`xlogy_of`] in whole numbers, rounded by `round`.
+#[cold]
+#[inline(never)]
+fn exact_xlogy(x: f64, y: f64, round: Quotient) -> f64 {
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (log, below) = log_wide(y, l + 1);
+        put(&log, &[(if below { -x } else { x }, 0)], &[(x.abs(), 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
+/// `g b^x / (b^x + b^y)`, the slope in `x` of `logaddexp` (`b = e`, where
+/// `natural`) or `logaddexp2` (`b = 2`) times `g`, the value of `T` nearest
+/// it. With `t = x - y` exactly, as a pair, and `u = b^-|t|`, the slope is
+/// `g / (1 + u)` where `x` is the larger and `g u / (1 + u)` where it is
+/// the smaller: `u` as a pair times `2^-k`, `k` whole -- [`exp_split`]'s
+/// for `e`, and for `2` the whole part of `|t|` and `2^-f` from `f log 2`
+/// for the rest -- the quotient a pair within some 2^-98 of itself, and
+/// settled by a bound; where that cannot say, in whole numbers.
+///
+/// Equal operands give `g / 2`, a halfway point where `g` is an odd
+/// multiple of the least subnormal, and are rounded once from that
+/// exactly. At any other `t` the share is irrational -- for `e`, whose
+/// powers are; for `2`, but at a whole `t`, where `2^t / (1 + 2^t)` has an
+/// odd divisor that keeps the slope off every halfway point. At the
+/// infinities the limits hold, as `logsumexp`'s do: an operand at `+inf`
+/// takes the whole slope, half of it each when both are, and two at `-inf`
+/// take none. A zero or infinite `g` takes the share's sign, which is
+/// positive.
+pub(crate) fn share_slope<T: Output>(x: f64, y: f64, g: f64, natural: bool) -> T {
+    if x == y {
+        let share = if x == f64::NEG_INFINITY { 0.0 } else { 0.5 };
+        return T::narrow(g * share);
+    }
+    let (t, rest) = two_sum(x, -y);
+    if !t.is_finite() || g == 0.0 || !g.is_finite() {
+        let share = if t.is_nan() {
+            f64::NAN
+        } else if t == f64::NEG_INFINITY {
+            0.0
+        } else {
+            1.0
+        };
+        return T::narrow(g * share);
+    }
+    let larger = t > 0.0;
+    let (m, low) = if larger { (t, rest) } else { (-t, -rest) };
+    // Past these `u` is below 2^-1442 or 2^-2200: the share is one within
+    // it, and the other's slope is past the least subnormal but for an
+    // exponent from 1000 to 1525, which `g` may bring back.
+    if m > if natural { 1000.0 } else { 2200.0 } {
+        if larger {
+            return T::narrow(g);
+        }
+        if !natural || m > 1525.0 {
+            return T::narrow(g * 0.0);
+        }
+        return T::narrow(exact_share(Pair(t, rest), g, natural, rounding::<T>()));
+    }
+    let (power, k) = if natural {
+        let (p, n) = exp_split::<false>(Pair(-m, -low));
+        (p, -n)
+    } else {
+        let k = m.floor();
+        let (fraction, below) = two_sum(m - k, low);
+        let p = exp_pair::<false>(Pair(fraction, below).mul::<false>(LN_2).neg());
+        (p, k as i32)
+    };
+    // Past 2^-110, `u` moves `1 + u` by less than the bound allows for.
+    let divisor = if k <= 110 {
+        let scale = power_of_two(-k);
+        Pair(1.0, 0.0).add(Pair(power.0 * scale, power.1 * scale))
+    } else {
+        Pair(1.0, 0.0)
+    };
+    let (pair, shift) = if larger {
+        (Pair(g, 0.0).div::<false>(divisor), 0)
+    } else {
+        let share = Pair(g, 0.0).mul::<false>(power).div::<false>(divisor);
+        (share, k)
+    };
+    let half = shift / 2;
+    let scale = |v: f64| v * power_of_two(-half) * power_of_two(half - shift);
+    let (value, tail) = two_sum(scale(pair.0), scale(pair.1));
+    let ordinary = value.abs() > 2f64.powi(-960) && value.abs() <= f64::MAX;
+    if ordinary && let Some(settled) = T::settle(value, tail, value.abs() * 2f64.powi(-90)) {
+        return settled;
+    }
+    if !larger && g.abs().log2().floor() + 1.0 - f64::from(k) < f64::from(T::LEAST - 2) {
+        // Below a quarter of the least subnormal.
+        return T::narrow(g * 0.0);
+    }
+    T::narrow(exact_share(Pair(t, rest), g, natural, rounding::<T>()))
+}
+
+/// [`share_slope`] in whole numbers, rounded by `round`: `u = b^-|t|` from
+/// [`exp_wide`] or [`power_wide`], and the slope at both ends of what it
+/// may lack, the exact value lying between them.
+#[cold]
+#[inline(never)]
+fn exact_share(t: Pair, g: f64, natural: bool, round: Quotient) -> f64 {
+    let size = if t.0 < 0.0 { t.neg() } else { t };
+    let u = |l: usize| {
+        if natural {
+            exp_wide((size.0, size.1), l)
+        } else {
+            power_wide(2.0, size.neg(), l + 1).0
+        }
+    };
+    settled(&u, &|parts| {
+        let numerator = if t.0 > 0.0 {
+            vec![([g, 1.0, 1.0, 1.0], 0)]
+        } else {
+            times(parts, g)
+        };
+        let mut divisor = times(parts, 1.0);
+        divisor.push(([1.0, 1.0, 1.0, 1.0], 0));
+        ratio(&numerator, &divisor, round)
+    })
+}
+
 /// `x ** y` rounded to `T` by `round`, for a positive, finite `x` other than
 /// one and a finite `y` that [`pow_pair`] could not settle: its exact value
 /// where it is rational, and otherwise in whole numbers.

@@ -45,7 +45,7 @@ pub(crate) use self::activation::{
     atan2_slope_x_f32, atan2_slope_y, atan2_slope_y_f32, atan2_value_f32, bessel_slope_estimate,
     gamma_estimate, gate_slopes, halfway_f32, narrowed_values, polygamma_estimate, pow_of,
     pow_rounded_f32, pow_slope_base, pow_slope_exponent, pow_slope_f32, pow_value_f32,
-    root_slope_f32, root_slope_of, rotary, sinc_slope_of, slope_f32_of,
+    root_slope_f32, root_slope_of, rotary, share_slope, sinc_slope_of, slope_f32_of, xlogy_of,
 };
 
 #[path = "exact_bce.rs"]
@@ -90,7 +90,7 @@ pub(crate) use self::margin::{
 
 #[path = "exact_norm.rs"]
 mod norm;
-pub(crate) use self::norm::{Nearest, cross_norm_slopes, row_norm_slopes};
+pub(crate) use self::norm::{Nearest, cross_norm_slopes, hypot_slope, row_norm_slopes};
 
 #[path = "exact_pool.rs"]
 mod pool;

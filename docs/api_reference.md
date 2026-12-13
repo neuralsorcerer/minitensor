@@ -2696,7 +2696,15 @@ assert row_std.shape == (2, 3)
   one is within an ulp or two; past a cancellation of 2^50, where `b^a + b^b`
   is one to within the rounding of its operands, within 2^-100 of them.
   `ctc_loss` adds the same way; `logcumsumexp` carries each whole prefix as
-  pairs and rounds it once, below.
+  pairs and rounds it once, below. The gradients of both are `g` times each
+  operand's share of the sum, `b^a / (b^a + b^b)`, each the float nearest
+  its exact value: from `b^-|a - b|`, the difference exact, carried as a
+  pair of floats, or in whole numbers where that cannot settle the
+  rounding. A
+  sigmoid of the rounded difference times `g` left a fifth to a quarter of
+  float32's an ulp off. At the infinities the limits hold: an operand at `+inf` takes the
+  whole gradient, half of it each when both are, and two at `-inf` take
+  none.
 - `ldexp(input, other)` — `input * 2**other`. An integer `other`, a Python int
   included, is applied to the exponent: one rounding, and only where the answer
   is subnormal, so `ldexp(2**1000, -1100)` is `2**-100` and `ldexp(0, 5000)` is
@@ -3021,16 +3029,22 @@ assert row_std.shape == (2, 3)
   the exact sum of squares is rooted as a whole number. The platform's float64
   `hypot` put about one root in 170 of ordinary data an ulp out. An integer
   beside a float32 is read exactly in float64 and rounded once to float32, not
-  rooted in float64 and rounded again. At the origin its gradient is `0`, the
-  subgradient `norm` reports at the same point.
+  rooted in float64 and rounded again. Each gradient, `g input / hypot` and
+  `g other / hypot`, is the float nearest its exact value, as `norm`'s are:
+  the partial rounded and then multiplied by `g` left a third of float32's
+  an ulp off. At the origin it is `0`, the subgradient `norm` reports at the
+  same point.
 - `copysign(input, other)` — the magnitude of `input` with the sign of
   `other`. Reads the sign *bit*, so `copysign(1, -0.0)` is `-1`; the gradient
   reaches `input` only, since nothing differentiable depends on `other`.
 - `xlogy(input, other)` — `input * log(other)`, taken as `0` wherever `input`
   is zero. That is the limit entropy and cross-entropy need, where the plain
-  product gives `0 * -inf = NaN`. A NaN `other` still propagates. Its
-  gradient with respect to `other` is `0` wherever `input` is zero, where the
-  value does not move. A float32 pair is taken in float64 and narrowed once.
+  product gives `0 * -inf = NaN`. A NaN `other` still propagates. Each
+  value is the float nearest the exact `input log(other)`, and each
+  gradient, `g log(other)` and `g input / other`, the float nearest its
+  exact value: the logarithm rounded and the product rounded again left a
+  third of float32 values an ulp out. The gradient with respect to `other`
+  is `0` wherever `input` is zero, where the value does not move.
 - `heaviside(input, other)` — the unit step: `0` below zero, `1` above it, and
   `other` at exactly zero, which is the value no two conventions agree on and
   the reason it takes a second operand. NaN stays NaN, being on neither side.
