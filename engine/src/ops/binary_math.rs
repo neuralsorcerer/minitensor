@@ -18,7 +18,7 @@
 use crate::{
     autograd::{FloatBinaryBackward, with_grad_fn},
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::{Output, hypot_slope, share_slope, xlogy_of},
+    ops::arithmetic::exact_sum::{Output, Summed, hypot_slope, share_slope, xlogy_of},
     ops::arithmetic::rounded_once::two_sum,
     ops::binary::{BinaryOpKind, coerce_and_broadcast},
     ops::kernels::broadcast_binary_arm,
@@ -69,6 +69,9 @@ pub enum Slopes {
     Partials([FloatBinaryKernel; 2], bool),
     /// The incoming gradient times each partial, rounded once.
     Chained(ChainedPartials),
+    /// [`Slopes::Chained`], and for an operand broadcast the sum of its
+    /// terms rounded once: see `arithmetic::exact_sum::summed_slopes`.
+    Summed(ChainedPartials, crate::ops::arithmetic::exact_sum::Summed),
 }
 
 /// Defines a forward kernel as two named functions, one per width, from a
@@ -1130,10 +1133,13 @@ pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
             rhs,
             exact_sum::atan2_of,
             move |y, x, out| kernel.atan2(y, x, out),
-            Slopes::Chained([
-                (exact_sum::atan2_slope_y_f32, exact_sum::atan2_slope_y),
-                (exact_sum::atan2_slope_x_f32, exact_sum::atan2_slope_x),
-            ]),
+            Slopes::Summed(
+                [
+                    (exact_sum::atan2_slope_y_f32, exact_sum::atan2_slope_y),
+                    (exact_sum::atan2_slope_x_f32, exact_sum::atan2_slope_x),
+                ],
+                exact_sum::Summed::Atan2,
+            ),
         )
     }
 }
@@ -1154,7 +1160,7 @@ pub fn logaddexp2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
             rhs,
             logaddexp2_f64,
             move |a, b, out| kernel.logaddexp2(a, b, out),
-            Slopes::Chained(LOGADDEXP2_SLOPES),
+            Slopes::Summed(LOGADDEXP2_SLOPES, Summed::Share(false)),
         )
     }
 }
@@ -1203,7 +1209,7 @@ pub fn hypot(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     float_binary_with(
         lhs,
         rhs,
-        Slopes::Chained(HYPOT_SLOPES),
+        Slopes::Summed(HYPOT_SLOPES, Summed::Hypot),
         |l, r, dtype, shape| {
             if dtype == DataType::Float64 {
                 return hypot_data_f64(l, r, shape);
@@ -1316,7 +1322,7 @@ float_binary_op!(
 /// as the `0 * -inf` the plain product would give: each value, and each
 /// gradient, the float nearest its exact value.
 pub fn xlogy(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let mut slopes = Slopes::Chained(XLOGY_SLOPES);
+    let mut slopes = Slopes::Summed(XLOGY_SLOPES, Summed::Xlogy);
     if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
         // Each value, and each slope, is a float32, held in float64 until
         // the cast, which is then exact.

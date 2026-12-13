@@ -1019,6 +1019,16 @@ had been rounded and the terms then added: a broadcast weight's gradient over 64
 rows was up to 8.4 ulps out in float32 and 3.7 in float64, and a divisor's own
 up to 1.5.
 
+So do the gradients of `logaddexp`, `logaddexp2`, `hypot`, `xlogy` and `atan2`
+in an operand they broadcast. Each of its elements gathers the incoming gradient
+times the op's slope at every position it was read at, and that sum is the float
+nearest its exact value: each term a pair of floats within a bound, the pairs
+carried and the total rounded once, and where the bound cannot say, every term
+taken to more digits until it can. `xlogy`'s in `other`, one value over those
+positions, is the exact `Σ g input` over it. A NaN or an infinity among the
+terms makes the sum the float sum of those. Each term had been rounded and the
+terms then added, and a third to a half of the sums came out an ulp or more off.
+
 Comparisons do not promote. They answer in booleans, so there is no result
 width to keep narrow, and an integer against a float is compared exactly: an
 int32 `20_000_001` is not equal to `20_000_000.0`, though the two are the same

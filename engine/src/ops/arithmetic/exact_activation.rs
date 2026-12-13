@@ -1544,6 +1544,7 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
+pub(super) use power::{log_wide, share_pair};
 pub(crate) use power::{share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
@@ -1883,7 +1884,7 @@ fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
 /// `1 / d` to `l` limbs for a positive `d` near `estimate`: Newton's
 /// iteration from that, which squares its error at each step, as
 /// [`log1p_wide`] takes its reciprocal.
-fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
+pub(super) fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
     inverse_from(d, Wide::of(estimate), l)
 }
 

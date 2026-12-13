@@ -793,7 +793,8 @@ pub struct SumBackward {
 /// rounded difference, times `g`, rounded more than once, and a fifth of
 /// float32's slopes were an ulp off. At the infinities the limits hold: an
 /// operand at `+inf` takes the whole slope, half of it each when both are,
-/// and two at `-inf` take none.
+/// and two at `-inf` take none. An operand broadcast gathers the sum of its
+/// slopes over the positions it was read at, rounded once.
 pub struct LogAddExpBackward {
     /// The operands at the output dtype.
     pub lhs: Tensor,
@@ -806,21 +807,12 @@ pub struct LogAddExpBackward {
 }
 impl GradientFunction for LogAddExpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        use crate::ops::binary_math::LOGADDEXP_SLOPES;
-        let mut gradients = FxHashMap::default();
-        for side in 0..2 {
-            if !self.input_requires_grad[side] {
-                continue;
-            }
-            let contribution =
-                chained_contribution(&self.lhs, &self.rhs, grad_output, LOGADDEXP_SLOPES[side])?;
-            let grad = reduce_gradient_for_broadcasting(
-                &contribution,
-                &Shape::new(self.input_shapes[side].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
-        }
-        Ok(gradients)
+        use crate::ops::arithmetic::exact_sum::Summed;
+        use crate::ops::binary_math::{LOGADDEXP_SLOPES, Slopes};
+        let slopes = Slopes::Summed(LOGADDEXP_SLOPES, Summed::Share(true));
+        let operands = (&self.lhs, &self.rhs);
+        let inputs = (self.input_ids, &self.input_shapes, self.input_requires_grad);
+        binary_gradients(grad_output, operands, inputs, slopes)
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -851,43 +843,62 @@ pub struct FloatBinaryBackward {
 
 impl GradientFunction for FloatBinaryBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        use crate::ops::binary_math::Slopes;
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(2);
-
-        for side in 0..2 {
-            if !self.input_requires_grad[side] {
-                continue;
-            }
-            let contribution = match self.slopes {
-                Slopes::Chained(chained) => {
-                    chained_contribution(&self.lhs, &self.rhs, grad_output, chained[side])?
-                }
-                Slopes::Partials(partials, selecting) => {
-                    let partial = float_binary_tensor(&self.lhs, &self.rhs, partials[side])?;
-                    if selecting {
-                        let zero =
-                            create_scalar_tensor(0.0, grad_output.dtype(), grad_output.device())?;
-                        let chosen = crate::ops::comparison::ne(&partial, &zero)?;
-                        crate::ops::selection::where_op(&chosen, grad_output, &zero)?
-                    } else {
-                        arithmetic::mul(&partial, grad_output)?
-                    }
-                }
-            };
-            let grad = reduce_gradient_for_broadcasting(
-                &contribution,
-                &Shape::new(self.input_shapes[side].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
-        }
-
-        Ok(gradients)
+        let operands = (&self.lhs, &self.rhs);
+        let inputs = (self.input_ids, &self.input_shapes, self.input_requires_grad);
+        binary_gradients(grad_output, operands, inputs, self.slopes)
     }
 
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// Each operand's gradient that `slopes` forms from `grad_output`, for the
+/// inputs' ids and shapes and which of them need one: for an operand
+/// broadcast, with summed slopes, the sum of its terms over the positions
+/// it was read at rounded once; and otherwise each slope at its position,
+/// summed where the operand was broadcast.
+fn binary_gradients(
+    grad_output: &Tensor,
+    (lhs, rhs): (&Tensor, &Tensor),
+    (ids, shapes, wanted): ([TensorId; 2], &[Vec<usize>; 2], [bool; 2]),
+    slopes: crate::ops::binary_math::Slopes,
+) -> Result<FxHashMap<TensorId, Tensor>> {
+    use crate::ops::binary_math::Slopes;
+    let mut gradients = FxHashMap::default();
+    gradients.reserve(2);
+    for side in 0..2 {
+        if !wanted[side] {
+            continue;
+        }
+        let shape = Shape::new(shapes[side].clone());
+        if let Slopes::Summed(_, summed) = slopes
+            && let Some(grad) =
+                summed_gradient(grad_output, (lhs, rhs), (summed, side == 1), &shape)?
+        {
+            accumulate_grad(&mut gradients, ids[side], grad)?;
+            continue;
+        }
+        let contribution = match slopes {
+            Slopes::Chained(chained) | Slopes::Summed(chained, _) => {
+                chained_contribution(lhs, rhs, grad_output, chained[side])?
+            }
+            Slopes::Partials(partials, selecting) => {
+                let partial = float_binary_tensor(lhs, rhs, partials[side])?;
+                if selecting {
+                    let zero =
+                        create_scalar_tensor(0.0, grad_output.dtype(), grad_output.device())?;
+                    let chosen = crate::ops::comparison::ne(&partial, &zero)?;
+                    crate::ops::selection::where_op(&chosen, grad_output, &zero)?
+                } else {
+                    arithmetic::mul(&partial, grad_output)?
+                }
+            }
+        };
+        let grad = reduce_gradient_for_broadcasting(&contribution, &shape)?;
+        accumulate_grad(&mut gradients, ids[side], grad)?;
+    }
+    Ok(gradients)
 }
 
 /// `chained(lhs, rhs, g)` at each place of the incoming gradient, the

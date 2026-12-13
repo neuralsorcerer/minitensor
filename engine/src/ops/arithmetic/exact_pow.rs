@@ -205,7 +205,7 @@ pub(super) fn pow_settled<const FMA: bool>(x: f64, y: f64) -> Option<f64> {
 /// 1))` for `x = m 2^k`, `m` near one, the larger part first where the two
 /// differ in sign -- `k log 2` where `k` is not zero, at least `log 2`
 /// against at most half of it.
-fn log_wide(x: f64, l: usize) -> (Wide, bool) {
+pub(in crate::ops::arithmetic::exact_sum) fn log_wide(x: f64, l: usize) -> (Wide, bool) {
     let (m, k) = split_near_one(x);
     let ratio = Wide::of((m - 1.0).abs()).times(
         &inverse_wide(
@@ -337,7 +337,7 @@ pub(crate) fn share_slope<T: Output>(x: f64, y: f64, g: f64, natural: bool) -> T
         return T::narrow(g * share);
     }
     let larger = t > 0.0;
-    let (m, low) = if larger { (t, rest) } else { (-t, -rest) };
+    let m = if larger { t } else { -t };
     // Past these `u` is below 2^-1442 or 2^-2200: the share is one within
     // it, and the other's slope is past the least subnormal but for an
     // exponent from 1000 to 1525, which `g` may bring back.
@@ -350,12 +350,47 @@ pub(crate) fn share_slope<T: Output>(x: f64, y: f64, g: f64, natural: bool) -> T
         }
         return T::narrow(exact_share(Pair(t, rest), g, natural, rounding::<T>()));
     }
+    let size = if larger {
+        Pair(t, rest)
+    } else {
+        Pair(-t, -rest)
+    };
+    let (value, tail) = share_pair(size, g, larger, natural);
+    let ordinary = value.abs() > 2f64.powi(-960) && value.abs() <= f64::MAX;
+    if ordinary && let Some(settled) = T::settle(value, tail, value.abs() * 2f64.powi(-90)) {
+        return settled;
+    }
+    // `u`'s power of two, at least `|t|` itself.
+    let k = if natural {
+        m * std::f64::consts::LOG2_E
+    } else {
+        m.floor()
+    };
+    if !larger && g.abs().log2().floor() + 1.0 - k.floor() < f64::from(T::LEAST - 2) {
+        // Below a quarter of the least subnormal.
+        return T::narrow(g * 0.0);
+    }
+    T::narrow(exact_share(Pair(t, rest), g, natural, rounding::<T>()))
+}
+
+/// [`share_slope`]'s pair at `|t| = m`, at most 1000 -- 2200 for base two
+/// -- `t` above zero where `larger`, for a finite nonzero `g` clear of the
+/// range's ends: `u` as a pair times `2^-k`, and the quotient within some
+/// 2^-98 of itself, times the power of two where the share is the
+/// smaller's.
+#[inline(never)]
+pub(in crate::ops::arithmetic::exact_sum) fn share_pair(
+    m: Pair,
+    g: f64,
+    larger: bool,
+    natural: bool,
+) -> (f64, f64) {
     let (power, k) = if natural {
-        let (p, n) = exp_split::<false>(Pair(-m, -low));
+        let (p, n) = exp_split::<false>(m.neg());
         (p, -n)
     } else {
-        let k = m.floor();
-        let (fraction, below) = two_sum(m - k, low);
+        let k = m.0.floor();
+        let (fraction, below) = two_sum(m.0 - k, m.1);
         let p = exp_pair::<false>(Pair(fraction, below).mul::<false>(LN_2).neg());
         (p, k as i32)
     };
@@ -374,16 +409,7 @@ pub(crate) fn share_slope<T: Output>(x: f64, y: f64, g: f64, natural: bool) -> T
     };
     let half = shift / 2;
     let scale = |v: f64| v * power_of_two(-half) * power_of_two(half - shift);
-    let (value, tail) = two_sum(scale(pair.0), scale(pair.1));
-    let ordinary = value.abs() > 2f64.powi(-960) && value.abs() <= f64::MAX;
-    if ordinary && let Some(settled) = T::settle(value, tail, value.abs() * 2f64.powi(-90)) {
-        return settled;
-    }
-    if !larger && g.abs().log2().floor() + 1.0 - f64::from(k) < f64::from(T::LEAST - 2) {
-        // Below a quarter of the least subnormal.
-        return T::narrow(g * 0.0);
-    }
-    T::narrow(exact_share(Pair(t, rest), g, natural, rounding::<T>()))
+    two_sum(scale(pair.0), scale(pair.1))
 }
 
 /// [`share_slope`] in whole numbers, rounded by `round`: `u = b^-|t|` from

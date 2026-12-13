@@ -37,7 +37,9 @@ const SCALED: f64 = f64::from_bits((1023 - 960) << 52);
 /// of the pair `(x, y)` as [`norm_slopes`] takes it, the value of `T`
 /// nearest it, and a zero at the origin.
 pub(crate) fn hypot_slope<I: Element, T: Output>(x: I, y: I, g: f64) -> T {
-    if let Some(slope) = hypot_slope_pair(x.wide(), y.wide(), g) {
+    if let Some((value, rest, bound)) = hypot_pair(x.wide(), y.wide(), g)
+        && let Some(slope) = T::settle(value, rest, bound)
+    {
         return slope;
     }
     let mut out = [T::narrow(0.0), T::narrow(0.0)];
@@ -46,12 +48,12 @@ pub(crate) fn hypot_slope<I: Element, T: Output>(x: I, y: I, g: f64) -> T {
     slope
 }
 
-/// [`hypot_slope`] as pairs, for operands and a gradient far inside the
-/// range and `x` not zero: the sum of the squares split exactly, its root a
-/// pair from one correction by the residual, `g x` exactly over it, and the
-/// slope settled by a bound -- within some 2^-98 of itself, and 2^-92
-/// allowed. `None` where that cannot say.
-fn hypot_slope_pair<T: Output>(x: f64, y: f64, g: f64) -> Option<T> {
+/// [`hypot_slope`] as a pair and the bound that settles it, for operands
+/// and a gradient far inside the range and `x` not zero: the sum of the
+/// squares split exactly, its root a pair from one correction by the
+/// residual, `g x` exactly over it -- within some 2^-98 of itself, and
+/// 2^-92 allowed. `None` elsewhere.
+pub(super) fn hypot_pair(x: f64, y: f64, g: f64) -> Option<(f64, f64, f64)> {
     use crate::ops::arithmetic::extended::{Pair, error_of};
     let inside = |v: f64| (2f64.powi(-480)..=2f64.powi(480)).contains(&v.abs());
     if !(inside(x) && (y == 0.0 || inside(y)) && inside(g)) {
@@ -69,10 +71,8 @@ fn hypot_slope_pair<T: Output>(x: f64, y: f64, g: f64) -> Option<T> {
     let gx = g * x;
     let slope = Pair(gx, error_of::<false>(g, x, gx)).div::<false>(Pair(high, low));
     let (value, rest) = two_sum(slope.0, slope.1);
-    if !(value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960)) {
-        return None;
-    }
-    T::settle(value, rest, value.abs() * 2f64.powi(-92))
+    let ordinary = value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960);
+    ordinary.then_some((value, rest, value.abs() * 2f64.powi(-92)))
 }
 
 /// [`norm_slopes`] of each row of `a` -- and of `b` -- `len` long, at the

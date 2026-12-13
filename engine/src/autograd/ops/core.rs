@@ -6,6 +6,7 @@
 
 use crate::{
     error::{MinitensorError, Result},
+    ops::arithmetic::exact_sum::Summed,
     ops::{arithmetic, linalg, minmax, reduction, selection},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
@@ -703,6 +704,29 @@ enum Gathered<'a> {
     /// A modulus' divisor's: minus the incoming gradient times the whole
     /// quotient, the floored one where the flag is set.
     Modulus(&'a Tensor, bool),
+    /// A binary op's operand's, the other `other` beside this second one:
+    /// the sum of the op's slope in the second operand, where the flag is
+    /// set, or in the first, times the incoming gradient.
+    Summed(&'a Tensor, Summed, bool),
+}
+
+/// The gradient of a binary op in the operand of `shape` -- the second
+/// where `second`, and otherwise the first -- that it broadcast: each
+/// element the sum of the op's slope times `grad_output` over the positions
+/// it was read at, rounded once. None where the three do not share one
+/// float dtype, or the operand is not broadcast.
+pub(crate) fn summed_gradient(
+    grad_output: &Tensor,
+    (lhs, rhs): (&Tensor, &Tensor),
+    (summed, second): (Summed, bool),
+    shape: &Shape,
+) -> Result<Option<Tensor>> {
+    gathered_gradient(
+        grad_output,
+        lhs,
+        Gathered::Summed(rhs, summed, second),
+        shape,
+    )
 }
 
 /// The gradient of a product, a quotient or a modulus in an operand of
@@ -722,23 +746,21 @@ fn gathered_gradient(
     shape: &Shape,
 ) -> Result<Option<Tensor>> {
     use crate::ops::arithmetic::exact_sum::{
-        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes,
+        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
     };
     let divisor = match kind {
         Gathered::Factor => None,
-        Gathered::Divisor(divisor) | Gathered::Modulus(divisor, _) => Some(divisor),
+        Gathered::Divisor(third) | Gathered::Modulus(third, _) | Gathered::Summed(third, ..) => {
+            Some(third)
+        }
     };
+    let gathers = matches!(kind, Gathered::Divisor(_) | Gathered::Modulus(..));
     let (dtype, device) = (grad_output.dtype(), grad_output.device());
     let same = |tensor: &Tensor| tensor.dtype() == dtype;
     let float = matches!(dtype, DataType::Float32 | DataType::Float64);
     let broadcast = grad_output.shape() != shape;
     let fits = shape.dims().len() <= grad_output.shape().dims().len();
-    if !(float
-        && fits
-        && same(other)
-        && divisor.is_none_or(same)
-        && (broadcast || divisor.is_some()))
-    {
+    if !(float && fits && same(other) && divisor.is_none_or(same) && (broadcast || gathers)) {
         return Ok(None);
     }
     // The axes `shape` keeps first, in their order, and those it broadcasts
@@ -768,10 +790,18 @@ fn gathered_gradient(
             tensor.contiguous()
         }
     };
+    // A divisor is its own shape; a second operand is laid out as the first.
+    let third = |tensor: &Tensor| {
+        if gathers {
+            tensor.contiguous()
+        } else {
+            lay(tensor)
+        }
+    };
     let (g, b, y) = (
         lay(grad_output)?,
         lay(other)?,
-        divisor.map(Tensor::contiguous).transpose()?,
+        divisor.map(third).transpose()?,
     );
     let bad = || MinitensorError::internal_error("broadcast gradient: a float slice");
     macro_rules! arm {
@@ -783,6 +813,10 @@ fn gathered_gradient(
             let values = match (&y, kind) {
                 (Some(y), Gathered::Modulus(_, floored)) => {
                     modulus_slopes((g, b), y.data().$slice().ok_or_else(bad)?, (run, floored))
+                }
+                (Some(y), Gathered::Summed(_, summed, second)) => {
+                    let y = y.data().$slice().ok_or_else(bad)?;
+                    summed_slopes((g, b, y), (run, shape.numel()), (summed, second))
                 }
                 (Some(y), _) => {
                     divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run)

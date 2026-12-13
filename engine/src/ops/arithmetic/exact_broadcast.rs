@@ -19,10 +19,17 @@
 //!
 //! A modulus' divisor gathers minus the incoming gradient times the whole
 //! quotient its convention takes: each quotient exact, from the exact
-//! remainder, and the sum rounded once.
+//! remainder, and the sum rounded once. And an operand of `logaddexp`,
+//! `logaddexp2`, `hypot`, `xlogy` or `atan2` gathers the sum of its slope's
+//! terms: each a pair within a bound, carried and settled once, and where
+//! that cannot say, every term to more limbs in whole numbers.
 
+use super::activation::{inverse_wide, log_wide, share_pair};
+use super::divergence::{Put, ln_pair, rounding, settled_total};
+use super::norm::{hypot_pair, hypot_slope, inverse_root};
+use super::wide::{Wide, exp_neg, log_2_wide};
 use super::{Carried, Element, Output, Total, ratio_settled, two_sum};
-use crate::ops::arithmetic::extended::error_of;
+use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, error_of};
 use std::mem::MaybeUninit;
 
 /// For each of `groups` runs of `run` positions, `a` and `b` laid out a run
@@ -197,8 +204,11 @@ fn whole_quotient(x: f64, (y, floored): (f64, bool)) -> f64 {
 type Scan = (Carried, bool, bool, bool);
 
 /// One run of [`modulus_slopes`], a long one in parts side by side, their
-/// totals merged in order.
+/// totals merged in order; a run of none sums to `+0`.
 fn modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
+    if g.is_empty() {
+        return T::narrow(0.0);
+    }
     let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
     let ordinary = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
     let scan = |start: usize, part: &[T]| -> Scan {
@@ -263,6 +273,383 @@ fn exact_modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) 
         }
     }
     total(products).quotient(total(vec![(y, 1.0)]))
+}
+
+/// A term of a slope's sum at one position, `g` times the slope, as a pair
+/// gives it.
+#[derive(Clone, Copy)]
+enum Term {
+    /// Exactly the product of the two floats.
+    Exact(f64, f64),
+    /// Within `bound` of `value + rest`, a two-sum's pair.
+    Pair(f64, f64, f64),
+    /// Not finite: NaN or an infinity, which the sum then is.
+    Special(f64),
+    /// Past what a pair holds: in whole numbers only.
+    Open,
+}
+
+/// `p q` as a term: exact, or not finite.
+fn exact_term(p: f64, q: f64) -> Term {
+    let product = p * q;
+    if product.is_finite() {
+        Term::Exact(p, q)
+    } else {
+        Term::Special(product)
+    }
+}
+
+/// A binary op whose operand, broadcast, gathers the sum of its slope's
+/// terms: the slope in the first operand, or in the second.
+#[derive(Clone, Copy)]
+pub enum Summed {
+    /// `logaddexp`'s, or where not `natural` `logaddexp2`'s: `g` times the
+    /// operand's share of the sum.
+    Share(bool),
+    /// `hypot`'s, `g x / hypot(x, y)` in `x`.
+    Hypot,
+    /// `xlogy`'s, `g log y` in `x` and `g x / y` in `y`.
+    Xlogy,
+    /// `atan2(y, x)`'s, `g x / (x² + y²)` in `y` and `-g y / (x² + y²)` in
+    /// `x`.
+    Atan2,
+}
+
+impl Summed {
+    /// The term at the operands `(a, b)` and the incoming `g`, of the slope
+    /// in the `second` operand or the first, as the op's own slope takes
+    /// its conventions.
+    fn term(self, (a, b, g): (f64, f64, f64), second: bool) -> Term {
+        let (x, y) = if second { (b, a) } else { (a, b) };
+        match self {
+            Self::Share(natural) => share_term(x, y, g, natural),
+            Self::Hypot => hypot_term(x, y, g),
+            Self::Xlogy => xlogy_term(a, b, g, second),
+            Self::Atan2 => atan2_term(a, b, g, second),
+        }
+    }
+
+    /// The size of the slope at `(a, b)` that is not exact, to `l` limbs
+    /// and some, well within 2^-(64 l - 88) of itself, and whether it is
+    /// below zero. `xlogy`'s in `y` never comes here: over the one `y`, its
+    /// terms are exact.
+    fn wide(self, (a, b): (f64, f64), second: bool, l: usize) -> (Wide, bool) {
+        let (x, y) = if second { (b, a) } else { (a, b) };
+        // `1 / √(x² + y²)`.
+        let root = |x: f64, y: f64| {
+            let square = Total::of_scaled(&[([x, x, 1.0, 1.0], 0), ([y, y, 1.0, 1.0], 0)]);
+            inverse_root(&square, l + 1)
+        };
+        match self {
+            Self::Share(natural) => (share_wide(x, y, natural, l + 1), false),
+            Self::Hypot => (Wide::of(x.abs()).times(&root(x, y), l + 1), x < 0.0),
+            Self::Xlogy => log_wide(b, l + 1),
+            Self::Atan2 => {
+                let num = if second { -a } else { b };
+                let inverse = root(a, b);
+                let w = Wide::of(num.abs()).times(&inverse.times(&inverse, l + 1), l + 1);
+                (w, num < 0.0)
+            }
+        }
+    }
+}
+
+/// `logaddexp`'s slope in `x` times `g`, or `logaddexp2`'s, as a term:
+/// [`share_slope`]'s pair and bound, and its exact limits -- `g / 2` at
+/// equal operands, at an infinite difference the share's limit, a zero or
+/// infinite `g` that times one. Past 1000 apart, 2200 for base two, `u`
+/// lies below 2^-1442: the larger's slope is `g` within `|g| 2^-1000`, and
+/// the smaller's within the least subnormal of zero, but where `g` may
+/// bring it back.
+///
+/// [`share_slope`]: super::activation::share_slope
+fn share_term(x: f64, y: f64, g: f64, natural: bool) -> Term {
+    let least = 2f64.powi(-1074);
+    if x == y {
+        return exact_term(g, if x == f64::NEG_INFINITY { 0.0 } else { 0.5 });
+    }
+    let (t, rest) = two_sum(x, -y);
+    if !t.is_finite() || g == 0.0 || !g.is_finite() {
+        let share = if t.is_nan() {
+            f64::NAN
+        } else if t == f64::NEG_INFINITY {
+            0.0
+        } else {
+            1.0
+        };
+        return exact_term(g, share);
+    }
+    // Clear of the products' splits overflowing, and of their parts'
+    // falling among the subnormals.
+    if !(2f64.powi(-900)..=2f64.powi(960)).contains(&g.abs()) {
+        return Term::Open;
+    }
+    let larger = t > 0.0;
+    let m = if larger {
+        Pair(t, rest)
+    } else {
+        Pair(-t, -rest)
+    };
+    if m.0 > if natural { 1000.0 } else { 2200.0 } {
+        if larger {
+            return Term::Pair(g, 0.0, g.abs() * 2f64.powi(-1000) + least);
+        }
+        let size = g.abs().log2() - m.0 * if natural { LOG2_E.0 } else { 1.0 };
+        return if size < -1080.0 {
+            Term::Pair(0.0, 0.0, least)
+        } else {
+            Term::Open
+        };
+    }
+    // Scaled down by `u`'s power of two, each part rounds among the
+    // subnormals by at most half the least one, twice.
+    let (value, rest) = share_pair(m, g, larger, natural);
+    Term::Pair(value, rest, value.abs() * 2f64.powi(-90) + 4.0 * least)
+}
+
+/// `1 / (1 + u)`, or where `x` is the smaller `u / (1 + u)`, for `u =
+/// b^-|x - y|`, to `l` limbs: `u` as [`exp_neg`]'s, `|x - y| log 2` its
+/// argument for base two, within some 2^-(64 l - 1) of itself times its
+/// power of two -- under 2^52 -- and past 2^50 apart, where it is below
+/// 2^-(2^50), left out. Then `1 + u` inverted by Newton's iteration.
+fn share_wide(x: f64, y: f64, natural: bool, l: usize) -> Wide {
+    let (t, rest) = two_sum(x, -y);
+    let m = if t < 0.0 {
+        Pair(-t, -rest)
+    } else {
+        Pair(t, rest)
+    };
+    let (u, estimate) = if m.0 > 2f64.powi(50) {
+        (Wide::of(0.0), 0.0)
+    } else if natural {
+        (exp_neg(&Wide::pair(m, 0, l), m.0, l), (-m.0).exp())
+    } else {
+        let y = Wide::pair(m, 0, l).times(&log_2_wide(l), l);
+        (exp_neg(&y, m.0 * LN_2.0, l), (-m.0).exp2())
+    };
+    let sum = Wide::of(1.0).plus(&u, false, l);
+    let inverse = inverse_wide(&sum, 1.0 / (1.0 + estimate), l);
+    if t > 0.0 {
+        inverse
+    } else {
+        u.times(&inverse, l)
+    }
+}
+
+/// `xlogy`'s slope times `g` as a term: in `x`, `g log y` -- `log y` the
+/// pair [`xlogy_of`] takes, within some 2^-96, and 2^-90 allowed for the
+/// product -- and in `y`, `g x / y`, `g x` exactly over `y` within some
+/// 2^-100, 2^-96 allowed. Their conventions as the slopes' own: in `x`,
+/// where `log y` or `g` is not a finite nonzero, the plain product, never a
+/// float other than zero but as infinite or NaN as it is; in `y`, zero
+/// times `g` where `x` is zero, the plain `g (x / y)` where a value is not
+/// finite or `y` is zero, and a zero `g` that of the quotient's sign.
+///
+/// [`xlogy_of`]: super::activation::xlogy_of
+fn xlogy_term(x: f64, y: f64, g: f64, in_y: bool) -> Term {
+    let inside = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
+    let (value, rest, share) = if in_y {
+        if x == 0.0 && !y.is_nan() {
+            return exact_term(0.0, g);
+        }
+        if !(x.is_finite() && y.is_finite() && g.is_finite()) || y == 0.0 {
+            return exact_term(g * (x / y), 1.0);
+        }
+        if g == 0.0 {
+            return Term::Exact(g, x.signum() * y.signum());
+        }
+        let gx = g * x;
+        if !inside(gx) {
+            return Term::Open;
+        }
+        let q = Pair(gx, error_of::<false>(g, x, gx)).div::<false>(Pair(y, 0.0));
+        let (value, rest) = two_sum(q.0, q.1);
+        (value, rest, 2f64.powi(-96))
+    } else {
+        if !(g != 0.0 && g.is_finite() && y > 0.0 && y.is_finite() && y != 1.0) {
+            return exact_term(g * y.ln(), 1.0);
+        }
+        let product = Pair(g, 0.0).mul::<false>(ln_pair(Pair(y, 0.0), false));
+        let (value, rest) = two_sum(product.0, product.1);
+        (value, rest, 2f64.powi(-90))
+    };
+    if inside(value) {
+        Term::Pair(value, rest, value.abs() * share)
+    } else {
+        Term::Open
+    }
+}
+
+/// `hypot`'s slope in `x` times `g` as a term: [`hypot_slope`]'s pair and
+/// bound, and the slope itself -- a signed zero, or not finite -- where `x`
+/// or `g` is zero or a value is not finite.
+fn hypot_term(x: f64, y: f64, g: f64) -> Term {
+    if let Some((value, rest, bound)) = hypot_pair(x, y, g) {
+        return Term::Pair(value, rest, bound);
+    }
+    if x == 0.0 || g == 0.0 || !(x.is_finite() && y.is_finite() && g.is_finite()) {
+        return exact_term(hypot_slope::<f64, f64>(x, y, g), 1.0);
+    }
+    Term::Open
+}
+
+/// `atan2(y, x)`'s slope times `g` as a term, in `y` -- or in `x` where
+/// `in_x` -- with the conventions of [`atan2_slope_y`]: NaN beside a NaN
+/// and at the origin, zero times `g` at an infinity, and the numerator
+/// times `g` where it, or `g`, is zero, or `g` is infinite. Otherwise, the
+/// operands and `g` within 2^±480, `g` times the numerator exactly over the
+/// sum of the squares as a pair, within some 2^-103, 2^-96 allowed.
+///
+/// [`atan2_slope_y`]: super::activation::atan2_slope_y
+fn atan2_term(y: f64, x: f64, g: f64, in_x: bool) -> Term {
+    let num = if in_x { -y } else { x };
+    if y.is_nan() || x.is_nan() || g.is_nan() || (x == 0.0 && y == 0.0) {
+        return Term::Special(f64::NAN);
+    }
+    if x.is_infinite() || y.is_infinite() {
+        return exact_term(0.0, g);
+    }
+    if num == 0.0 || g == 0.0 || g.is_infinite() {
+        return exact_term(num, g);
+    }
+    let inside = |v: f64| v == 0.0 || (2f64.powi(-480)..=2f64.powi(480)).contains(&v.abs());
+    if !(inside(x) && inside(y) && inside(g)) {
+        return Term::Open;
+    }
+    let square = |v: f64| Pair(v * v, error_of::<false>(v, v, v * v));
+    let gn = g * num;
+    let q = Pair(gn, error_of::<false>(g, num, gn)).div::<false>(square(x).add(square(y)));
+    let (value, rest) = two_sum(q.0, q.1);
+    if (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs()) {
+        Term::Pair(value, rest, value.abs() * 2f64.powi(-96))
+    } else {
+        Term::Open
+    }
+}
+
+/// For each of `groups` runs of `run` positions, `g`, `a` and `b` laid out
+/// a run at a time, the sum over the run of `summed`'s slope in the
+/// `second` operand or the first times `g`, the value of `T` nearest it:
+/// the terms carried as pairs and settled once by the bound, a long run in
+/// parts side by side; where that cannot say, or a term lies past a pair,
+/// every term of the run in whole numbers. A term that is not finite makes
+/// the sum the float64 sum of those that are not.
+pub(crate) fn summed_slopes<T: Element + Output>(
+    (g, a, b): (&[T], &[T], &[T]),
+    (run, groups): (usize, usize),
+    (summed, second): (Summed, bool),
+) -> Vec<T> {
+    grouped(groups, run, |k| {
+        let span = k * run..(k + 1) * run;
+        let operands = (&a[span.clone()], &b[span.clone()]);
+        summed_slope(&g[span], operands, (summed, second))
+    })
+}
+
+/// What a part of a run carries: its terms' total, the sum of those not
+/// finite and whether there is one, whether a term lies past the pairs,
+/// and whether every term is a zero below zero.
+type Run = (Carried, f64, bool, bool, bool);
+
+/// One run of [`summed_slopes`]; a run of none sums to `+0`.
+fn summed_slope<T: Element + Output>(g: &[T], (a, b): (&[T], &[T]), how: (Summed, bool)) -> T {
+    if g.is_empty() {
+        return T::narrow(0.0);
+    }
+    let ordinary = |v: f64| (2f64.powi(-960)..=2f64.powi(960)).contains(&v.abs());
+    let scan = |start: usize, part: &[T]| -> Run {
+        let mut run: Run = (Carried::default(), 0.0, false, false, true);
+        for (k, &gk) in part.iter().enumerate() {
+            let operands = (a[start + k].wide(), b[start + k].wide(), gk.wide());
+            match how.0.term(operands, how.1) {
+                Term::Exact(p, q) => {
+                    // A zero factor makes an exact zero; any other product is
+                    // exact where its error splits off exactly.
+                    let product = p * q;
+                    let zero = p == 0.0 || q == 0.0;
+                    run.4 &= zero && product.is_sign_negative();
+                    run.3 |= !(zero || ordinary(product));
+                    if !zero {
+                        let error = error_of::<false>(p, q, product);
+                        run.0 = run.0.merge(exactly(product)).merge(exactly(error));
+                    }
+                }
+                Term::Pair(sum, error, slack) => {
+                    run.4 = false;
+                    run.0 = run.0.merge(Carried { sum, error, slack });
+                }
+                Term::Special(value) => {
+                    run.1 += value;
+                    run.2 = true;
+                }
+                Term::Open => {
+                    run.3 = true;
+                    run.4 = false;
+                }
+            }
+        }
+        run
+    };
+    let combine =
+        |(t, s, n, o, z): Run, (u, r, m, p, w): Run| (t.merge(u), s + r, n | m, o | p, z & w);
+    let start: Run = (Carried::default(), 0.0, false, false, true);
+    let (total, special, any_special, open, negative) =
+        crate::ops::map::par_fold_chunks(g, 1 << 13, start, &scan, &combine);
+    if any_special {
+        return T::narrow(special);
+    }
+    if !open {
+        if total.sum == 0.0 && total.error == 0.0 && total.slack == 0.0 {
+            // Every term exact, and their total zero: signed as their
+            // float64 sum would be.
+            return T::narrow(if negative { -0.0 } else { 0.0 });
+        }
+        let (value, rest) = two_sum(total.sum, total.error);
+        if ordinary(value)
+            && let Some(settled) = T::settle(value, rest, total.slack)
+        {
+            return settled;
+        }
+    }
+    exact_summed_slope(g, (a, b), how)
+}
+
+/// [`summed_slope`] in whole numbers: each exact term as its product, and
+/// every other to more limbs until both ends of what the run may lack round
+/// alike; `xlogy`'s in `y`, over the one `y` of the run, as the exact sum of
+/// `g x` over it.
+#[cold]
+#[inline(never)]
+fn exact_summed_slope<T: Element + Output>(
+    g: &[T],
+    (a, b): (&[T], &[T]),
+    (summed, second): (Summed, bool),
+) -> T {
+    let over = matches!(summed, Summed::Xlogy) && second;
+    let divisor = if over { b[0].wide() } else { 1.0 };
+    let mut exact = Vec::new();
+    let mut wide = Vec::new();
+    for ((&g, &a), &b) in g.iter().zip(a).zip(b) {
+        let (g, a, b) = (g.wide(), a.wide(), b.wide());
+        match summed.term((a, b, g), second) {
+            Term::Exact(p, q) => exact.push(([p, q, divisor, 1.0], 0)),
+            _ if over => exact.push(([g, a, 1.0, 1.0], 0)),
+            _ => wide.push((a, b, g)),
+        }
+    }
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        for &(a, b, g) in &wide {
+            let (w, below) = summed.wide((a, b), second, l);
+            put(&w, &[(if below { -g } else { g }, 0)], &[(g.abs(), 0)]);
+        }
+    };
+    T::narrow(settled_total(
+        &exact,
+        (&[], &[]),
+        &wides,
+        divisor,
+        rounding::<T>(),
+    ))
 }
 
 /// An exact value carried as itself.

@@ -54,7 +54,9 @@ pub(crate) use self::bce::{bce_losses, bce_slopes};
 
 #[path = "exact_broadcast.rs"]
 mod broadcast;
-pub(crate) use self::broadcast::{divisor_slopes, group_dots, modulus_slopes};
+pub(crate) use self::broadcast::{
+    Summed, divisor_slopes, group_dots, modulus_slopes, summed_slopes,
+};
 
 #[path = "exact_covariance.rs"]
 mod covariance;
