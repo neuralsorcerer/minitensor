@@ -9,7 +9,7 @@ use crate::ops::map::{par_map_indexed, par_out_chunks};
 use crate::ops::shape_ops;
 use crate::{
     error::{MinitensorError, Result},
-    ops::{arithmetic, reduction},
+    ops::reduction,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
@@ -1062,7 +1062,8 @@ impl GradientFunction for RmsNormBackward {
 }
 
 /// Gradient of `logsumexp`: the output's gradient, repeated over the axes
-/// reduced away, times the softmax of the input over them.
+/// reduced away, times the softmax of the input over them, each product
+/// rounded once; see `reduction::softmax_times`.
 ///
 /// The softmax is taken whole, as `softmax` takes it, rather than as
 /// `exp(x - logsumexp(x))`: that difference rounds into the exponent, and over
@@ -1078,12 +1079,9 @@ pub struct LogSumExpBackward {
 
 impl GradientFunction for LogSumExpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let shape = self.input.shape().dims().to_vec();
-        let dims = Some(self.dims.clone());
-        let grad = expand_reduction_grad(grad_output, &shape, &dims, self.keepdim)?;
-        let weights = reduction::softmax_over(&self.input, &self.dims)?;
+        let grad = reduction::softmax_times(&self.input, &self.dims, grad_output)?;
         let mut gradients = FxHashMap::default();
-        gradients.insert(self.input_id, arithmetic::mul(&weights, &grad)?);
+        gradients.insert(self.input_id, grad);
         Ok(gradients)
     }
 

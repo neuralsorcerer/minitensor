@@ -334,23 +334,56 @@ fn moved_behind(tensor: &Tensor, dims: &[usize]) -> Result<(Tensor, Vec<usize>)>
     Ok((shape_ops::reshape(&moved, Shape::new(flat))?, perm))
 }
 
-/// The softmax of `input` over the axes in `dims` together, the weights of
-/// `logsumexp`'s gradient: `softmax` itself for one axis, and for several,
-/// over them moved behind the rest and flattened, and put back.
-pub(crate) fn softmax_over(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
-    if let [axis] = dims {
-        return activation::softmax(input, Some(*axis));
-    }
+/// `logsumexp`'s gradient: `grad`, one value for each slice of `input` over
+/// the axes in `dims`, times the slice's softmax, each the float nearest the
+/// exact product. The slices are moved behind the rest and flattened into
+/// rows, whose slopes are cross entropy's against no target at a weight and
+/// a count of one, `g p` -- see `exact_sum::entropy_slopes` -- and put back.
+/// A rounded softmax times `g` rounded twice, and a quarter of float32's
+/// slopes were an ulp off. A slice of `-inf` throughout takes the zeros
+/// `softmax` takes there, times `g`.
+pub(crate) fn softmax_times(input: &Tensor, dims: &[usize], grad: &Tensor) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::entropy_slopes;
     let sizes = input.shape().dims().to_vec();
     let (flat, perm) = moved_behind(input, dims)?;
-    let weights = activation::softmax(&flat, Some(flat.ndim() - 1))?;
+    let classes = flat.shape().dims().last().copied().unwrap_or(1);
+    let rows = flat.numel().checked_div(classes).unwrap_or(0);
+    let missing = || MinitensorError::internal_error("logsumexp backward: a float tensor's values");
+    let flows = grad.astype(DataType::Float64)?.contiguous()?;
+    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
+    let (targets, one, device) = (vec![classes; rows], (1.0, 0.0), input.device());
+    let data = match flat.dtype() {
+        DataType::Float32 => {
+            let z = flat.data().as_f32_slice().ok_or_else(missing)?;
+            let shifted = <f32 as ShiftedExp>::exp_shifted_into;
+            let slopes = entropy_slopes(z, classes, &targets, (flows, &[]), one, shifted, None);
+            TensorData::from_vec(slopes, DataType::Float32, device)
+        }
+        DataType::Float64 => {
+            let z = flat.data().as_f64_slice().ok_or_else(missing)?;
+            let shifted = <f64 as ShiftedExp>::exp_shifted_into;
+            let slopes = entropy_slopes(z, classes, &targets, (flows, &[]), one, shifted, None);
+            TensorData::from_vec(slopes, DataType::Float64, device)
+        }
+        _ => {
+            return Err(MinitensorError::invalid_operation(
+                "logsumexp backward requires a floating point input",
+            ));
+        }
+    };
     let moved: Vec<usize> = perm.iter().map(|&d| sizes[d]).collect();
-    let weights = shape_ops::reshape(&weights, Shape::new(moved))?;
+    let slopes = Tensor::new(
+        Arc::new(data),
+        Shape::new(moved),
+        input.dtype(),
+        device,
+        false,
+    );
     let mut inverse = vec![0isize; perm.len()];
     for (at, &d) in perm.iter().enumerate() {
         inverse[d] = at as isize;
     }
-    shape_ops::permute(&weights, inverse)?.contiguous()
+    shape_ops::permute(&slopes, inverse)?.contiguous()
 }
 
 /// Fewer slabs than this are each spread across the pool rather than handed

@@ -2149,12 +2149,21 @@ is. A NaN factor, or a zero beside an infinity, makes NaN; otherwise a zero
 makes a zero and an infinity an infinity, each signed by the count of
 negative factors.
 
-The gradient of `prod` gives each element the product of the others in its
-slice, the float nearest the exact product the same way: the whole product
+The gradient of `prod` gives each element the incoming gradient times the
+product of the others in its slice, the float nearest the exact product the
+same way, the incoming gradient one more factor of it: the whole product
 divided by the element, as it was, rounded twice, and where the whole product
 left the range took the slopes with it -- `prod([1e300, 1e300])` had slopes
 of infinity and `prod([1e-300, 1e-300])` of zero, where each is the other
-factor.
+factor -- and the product of the others rounded and then times the incoming
+gradient rounded again, which left a quarter of float32's slopes an ulp off.
+`nanprod`'s is the same with each NaN taken as one, and none passed to it.
+
+The gradient of `logsumexp` gives each element the incoming gradient times
+the softmax of its slice, the float nearest the exact product: the softmax
+rounded and then times the gradient rounded twice, a quarter of float32's
+slopes an ulp off. A slice of `-inf` throughout passes nothing, and the
+`+inf`s of a slice share it evenly.
 
 The gradient of `cumprod` gives `x[i]` the float nearest the exact
 `Σ_{k ≥ i} g[k] · Π_{j ≤ k, j ≠ i} x[j]`, for `g` the gradient of the

@@ -1046,11 +1046,13 @@ pub(crate) fn rounded_nan_total(
 }
 
 /// For every element of float `tensor`, the product of the others in its
-/// slice over `dims` -- `prod`'s slope with respect to it -- each the float
-/// nearest the exact product; see `exact_product::products_of_others`. The
-/// reduced axes go last, so that each slice is one run, and come back after.
-pub(crate) fn products_of_others(tensor: &Tensor, dims: &[usize]) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_product::products_of_others as others;
+/// slice over `dims` times that slice's value of `grad` -- `prod`'s gradient
+/// with respect to it -- each the float nearest the exact product; see
+/// `exact_product::products_of_others`, which takes `grad` as one more
+/// factor. The reduced axes go last, so that each slice is one run, and
+/// come back after. The product of the others, rounded, times `grad` rounded
+/// twice: a quarter of float32's slopes were an ulp off.
+pub(crate) fn products_of_others(tensor: &Tensor, dims: &[usize], grad: &Tensor) -> Result<Tensor> {
     let shape = tensor.shape().dims().to_vec();
     let mut reduced = dims.to_vec();
     reduced.sort_unstable();
@@ -1065,26 +1067,17 @@ pub(crate) fn products_of_others(tensor: &Tensor, dims: &[usize]) -> Result<Tens
         .contiguous()?;
     let len: usize = reduced.iter().map(|&axis| shape[axis]).product();
     let missing = || MinitensorError::internal_error("a product without its float slice");
+    let grad = grad.astype(tensor.dtype())?.contiguous()?;
     let data = match moved.dtype() {
         DataType::Float32 => {
             let values = moved.data().as_f32_slice().ok_or_else(missing)?;
-            let mut out = vec![0.0f32; values.len()];
-            if len > 0 {
-                crate::ops::map::par_out_chunks(&mut out, len, &|start, run| {
-                    others::<f32, f32>(&values[start..start + run.len()], run)
-                });
-            }
-            TensorData::from_vec_f32(out, tensor.device())
+            let flows = grad.data().as_f32_slice().ok_or_else(missing)?;
+            TensorData::from_vec_f32(scaled_others(values, flows, len), tensor.device())
         }
         _ => {
             let values = moved.data().as_f64_slice().ok_or_else(missing)?;
-            let mut out = vec![0.0f64; values.len()];
-            if len > 0 {
-                crate::ops::map::par_out_chunks(&mut out, len, &|start, run| {
-                    others::<f64, f64>(&values[start..start + run.len()], run)
-                });
-            }
-            TensorData::from_vec_f64(out, tensor.device())
+            let flows = grad.data().as_f64_slice().ok_or_else(missing)?;
+            TensorData::from_vec_f64(scaled_others(values, flows, len), tensor.device())
         }
     };
     let moved_shape: Vec<usize> = order.iter().map(|&axis| shape[axis]).collect();
@@ -1100,6 +1093,29 @@ pub(crate) fn products_of_others(tensor: &Tensor, dims: &[usize]) -> Result<Tens
         inverse[axis] = at as isize;
     }
     products.permute(inverse)?.contiguous()
+}
+
+/// For each run of `len` of `values`, the products of the others in it times
+/// that run's value of `flows`, as one more factor of each product.
+fn scaled_others<T>(values: &[T], flows: &[T], len: usize) -> Vec<T>
+where
+    T: crate::ops::arithmetic::exact_sum::Element
+        + crate::ops::arithmetic::exact_sum::Output
+        + Copy
+        + Default,
+{
+    use crate::ops::arithmetic::exact_product::products_of_others as others;
+    let mut out = vec![T::default(); values.len()];
+    if len > 0 {
+        crate::ops::map::par_out_chunks(&mut out, len, &|start, run| {
+            let mut factors = values[start..start + run.len()].to_vec();
+            factors.push(flows[start / len]);
+            let mut slopes = vec![T::default(); factors.len()];
+            others::<T, T>(&factors, &mut slopes);
+            run.copy_from_slice(&slopes[..run.len()]);
+        });
+    }
+    out
 }
 
 /// The product of each slice of float `tensor` over `dims`, each the float

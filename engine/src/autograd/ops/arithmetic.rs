@@ -201,14 +201,14 @@ impl GradientFunction for ProdBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
         let input_shape = self.input.shape().dims().to_vec();
-        // Broadcast the upstream gradient back over the reduced axes.
-        let grad = expand_reduction_grad(grad_output, &input_shape, &self.dims, self.keepdim)?;
         let dims = self
             .dims
             .clone()
             .unwrap_or_else(|| (0..input_shape.len()).collect());
-        let others = reduction::products_of_others(&self.input, &dims)?;
-        gradients.insert(self.input_id, arithmetic::mul(&grad, &others)?);
+        // The incoming gradient, one value for each slice, is one more
+        // factor of each product of the others.
+        let grad = reduction::products_of_others(&self.input, &dims, grad_output)?;
+        gradients.insert(self.input_id, grad);
         Ok(gradients)
     }
 
