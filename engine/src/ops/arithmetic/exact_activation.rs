@@ -26,7 +26,7 @@
 
 use std::mem::MaybeUninit;
 
-use super::divergence::{Put, Quotient, settled_total};
+use super::divergence::{Put, Quotient, rounding, settled_total};
 use super::norm::{LIMBS, inverse_root};
 use super::wide::{
     Ends, Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide, log_2_wide,
@@ -1472,6 +1472,7 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
+pub(crate) use trig::rotary;
 use trig::{
     angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, exact_sinc,
     exact_sinc_slope, sinc_slope, sinc_value, trig_slope, trig_value, trig_wide,
@@ -1540,7 +1541,9 @@ use gamma::{
 
 #[path = "exact_pow.rs"]
 mod power;
-use power::{exact_pow, pow_settled, pow_special, slope_exact_f32, slope_settled};
+use power::{
+    exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
+};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);

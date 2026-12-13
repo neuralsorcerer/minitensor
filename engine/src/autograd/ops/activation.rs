@@ -948,6 +948,42 @@ impl GradientFunction for GluBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+/// Gradient of [`crate::ops::attention::rope`]: the incoming gradient's pairs
+/// of features turned back by each position's angles, each value rounded
+/// once.
+pub struct RopeBackward {
+    pub input_id: TensorId,
+    /// The input's last two dimensions, positions and features.
+    pub seq: usize,
+    pub dim: usize,
+    pub base: f64,
+    pub offset: usize,
+}
+
+impl GradientFunction for RopeBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let grad_output = grad_output.contiguous()?;
+        let data = crate::ops::attention::rotary_data(
+            &grad_output,
+            (self.seq, self.dim),
+            (self.base, self.offset),
+            true,
+        )?;
+        let grad = Tensor::new(
+            Arc::new(data),
+            grad_output.shape().clone(),
+            grad_output.dtype(),
+            grad_output.device(),
+            false,
+        );
+        Ok(single(self.input_id, grad))
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        std::slice::from_ref(&self.input_id)
+    }
+}
+
 impl GradientFunction for MaskedLogSoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad = softmax_gradient(&self.input, grad_output, self.dim, Some(&self.mask), true)?;

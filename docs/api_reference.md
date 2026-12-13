@@ -3698,7 +3698,17 @@ print(mt.masked_softmax(scores, keep_first_only, -1).numpy())
 features of an `(..., seq, head_dim)` input by position-dependent angles,
 injecting *relative* position information with no learned parameters;
 `head_dim` must be even. `offset` shifts the starting position, which is what
-incremental (KV-cache) decoding needs, and `base` sets the frequency spectrum.
+incremental (KV-cache) decoding needs, and `base`, positive and finite, sets
+the frequency spectrum. The features `j` and `j + head_dim / 2` at position
+`p` turn together by `θ = p base^(-2j / head_dim)`: each value is the float
+nearest the exact `x_j cos θ - x_(j + d/2) sin θ` or
+`x_(j + d/2) cos θ + x_j sin θ`, the angle taken exactly, and each gradient,
+the incoming gradient turned back by `θ`, is the float nearest its exact
+value too. Built from tables of rounded angles through two rounded products
+and a rounded sum, a third to most of the values and gradients were an ulp or
+more off, in float32 and float64 alike. A zero pair, or one with a value that
+is not finite, takes the formula's IEEE value; positions must stay below
+2^53.
 
 `glu(input, dim=-1)` -- gated linear unit. Splits `input` into halves `(a, b)`
 along `dim` and returns `a * sigmoid(b)`; `dim` must have even length. This is

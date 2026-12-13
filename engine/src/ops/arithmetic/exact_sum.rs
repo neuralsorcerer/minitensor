@@ -45,7 +45,7 @@ pub(crate) use self::activation::{
     atan2_slope_x_f32, atan2_slope_y, atan2_slope_y_f32, atan2_value_f32, bessel_slope_estimate,
     gamma_estimate, gate_slopes, halfway_f32, narrowed_values, polygamma_estimate, pow_of,
     pow_rounded_f32, pow_slope_base, pow_slope_exponent, pow_slope_f32, pow_value_f32,
-    root_slope_f32, root_slope_of, sinc_slope_of, slope_f32_of,
+    root_slope_f32, root_slope_of, rotary, sinc_slope_of, slope_f32_of,
 };
 
 #[path = "exact_bce.rs"]

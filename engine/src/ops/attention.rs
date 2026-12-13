@@ -222,11 +222,15 @@ pub fn scaled_dot_product_attention(
 ///
 /// `x` has shape `(..., seq, head_dim)` with an even `head_dim`. Positions
 /// `offset .. offset + seq` run along the second-to-last axis; `offset` supports
-/// incremental / KV-cache decoding. The "rotate-half" convention (GPT-J /
-/// Hugging Face LLaMA) is used and `base` sets the frequency spectrum (10000 in
-/// the original paper). The cos/sin tables are constants with respect to `x`, so
-/// the map is linear in `x` and gradients flow through the autograd-tracked
-/// slice / concat / multiply / add.
+/// incremental / KV-cache decoding. The "rotate-half" convention is used: the
+/// features `j` and `j + head_dim / 2` turn together by `θ = p base^(-2j /
+/// head_dim)`, and `base`, positive and finite, sets the frequency spectrum
+/// (10000 in the original paper). Each value is the float nearest the exact
+/// `x_j cos θ - x_(j + d/2) sin θ` or `x_(j + d/2) cos θ + x_j sin θ`, the
+/// angle taken exactly, and the gradient -- the incoming gradient turned
+/// back -- is rounded once as well; see `exact_sum::rotary`. From rounded
+/// tables of a rounded angle, through a product, a product and a sum each
+/// rounded, a third to most of the values were not the nearest.
 pub fn rope(x: &Tensor, base: f64, offset: usize) -> Result<Tensor> {
     if !x.dtype().is_float() {
         return Err(MinitensorError::invalid_operation(
@@ -246,50 +250,67 @@ pub fn rope(x: &Tensor, base: f64, offset: usize) -> Result<Tensor> {
             "rope requires an even head dimension",
         ));
     }
-    let half = d / 2;
-
-    // Build the (seq, d) cos/sin tables on the host. inv_freq[j] = base^(-2j/d);
-    // `emb = cat(freqs, freqs)` so columns j and j+half share an angle.
-    let mut cos_data = vec![0f64; seq * d];
-    let mut sin_data = vec![0f64; seq * d];
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|j| base.powf(-((2 * j) as f64) / d as f64))
-        .collect();
-    for p in 0..seq {
-        let pos = (p + offset) as f64;
-        let row = p * d;
-        for j in 0..half {
-            let (s, c) = (pos * inv_freq[j]).sin_cos();
-            cos_data[row + j] = c;
-            cos_data[row + j + half] = c;
-            sin_data[row + j] = s;
-            sin_data[row + j + half] = s;
-        }
+    if !(base > 0.0 && base.is_finite()) {
+        return Err(MinitensorError::invalid_argument(format!(
+            "rope requires a positive, finite base, got {base}"
+        )));
     }
+    // Positions are taken as float64s, which hold each exactly below 2^53.
+    if offset
+        .checked_add(seq)
+        .is_none_or(|end| end as u64 > 1 << 53)
+    {
+        return Err(MinitensorError::invalid_argument(
+            "rope positions must stay below 2^53",
+        ));
+    }
+    let data = rotary_data(&x.contiguous()?, (seq, d), (base, offset), false)?;
+    let output = Tensor::new(
+        Arc::new(data),
+        x.shape().clone(),
+        x.dtype(),
+        x.device(),
+        x.requires_grad(),
+    );
+    if !output.requires_grad() {
+        return Ok(output);
+    }
+    let grad_fn = Arc::new(crate::autograd::RopeBackward {
+        input_id: x.id(),
+        seq,
+        dim: d,
+        base,
+        offset,
+    });
+    crate::autograd::with_grad_fn(output, grad_fn)
+}
 
-    let shape = Shape::new(vec![seq, d]);
-    let build = |data: Vec<f64>| -> Tensor {
-        let td = match x.dtype() {
-            DataType::Float32 => {
-                TensorData::from_vec_f32(data.iter().map(|&v| v as f32).collect(), x.device())
-            }
-            _ => TensorData::from_vec_f64(data, x.device()),
-        };
-        Tensor::new(Arc::new(td), shape.clone(), x.dtype(), x.device(), false)
-    };
-    let cos_t = build(cos_data);
-    let sin_t = build(sin_data);
-
-    // rotate_half(x) = cat(-x[..., half:], x[..., :half]) along the last axis.
-    let x1 = crate::ops::shape_ops::narrow(x, -1, 0, half)?;
-    let x2 = crate::ops::shape_ops::narrow(x, -1, half, half)?;
-    let neg_x2 = x2.neg()?;
-    let rotated = crate::ops::shape_ops::concatenate(&[&neg_x2, &x1], -1)?;
-
-    // out = x * cos + rotate_half(x) * sin (cos/sin broadcast over leading axes).
-    let a = crate::ops::arithmetic::mul(x, &cos_t)?;
-    let b = crate::ops::arithmetic::mul(&rotated, &sin_t)?;
-    crate::ops::arithmetic::add(&a, &b)
+/// [`rope`]'s turn of a contiguous tensor's rows, `(seq, d)` its last two
+/// dimensions, or with `back` the turn the other way, which is its gradient.
+pub(crate) fn rotary_data(
+    source: &Tensor,
+    (seq, d): (usize, usize),
+    (base, offset): (f64, usize),
+    back: bool,
+) -> Result<TensorData> {
+    use crate::ops::arithmetic::exact_sum::rotary;
+    let (shape, at, device) = ((seq, d / 2), (base, offset as f64), source.device());
+    let unreadable = || MinitensorError::internal_error("rope: a float tensor's values");
+    Ok(match source.dtype() {
+        DataType::Float32 => {
+            let x = source.data().as_f32_slice().ok_or_else(unreadable)?;
+            TensorData::from_vec::<f32>(rotary(x, shape, at, back), DataType::Float32, device)
+        }
+        DataType::Float64 => {
+            let x = source.data().as_f64_slice().ok_or_else(unreadable)?;
+            TensorData::from_vec::<f64>(rotary(x, shape, at, back), DataType::Float64, device)
+        }
+        _ => {
+            return Err(MinitensorError::invalid_operation(
+                "rope requires a floating point tensor",
+            ));
+        }
+    })
 }
 
 #[cfg(test)]

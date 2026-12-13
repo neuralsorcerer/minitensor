@@ -23,6 +23,7 @@
 //! positive. Neither they nor their slopes are halfway points but at zero
 //! and, for `atan`'s slope at one, `g / 2`.
 
+use super::super::Element;
 use super::super::wide::two_over_pi_wide;
 use super::*;
 use crate::ops::arithmetic::extended::{PI as PI_PAIR, sin_cos_pi};
@@ -890,4 +891,384 @@ fn euler(front: Wide, z: &Wide, l: usize) -> Wide {
         sum = sum.plus(&term, false, l);
     }
     front.times(&sum, l)
+}
+
+/// One frequency's angle at one position of rotary position embedding:
+/// `θ = position · base^(-j / half)`, exactly.
+#[derive(Clone, Copy, Debug)]
+struct Angle {
+    position: f64,
+    j: u64,
+    half: u64,
+    base: f64,
+}
+
+/// The rotation by an [`Angle`]: `cos θ` and `sin θ` as pairs, and how far
+/// either may lie from its own -- NaN where the pairs are not taken, past
+/// [`REACH`] or at a frequency below 2^-900; one, zero and no reach at
+/// position zero.
+#[derive(Clone, Copy)]
+struct Turn {
+    cos: Pair,
+    sin: Pair,
+    reach: f64,
+}
+
+/// `base^(-j / half)` as `p 2^n`, with a bound relative to itself: one,
+/// exactly, at `j = 0` or a base of one, and otherwise `e^-y` for `y = (j /
+/// half) log base`, `log base = k log 2 + log1p(m - 1)` for `base = m 2^k`,
+/// `m` near one, times `j` and over `half` as pairs.
+fn frequency(base: f64, j: u64, half: u64) -> (Pair, i32, f64) {
+    if j == 0 || base == 1.0 {
+        return (Pair(1.0, 0.0), 0, 0.0);
+    }
+    let (m, k) = split_near_one(base);
+    let log = Pair(f64::from(k), 0.0)
+        .mul::<false>(LN_2)
+        .add(ln_1p_pair::<false>(Pair(m - 1.0, 0.0)));
+    let y = log
+        .mul::<false>(Pair(j as f64, 0.0))
+        .div::<false>(Pair(half as f64, 0.0));
+    let (p, n) = exp_split::<false>(y.neg());
+    (p, n, (y.0.abs() + 1.0) * 2f64.powi(-96))
+}
+
+/// The [`Turn`] by `θ = position · p 2^n`, the frequency [`frequency`] gives
+/// within a relative `share`: `θ` a pair, reduced by `π / 2` as [`reduced`]
+/// reduces a float with `θ`'s second part added in, and [`series`] at what
+/// is left. `θ`'s own bound, the reduction's `k 2^-131`, the pairs'
+/// roundings and the series' 2^-100 make the reach.
+fn turn_of(position: f64, (p, n, share): (Pair, i32, f64)) -> Turn {
+    if position == 0.0 {
+        return Turn {
+            cos: Pair(1.0, 0.0),
+            sin: Pair(0.0, 0.0),
+            reach: 0.0,
+        };
+    }
+    let far = Turn {
+        cos: Pair(f64::NAN, 0.0),
+        sin: Pair(f64::NAN, 0.0),
+        reach: f64::NAN,
+    };
+    if n < -900 {
+        return far;
+    }
+    let product = Pair(position, 0.0).mul::<false>(p);
+    let scale = power_of_two(n);
+    let theta = Pair(product.0 * scale, product.1 * scale);
+    if theta.0 >= REACH {
+        return far;
+    }
+    let k = (theta.0 * std::f64::consts::FRAC_2_PI).round();
+    let (lead, middle) = (k * HALF_PI[0], k * HALF_PI[1]);
+    // `theta.0 - lead` is exact, as in [`reduced`].
+    let r = Pair(theta.0 - lead, 0.0)
+        .add(Pair(-error_of::<false>(k, HALF_PI[0], lead), 0.0))
+        .add(Pair(theta.1, 0.0))
+        .add(Pair(-middle, -error_of::<false>(k, HALF_PI[1], middle)))
+        .add(Pair(-k * HALF_PI[2], 0.0));
+    let (sine, cosine) = (series::<false>(r, false), series::<false>(r, true));
+    let (sin, cos) = match k as u64 % 4 {
+        0 => (sine, cosine),
+        1 => (cosine, sine.neg()),
+        2 => (sine.neg(), cosine.neg()),
+        _ => (cosine.neg(), sine),
+    };
+    let reach = theta.0 * (share + 2f64.powi(-102)) + 2f64.powi(-98);
+    Turn { cos, sin, reach }
+}
+
+/// [`Turn`]s for `seq` positions from `first` and `half` frequencies, a
+/// position's side by side.
+fn turns(seq: usize, half: usize, base: f64, first: f64) -> Vec<Turn> {
+    let frequencies: Vec<_> = (0..half as u64)
+        .map(|j| frequency(base, j, half as u64))
+        .collect();
+    let blank = Turn {
+        cos: Pair(0.0, 0.0),
+        sin: Pair(0.0, 0.0),
+        reach: 0.0,
+    };
+    let mut table = vec![blank; seq * half];
+    crate::ops::map::par_out_chunks(&mut table, 64 * half, &|start, part: &mut [Turn]| {
+        for (offset, slot) in part.iter_mut().enumerate() {
+            let at = start + offset;
+            *slot = turn_of(first + (at / half) as f64, frequencies[at % half]);
+        }
+    });
+    table
+}
+
+/// `u cos θ + w sin θ` from a [`Turn`]'s pairs: a two-sum's pair, and how far
+/// the exact value may lie from it -- the angle's reach at `|u| + |w|`, the
+/// products' and the sum's roundings, and what the subnormals take.
+#[inline(always)]
+fn turned<const FMA: bool>(u: f64, w: f64, turn: &Turn) -> (f64, f64, f64) {
+    let first = Pair(u, 0.0).mul::<FMA>(turn.cos);
+    let second = Pair(w, 0.0).mul::<FMA>(turn.sin);
+    let sum = first.add(second);
+    let (value, rest) = two_sum(sum.0, sum.1);
+    let size = first.0.abs() + second.0.abs();
+    let bound = (u.abs() + w.abs()) * turn.reach + size * 2f64.powi(-101) + 2f64.powi(-1060);
+    (value, rest, bound)
+}
+
+/// One value of [`rotary`], `u cos θ + w sin θ` at `angle`, rounded to `T`.
+#[inline(always)]
+fn rotated<T: Output, const FMA: bool>(u: f64, w: f64, turn: &Turn, angle: Angle) -> T {
+    if turn.reach == 0.0 {
+        // Position zero: `cos θ` one and `sin θ` zero, exactly.
+        return T::narrow(u + w * 0.0);
+    }
+    if !(u.is_finite() && w.is_finite() && (u != 0.0 || w != 0.0)) {
+        // The formula's IEEE value, which takes only the signs of `cos θ`
+        // and `sin θ`, neither zero.
+        let certain = turn.cos.0.abs() > turn.reach && turn.sin.0.abs() > turn.reach;
+        let (cos, sin) = if certain {
+            (turn.cos.0.signum(), turn.sin.0.signum())
+        } else {
+            signs(angle)
+        };
+        return T::narrow(u * cos + w * sin);
+    }
+    if turn.reach.is_finite() {
+        let (value, rest, bound) = turned::<FMA>(u, w, turn);
+        if let Some(rounded) = T::settle(value, rest, bound) {
+            return rounded;
+        }
+    }
+    T::narrow(exact_turned(u, w, angle, rounding::<T>()))
+}
+
+/// [`rotary`]'s rows from `start`, a whole number of them in `part`.
+#[inline(always)]
+fn rotate_rows<T: Element + Output, const FMA: bool>(
+    x: &[T],
+    (start, part): (usize, &mut [T]),
+    table: &[Turn],
+    (seq, half, base, first): (usize, usize, f64, f64),
+    back: bool,
+) {
+    let width = 2 * half;
+    let sign = if back { -1.0 } else { 1.0 };
+    for (k, row) in part.chunks_mut(width).enumerate() {
+        let index = start / width + k;
+        let p = index % seq;
+        let input = &x[index * width..(index + 1) * width];
+        for j in 0..half {
+            let turn = &table[p * half + j];
+            let angle = Angle {
+                position: first + p as f64,
+                j: j as u64,
+                half: half as u64,
+                base,
+            };
+            let (a, b) = (input[j].wide(), input[j + half].wide());
+            row[j] = rotated::<T, FMA>(a, -sign * b, turn, angle);
+            row[j + half] = rotated::<T, FMA>(b, sign * a, turn, angle);
+        }
+    }
+}
+
+/// [`rotate_rows`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn rotate_rows_fma<T: Element + Output>(
+    x: &[T],
+    rows: (usize, &mut [T]),
+    table: &[Turn],
+    angles: (usize, usize, f64, f64),
+    back: bool,
+) {
+    rotate_rows::<T, true>(x, rows, table, angles, back);
+}
+
+/// Rotary position embedding of `x`, rows of `2 half` features at positions
+/// `first`, `first + 1`, ... `first + seq - 1`, again and again: each pair of
+/// features `(a, b) = (x_j, x_(j + half))` turned by `θ = p base^(-j / half)`
+/// to `(a cos θ - b sin θ, b cos θ + a sin θ)`, or with `back` the other
+/// way, `(a cos θ + b sin θ, b cos θ - a sin θ)`; each the float nearest
+/// the exact value -- from the angles' pairs, settled by a bound, and in
+/// whole numbers where the bound cannot say. A pair of zeros, or one with a
+/// value that is not finite, takes the formula's IEEE value at the signs of
+/// `cos θ` and `sin θ`, neither zero past position zero, where they are one
+/// and zero. Positions are below 2^53.
+pub(crate) fn rotary<T: Element + Output>(
+    x: &[T],
+    (seq, half): (usize, usize),
+    (base, first): (f64, f64),
+    back: bool,
+) -> Vec<T> {
+    let width = 2 * half;
+    let mut out = vec![T::narrow(0.0); x.len()];
+    if out.is_empty() || half == 0 || seq == 0 {
+        return out;
+    }
+    let table = turns(seq, half, base, first);
+    let angles = (seq, half, base, first);
+    let work = |start: usize, part: &mut [T]| {
+        #[cfg(target_arch = "x86_64")]
+        if super::super::fused() {
+            // SAFETY: avx2 and fma were detected on this CPU.
+            return unsafe { rotate_rows_fma(x, (start, part), &table, angles, back) };
+        }
+        rotate_rows::<T, { cfg!(target_arch = "aarch64") }>(x, (start, part), &table, angles, back);
+    };
+    crate::ops::map::par_out_chunks(&mut out, width * (4096 / width).max(1), &work);
+    out
+}
+
+/// The signs of `cos θ` and `sin θ` at an [`Angle`] past position zero,
+/// neither zero, from [`turn_wide`].
+#[cold]
+#[inline(never)]
+fn signs(angle: Angle) -> (f64, f64) {
+    let ((_, sin_negative), (_, cos_negative)) = turn_wide(angle, 2);
+    let sign = |negative: bool| if negative { -1.0 } else { 1.0 };
+    (sign(cos_negative), sign(sin_negative))
+}
+
+/// `u cos θ + w sin θ` at an [`Angle`] past position zero in whole numbers,
+/// rounded by `round`: `cos θ` and `sin θ` from [`turn_wide`] to as many
+/// limbs as it takes. `θ` is algebraic and not zero, so that `tan θ` is
+/// transcendental, and `u cos θ + w sin θ` for floats not both zero is
+/// never a float or a halfway point: more limbs always settle it.
+#[cold]
+#[inline(never)]
+fn exact_turned(u: f64, w: f64, angle: Angle, round: Quotient) -> f64 {
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let ((sin, sin_negative), (cos, cos_negative)) = turn_wide(angle, l);
+        let signed = |factor: f64, negative: bool| if negative { -factor } else { factor };
+        put(&cos, &[(signed(u, cos_negative), 0)], &[(u.abs(), 0)]);
+        put(&sin, &[(signed(w, sin_negative), 0)], &[(w.abs(), 0)]);
+    };
+    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+}
+
+/// `sin θ` and `cos θ` at an [`Angle`] past position zero in whole numbers,
+/// each `(size, negative)` within a relative 2^-(64 l - 32) of itself: `θ`
+/// to as many limbs past its point as `l` and its size take, the frequency
+/// from [`rational_power_wide`], times `2 / π` and split into its whole
+/// part's last two bits and the fraction left as [`reduced_wide`] splits a
+/// float's, and [`trig_wide`]'s series at that fraction's `π / 2`. Where
+/// the fraction lies within 2^-64 of a whole number, so that taking the
+/// whole part away cost more than a limb, more limbs.
+fn turn_wide(angle: Angle, l: usize) -> ((Wide, bool), (Wide, bool)) {
+    let Angle {
+        position,
+        j,
+        half,
+        base,
+    } = angle;
+    let rational = j != 0 && base != 1.0;
+    // Limbs for `θ`'s whole part, from its size within a few bits.
+    let size = position.log2() - (j as f64 / half as f64) * base.log2();
+    let whole = (size.max(0.0) as usize + 4) / 64 + 1;
+    let mut extra = 2;
+    loop {
+        let limbs = l + extra + whole;
+        let theta = if rational {
+            Wide::of(position).times(&rational_power_wide(base, (j, half), limbs), limbs)
+        } else {
+            Wide::of(position)
+        };
+        let (mut k, fraction) = theta
+            .times(&two_over_pi_wide(limbs), limbs)
+            .whole_and_rest();
+        let negative = fraction.top() == 0;
+        let fraction = if negative {
+            k = (k + 1) & 3;
+            Wide::of(1.0).plus(&fraction, true, l + 2)
+        } else {
+            fraction
+        };
+        // Below one, `θ (2 / π)` is the fraction itself, or one less it at
+        // least 0.36, and nothing cancels.
+        let near = theta.top() > 0 && fraction.top() < -64 * (extra as i64 - 1);
+        if near && extra < 40 {
+            extra += 2;
+            continue;
+        }
+        let mut half_pi = pi_wide(l + 2);
+        half_pi.e -= 1;
+        let r = fraction.times(&half_pi, l + 2);
+        let square = r.times(&r, l + 1);
+        let series = |first: Wide, step: u64| {
+            alternating(first, &square, |n| (2 * n + step - 1) * (2 * n + step), l)
+        };
+        let (sine, cosine) = (series(r.clone(), 1), series(Wide::of(1.0), 0));
+        return match k {
+            0 => ((sine, negative), (cosine, false)),
+            1 => ((cosine, false), (sine, !negative)),
+            2 => ((sine, !negative), (cosine, true)),
+            _ => ((cosine, true), (sine, negative)),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values spread over sizes from 2^-20 to 2^20, both signs.
+    fn values(count: usize, mut state: u64) -> Vec<f64> {
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        (0..count)
+            .map(|_| next() * 2f64.powi((next() * 40.0) as i32))
+            .collect()
+    }
+
+    /// Every value of [`rotary`], settled from the angles' pairs or not, is
+    /// the one the whole numbers give: past `REACH` too, below a base of
+    /// one, and at a head size whose frequencies' powers are not dyadic.
+    #[test]
+    fn rotary_values_are_the_whole_numbers_values() {
+        for (seq, half, base, first) in [
+            (3, 4, 10000.0, 997.0),
+            (2, 3, 0.5, 5.0),
+            (2, 2, 7.0, 2f64.powi(31)),
+        ] {
+            let x = values(2 * seq * 2 * half, 0x2545_F491_4F6C_DD1D + first as u64);
+            for back in [false, true] {
+                let wide = rotary(&x, (seq, half), (base, first), back);
+                let narrow: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+                let single = rotary(&narrow, (seq, half), (base, first), back);
+                let sign = if back { -1.0 } else { 1.0 };
+                for (row, (here, there)) in
+                    x.chunks(2 * half).zip(narrow.chunks(2 * half)).enumerate()
+                {
+                    let p = row % seq;
+                    for j in 0..half {
+                        let angle = Angle {
+                            position: first + p as f64,
+                            j: j as u64,
+                            half: half as u64,
+                            base,
+                        };
+                        let at = row * 2 * half + j;
+                        let (a, b) = (here[j], here[j + half]);
+                        let want = exact_turned(a, -sign * b, angle, rounding::<f64>());
+                        assert_eq!(wide[at].to_bits(), want.to_bits(), "{a} {b} {angle:?}");
+                        let want = exact_turned(b, sign * a, angle, rounding::<f64>());
+                        assert_eq!(
+                            wide[at + half].to_bits(),
+                            want.to_bits(),
+                            "{a} {b} {angle:?}"
+                        );
+                        let (a, b) = (f64::from(there[j]), f64::from(there[j + half]));
+                        let want = exact_turned(a, -sign * b, angle, rounding::<f32>());
+                        assert_eq!(f64::from(single[at]).to_bits(), want.to_bits());
+                        let want = exact_turned(b, sign * a, angle, rounding::<f32>());
+                        assert_eq!(f64::from(single[at + half]).to_bits(), want.to_bits());
+                    }
+                }
+            }
+        }
+    }
 }

@@ -246,6 +246,26 @@ fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
     (power, log, below)
 }
 
+/// `x ** (-n / d)` to `l` limbs for a positive, finite `x` other than one
+/// and whole numbers `n` and `d`, `n` at most `d`: `e^t` for `t = -(n / d)
+/// log x`, the logarithm from [`log_wide`] times `n` and over `d` in whole
+/// numbers, and `e^t` as [`power_wide`] takes it -- below zero [`exp_neg`]'s,
+/// and above it `2^j e^(t - j log 2)` by [`exp_series`]. `|t|` is at most
+/// 745, and the power within some 2^-(64 l - 88) of itself.
+pub(super) fn rational_power_wide(x: f64, (n, d): (u64, u64), l: usize) -> Wide {
+    let (log, below) = log_wide(x, l);
+    let t = log.times(&Wide::of(n as f64), l).over(d, l);
+    let approx = (n as f64 / d as f64 * x.ln()).abs();
+    if !below {
+        return exp_neg(&t, approx, l);
+    }
+    let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
+    let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
+    let mut power = exp_series(&r, l);
+    power.e += j as i64;
+    power
+}
+
 /// `x ** y` rounded to `T` by `round`, for a positive, finite `x` other than
 /// one and a finite `y` that [`pow_pair`] could not settle: its exact value
 /// where it is rational, and otherwise in whole numbers.
