@@ -448,24 +448,6 @@ const MISH_D: UnitGradKernel = {
     (narrow, wide)
 };
 
-unit_kernel!(
-    /// `max(0, x) + min(0, alpha * (exp(x / alpha) - 1))`, with `alpha` in
-    /// `p[0]`. Unlike `elu` it is continuously differentiable at zero for
-    /// every `alpha`, since the exponential is scaled to meet slope 1 there.
-    CELU,
-    |x, p| if x > 0.0 {
-        x
-    } else {
-        p[0] * (x / p[0]).exp_m1()
-    }
-);
-unit_grad_kernel!(
-    /// `1` above zero and `exp(x / alpha)` below, which agree at zero -- that
-    /// is what distinguishes `celu` from `elu`.
-    CELU_D,
-    |x, g, p| if x > 0.0 { g } else { g * (x / p[0]).exp() }
-);
-
 // `logsigmoid`'s value kernel is not declared here. `-softplus(-x)` has a
 // vectorized implementation, so the function computes its own values through
 // that kernel rather than through the scalar unit machinery, and a
@@ -766,12 +748,17 @@ pub fn softshrink(tensor: &Tensor, lambd: f64) -> Result<Tensor> {
 }
 
 /// `max(0, x) + min(0, alpha * (exp(x / alpha) - 1))`: `elu` rescaled so the
-/// slope is continuous at zero for every `alpha`.
+/// slope is continuous at zero for every `alpha`. Each value is the float
+/// nearest the exact one, `x / alpha` taken exactly for the float64 `alpha`
+/// given: in float32 the float64 value, within a few ulps of it, narrowed
+/// where no float32 halfway point lies near it, and the exact value's float32
+/// where one does.
 pub fn celu(tensor: &Tensor, alpha: f64) -> Result<Tensor> {
+    let kind = Activation::Celu { alpha };
     // An integer argument widens: `alpha * expm1(x / alpha)` is not an integer, so neither is
     // the answer.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, celu(&widened, alpha));
+        return crate::ops::util::narrowed_as(tensor, &widened, celu(&widened, alpha), kind);
     }
     // An infinite alpha is refused too: `alpha * expm1(x / alpha)` is then
     // `inf * 0` on every negative input.
@@ -780,7 +767,56 @@ pub fn celu(tensor: &Tensor, alpha: f64) -> Result<Tensor> {
             "celu requires a finite, non-zero alpha, got {alpha}"
         )));
     }
-    unary_unit_called(tensor, "celu", CELU, CELU_D, [alpha, 0.0])
+    let data = match tensor.dtype() {
+        DataType::Float64 => {
+            let input = tensor.data().as_f64_slice().ok_or_else(|| {
+                MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+            })?;
+            TensorData::from_vec::<f64>(
+                crate::ops::arithmetic::exact_sum::activation_values(input, kind),
+                DataType::Float64,
+                tensor.device(),
+            )
+        }
+        DataType::Float32 => {
+            let input = tensor.data().as_f32_slice().ok_or_else(|| {
+                MinitensorError::internal_error("Failed to get f32 slice from input tensor")
+            })?;
+            let values = unary_map(input, move |v: f32| {
+                let x = f64::from(v);
+                let wide = if x > 0.0 {
+                    x
+                } else {
+                    alpha * (x / alpha).exp_m1()
+                };
+                crate::ops::simd::narrowed_near(wide, || {
+                    crate::ops::arithmetic::exact_sum::activation_value_f32(v, kind)
+                })
+            });
+            TensorData::from_vec::<f32>(values, DataType::Float32, tensor.device())
+        }
+        other => {
+            return Err(MinitensorError::invalid_operation(format!(
+                "celu is only supported for floating point tensors, got {other}"
+            )));
+        }
+    };
+    let output = Tensor::new(
+        Arc::new(data),
+        tensor.shape().clone(),
+        tensor.dtype(),
+        tensor.device(),
+        tensor.requires_grad(),
+    );
+    if !output.requires_grad() {
+        return Ok(output);
+    }
+    let grad_fn = Arc::new(crate::autograd::CeluBackward {
+        input_id: tensor.id(),
+        input: tensor.detach(),
+        alpha,
+    });
+    with_grad_fn(output, grad_fn)
 }
 
 /// `softmax` of the negated input: the distribution that favours the smallest

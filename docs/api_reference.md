@@ -3118,7 +3118,13 @@ assert row_std.shape == (2, 3)
   -3, where its answer is small, and lost most of its digits there.
 - `mish(input)` — `x * tanh(softplus(x))`
 - `celu(input, alpha=1.0)` — `elu` rescaled so its slope is continuous at zero
-  for every `alpha`, which `elu`'s is only at `alpha = 1`
+  for every `alpha`, which `elu`'s is only at `alpha = 1`. Each value is the
+  float nearest the exact `alpha (e^(x / alpha) - 1)`, and each gradient the
+  float nearest `g e^(x / alpha)`, with `x / alpha` taken exactly for the
+  float64 `alpha` given, in float32 as in float64. Rounding the quotient, the
+  exponential and the product one at a time left 10 to 126 of 400 values an
+  ulp or more off, depending on `alpha`; in float32 `alpha` itself was rounded
+  to float32 first.
 - `logsigmoid(input)` — `log(sigmoid(x))`, evaluated as `-softplus(-x)`. The
   direct form underflows to `-inf` once `sigmoid(x)` rounds to zero, around
   `x = -104` in float64; this one stays exact and simply returns `x`.

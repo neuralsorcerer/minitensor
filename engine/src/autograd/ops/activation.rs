@@ -872,6 +872,28 @@ impl GradientFunction for SigmoidBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+/// Gradient function for celu: `g` above zero and `g e^(x / alpha)` at and
+/// below it, each the float nearest the exact product -- see
+/// [`crate::ops::activation::celu`].
+pub struct CeluBackward {
+    pub input_id: TensorId,
+    pub input: Tensor,
+    pub alpha: f64,
+}
+impl GradientFunction for CeluBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let alpha = self.alpha;
+        let kind = Activation::Celu { alpha };
+        let grad = activation_chain_grad(&self.input, grad_output, kind, "celu", &move |x| {
+            if x > 0.0 { 1.0 } else { (x / alpha).exp() }
+        })?;
+        Ok(single(self.input_id, grad))
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        std::slice::from_ref(&self.input_id)
+    }
+}
 /// Gradient function for glu, `a σ(b)` of the halves of its input: `g σ(b)`
 /// in `a` and `g a σ'(b)` in `b`, each the float nearest the exact product.
 pub struct GluBackward {

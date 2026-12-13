@@ -128,6 +128,9 @@ pub(crate) enum Activation {
     Digamma,
     /// `polygamma(order, x)`, the `order`-th derivative of `digamma`.
     Polygamma { order: u32 },
+    /// `x` above zero, and `alpha (e^(x / alpha) - 1)` at and below it, the
+    /// quotient exact.
+    Celu { alpha: f64 },
 }
 
 /// SELU's constants, `1.6732632423543772848170429916717` and
@@ -209,6 +212,7 @@ fn value<const FMA: bool>(x: f64, kind: Activation) -> f64 {
         Activation::Lgamma => lgamma_value::<FMA>(x),
         Activation::Digamma => digamma_value::<FMA>(x),
         Activation::Polygamma { order } => polygamma_value::<FMA>(order, x),
+        Activation::Celu { alpha } => celu_pair::<FMA>(x, alpha),
     };
     settled.unwrap_or_else(|| exact(x, kind, nearest_f64))
 }
@@ -893,6 +897,125 @@ fn elu_pair<const FMA: bool>(x: f64, alpha: Pair, scale: Pair) -> Option<f64> {
         return float.then_some(-k.0);
     }
     settle(k.mul::<FMA>(expm1::<FMA>(Pair(x, 0.0))), 2f64.powi(-94))
+}
+
+/// `x / alpha` as a pair within 2^-104 of itself -- the float64 quotient and
+/// its remainder's, the remainder exact -- for `x` and `alpha` from 2^-960
+/// to 2^960 in size; None outside, where a part may round.
+#[inline(always)]
+fn celu_quotient<const FMA: bool>(x: f64, alpha: f64) -> Option<Pair> {
+    let inside = |v: f64| v.abs() > 2f64.powi(-960) && v.abs() < 2f64.powi(960);
+    let q = x / alpha;
+    (inside(x) && inside(alpha) && inside(q)).then(|| Pair(x, 0.0).div::<FMA>(Pair(alpha, 0.0)))
+}
+
+/// `celu(x)` settled: `x` above zero, and at and below it `alpha expm1(q)`
+/// for `q = x / alpha` as [`celu_quotient`] gives it -- whose own error
+/// moves `expm1` by up to `|q|` times as much. `x` itself where `|q|` is
+/// below 2^-60, the rest of `expm1` below 2^-61 of `q`; `-alpha` below -40,
+/// where `alpha e^q` is below 2^-57 of `alpha` -- and at `-inf`, or `-inf`
+/// itself where `alpha` is negative and `q` positive. Past 708, `alpha e^q`
+/// from [`exp_split`], the one it leaves out below 2^-1000 of it.
+#[inline(always)]
+fn celu_pair<const FMA: bool>(x: f64, alpha: f64) -> Option<f64> {
+    if x.is_nan() || x >= 0.0 {
+        return Some(x);
+    }
+    if x == f64::NEG_INFINITY {
+        return Some(if alpha > 0.0 { -alpha } else { x });
+    }
+    let rough = x / alpha;
+    if rough.abs() < 2f64.powi(-60) {
+        return Some(x);
+    }
+    if rough < -40.0 {
+        return Some(-alpha);
+    }
+    if rough > 1000.0 {
+        return far_product(alpha, rough * LOG2_E.0, 1.0);
+    }
+    let q = celu_quotient::<FMA>(x, alpha)?;
+    let share = 2f64.powi(-93) + rough.abs() * 2f64.powi(-103);
+    if rough > 708.0 {
+        let (p, n) = exp_split::<FMA>(q);
+        return times_scaled::<FMA>(p, n, alpha, share);
+    }
+    settle(expm1::<FMA>(q).mul::<FMA>(Pair(alpha, 0.0)), share)
+}
+
+/// `celu'(x) g`: `g` above zero, and `g e^q` at and below it, `q` as
+/// [`celu_pair`] takes it; past 600 in size `e^q` from [`exp_split`], and
+/// past 1000 by [`far_product`].
+#[inline(always)]
+fn celu_slope<const FMA: bool>(x: f64, g: f64, alpha: f64) -> Option<f64> {
+    if x >= 0.0 {
+        return Some(g);
+    }
+    if x == f64::NEG_INFINITY {
+        return Some(g * if alpha > 0.0 { 0.0 } else { f64::INFINITY });
+    }
+    let rough = x / alpha;
+    if rough.abs() > 1000.0 {
+        return far_product(g, rough * LOG2_E.0, 1.0);
+    }
+    if rough.abs() < 2f64.powi(-60) {
+        // `e^q` within 2^-59 of one.
+        return Some(g);
+    }
+    let q = celu_quotient::<FMA>(x, alpha)?;
+    let share = 2f64.powi(-94) + rough.abs() * 2f64.powi(-103);
+    if rough.abs() > TAIL {
+        let (p, n) = exp_split::<FMA>(q);
+        return times_scaled::<FMA>(p, n, g, share);
+    }
+    times_settled::<FMA>(exp_pair::<FMA>(q), g, share)
+}
+
+/// `celu(x)`, or with `Some(g)` its slope times `g`, in whole numbers: at
+/// and below zero `alpha (u - 1)` and `g u` for `u = e^-|q|`, `q = x /
+/// alpha` -- or `alpha (1 - u) / u` and `g / u` where `q` is positive --
+/// the quotient taken a limb past the exponential's own; and `x` or `g`
+/// above zero, and the limits at `-inf`.
+fn exact_celu(x: f64, alpha: f64, g: Option<f64>, round: Quotient) -> f64 {
+    let one = ([1.0, 1.0, 1.0, 1.0], 0);
+    let whole = |v: f64| {
+        if v == 0.0 || !v.is_finite() {
+            v
+        } else {
+            ratio(&[([v, 1.0, 1.0, 1.0], 0)], &[one], round)
+        }
+    };
+    if x.is_nan() || x >= 0.0 {
+        return whole(g.unwrap_or(x));
+    }
+    if x == f64::NEG_INFINITY {
+        return match g {
+            None => whole(if alpha > 0.0 { -alpha } else { x }),
+            Some(g) => g * if alpha > 0.0 { 0.0 } else { f64::INFINITY },
+        };
+    }
+    let size = (x / alpha).abs();
+    let at = |l: usize| {
+        // `|alpha|` as `d 2^k`, `d` from one to two, and `|x| / d` over `2^k`.
+        let mut d = Wide::of(alpha.abs());
+        let k = d.top() - 1;
+        d.e -= k;
+        let mut q = Wide::of(x.abs()).times(&inverse_from(&d, Wide::of(0.75), l + 1), l + 1);
+        q.e -= k;
+        exp_neg(&q, size, l)
+    };
+    let c = |p: f64, q: f64| vec![[p, q, 1.0]];
+    let above = alpha < 0.0;
+    let (numerator, divisor) = match g {
+        None if above => (
+            vec![c(alpha, 1.0), c(-alpha, 1.0)],
+            vec![vec![], c(1.0, 1.0)],
+        ),
+        None => (vec![c(-alpha, 1.0), c(alpha, 1.0)], vec![c(1.0, 1.0)]),
+        Some(g) if above => (vec![c(g, 1.0)], vec![vec![], c(1.0, 1.0)]),
+        Some(g) => (vec![vec![], c(g, 1.0)], vec![c(1.0, 1.0)]),
+    };
+    enclosed(size, &at, &numerator, &divisor, round)
 }
 
 /// `mish(x)` as a pair, `x r` for `r = (1 + 2u) / (1 + 2u + 2u^2)` above zero
@@ -2093,6 +2216,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Lgamma => exact_gamma(x, 1.0, Gamma::Log, round),
         Activation::Digamma => exact_gamma(x, 1.0, Gamma::Psi, round),
         Activation::Polygamma { order } => exact_polygamma(order, x, 1.0, round),
+        Activation::Celu { alpha } => exact_celu(x, alpha, None, round),
     }
 }
 
@@ -2428,6 +2552,7 @@ fn slope_at<const FMA: bool>(x: f64, g: f64, kind: Activation) -> f64 {
         Activation::Lgamma => lgamma_slope::<FMA>(x, g),
         Activation::Digamma => digamma_slope::<FMA>(x, g),
         Activation::Polygamma { order } => polygamma_slope::<FMA>(order, x, g),
+        Activation::Celu { alpha } => celu_slope::<FMA>(x, g, alpha),
     };
     settled.unwrap_or_else(|| {
         if g == 0.0 {
@@ -3413,6 +3538,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Lgamma => exact_gamma(x, g, Gamma::Psi, round),
         Activation::Digamma => exact_gamma(x, g, Gamma::Trigamma, round),
         Activation::Polygamma { order } => exact_polygamma(order + 1, x, g, round),
+        Activation::Celu { alpha } => exact_celu(x, alpha, Some(g), round),
         // `g / (x (1 - x))`, one quotient of exact totals.
         Activation::Logit => {
             let (d, rest) = two_sum(1.0, -x);
@@ -3712,7 +3838,8 @@ mod tests {
             5e-324,
         ];
         let polygammas = [0.001, 0.5, 3.3, 55.9, 56.1, 1e10, 1e300, 5e-324];
-        let cases: [(Activation, &[f64]); 43] = [
+        let celus = [-0.3, -2.5, -1e-20, -50.0, -700.0, -1e4, -5e-324, 3.0];
+        let cases: [(Activation, &[f64]); 46] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3765,6 +3892,9 @@ mod tests {
             (Activation::Digamma, &gammas),
             (Activation::Polygamma { order: 2 }, &polygammas),
             (Activation::Polygamma { order: 9 }, &polygammas),
+            (Activation::Celu { alpha: 0.1 }, &celus),
+            (Activation::Celu { alpha: -0.5 }, &celus),
+            (Activation::Celu { alpha: 7.25 }, &celus),
         ];
         let gradients = [
             f64::MAX,
@@ -3918,6 +4048,37 @@ mod tests {
                         got.to_bits(),
                         want.to_bits(),
                         "{kind:?}({x:e}) = {got:e}, wanted {want:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// celu settles from its pairs on the value the whole numbers give, for
+    /// either sign of `alpha`: about zero, through `expm1` and past it where
+    /// `x / alpha` is far from zero either way, and where `alpha` or `x` lies
+    /// outside the pairs' range.
+    #[test]
+    fn celu_values_are_the_whole_numbers_values() {
+        let xs = [
+            -0.3, -2.5, -1e-20, -1e-300, -36.0, -40.5, -50.0, -354.0, -700.0, -1e4, -5e-324,
+            -1e300, 0.7,
+        ];
+        for alpha in [0.1, 1.5, 7.25, -0.5, -2.0, 1e-300, 3e300, -1e-300] {
+            let kind = Activation::Celu { alpha };
+            for x in xs {
+                let want = exact(x, kind, nearest_f64);
+                let mut builds = vec![value::<false>(x, kind)];
+                if super::super::fused() {
+                    // SAFETY: the fused build runs only where the CPU has the
+                    // fused multiply-add, which `fused` has seen.
+                    builds.push(unsafe { fused_value(x, kind) });
+                }
+                for got in builds {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "celu({x:e}, {alpha:e}) = {got:e}, wanted {want:e}"
                     );
                 }
             }
