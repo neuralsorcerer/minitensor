@@ -1019,15 +1019,16 @@ had been rounded and the terms then added: a broadcast weight's gradient over 64
 rows was up to 8.4 ulps out in float32 and 3.7 in float64, and a divisor's own
 up to 1.5.
 
-So do the gradients of `logaddexp`, `logaddexp2`, `hypot`, `xlogy` and `atan2`
-in an operand they broadcast. Each of its elements gathers the incoming gradient
-times the op's slope at every position it was read at, and that sum is the float
-nearest its exact value: each term a pair of floats within a bound, the pairs
-carried and the total rounded once, and where the bound cannot say, every term
-taken to more digits until it can. `xlogy`'s in `other`, one value over those
-positions, is the exact `Σ g input` over it. A NaN or an infinity among the
-terms makes the sum the float sum of those. Each term had been rounded and the
-terms then added, and a third to a half of the sums came out an ulp or more off.
+So do the gradients of `logaddexp`, `logaddexp2`, `hypot`, `xlogy`, `atan2` and
+`**` in an operand they broadcast. Each of its elements gathers the incoming
+gradient times the op's slope at every position it was read at, and that sum is
+the float nearest its exact value: each term a pair of floats within a bound,
+the pairs carried and the total rounded once, and where the bound cannot say,
+every term taken to more digits until it can, a rational one exactly. `xlogy`'s
+in `other`, one value over those positions, is the exact `Σ g input` over it. A
+NaN or an infinity among the terms makes the sum the float sum of those. Each
+term had been rounded and the terms then added, and a third to a half of the
+sums came out an ulp or more off.
 
 Comparisons do not promote. They answer in booleans, so there is no result
 width to keep narrow, and an integer against a float is compared exactly: an
@@ -2638,7 +2639,8 @@ assert row_std.shape == (2, 3)
   one time in forty in float64, and `x * x * x` rounds twice. A tensor of
   exponents that are whole in some places and not in others gives each
   element what its own pair gives, and an integer beside a float32 is rounded
-  once to float32 rather than first to float64. `vander` is these powers.
+  once to float32 rather than first to float64. `vander` is these powers,
+  and its gradient each row's sum of `g k x^(k - 1)`, rounded once.
   `0.5` is the square root, except at `-0` and `-inf`, where the power is `+0`
   and `+inf`.
 - Any other exponent gives the float nearest the exact power too. It is
@@ -2658,8 +2660,11 @@ assert row_std.shape == (2, 3)
   `2 x g` and `x ** 3`'s `3 x² g` among them, which may lie halfway between
   two floats -- and both in whole numbers where pairs of floats cannot say;
   a float32 gradient is taken in float64 and narrowed once, and from the
-  exact product where the float64 lies on a float32 halfway point. The
-  slope in the
+  exact product where the float64 lies on a float32 halfway point. An
+  operand broadcast -- a single element, or along any axis -- gathers the
+  sum of its slopes over the positions it was read at, and that sum is the
+  float nearest its exact value too, each rational term taken exactly; each
+  slope had been rounded and the slopes then added. The slope in the
   base is zero where the exponent is zero or `x^(y - 1)` is zero. The slope
   in the exponent is zero at a base of one, and where the power is zero at a
   zero, an infinite or a negative base or an infinite exponent; it is NaN at

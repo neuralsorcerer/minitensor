@@ -221,3 +221,32 @@ def test_vander(dtype):
     got = mt.vander(mt.Tensor(x, dtype=dtype), 12).tolist()
     want = [[_power(float(v), 11 - j, dtype) for j in range(12)] for v in x]
     assert got == want
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("increasing", [False, True])
+def test_vander_gradient_is_each_rows_sum_rounded_once(dtype, increasing):
+    # Each entry's gradient gathers `g k x^(k - 1)` over its row's powers,
+    # every term rational: the sum, rounded once. Each term rounded and
+    # then added, a third of them were an ulp or more off.
+    rng = np.random.default_rng(912)
+    x = _draw(rng, 40, dtype)
+    columns = 9
+    g = rng.standard_normal((40, columns)).astype(dtype)
+    values = mt.tensor(x.tolist(), dtype=dtype, requires_grad=True)
+    mt.vander(values, columns, increasing=increasing).backward(
+        mt.tensor(g.tolist(), dtype=dtype)
+    )
+    got = values.grad.tolist()
+    nearest = _float32 if dtype == "float32" else _float64
+    powers = range(columns) if increasing else range(columns - 1, -1, -1)
+    want = []
+    for row, v in enumerate(x):
+        exact = Fraction(float(v))
+        total = sum(
+            Fraction(float(g[row, j])) * k * exact ** (k - 1)
+            for j, k in enumerate(powers)
+            if k > 0
+        )
+        want.append(nearest(total))
+    assert got == want

@@ -20,11 +20,12 @@
 //! A modulus' divisor gathers minus the incoming gradient times the whole
 //! quotient its convention takes: each quotient exact, from the exact
 //! remainder, and the sum rounded once. And an operand of `logaddexp`,
-//! `logaddexp2`, `hypot`, `xlogy` or `atan2` gathers the sum of its slope's
-//! terms: each a pair within a bound, carried and settled once, and where
-//! that cannot say, every term to more limbs in whole numbers.
+//! `logaddexp2`, `hypot`, `xlogy`, `atan2` or `pow` gathers the sum of its
+//! slope's terms: each a pair within a bound, carried and settled once, and
+//! where that cannot say, every term to more limbs in whole numbers -- those
+//! that are rational exactly.
 
-use super::activation::{inverse_wide, log_wide, share_pair};
+use super::activation::{inverse_wide, log_wide, pow_rational, pow_term, pow_wide, share_pair};
 use super::divergence::{Put, ln_pair, rounding, settled_total};
 use super::norm::{hypot_pair, hypot_slope, inverse_root};
 use super::wide::{Wide, exp_neg, log_2_wide};
@@ -278,7 +279,7 @@ fn exact_modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) 
 /// A term of a slope's sum at one position, `g` times the slope, as a pair
 /// gives it.
 #[derive(Clone, Copy)]
-enum Term {
+pub(super) enum Term {
     /// Exactly the product of the two floats.
     Exact(f64, f64),
     /// Within `bound` of `value + rest`, a two-sum's pair.
@@ -290,7 +291,7 @@ enum Term {
 }
 
 /// `p q` as a term: exact, or not finite.
-fn exact_term(p: f64, q: f64) -> Term {
+pub(super) fn exact_term(p: f64, q: f64) -> Term {
     let product = p * q;
     if product.is_finite() {
         Term::Exact(p, q)
@@ -313,6 +314,9 @@ pub enum Summed {
     /// `atan2(y, x)`'s, `g x / (x² + y²)` in `y` and `-g y / (x² + y²)` in
     /// `x`.
     Atan2,
+    /// `pow`'s, `g e b^(e - 1)` in the base `b` and `g b^e log b` in the
+    /// exponent `e`.
+    Pow,
 }
 
 impl Summed {
@@ -326,13 +330,24 @@ impl Summed {
             Self::Hypot => hypot_term(x, y, g),
             Self::Xlogy => xlogy_term(a, b, g, second),
             Self::Atan2 => atan2_term(a, b, g, second),
+            Self::Pow => pow_term(a, b, g, second),
+        }
+    }
+
+    /// A term that is no one product but rational, as exact products: over
+    /// the run's one `y`, `xlogy`'s in `y`; and `pow`'s in the base where
+    /// `b^(e - 1)` is rational.
+    fn rational(self, (a, b, g): (f64, f64, f64), second: bool) -> Option<Vec<Scaled>> {
+        match self {
+            Self::Xlogy if second => Some(vec![([g, a, 1.0, 1.0], 0)]),
+            Self::Pow if !second => pow_rational(a, b, g),
+            _ => None,
         }
     }
 
     /// The size of the slope at `(a, b)` that is not exact, to `l` limbs
     /// and some, well within 2^-(64 l - 88) of itself, and whether it is
-    /// below zero. `xlogy`'s in `y` never comes here: over the one `y`, its
-    /// terms are exact.
+    /// below zero. A term [`Summed::rational`] takes never comes here.
     fn wide(self, (a, b): (f64, f64), second: bool, l: usize) -> (Wide, bool) {
         let (x, y) = if second { (b, a) } else { (a, b) };
         // `1 / √(x² + y²)`.
@@ -350,9 +365,14 @@ impl Summed {
                 let w = Wide::of(num.abs()).times(&inverse.times(&inverse, l + 1), l + 1);
                 (w, num < 0.0)
             }
+            Self::Pow => pow_wide(a, b, second, l + 1),
         }
     }
 }
+
+/// Four factors and a power of two, an exact product as
+/// [`Total::of_scaled`] adds it.
+type Scaled = ([f64; 4], i32);
 
 /// `logaddexp`'s slope in `x` times `g`, or `logaddexp2`'s, as a term:
 /// [`share_slope`]'s pair and bound, and its exact limits -- `g / 2` at
@@ -614,10 +634,10 @@ fn summed_slope<T: Element + Output>(g: &[T], (a, b): (&[T], &[T]), how: (Summed
     exact_summed_slope(g, (a, b), how)
 }
 
-/// [`summed_slope`] in whole numbers: each exact term as its product, and
-/// every other to more limbs until both ends of what the run may lack round
-/// alike; `xlogy`'s in `y`, over the one `y` of the run, as the exact sum of
-/// `g x` over it.
+/// [`summed_slope`] in whole numbers: each exact term as its product, each
+/// rational one as [`Summed::rational`] gives it, and every other to more
+/// limbs until both ends of what the run may lack round alike; `xlogy`'s
+/// in `y` over the one `y` of the run, as the exact sum of `g x` over it.
 #[cold]
 #[inline(never)]
 fn exact_summed_slope<T: Element + Output>(
@@ -630,11 +650,13 @@ fn exact_summed_slope<T: Element + Output>(
     let mut exact = Vec::new();
     let mut wide = Vec::new();
     for ((&g, &a), &b) in g.iter().zip(a).zip(b) {
-        let (g, a, b) = (g.wide(), a.wide(), b.wide());
-        match summed.term((a, b, g), second) {
+        let operands = (a.wide(), b.wide(), g.wide());
+        match summed.term(operands, second) {
             Term::Exact(p, q) => exact.push(([p, q, divisor, 1.0], 0)),
-            _ if over => exact.push(([g, a, 1.0, 1.0], 0)),
-            _ => wide.push((a, b, g)),
+            _ => match summed.rational(operands, second) {
+                Some(parts) => exact.extend(parts),
+                None => wide.push(operands),
+            },
         }
     }
     let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {

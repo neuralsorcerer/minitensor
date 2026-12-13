@@ -4,8 +4,8 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""An operand of ``logaddexp``, ``logaddexp2``, ``hypot``, ``xlogy`` or
-``atan2`` that broadcasts gathers, at each of its elements, the incoming
+"""An operand of ``logaddexp``, ``logaddexp2``, ``hypot``, ``xlogy``,
+``atan2`` or ``pow`` that broadcasts gathers, at each of its elements, the incoming
 gradient times the slope at every position it was read at: each of those
 sums is the float nearest its exact value. Each term was rounded and then
 the terms added, and a third to a half of the sums were an ulp or more off.
@@ -105,6 +105,9 @@ def _slopes(name, x, y, w):
         return _d(w) * _d(x) / root, _d(w) * _d(y) / root
     if name == "xlogy":
         return _d(w) * _d(y).ln(), _f(w) * _f(x) / _f(y)
+    if name == "pow":
+        power = _d(x) ** _d(y)
+        return _d(w) * _d(y) * power / _d(x), _d(w) * power * _d(x).ln()
     # atan2(y=x, x=y): in the first, g x / (x² + y²) of its own names.
     square = _f(x) ** 2 + _f(y) ** 2
     return _f(w) * _f(y) / square, -_f(w) * _f(x) / square
@@ -116,10 +119,16 @@ OPS = {
     "hypot": mt.hypot,
     "xlogy": mt.xlogy,
     "atan2": mt.atan2,
+    "pow": mt.pow,
 }
 
 
 def _operands(rng, shape, name, second):
+    if name == "pow":
+        # Positive bases, and exponents that keep the powers in range.
+        return (
+            rng.uniform(-3.0, 3.0, shape) if second else rng.uniform(0.05, 4.0, shape)
+        )
     values = rng.uniform(-4.0, 4.0, shape) * 2.0 ** rng.integers(-5, 6, shape)
     if name == "xlogy" and second:
         values = np.abs(values) + 0.01
@@ -232,6 +241,56 @@ def test_xlogy_in_y_settles_a_sum_on_a_halfway_point(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_pow_rational_slopes_settle_a_sum_on_a_halfway_point(dtype):
+    # `4 ** 0.5`'s slope in the base is a quarter, exactly; with these
+    # gradients the sum of the two is a quarter of `1 + 3 step / 2`,
+    # halfway between two floats, and goes to the even one.
+    step = 2.0**-52 if dtype == "float64" else 2.0**-23
+    a = np.array([4.0], dtype=dtype)
+    b = np.array([0.5, 0.5], dtype=dtype)
+    g = np.array([1.0 + step, step / 2], dtype=dtype)
+    ga, _ = _gradients(mt.pow, a, b, g, dtype)
+    want_a, _ = _reference("pow", a, b, g)
+    _check(ga, want_a, dtype, "pow d/da")
+    assert ga.tolist() == [0.25 * (1 + 2 * step)]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_pow_negative_bases_and_whole_exponents(dtype):
+    # A negative base to a whole power, and the small whole powers, over a
+    # base broadcast along the exponents and an exponent along the bases.
+    rng = np.random.default_rng(404)
+    a = (rng.uniform(-3.0, 3.0, (5, 1)) * 2.0 ** rng.integers(-3, 4, (5, 1))).astype(
+        dtype
+    )
+    b = np.array([[-1.0, 1.0, 2.0, 3.0, 4.0, -3.0, 7.0]], dtype=dtype)
+    g = rng.standard_normal((5, 7)).astype(dtype)
+    ga, _ = _gradients(mt.pow, a, b, g, dtype)
+    full = np.broadcast_shapes(a.shape, b.shape)
+    terms = np.empty(full, dtype=object)
+    for index in np.ndindex(full):
+        x, y, w = _f(a[index[0], 0]), int(b[0, index[1]]), _f(g[index])
+        terms[index] = w * y * x ** (y - 1)
+    _check(ga, _summed(terms, a.shape), dtype, "pow d/da")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
+def test_pow_one_element_operands(dtype, shape):
+    # A one-element exponent, and a one-element base, each gathering the
+    # sum of its terms over every output.
+    rng = np.random.default_rng(505)
+    x = rng.uniform(0.1, 3.0, (6, 4)).astype(dtype)
+    one = np.asarray(rng.uniform(0.5, 2.0, shape), dtype=dtype)
+    g = rng.standard_normal((6, 4)).astype(dtype)
+    for a, b in ((x, one), (one, rng.uniform(-2.0, 2.0, (6, 4)).astype(dtype))):
+        ga, gb = _gradients(mt.pow, a, b, g, dtype)
+        want_a, want_b = _reference("pow", a, b, g)
+        _check(ga, want_a, dtype, "pow d/da")
+        _check(gb, want_b, dtype, "pow d/db")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("name", list(OPS))
 def test_operands_far_out(dtype, name):
     # Operands past where the pairs reach: tiny and huge magnitudes, and
@@ -242,6 +301,10 @@ def test_operands_far_out(dtype, name):
     b = np.array([[2 * small, -big, 1e-3, 1500.0, -1200.0, 3.0, small]], dtype=dtype)
     if name == "xlogy":
         b = np.abs(b)
+    if name == "pow":
+        # Positive bases, and exponents whose powers leave the range both
+        # ways without leaving the reference's.
+        a, b = np.abs(a), np.where(np.abs(b) == big, -1.0, b).astype(dtype)
     g = np.random.default_rng(303).standard_normal((5, 7)).astype(dtype)
     with np.errstate(all="ignore"):
         ga, gb = _gradients(OPS[name], a, b, g, dtype)

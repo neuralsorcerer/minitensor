@@ -447,14 +447,14 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
     } else if base_numel == 1 {
         PowBroadcast::BaseScalar
     } else {
-        // General broadcasting: materialize both operands at the broadcast
-        // shape (expand and contiguous are grad-aware) and recurse into the
-        // same-shape fast path.
+        // General broadcasting: the powers of both operands laid out at the
+        // broadcast shape, and the gradient taken from the operands as they
+        // are, each broadcast one's the sum of its terms rounded once.
         let out_shape = base_shape.broadcast_with(&exponent_shape)?;
         let dims: Vec<isize> = out_shape.dims().iter().map(|&d| d as isize).collect();
-        let base_b = base.expand(dims.clone())?;
-        let exp_b = exponent.expand(dims)?;
-        return powers(&base_b, &exp_b, rounding);
+        let spread = |t: &Tensor| t.detach().expand(dims.clone())?.contiguous();
+        let values = powers(&spread(base)?, &spread(exponent)?, rounding)?;
+        return with_pow_grad(values, base, exponent);
     };
 
     let output_shape = match broadcast {
@@ -630,23 +630,32 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         output_shape,
         base.dtype(),
         base.device(),
-        base.requires_grad() || exponent.requires_grad(),
+        false,
     );
+    with_pow_grad(output, base, exponent)
+}
 
-    if output.requires_grad() {
-        let grad_fn = Arc::new(PowBackward {
-            base: base.detach(),
-            exponent: exponent.detach(),
-            input_ids: [base.id(), exponent.id()],
-            base_requires_grad: base.requires_grad(),
-            exp_requires_grad: exponent.requires_grad(),
-            broadcast,
-        });
-
-        with_grad_fn(output, grad_fn)
-    } else {
-        Ok(output)
+/// `values`, the powers of `base` and `exponent`, with their gradient where
+/// either operand asks for one.
+fn with_pow_grad(values: Tensor, base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
+    if !(base.requires_grad() || exponent.requires_grad()) {
+        return Ok(values);
     }
+    let output = Tensor::new(
+        values.data().clone(),
+        values.shape().clone(),
+        values.dtype(),
+        values.device(),
+        true,
+    );
+    let grad_fn = Arc::new(PowBackward {
+        base: base.detach(),
+        exponent: exponent.detach(),
+        input_ids: [base.id(), exponent.id()],
+        base_requires_grad: base.requires_grad(),
+        exp_requires_grad: exponent.requires_grad(),
+    });
+    with_grad_fn(output, grad_fn)
 }
 
 /// Element-wise power with a float scalar exponent, and gradient support.
