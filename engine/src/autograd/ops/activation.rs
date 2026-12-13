@@ -872,6 +872,61 @@ impl GradientFunction for SigmoidBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+/// Gradient function for glu, `a σ(b)` of the halves of its input: `g σ(b)`
+/// in `a` and `g a σ'(b)` in `b`, each the float nearest the exact product.
+pub struct GluBackward {
+    pub input_id: TensorId,
+    /// The input, contiguous.
+    pub input: Tensor,
+    /// The length of each half's runs: the halved dimension's length times
+    /// those of the dimensions after it.
+    pub part: usize,
+}
+impl GradientFunction for GluBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        use crate::ops::activation::{
+            gate_slopes_f32, gate_values, gate_values_f32, join_halves, split_halves,
+        };
+        let grad_output = grad_output.contiguous()?;
+        if 2 * grad_output.numel() != self.input.numel() {
+            return Err(MinitensorError::shape_mismatch(
+                grad_output.shape().dims().to_vec(),
+                self.input.shape().dims().to_vec(),
+            ));
+        }
+        let (input, part, device) = (self.input.data(), self.part, self.input.device());
+        let data = if let (Some(x), Some(g)) =
+            (input.as_f64_slice(), grad_output.data().as_f64_slice())
+        {
+            let (a, b) = split_halves(x, part);
+            let slopes = crate::ops::arithmetic::exact_sum::gate_slopes(&b, g, &a);
+            let joined = join_halves(&gate_values(&b, g), &slopes, part);
+            TensorData::from_vec::<f64>(joined, DataType::Float64, device)
+        } else if let (Some(x), Some(g)) = (input.as_f32_slice(), grad_output.data().as_f32_slice())
+        {
+            let (a, b) = split_halves(x, part);
+            let joined = join_halves(&gate_values_f32(&b, g), &gate_slopes_f32(&b, g, &a), part);
+            TensorData::from_vec::<f32>(joined, DataType::Float32, device)
+        } else {
+            return Err(MinitensorError::type_mismatch(
+                format!("{:?}", self.input.dtype()),
+                format!("{:?}", grad_output.dtype()),
+            ));
+        };
+        let grad = Tensor::new(
+            Arc::new(data),
+            self.input.shape().clone(),
+            self.input.dtype(),
+            device,
+            false,
+        );
+        Ok(single(self.input_id, grad))
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        std::slice::from_ref(&self.input_id)
+    }
+}
 impl GradientFunction for MaskedLogSoftmaxBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad = softmax_gradient(&self.input, grad_output, self.dim, Some(&self.mask), true)?;

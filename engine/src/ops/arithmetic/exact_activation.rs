@@ -262,7 +262,14 @@ pub(crate) fn narrowed_values(input: &[f64], wide: &[f64], kind: Activation) -> 
 #[cold]
 #[inline(never)]
 pub(crate) fn activation_slope_f32(x: f32, g: f32, kind: Activation) -> f32 {
-    let (x, g) = (f64::from(x), f64::from(g));
+    slope_f32_of(f64::from(x), f64::from(g), kind)
+}
+
+/// [`activation_slope_f32`] of float64s: the float32 nearest `g f'(x)`, for
+/// a gradient that is no float32 itself -- the exact product of two, say.
+#[cold]
+#[inline(never)]
+pub(crate) fn slope_f32_of(x: f64, g: f64, kind: Activation) -> f32 {
     let wide = activation_slopes(&[x], &[g], kind)[0];
     if halfway_f32(wide) {
         return exact_slope(x, g, kind, nearest_f32) as f32;
@@ -2467,6 +2474,87 @@ fn far_slope<const FMA: bool>(y: f64, c: Pair, g: f64) -> Option<f64> {
     times_scaled::<FMA>(p.mul::<FMA>(c), n, g, 2f64.powi(-94))
 }
 
+/// glu's gradient in its gate: `g a σ'(b)` for each gate value `b`, its
+/// incoming gradient `g` and the value `a` it gates, each the float64
+/// nearest the exact product.
+pub(crate) fn gate_slopes(gate: &[f64], grad: &[f64], other: &[f64]) -> Vec<f64> {
+    debug_assert!(gate.len() == grad.len() && grad.len() == other.len());
+    let fill = |out: &mut [MaybeUninit<f64>]| {
+        crate::ops::map::par_out_chunks(out, 1 << 11, &|start, part| {
+            let range = start..start + part.len();
+            let (b, g, a) = (&gate[range.clone()], &grad[range.clone()], &other[range]);
+            #[cfg(target_arch = "x86_64")]
+            if super::fused() {
+                // SAFETY: avx2 and fma were detected on this CPU.
+                return unsafe { gate_slopes_fma(b, g, a, part) };
+            }
+            gate_slopes_in::<{ cfg!(target_arch = "aarch64") }>(b, g, a, part)
+        });
+    };
+    // SAFETY: the chunks cover the output, and each element is written.
+    unsafe { crate::ops::map::build_vec(gate.len(), fill) }
+}
+
+/// [`gate_slopes_in`] compiled with fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn gate_slopes_fma(b: &[f64], g: &[f64], a: &[f64], out: &mut [MaybeUninit<f64>]) {
+    gate_slopes_in::<true>(b, g, a, out)
+}
+
+#[inline(always)]
+fn gate_slopes_in<const FMA: bool>(b: &[f64], g: &[f64], a: &[f64], out: &mut [MaybeUninit<f64>]) {
+    for (((slot, &b), &g), &a) in out.iter_mut().zip(b).zip(g).zip(a) {
+        slot.write(gate_slope::<FMA>(b, g, a));
+    }
+}
+
+/// `g a σ'(b)`: `g a` as the pair `h (1 + l / h)` of its exact parts, the
+/// second within 2^-106 of `l / h`, through `σ'` as [`sigmoid_slope`] takes a
+/// lone `g`; and in whole numbers, all three factors exact, where that does
+/// not settle, or where `h` lies outside 2^±900 and `l` might not be exact.
+/// An infinite `b` has a slope of exactly zero, and an infinite `g` or `a`
+/// beside a finite `b` the product's infinity.
+#[inline(always)]
+fn gate_slope<const FMA: bool>(b: f64, g: f64, a: f64) -> f64 {
+    let h = g * a;
+    if b.is_nan() || h.is_nan() {
+        return b + h;
+    }
+    if b.is_infinite() {
+        return g * 0.0 * a;
+    }
+    if h == 0.0 || g.is_infinite() || a.is_infinite() {
+        // A zero `g a`, or one below 2^-1075 whose product with a slope of
+        // at most a quarter rounds to its zero; or an infinite one.
+        return h;
+    }
+    if !(h.abs() > 2f64.powi(-900) && h.abs() < 2f64.powi(900)) {
+        return exact_gate_slope(b, g, a);
+    }
+    let c = Pair(1.0, error_of::<FMA>(g, a, h) / h);
+    let settled = if b.abs() > TAIL {
+        far_slope::<FMA>(b.abs(), c, h)
+    } else {
+        let u = decay::<FMA>(b);
+        let d = Pair(1.0, 0.0).add(u);
+        let slope = u.div::<FMA>(d.mul::<FMA>(d));
+        times_settled::<FMA>(slope.mul::<FMA>(c), h, 2f64.powi(-93))
+    };
+    settled.unwrap_or_else(|| exact_gate_slope(b, g, a))
+}
+
+/// `g a σ'(b)` in whole numbers: `g a u / (1 + u)^2` for `u = e^-|b|`.
+#[cold]
+#[inline(never)]
+fn exact_gate_slope(b: f64, g: f64, a: f64) -> f64 {
+    let m = b.abs();
+    let at_m = |l: usize| exp_wide((m, 0.0), l);
+    let c = |p: f64, q: f64| vec![[p, q, 1.0]];
+    let one_plus_squared = vec![c(1.0, 1.0), c(2.0, 1.0), c(1.0, 1.0)];
+    enclosed(m, &at_m, &[vec![], c(g, a)], &one_plus_squared, nearest_f64)
+}
+
 /// `σ'(x) = u / (1 + u)^2`.
 #[inline(always)]
 fn sigmoid_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
@@ -3832,6 +3920,42 @@ mod tests {
                         "{kind:?}({x:e}) = {got:e}, wanted {want:e}"
                     );
                 }
+            }
+        }
+    }
+
+    /// glu's gradient in its gate, `g a σ'(b)`, settles from its pairs on
+    /// the value the whole numbers give: about zero, through the tails past
+    /// 600 and 1000, and where `g a` leaves 2^±900 or the float64s outright
+    /// though the product does not.
+    #[test]
+    fn gate_slopes_are_the_whole_numbers_values() {
+        let points = [
+            (0.0, 1.0, 1.0),
+            (0.3, -1.7, 2.9),
+            (-5.5, 3.0, 1e-3),
+            (30.0, 1.0 + power_of_two(-52), 1.0 - power_of_two(-53)),
+            (-36.7, 0.1, 0.7),
+            (650.0, 2.0, -3.0),
+            (-700.0, 1e300, 1e7),
+            (1200.0, 1e300, 1e300),
+            (2.0, 1e-200, 1e-200),
+            (2.0, 1e-160, 1e-160),
+            (100.0, 1e300, 1e30),
+            (-1.5, 3e290, 4e20),
+            (0.7, 5e-324, 3.0),
+        ];
+        for (b, g, a) in points {
+            let want = exact_gate_slope(b, g, a);
+            for got in [
+                gate_slope::<false>(b, g, a),
+                gate_slopes(&[b], &[g], &[a])[0],
+            ] {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "g a σ'(b) at {b:e}, {g:e}, {a:e} = {got:e}, wanted {want:e}"
+                );
             }
         }
     }

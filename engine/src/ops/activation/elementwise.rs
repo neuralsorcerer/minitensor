@@ -10,12 +10,12 @@ use crate::autograd::with_grad_fn;
 use crate::{
     autograd::{
         AcosBackward, AcoshBackward, AsinBackward, AsinhBackward, AtanBackward, AtanhBackward,
-        CosBackward, CoshBackward, ErfBackward, ExpBackward, Expm1Backward, Log1pBackward,
-        LogBackward, LogBaseBackward, SigmoidBackward, SinBackward, SinhBackward, TanBackward,
-        TanhBackward,
+        CosBackward, CoshBackward, ErfBackward, ExpBackward, Expm1Backward, GluBackward,
+        Log1pBackward, LogBackward, LogBaseBackward, SigmoidBackward, SinBackward, SinhBackward,
+        TanBackward, TanhBackward,
     },
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::Activation,
+    ops::arithmetic::exact_sum::{Activation, activation_slopes, slope_f32_of},
     tensor::{DataType, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -830,23 +830,25 @@ pub fn sigmoid(tensor: &Tensor) -> Result<Tensor> {
 }
 
 /// Gated Linear Unit (Dauphin et al., 2017). Splits `input` into two equal
-/// halves `(a, b)` along `dim` and returns `a * sigmoid(b)`. This gating is the
-/// basis of the GLU-family feed-forward blocks (GEGLU, SwiGLU) used throughout
-/// modern Transformers. Built from autograd-tracked slice / sigmoid / multiply,
-/// so the gradient is exact. The split dimension must have even length.
+/// halves `(a, b)` along `dim` and returns `a * sigmoid(b)`, each value the
+/// float nearest the exact `a σ(b)`: a rounded `σ(b)` times `a` rounds twice.
+/// This gating is the basis of the GLU-family feed-forward blocks (GEGLU,
+/// SwiGLU) used throughout modern Transformers. The split dimension must have
+/// even length.
 pub fn glu(input: &Tensor, dim: isize) -> Result<Tensor> {
     // An integer argument widens rather than being refused, as it does for
     // the rest of this family: none of these has an integer answer. See
-    // `ops::util::widen_integer_input`.
-    if let Some(widened) = crate::ops::util::widen_integer_input(input)? {
-        return crate::ops::util::narrowed(input, glu(&widened, dim));
-    }
-    if !matches!(input.dtype(), DataType::Float32 | DataType::Float64) {
+    // `ops::util::widen_integer_input`. An int32's float32 result comes from
+    // the exact integers, rounded once.
+    let widened = crate::ops::util::widen_integer_input(input)?;
+    let source = widened.as_ref().unwrap_or(input);
+    if !matches!(source.dtype(), DataType::Float32 | DataType::Float64) {
         return Err(MinitensorError::invalid_operation(
             "glu only supports floating point tensors",
         ));
     }
-    let ndim = input.ndim() as isize;
+    let dims = input.shape().dims();
+    let ndim = dims.len() as isize;
     let axis = if dim < 0 { dim + ndim } else { dim };
     if axis < 0 || axis >= ndim {
         return Err(MinitensorError::invalid_argument(format!(
@@ -854,18 +856,134 @@ pub fn glu(input: &Tensor, dim: isize) -> Result<Tensor> {
             dim, ndim
         )));
     }
-    let size = input.shape().dims()[axis as usize];
+    let axis = axis as usize;
+    let size = dims[axis];
     if !size.is_multiple_of(2) {
         return Err(MinitensorError::invalid_argument(format!(
             "glu requires an even split dimension, but dim {} has length {}",
             dim, size
         )));
     }
-    let half = size / 2;
-    let a = crate::ops::shape_ops::narrow(input, axis, 0, half)?;
-    let b = crate::ops::shape_ops::narrow(input, axis, half, half)?;
-    let gate = sigmoid(&b)?;
-    crate::ops::arithmetic::mul(&a, &gate)
+    let mut out_dims = dims.to_vec();
+    out_dims[axis] = size / 2;
+    let part = out_dims[axis..].iter().product::<usize>();
+    let source = source.detach().contiguous()?;
+    let float32 = matches!(input.dtype(), DataType::Float32 | DataType::Int32);
+    let device = input.device();
+    let data = if let Some(x) = source.data().as_f64_slice() {
+        let (a, b) = split_halves(x, part);
+        if float32 {
+            TensorData::from_vec::<f32>(gate_values_f32(&b, &a), DataType::Float32, device)
+        } else {
+            TensorData::from_vec::<f64>(gate_values(&b, &a), DataType::Float64, device)
+        }
+    } else {
+        let x = source.data().as_f32_slice().ok_or_else(|| {
+            MinitensorError::internal_error("Failed to get f32 slice from input tensor")
+        })?;
+        let (a, b) = split_halves(x, part);
+        TensorData::from_vec::<f32>(gate_values_f32(&b, &a), DataType::Float32, device)
+    };
+    let dtype = if float32 {
+        DataType::Float32
+    } else {
+        DataType::Float64
+    };
+    let output = Tensor::new(
+        Arc::new(data),
+        crate::tensor::Shape::new(out_dims),
+        dtype,
+        device,
+        input.requires_grad(),
+    );
+    if !output.requires_grad() {
+        return Ok(output);
+    }
+    let grad_fn = Arc::new(GluBackward {
+        input_id: input.id(),
+        input: source,
+        part,
+    });
+    with_grad_fn(output, grad_fn)
+}
+
+/// The halves `(a, b)` of `data` split along glu's dimension: from each run of
+/// `2 part` elements, the first `part` to `a` and the rest to `b`.
+pub(crate) fn split_halves<T: Copy>(data: &[T], part: usize) -> (Vec<T>, Vec<T>) {
+    let (mut a, mut b) = (Vec::with_capacity(data.len() / 2), Vec::new());
+    b.reserve(data.len() / 2);
+    if part > 0 {
+        for run in data.chunks_exact(2 * part) {
+            a.extend_from_slice(&run[..part]);
+            b.extend_from_slice(&run[part..]);
+        }
+    }
+    (a, b)
+}
+
+/// [`split_halves`] undone: each run of `part` of `a` followed by the same
+/// run of `b`.
+pub(crate) fn join_halves<T: Copy>(a: &[T], b: &[T], part: usize) -> Vec<T> {
+    let mut joined = Vec::with_capacity(a.len() + b.len());
+    if part > 0 {
+        for (x, y) in a.chunks_exact(part).zip(b.chunks_exact(part)) {
+            joined.extend_from_slice(x);
+            joined.extend_from_slice(y);
+        }
+    }
+    joined
+}
+
+/// `a σ(b)` for each gate value `b` and the value `a` it gates, the float64
+/// nearest the exact product: `logsigmoid`'s slope at `-b`, which is `σ(b)`,
+/// times `a`.
+pub(crate) fn gate_values(gate: &[f64], other: &[f64]) -> Vec<f64> {
+    let negated: Vec<f64> = gate.iter().map(|&b| -b).collect();
+    activation_slopes(&negated, other, Activation::LogSigmoid)
+}
+
+/// [`gate_values`] to float32, for float32 halves or an int32's exact
+/// float64s: the float64 `a σ(b)`, within a few ulps of the exact product,
+/// narrowed where no float32 halfway point lies near it, and the exact
+/// product's float32 where one does.
+pub(crate) fn gate_values_f32<T: Copy + Into<f64> + Sync>(gate: &[T], other: &[T]) -> Vec<f32> {
+    let fill = |out: &mut [std::mem::MaybeUninit<f32>]| {
+        crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
+            for (k, slot) in part.iter_mut().enumerate() {
+                let (b, a): (f64, f64) = (gate[start + k].into(), other[start + k].into());
+                let decay = (-b.abs()).exp();
+                let share = if b < 0.0 { decay } else { 1.0 } / (1.0 + decay);
+                slot.write(crate::ops::simd::narrowed_near(a * share, || {
+                    slope_f32_of(-b, a, Activation::LogSigmoid)
+                }));
+            }
+        });
+    };
+    // SAFETY: the chunks cover the output, and each element is written.
+    unsafe { crate::ops::map::build_vec(gate.len(), fill) }
+}
+
+/// glu's float32 gradient in its gate, `g a σ'(b)`: `g a` exact in float64,
+/// and the float64 product, within a few ulps of the exact one, narrowed as
+/// [`gate_values_f32`] narrows.
+pub(crate) fn gate_slopes_f32(gate: &[f32], grad: &[f32], other: &[f32]) -> Vec<f32> {
+    let fill = |out: &mut [std::mem::MaybeUninit<f32>]| {
+        crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
+            for (k, slot) in part.iter_mut().enumerate() {
+                let i = start + k;
+                let b = f64::from(gate[i]);
+                let ga = f64::from(grad[i]) * f64::from(other[i]);
+                let decay = (-b.abs()).exp();
+                let d = 1.0 + decay;
+                slot.write(crate::ops::simd::narrowed_near(
+                    ga * (decay / (d * d)),
+                    || slope_f32_of(b, ga, Activation::Sigmoid),
+                ));
+            }
+        });
+    };
+    // SAFETY: the chunks cover the output, and each element is written.
+    unsafe { crate::ops::map::build_vec(gate.len(), fill) }
 }
 
 #[cfg(test)]

@@ -3680,7 +3680,13 @@ incremental (KV-cache) decoding needs, and `base` sets the frequency spectrum.
 
 `glu(input, dim=-1)` -- gated linear unit. Splits `input` into halves `(a, b)`
 along `dim` and returns `a * sigmoid(b)`; `dim` must have even length. This is
-the gate underlying GLU-family feed-forward blocks.
+the gate underlying GLU-family feed-forward blocks. Each value is the float
+nearest the exact `a σ(b)`, and the gradients, `g σ(b)` in `a` and
+`g a σ'(b)` in `b`, are each the float nearest the exact product. A rounded
+`sigmoid(b)` times `a` rounds twice, and so did each gradient built from the
+rounded pieces: about a quarter of the values and of both gradients were an
+ulp off, in float32 and float64 alike. An int32 input's float32 result is
+the exact integers' value rounded once.
 
 ```python
 import minitensor as mt
