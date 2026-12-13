@@ -23,8 +23,8 @@
 //! the float nearest its exact value too -- see [`poisson_slopes`].
 
 use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, one_by_one, settled_losses, settled_ratio, settled_total,
-    times, whole,
+    Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses, settled_ratio,
+    settled_total, times, whole,
 };
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide, quotient};
@@ -426,7 +426,17 @@ fn poisson_slope<T: Output>(
             .flatten()
             .and_then(rounded::<T>)
     });
-    settled.unwrap_or_else(|| exact_slope(x, t, g, poisson, count, of_target))
+    settled.unwrap_or_else(|| {
+        T::narrow(exact_slope(
+            x,
+            t,
+            g,
+            poisson,
+            count,
+            of_target,
+            rounding::<T>(),
+        ))
+    })
 }
 
 /// The slope of [`poisson_slopes`] in plain float64, the formula's, and the
@@ -541,14 +551,15 @@ fn slope_pair(x: f64, t: f64, poisson: Poisson, of_target: bool, fma: bool) -> O
 /// the exponential is a positive amount below 2^-4298.
 #[cold]
 #[inline(never)]
-fn exact_slope<T: Output>(
+fn exact_slope(
     x: f64,
     t: f64,
     g: f64,
     poisson: Poisson,
     count: f64,
     of_target: bool,
-) -> T {
+    round: Quotient,
+) -> f64 {
     let Poisson {
         log_input,
         full,
@@ -557,11 +568,11 @@ fn exact_slope<T: Output>(
     let one = |a: f64, b: f64| ([a, b, 1.0, 1.0], 0);
     if !of_target && !log_input {
         let numerator = [one(x, g), one(-t, g), one(eps, g)];
-        return quotient(&numerator, &[one(x, count), one(eps, count)], g);
+        return quotient(&numerator, &[one(x, count), one(eps, count)], g, round);
     }
     let stirling = of_target && full && t > 1.0;
     if of_target && log_input && !stirling {
-        return quotient(&[one(-x, g)], &[one(count, 1.0)], g);
+        return quotient(&[one(-x, g)], &[one(count, 1.0)], g, round);
     }
     // `2 t`, or one.
     let scale = if stirling { (2.0, t) } else { (1.0, 1.0) };
@@ -572,7 +583,7 @@ fn exact_slope<T: Output>(
     let mut logs = Vec::new();
     if !of_target {
         if x == 0.0 && t == 1.0 {
-            return T::narrow(0.0 * g);
+            return 0.0 * g;
         }
         exact.push(one(-t, g));
         exponential = Some(x);
@@ -582,7 +593,7 @@ fn exact_slope<T: Output>(
         // `-log(x + eps)`.
         let (k, limbs, least) = shifted(x, eps);
         if k == 0 && limbs.iter().all(|&limb| limb == 0) && !stirling {
-            return T::narrow(0.0 * g);
+            return 0.0 * g;
         }
         let k = f64::from(k);
         multiple.push(([-k, g, scale.0, scale.1], 0));
@@ -625,13 +636,6 @@ fn exact_slope<T: Output>(
             put(&log1p_wide(&u, l), factors, &sizes);
         }
     };
-    let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
     let divisor = [([count, scale.0, scale.1, 1.0], 0)];
-    T::narrow(settled_ratio(
-        &exact,
-        (&multiple, &size),
-        &wides,
-        &divisor,
-        quotient,
-    ))
+    settled_ratio(&exact, (&multiple, &size), &wides, &divisor, round)
 }

@@ -19,7 +19,9 @@
 //! sign, what counts is carried exactly but for its error additions, and
 //! where the bound does not settle a value it is taken in whole numbers.
 
-use super::divergence::{Put, Quotient, Term, fold, one_by_one, settled_losses, settled_total};
+use super::divergence::{
+    Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
+};
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_neg, log1p_wide, quotient, settled};
 use super::{Carried, Output, Total, product_error, two_sum};
@@ -427,7 +429,7 @@ fn soft_slope<T: Output>(
             .flatten()
             .and_then(rounded::<T>)
     });
-    settled.unwrap_or_else(|| exact_soft_slope(x, y, g, count, factor))
+    settled.unwrap_or_else(|| T::narrow(exact_soft_slope(x, y, g, count, factor, rounding::<T>())))
 }
 
 /// `-f σ(-s)` as a pair, and a bound on how far it lies from the exact one;
@@ -470,7 +472,7 @@ fn soft_pair(x: f64, y: f64, factor: f64, fma: bool) -> Option<(Pair, f64)> {
 /// move it the same way.
 #[cold]
 #[inline(never)]
-fn exact_soft_slope<T: Output>(x: f64, y: f64, g: f64, count: f64, factor: f64) -> T {
+fn exact_soft_slope(x: f64, y: f64, g: f64, count: f64, factor: f64, round: Quotient) -> f64 {
     let below = (x < 0.0) != (y < 0.0) && x != 0.0 && y != 0.0;
     let at = |parts: &[(f64, i32)]| {
         let numerator: Vec<_> = if below {
@@ -486,7 +488,7 @@ fn exact_soft_slope<T: Output>(x: f64, y: f64, g: f64, count: f64, factor: f64) 
                 .iter()
                 .map(|&(part, power)| ([count, part, 1.0, 1.0], power)),
         );
-        quotient(&numerator, &divisor, g)
+        quotient(&numerator, &divisor, g, round)
     };
     if x == 0.0 || y == 0.0 {
         return at(&[(1.0, 0)]);
@@ -494,5 +496,5 @@ fn exact_soft_slope<T: Output>(x: f64, y: f64, g: f64, count: f64, factor: f64) 
     if (x * y).abs() > 2980.0 {
         return at(&[(1.0, -4300)]);
     }
-    settled(|l| soft_decay(x, y, l), at)
+    settled(&|l| soft_decay(x, y, l), &at)
 }

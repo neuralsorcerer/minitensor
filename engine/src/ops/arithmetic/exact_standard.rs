@@ -27,6 +27,7 @@
 
 use std::cmp::Ordering;
 
+use super::divergence::{Quotient, rounding};
 use super::{Carried, Element, Output, Total, at_least, shifted, subtract, two_sum};
 
 #[path = "exact_standard_slope.rs"]
@@ -440,7 +441,8 @@ pub(crate) fn running_update<T: Output>(
     {
         return (mean, var);
     }
-    running_exact::<T>(values, (mean, var), momentum, runs)
+    let (mean, var) = running_exact(values, (mean, var), momentum, runs, rounding::<T>());
+    (T::narrow(mean), T::narrow(var))
 }
 
 /// A run's variance over its count less one, as a pair and its bound, from
@@ -461,15 +463,17 @@ fn run_spread_lanes<const FMA: bool>(run: &[f64]) -> Option<(f64, f64, f64)> {
 /// [`running_update`] in whole numbers: with `S = Σx` over every value, `P`
 /// values a run and each run's `D = P Σx^2 - S_run^2`, the mean
 /// `((1 - m) old n + m S) / n` and the variance
-/// `((1 - m) old R P (P - 1) + m ΣD) / (R P (P - 1))`, each rounded once.
+/// `((1 - m) old R P (P - 1) + m ΣD) / (R P (P - 1))`, each rounded once
+/// by `round`.
 #[cold]
 #[inline(never)]
-fn running_exact<T: Output>(
+fn running_exact(
     values: &[f64],
     (mean, var): (f64, f64),
     momentum: f64,
     runs: usize,
-) -> (T, T) {
+    round: Quotient,
+) -> (f64, f64) {
     let per = values.len() / runs;
     let (mut sum, mut divisors) = (Whole::float(0.0), Whole::float(0.0));
     for run in values.chunks(per) {
@@ -480,21 +484,23 @@ fn running_exact<T: Output>(
     let count = Whole::float(values.len() as f64);
     let keep = Whole::float(1.0).plus(&Whole::float(momentum).negated());
     let rate = Whole::float(momentum);
-    let mean = keep
-        .times(&Whole::float(mean))
-        .times(&count)
-        .plus(&rate.times(&sum))
-        .total()
-        .quotient::<T>(count.total());
+    let mean = round(
+        keep.times(&Whole::float(mean))
+            .times(&count)
+            .plus(&rate.times(&sum))
+            .total(),
+        count.total(),
+    );
     let pairs = Whole::float(runs as f64)
         .times(&Whole::float(per as f64))
         .times(&Whole::float(per as f64 - 1.0));
-    let var = keep
-        .times(&Whole::float(var))
-        .times(&pairs)
-        .plus(&rate.times(&divisors))
-        .total()
-        .quotient::<T>(pairs.total());
+    let var = round(
+        keep.times(&Whole::float(var))
+            .times(&pairs)
+            .plus(&rate.times(&divisors))
+            .total(),
+        pairs.total(),
+    );
     (mean, var)
 }
 

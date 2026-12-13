@@ -16,6 +16,7 @@
 //! slope a pair settled by its bound, and where that cannot say, formed in
 //! whole numbers.
 
+use super::divergence::{Root, root_rounding};
 use super::wide::Wide;
 use super::{
     Carried, Element, Output, Total, binary_exponent, distance_part, product_error, root_parts,
@@ -237,7 +238,8 @@ fn norm_slopes<I: Element, T: Output>(
                 if !slope(start + j).1 {
                     let total = total.get_or_init(|| squares_total(len, &parts));
                     let negative = at(start + j).0 < 0.0;
-                    *slot = exact_slope(parts(start + j), negative, g, total);
+                    let root = root_rounding::<T>();
+                    *slot = T::narrow(exact_slope(parts(start + j), negative, g, total, root));
                 }
             }
         }
@@ -286,16 +288,16 @@ pub(super) fn squares_total(len: usize, parts: &dyn Fn(usize) -> [f64; 3]) -> To
 /// `(g d)²` over `total`, the exact sum of the squares, signed as `g d`.
 #[cold]
 #[inline(never)]
-fn exact_slope<T: Output>(parts: [f64; 3], negative: bool, g: f64, total: &Total) -> T {
+fn exact_slope(parts: [f64; 3], negative: bool, g: f64, total: &Total, root: Root) -> f64 {
     let mut square = Vec::with_capacity(9);
     for x in parts {
         for y in parts {
             square.push([g, g, x, y]);
         }
     }
-    let magnitude: T = Total::of_quads(&square).quotient_root(total.clone());
+    let magnitude = root(Total::of_quads(&square), total.clone());
     if negative != (g < 0.0) {
-        T::narrow(-magnitude.widen())
+        -magnitude
     } else {
         magnitude
     }
@@ -314,7 +316,13 @@ fn exact_slopes<T: Output>(out: &mut [T], parts: &dyn Fn(usize) -> [f64; 3], g: 
         *slot = if d == 0.0 {
             T::narrow(g * d)
         } else {
-            exact_slope([x, y, z], d < 0.0, g, &total)
+            T::narrow(exact_slope(
+                [x, y, z],
+                d < 0.0,
+                g,
+                &total,
+                root_rounding::<T>(),
+            ))
         };
     }
 }

@@ -374,11 +374,12 @@ fn value_slice<T: Element + Output, const FMA: bool>(
     let top = kept.iter().copied().find(|&c| d[c].0 == 0.0);
     let even = kept.iter().all(|&c| d[c].0 == 0.0);
     if even && !log {
-        let share = quotient::<T>(
+        let share = T::narrow(quotient(
             &[([1.0, 1.0, 1.0, 1.0], 0)],
             &[([shared as f64, 1.0, 1.0, 1.0], 0)],
             1.0,
-        );
+            super::divergence::rounding::<T>(),
+        ));
         for &c in kept.iter() {
             out[c] = share;
         }

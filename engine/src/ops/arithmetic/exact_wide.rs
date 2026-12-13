@@ -8,7 +8,8 @@
 //! the slopes whose pairs of floats may not say which value is nearest, and
 //! the exponentials and logarithms they take.
 
-use super::{Exact, Output, Total, at_least, product_error, product_of, shifted, subtract};
+use super::divergence::Quotient;
+use super::{Exact, Total, at_least, product_error, product_of, shifted, subtract};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 
 /// `log 2`'s third float64, past [`LN_2`]'s two, which leave out 2^-164.
@@ -332,6 +333,10 @@ pub(super) fn log1p_wide(u: &Wide, l: usize) -> Wide {
     atanh_twice(&u.times(&inverse, l), l)
 }
 
+/// What a value is at a number's parts, `(part, power)` each: at one end or
+/// the other of what the number may lack.
+pub(super) type Ends<'a> = dyn Fn(&[(f64, i32)]) -> f64 + 'a;
+
 /// The value nearest the quotient `at` makes of a positive number's parts,
 /// where `wide` gives the number to `l` limbs within a relative
 /// 2^-(64 l - 88) of itself: with that taken off and put on, at more limbs
@@ -339,10 +344,7 @@ pub(super) fn log1p_wide(u: &Wide, l: usize) -> Wide {
 /// number, so that the exact one lies between the ends and rounds as they
 /// do; and none is a halfway point, but where the number drops out. Past 65
 /// limbs, which no input has needed, the value at the number itself.
-pub(super) fn settled<T: Output>(
-    wide: impl Fn(usize) -> Wide,
-    at: impl Fn(&[(f64, i32)]) -> T,
-) -> T {
+pub(super) fn settled(wide: &dyn Fn(usize) -> Wide, at: &Ends<'_>) -> f64 {
     let mut value = Wide::of(0.0);
     for l in [3, 5, 9, 17, 33, 65] {
         value = wide(l);
@@ -354,25 +356,26 @@ pub(super) fn settled<T: Output>(
                 .collect();
             at(&parts)
         });
-        if low.widen().to_bits() == high.widen().to_bits() {
+        if low.to_bits() == high.to_bits() {
             return low;
         }
     }
     at(&value.parts(1.0, 0).collect::<Vec<_>>())
 }
 
-/// The quotient of two sums of scaled products, rounded once; a numerator
-/// of zero gives `+0` times `g`.
-pub(super) fn quotient<T: Output>(
+/// The quotient of two sums of scaled products, rounded once by `round`;
+/// a numerator of zero gives `+0` times `g`.
+pub(super) fn quotient(
     numerator: &[([f64; 4], i32)],
     divisor: &[([f64; 4], i32)],
     g: f64,
-) -> T {
+    round: Quotient,
+) -> f64 {
     let numerator = Total::of_scaled(numerator);
     if numerator.positive == numerator.negative {
-        return T::narrow(0.0 * g);
+        return 0.0 * g;
     }
-    numerator.quotient(Total::of_scaled(divisor))
+    round(numerator, Total::of_scaled(divisor))
 }
 
 #[cfg(test)]

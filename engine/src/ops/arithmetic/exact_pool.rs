@@ -22,6 +22,7 @@
 //! each over a divisor of its own, which is one exact fraction over the
 //! product of the divisors.
 
+use super::divergence::{Quotient, rounding};
 use super::{Carried, Element, LEAST, Output, Total, ratio_settled, two_sum};
 
 /// How many places are taken at a time where they are not taken a row at a
@@ -432,15 +433,20 @@ fn add_limbs(sum: &mut Vec<u64>, limbs: &[u64]) {
 /// The value nearest the exact sum of each of `terms`' values over its own
 /// divisor, none of them zero; what the quotients make added one by one
 /// where a value is not finite.
+pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
+    T::narrow(quotients_summed(terms, rounding::<T>()))
+}
+
+/// [`sum_of_quotients`] rounded by `round`, for both widths in one build.
 ///
 /// The values sharing a divisor are summed exactly, and the sums brought
 /// over the product of the divisors: one whole fraction, divided in limbs.
 #[cold]
 #[inline(never)]
-pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
+fn quotients_summed(terms: &mut [(f64, u64)], round: Quotient) -> f64 {
     if terms.iter().any(|&(value, _)| !value.is_finite()) {
         let quotients = terms.iter().map(|&(value, divisor)| value / divisor as f64);
-        return T::narrow(quotients.sum::<f64>());
+        return quotients.sum::<f64>();
     }
     terms.sort_unstable_by_key(|&(_, divisor)| divisor);
     let groups: Vec<(u64, Total)> = terms
@@ -451,7 +457,7 @@ pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
         })
         .collect();
     if let [(divisor, total)] = &groups[..] {
-        return total.clone().divided(*divisor);
+        return round(total.clone(), Total::of_magnitude(vec![*divisor], 0));
     }
     // Each group's sum times every other group's divisor, over them all.
     let (mut positive, mut negative) = (Vec::new(), Vec::new());
@@ -478,7 +484,7 @@ pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
         negative,
         least: LEAST,
     };
-    numerator.quotient(Total::of_magnitude(denominator, 0))
+    round(numerator, Total::of_magnitude(denominator, 0))
 }
 
 #[cfg(test)]

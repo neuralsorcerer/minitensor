@@ -26,6 +26,7 @@
 //! with a bound, where it was `log_softmax`'s values, each rounded, weighed
 //! and summed.
 
+use super::divergence::{Quotient, rounding};
 use super::regression::{divided, in_range, rounded};
 use super::softmax::SCALE;
 use super::wide::{Wide, exp_wide, scaled_exp};
@@ -332,7 +333,11 @@ fn slopes<T: Element + Output, const FMA: bool>(
         }
     }
     if !cold.is_empty() {
-        exact_row(d, t, (g, w), (count, under), cold, out);
+        let mut put = |c: usize, value: f64| {
+            out[c].write(T::narrow(value));
+        };
+        let gw = (g, w);
+        exact_row(d, t, gw, (count, under), cold, rounding::<T>(), &mut put);
     }
 }
 
@@ -454,7 +459,7 @@ fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
 pub(crate) struct Rounding {
     carried: Settle,
     settled: fn(Carried, Carried, i32) -> Option<f64>,
-    quotient: fn(Total, Total) -> f64,
+    quotient: Quotient,
     narrow: fn(f64) -> f64,
     plain: Option<fn(f64, f64) -> Option<f64>>,
 }
@@ -471,7 +476,7 @@ impl Rounding {
             settled: |numerator, divisor, power| {
                 super::quotient_at::<T>(numerator, divisor, power).map(T::widen)
             },
-            quotient: |numerator, divisor| numerator.quotient::<T>(divisor).widen(),
+            quotient: rounding::<T>(),
             narrow: |value| T::narrow(value).widen(),
             plain: T::PLAIN.then_some(|value, bound| T::settle(value, 0.0, bound).map(T::widen)),
         }
@@ -2210,13 +2215,14 @@ const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 /// the last level reaches.
 #[cold]
 #[inline(never)]
-fn exact_row<T: Output>(
+fn exact_row(
     d: &[(f64, f64)],
     t: Option<usize>,
     (g, w): (f64, f64),
     (count, under): (f64, f64),
     pending: &[usize],
-    out: &mut [MaybeUninit<T>],
+    round: Quotient,
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let mut pending = pending.to_vec();
     let mut terms = Vec::new();
@@ -2239,14 +2245,14 @@ fn exact_row<T: Output>(
             let [small, large] = [-1.0, 1.0].map(|side| share(&terms, c, t, side, (g, w)));
             let ends = [(small, &high), (large, &low)].map(|(numerator, divisor)| {
                 if numerator.positive == numerator.negative {
-                    T::narrow(0.0 * g * w)
+                    0.0 * g * w
                 } else {
-                    numerator.quotient::<T>(divisor.clone())
+                    round(numerator, divisor.clone())
                 }
             });
-            let settled = ends[0].widen().to_bits() == ends[1].widen().to_bits();
+            let settled = ends[0].to_bits() == ends[1].to_bits();
             if settled {
-                out[c].write(ends[0]);
+                out(c, ends[0]);
             }
             !settled
         });
@@ -2264,11 +2270,12 @@ fn exact_row<T: Output>(
     let total = Total::of_scaled(&parts);
     for c in pending {
         let numerator = share(&terms, c, t, 0.0, (g, w));
-        out[c].write(if numerator.positive == numerator.negative {
-            T::narrow(0.0 * g * w)
+        let value = if numerator.positive == numerator.negative {
+            0.0 * g * w
         } else {
-            numerator.quotient(total.clone())
-        });
+            round(numerator, total.clone())
+        };
+        out(c, value);
     }
 }
 

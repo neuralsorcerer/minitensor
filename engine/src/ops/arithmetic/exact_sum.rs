@@ -7009,7 +7009,8 @@ fn scan_band<T: Output>(
                 negative_zero: band.zeros[k] != 0,
             };
             let state = exact[k].get_or_insert_with(|| Exactly::of(std::iter::empty()));
-            sums[k] = exactly(state, &mut lane, step, |earlier| read(k, earlier));
+            let earlier = |earlier: usize| read(k, earlier);
+            sums[k] = T::narrow(exactly(state, &mut lane, step, &earlier, T::PLAIN));
             band.sums[k] = lane.sum;
             band.errors[k] = lane.error;
             band.bounds[k] = lane.bound;
@@ -7112,9 +7113,8 @@ fn scan_run<T: Output>(
         let at = order(step);
         out[at] = lane.add::<T>(read(step)).unwrap_or_else(|| {
             let state = exact.get_or_insert_with(|| before.take().expect("built once")());
-            exactly(state, &mut lane, step - first, |earlier| {
-                read(first + earlier)
-            })
+            let earlier = |earlier: usize| read(first + earlier);
+            T::narrow(exactly(state, &mut lane, step - first, &earlier, T::PLAIN))
         });
     }
 }
@@ -7349,42 +7349,46 @@ fn take(total: &mut Total, value: f64) {
 
 /// The running sum of `lane` from the exact sum of what came before it and
 /// its first `step + 1` values, which `earlier` reads in scan order, kept in
-/// `state` and extended from where it was last asked for. The lane carries
-/// on from the exact sum: its float64 nearest and the float64 nearest what
-/// is left, with half an ulp of that as the bound unless the two hold the
-/// sum exactly.
+/// `state` and extended from where it was last asked for: the float32
+/// nearest it where `single`, widened, and otherwise the float64 nearest.
+/// The lane carries on from the exact sum: its float64 nearest and the
+/// float64 nearest what is left, with half an ulp of that as the bound
+/// unless the two hold the sum exactly.
 #[cold]
 #[inline(never)]
-fn exactly<T: Output>(
+fn exactly(
     state: &mut Exactly,
     lane: &mut Lane,
     step: usize,
-    earlier: impl Fn(usize) -> f64,
-) -> T {
+    earlier: &dyn Fn(usize) -> f64,
+    single: bool,
+) -> f64 {
     let negative_zero = lane.negative_zero;
     for index in state.done..=step {
         state.add(earlier(index));
     }
     state.done = step + 1;
     if state.nan || (state.up && state.down) {
-        return T::narrow(f64::NAN);
+        return f64::NAN;
     }
     if state.up || state.down {
-        return T::narrow(if state.up {
+        return if state.up {
             f64::INFINITY
         } else {
             f64::NEG_INFINITY
-        });
+        };
     }
     // A sum of floats that is not zero is at least the least subnormal, and
     // so rounds to a value that is not zero either.
     if state.total.positive == state.total.negative {
         *lane = Lane {
+            sum: 0.0,
+            error: 0.0,
+            bound: 0.0,
             carried: true,
             negative_zero,
-            ..Lane::new::<T>()
         };
-        return T::narrow(if negative_zero { -0.0 } else { 0.0 });
+        return if negative_zero { -0.0 } else { 0.0 };
     }
     let high: f64 = state.total.clone().rounded();
     if high.is_finite() {
@@ -7407,12 +7411,12 @@ fn exactly<T: Output>(
             negative_zero,
         };
     }
-    if T::PLAIN {
+    if single {
         // A float32 is rounded from the exact sum, not from `high`.
-        state.total.clone().rounded()
+        f64::from(state.total.clone().rounded::<f32>())
     } else {
         // A float64 is `high` itself.
-        T::narrow(high)
+        high
     }
 }
 

@@ -21,7 +21,9 @@
 //! is all but the difference, the difference less its cube over three is,
 //! and where it is all but one, the exact value is.
 
-use super::divergence::{Put, Quotient, Term, fold, one_by_one, settled_losses, settled_total};
+use super::divergence::{
+    Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
+};
 use super::regression::{Operands, divided, in_range, rounded};
 use super::wide::{Wide, exp_neg, log1p_wide};
 use super::{Carried, Element, Output, Total, two_sum};
@@ -239,7 +241,7 @@ fn finish<T: Output, const FMA: bool>(
     let operands = p.is_finite() && high.is_finite();
     if !(operands && g.is_finite()) || d == 0.0 || g == 0.0 {
         if !operands && d.is_infinite() && g.is_finite() && g != 0.0 {
-            return exact_slope((d, 0.0), g, count, 0.0);
+            return T::narrow(exact_slope((d, 0.0), g, count, 0.0, rounding::<T>()));
         }
         // A zero signed as the formula signs it, NaN, or an infinity.
         return T::narrow(d.tanh() * g / count);
@@ -258,7 +260,13 @@ fn finish<T: Output, const FMA: bool>(
         .flatten();
     match total.and_then(rounded::<T>) {
         Some(value) => value,
-        None => exact_slope((head, tail), g, count, 2f64.powi(-200)),
+        None => T::narrow(exact_slope(
+            (head, tail),
+            g,
+            count,
+            2f64.powi(-200),
+            rounding::<T>(),
+        )),
     }
 }
 
@@ -275,7 +283,7 @@ fn finish<T: Output, const FMA: bool>(
 /// zero as well; and between, the product of [`tanh_term`]'s pair.
 #[cold]
 #[inline(never)]
-fn exact_slope<T: Output>((head, tail): (f64, f64), g: f64, count: f64, nudge: f64) -> T {
+fn exact_slope((head, tail): (f64, f64), g: f64, count: f64, nudge: f64, round: Quotient) -> f64 {
     let size = head.abs();
     let sign = 1f64.copysign(head);
     let numerator = if size > 354.0 {
@@ -293,13 +301,13 @@ fn exact_slope<T: Output>((head, tail): (f64, f64), g: f64, count: f64, nudge: f
             [-2.0 * h, t, t, g],
             [-t, t, t, g],
         ]);
-        return numerator.quotient::<T>(Total::of_terms(&[(count, 3.0, 1.0)]));
+        return round(numerator, Total::of_terms(&[(count, 3.0, 1.0)]));
     } else {
         let m = expm1::<false>(Pair(-2.0 * size, -2.0 * sign * tail));
         let th = m.neg().div::<false>(Pair(2.0, 0.0).add(m));
         Total::of_terms(&[(sign * th.0, g, 1.0), (sign * th.1, g, 1.0)])
     };
-    numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
+    round(numerator, Total::of_terms(&[(count, 1.0, 1.0)]))
 }
 
 /// `log_cosh_loss`'s loss for predictions `p` and targets `high + low` -- an

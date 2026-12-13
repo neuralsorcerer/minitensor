@@ -33,7 +33,9 @@
 //! until both ends round alike.
 
 use super::bce::scaled;
-use super::divergence::{Put, Quotient, Term, fold, settled_losses, settled_total, times};
+use super::divergence::{
+    Put, Quotient, Term, fold, rounding, settled_losses, settled_total, times,
+};
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
 use super::{Carried, Element, Output, Total, product_error, two_sum};
@@ -216,7 +218,7 @@ fn logit_slope<T: Output, const FMA: bool>(
             return T::narrow(slope * g.0 / count);
         }
         return zero((slope, terms), g.0, || {
-            exact_logit_slope::<f64>(x, t, w, Pair(1.0, 0.0), 1.0)
+            exact_logit_slope(x, t, w, Pair(1.0, 0.0), 1.0, rounding::<f64>())
         });
     }
     let near =
@@ -239,7 +241,7 @@ fn logit_slope<T: Output, const FMA: bool>(
     in_range(terms)
         .then(|| carried::<T, FMA>(slope, terms * 2f64.powi(-96), g, (count, inverse)))
         .flatten()
-        .unwrap_or_else(|| exact_logit_slope(x, t, w, g, count))
+        .unwrap_or_else(|| T::narrow(exact_logit_slope(x, t, w, g, count, rounding::<T>())))
 }
 
 /// The logit's slope as a pair, within 2^-97 of the size of its terms,
@@ -327,7 +329,7 @@ fn target_slope<T: Output, const FMA: bool>(
             return T::narrow(slope * g.0 / count);
         }
         return zero((slope, terms), g.0, || {
-            exact_target_slope::<f64>(x, w, Pair(1.0, 0.0), 1.0)
+            exact_target_slope(x, w, Pair(1.0, 0.0), 1.0, rounding::<f64>())
         });
     }
     let near = (x.abs() <= FAR) & (w.abs() <= 2f64.powi(890));
@@ -349,7 +351,7 @@ fn target_slope<T: Output, const FMA: bool>(
     in_range(terms)
         .then(|| carried::<T, FMA>(slope, terms * 2f64.powi(-96), g, (count, inverse)))
         .flatten()
-        .unwrap_or_else(|| exact_target_slope(x, w, g, count))
+        .unwrap_or_else(|| T::narrow(exact_target_slope(x, w, g, count, rounding::<T>())))
 }
 
 /// The target's slope as a pair, within 2^-97 of the size of its terms,
@@ -462,7 +464,7 @@ fn beyond_logit<T: Output>(x: f64, t: f64, w: f64, g: Pair, how: (f64, f64)) -> 
             None => {}
         }
     }
-    exact_logit_slope(x, t, w, g, how.0)
+    T::narrow(exact_logit_slope(x, t, w, g, how.0, rounding::<T>()))
 }
 
 /// [`target_slope`] past [`FAR`] or float64's range. For a logit past `FAR`,
@@ -491,7 +493,7 @@ fn beyond_target<T: Output>(x: f64, w: f64, g: Pair, how: (f64, f64)) -> T {
             return T::narrow(-0.0 * g.0);
         }
     }
-    exact_target_slope(x, w, g, how.0)
+    T::narrow(exact_target_slope(x, w, g, how.0, rounding::<T>()))
 }
 
 /// [`logit_slope`] in whole numbers: `(1 - t - w t u) g` or
@@ -502,7 +504,7 @@ fn beyond_target<T: Output>(x: f64, w: f64, g: Pair, how: (f64, f64)) -> T {
 /// far than a tie of the rest lies from any other value.
 #[cold]
 #[inline(never)]
-fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: Pair, count: f64) -> T {
+fn exact_logit_slope(x: f64, t: f64, w: f64, g: Pair, count: f64, round: Quotient) -> f64 {
     let at = |parts: &[(f64, i32)]| {
         let mut numerator = Vec::with_capacity(4 * parts.len() + 4);
         for g in [g.0, g.1].into_iter().filter(|&g| g != 0.0) {
@@ -522,7 +524,7 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: Pair, count: f64) -> 
                 .iter()
                 .map(|&(part, power)| ([count, part, 1.0, 1.0], power)),
         );
-        quotient(&numerator, &divisor, g.0)
+        quotient(&numerator, &divisor, g.0, round)
     };
     let size = x.abs();
     if size == f64::INFINITY {
@@ -534,7 +536,7 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: Pair, count: f64) -> 
     if size > BEYOND {
         return at(&[(1.0, -4300)]);
     }
-    settled(|l| exp_wide((size, 0.0), l), at)
+    settled(&|l| exp_wide((size, 0.0), l), &at)
 }
 
 /// [`target_slope`] in whole numbers: `(-x + (w - 1) log1p(u)) g`, or with
@@ -542,7 +544,7 @@ fn exact_logit_slope<T: Output>(x: f64, t: f64, w: f64, g: Pair, count: f64) -> 
 /// `log1p(u)`, below `u`, as for [`exact_logit_slope`]'s `u`.
 #[cold]
 #[inline(never)]
-fn exact_target_slope<T: Output>(x: f64, w: f64, g: Pair, count: f64) -> T {
+fn exact_target_slope(x: f64, w: f64, g: Pair, count: f64, round: Quotient) -> f64 {
     let (spare, spare_low) = two_sum(w, -1.0);
     let lead = if x >= 0.0 { 1.0 } else { w };
     let at = |parts: &[(f64, i32)]| {
@@ -556,7 +558,7 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: Pair, count: f64) -> T {
                 ]);
             }
         }
-        quotient(&numerator, &[([count, 1.0, 1.0, 1.0], 0)], g.0)
+        quotient(&numerator, &[([count, 1.0, 1.0, 1.0], 0)], g.0, round)
     };
     let size = x.abs();
     if spare == 0.0 {
@@ -566,7 +568,7 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: Pair, count: f64) -> T {
         return at(&[(1.0, -4300)]);
     }
     settled(
-        |l| {
+        &|l| {
             let u = if size == 0.0 {
                 Wide::of(1.0)
             } else {
@@ -574,7 +576,7 @@ fn exact_target_slope<T: Output>(x: f64, w: f64, g: Pair, count: f64) -> T {
             };
             log1p_wide(&u, l)
         },
-        at,
+        &at,
     )
 }
 

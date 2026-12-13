@@ -256,6 +256,21 @@ pub(crate) fn kl_losses<T: Element + Output>(t: &[T], p: &[T], divisor: Option<f
 /// A total in whole numbers rounded to an output dtype, widened.
 pub(super) type Quotient = fn(Total, Total) -> f64;
 
+/// The [`Quotient`] that rounds to `T`: one build of a slow path serves
+/// both float widths, given this.
+pub(super) fn rounding<T: Output>() -> Quotient {
+    |numerator, divisor| numerator.quotient::<T>(divisor).widen()
+}
+
+/// The root of a quotient of totals, both not negative, rounded to an
+/// output dtype and widened.
+pub(super) type Root = fn(Total, Total) -> f64;
+
+/// The [`Root`] that rounds to `T`.
+pub(super) fn root_rounding<T: Output>() -> Root {
+    |numerator, divisor| numerator.quotient_root::<T>(divisor).widen()
+}
+
 /// A loss of `len` terms: each term, or with a divisor their total over it,
 /// the value of `T` nearest it wherever 65 limbs settle which that is, as
 /// they have for every input tried; a total over a divisor of zero, which
@@ -275,7 +290,7 @@ pub(super) fn settled_losses<T: Output>(
     exact: &Whole<'_>,
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
+    let quotient = rounding::<T>();
     let Some(divisor) = divisor else {
         let fill = |out: &mut [MaybeUninit<T>]| {
             crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
@@ -367,8 +382,7 @@ fn unsettled<T: Output>(i: usize, terms: &Terms<'_>, exact: &Whole<'_>) -> T {
     {
         return value;
     }
-    let quotient: Quotient = |numerator, divisor| numerator.quotient::<T>(divisor).widen();
-    T::narrow(exact(i..i + 1, 1.0, quotient))
+    T::narrow(exact(i..i + 1, 1.0, rounding::<T>()))
 }
 
 /// The most terms [`settled_losses`] takes in one run.

@@ -29,7 +29,7 @@ use std::mem::MaybeUninit;
 use super::divergence::{Put, Quotient, settled_total};
 use super::norm::{LIMBS, inverse_root};
 use super::wide::{
-    Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide, log_2_wide,
+    Ends, Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide, log_2_wide,
     log1p_wide, pi_wide, settled,
 };
 use super::{Output, Total, power_of_two, two_sum};
@@ -1893,10 +1893,6 @@ fn inverse_from(d: &Wide, mut inverse: Wide, l: usize) -> Wide {
     inverse
 }
 
-/// What a value is at a number's parts, `(part, power)` each: here `u`'s, at
-/// one end or the other of what it may lack.
-type Ends<'a> = dyn Fn(&[(f64, i32)]) -> f64 + 'a;
-
 /// `([part, factor, 1, 1], power)` for each part of a number's ends.
 fn times(parts: &[(f64, i32)], factor: f64) -> Vec<([f64; 4], i32)> {
     (parts.iter())
@@ -1960,7 +1956,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         if y > 2980.0 {
             return at(&[(1.0, -4300)]);
         }
-        settled(|l| exp_wide((y, 0.0), l), at)
+        settled(&|l| exp_wide((y, 0.0), l), at)
     };
     match kind {
         Activation::Sigmoid => of_u(m, &|parts| {
@@ -2141,8 +2137,8 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         // `x / (1 + r)` and `x r / (1 + r)` for `r = e^-2|u|`, `2|u|` to as
         // many limbs as it takes.
         Activation::GeluTanh => settled(
-            |l| exp_neg(&tanh_gelu_twice_wide(m, l), tanh_gelu_twice(m), l),
-            |parts: &[(f64, i32)]| {
+            &|l| exp_neg(&tanh_gelu_twice_wide(m, l), tanh_gelu_twice(m), l),
+            &|parts: &[(f64, i32)]| {
                 let numerator = if x < 0.0 {
                     times(parts, x)
                 } else {
@@ -2415,7 +2411,7 @@ fn exact_exp2(x: f64, round: Quotient) -> f64 {
     let f = x - n;
     let power = n as i32 + 1;
     settled(
-        |l| {
+        &|l| {
             let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
             exp_neg(
                 &rest.times(&log_2_wide(l + 1), l + 1),
@@ -2423,7 +2419,7 @@ fn exact_exp2(x: f64, round: Quotient) -> f64 {
                 l,
             )
         },
-        |parts| {
+        &|parts| {
             let terms: Vec<_> = (parts.iter())
                 .map(|&(part, at)| ([part, 1.0, 1.0, 1.0], at + power))
                 .collect();

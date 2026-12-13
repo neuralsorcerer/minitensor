@@ -25,6 +25,7 @@
 //! too far apart for the pairs, or an entry on a halfway point -- the entry
 //! is formed in whole numbers.
 
+use super::divergence::{Quotient, Root, root_rounding, rounding};
 use super::{
     Carried, Element, Output, Scaled, Total, at_least, binary_exponent, carried_with,
     product_error, product_of, shifted, subtract, trimmed, two_sum,
@@ -569,7 +570,10 @@ impl Context<'_> {
                 self.covariance_of(numerator, x.shift + y.shift)
             }
         });
-        settled.unwrap_or_else(|| exact_entry(self.sample, i, j, self.correlation))
+        settled.unwrap_or_else(|| {
+            let rounds = (rounding::<T>(), root_rounding::<T>());
+            T::narrow(exact_entry(self.sample, (i, j), self.correlation, rounds))
+        })
     }
 
     /// `W Σ w x y - Σ w x Σ w y` of rows `i` and `j` as scaled, from plain
@@ -1041,29 +1045,30 @@ fn exact_numerator(sample: &Sample, total: &Signed, i: usize, j: usize) -> Signe
 /// rows' own, signed.
 #[cold]
 #[inline(never)]
-fn exact_entry<T: Output>(sample: &Sample, i: usize, j: usize, correlation: bool) -> T {
+fn exact_entry(
+    sample: &Sample,
+    (i, j): (usize, usize),
+    correlation: bool,
+    (round, root): (Quotient, Root),
+) -> f64 {
     let (total, divisor) = exact_divisor(sample);
     let numerator = exact_numerator(sample, &total, i, j);
     if !correlation {
-        return numerator.total().quotient(divisor.total());
+        return round(numerator.total(), divisor.total());
     }
     let first = exact_numerator(sample, &total, i, i);
     if i == j {
-        return T::narrow(if first.limbs.is_empty() {
+        return if first.limbs.is_empty() {
             f64::NAN
         } else {
             1.0
-        });
+        };
     }
     let second = exact_numerator(sample, &total, j, j);
     let negative = numerator.negative;
     let square = numerator.times(&numerator);
-    let magnitude: T = square.total().quotient_root(first.times(&second).total());
-    if negative {
-        T::narrow(-magnitude.widen())
-    } else {
-        magnitude
-    }
+    let magnitude = root(square.total(), first.times(&second).total());
+    if negative { -magnitude } else { magnitude }
 }
 
 #[cfg(test)]

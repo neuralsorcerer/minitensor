@@ -41,6 +41,7 @@
 //! roots has no whole number to round from, so it is the sum of the pairs
 //! `g y`, rounded once.
 
+use super::super::divergence::{Root, root_rounding};
 use super::super::{Carried, Element, Output, Total, two_sum};
 use super::{Exactly, Given, Standard, Whole, comfortable, deviation, generous, split};
 use crate::ops::arithmetic::extended::Pair;
@@ -370,11 +371,12 @@ fn plain_row(set: &Set<'_>, parts: &mut Parts<'_>, columns: &mut Columns<'_>) {
 /// whole numbers; see the module's doc.
 #[cold]
 #[inline(never)]
-fn exact_slopes<T: Output>(
+fn exact_slopes(
     set: &Set<'_>,
     parts: &Parts<'_>,
     which: Option<&[usize]>,
-    out: &mut [T],
+    root: Root,
+    out: &mut dyn FnMut(usize, f64),
 ) {
     let len = set.x.len();
     let exactly = Exactly::of(set.x, set.eps, set.centred);
@@ -404,9 +406,9 @@ fn exact_slopes<T: Output>(
     } else {
         moment
     };
-    let one = |k: usize| -> T {
+    let one = |k: usize| -> f64 {
         if divisor.is_zero() {
-            return T::narrow(f64::NAN);
+            return f64::NAN;
         }
         let x = Whole::float(set.x[k]);
         let numerator = if set.centred {
@@ -420,28 +422,25 @@ fn exact_slopes<T: Output>(
             upstream(k).times(divisor).plus(&x.times(&across).negated())
         };
         if numerator.is_zero() {
-            return T::narrow(0.0);
+            return 0.0;
         }
         let negative = numerator.negative;
         let mut square = numerator.times(&numerator);
         if !set.centred {
             square = square.times(&n);
         }
-        let magnitude = square
-            .total()
-            .quotient_root::<T>(cube.clone().total())
-            .widen();
-        T::narrow(if negative { -magnitude } else { magnitude })
+        let magnitude = root(square.total(), cube.clone().total());
+        if negative { -magnitude } else { magnitude }
     };
     match which {
         Some(which) => {
             for &k in which {
-                out[k] = one(k);
+                out(k, one(k));
             }
         }
         None => {
-            for (k, cell) in out.iter_mut().enumerate() {
-                *cell = one(k);
+            for k in 0..len {
+                out(k, one(k));
             }
         }
     }
@@ -649,7 +648,10 @@ fn round_row<T: Output>(
                 *cell = T::narrow(value);
             }
         }
-        Outcome::Exact => exact_slopes(set, parts, None, out),
+        Outcome::Exact => {
+            let mut put = |k: usize, value: f64| out[k] = T::narrow(value);
+            exact_slopes(set, parts, None, root_rounding::<T>(), &mut put);
+        }
         Outcome::Pairs => {
             open.clear();
             for (k, cell) in out.iter_mut().enumerate() {
@@ -660,7 +662,8 @@ fn round_row<T: Output>(
                 }
             }
             if !open.is_empty() {
-                exact_slopes(set, parts, Some(open), out);
+                let mut put = |k: usize, value: f64| out[k] = T::narrow(value);
+                exact_slopes(set, parts, Some(open), root_rounding::<T>(), &mut put);
             }
         }
     }
@@ -963,7 +966,8 @@ mod tests {
                 };
                 let outcome = row_slopes::<false>(&set, true, &mut parts, &mut Columns::Unwanted);
                 let mut exact = vec![0.0f64; width];
-                exact_slopes::<f64>(&set, &parts, None, &mut exact);
+                let mut put = |k: usize, value: f64| exact[k] = value;
+                exact_slopes(&set, &parts, None, root_rounding::<f64>(), &mut put);
                 if outcome != Outcome::Pairs {
                     continue;
                 }
