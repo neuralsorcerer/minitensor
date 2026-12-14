@@ -35,9 +35,9 @@
 //! `f32` after a few dozen steps and `f64` after a few hundred -- and a real
 //! utterance is thousands of steps. The recursion therefore runs on log
 //! probabilities throughout, adding where the definition multiplies and using
-//! [`log_add_exp`] where it adds -- the same one the elementwise `logaddexp`
-//! and the cumulative form use, rather than a third copy. It never forms either
-//! exponential and never subtracts, so nothing cancels.
+//! [`log_add_exp`] where it adds, float64 arithmetic within an ulp or two at
+//! each step. It never forms either exponential and never subtracts, so
+//! nothing cancels.
 //!
 //! The whole computation is in `f64` regardless of the input's dtype. It is
 //! `O(T x S)` per sample against the `O(T x C)` of the layer that produced the

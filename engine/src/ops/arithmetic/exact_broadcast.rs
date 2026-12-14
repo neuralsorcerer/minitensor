@@ -25,12 +25,14 @@
 //! where that cannot say, every term to more limbs in whole numbers -- those
 //! that are rational exactly.
 
-use super::activation::{inverse_wide, log_wide, pow_rational, pow_term, pow_wide, share_pair};
+use super::activation::{
+    inverse_wide, log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power,
+};
 use super::divergence::{Put, ln_pair, rounding, settled_total};
 use super::norm::{hypot_pair, hypot_slope, inverse_root};
-use super::wide::{Wide, exp_neg, log_2_wide};
+use super::wide::Wide;
 use super::{Carried, Element, Output, Total, ratio_settled, two_sum};
-use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, error_of};
+use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of};
 use std::mem::MaybeUninit;
 
 /// For each of `groups` runs of `run` positions, `a` and `b` laid out a run
@@ -428,10 +430,8 @@ fn share_term(x: f64, y: f64, g: f64, natural: bool) -> Term {
 }
 
 /// `1 / (1 + u)`, or where `x` is the smaller `u / (1 + u)`, for `u =
-/// b^-|x - y|`, to `l` limbs: `u` as [`exp_neg`]'s, `|x - y| log 2` its
-/// argument for base two, within some 2^-(64 l - 1) of itself times its
-/// power of two -- under 2^52 -- and past 2^50 apart, where it is below
-/// 2^-(2^50), left out. Then `1 + u` inverted by Newton's iteration.
+/// b^-|x - y|` from [`share_power`], to `l` limbs: `1 + u` inverted by
+/// Newton's iteration.
 fn share_wide(x: f64, y: f64, natural: bool, l: usize) -> Wide {
     let (t, rest) = two_sum(x, -y);
     let m = if t < 0.0 {
@@ -439,14 +439,7 @@ fn share_wide(x: f64, y: f64, natural: bool, l: usize) -> Wide {
     } else {
         Pair(t, rest)
     };
-    let (u, estimate) = if m.0 > 2f64.powi(50) {
-        (Wide::of(0.0), 0.0)
-    } else if natural {
-        (exp_neg(&Wide::pair(m, 0, l), m.0, l), (-m.0).exp())
-    } else {
-        let y = Wide::pair(m, 0, l).times(&log_2_wide(l), l);
-        (exp_neg(&y, m.0 * LN_2.0, l), (-m.0).exp2())
-    };
+    let (u, estimate) = share_power(m, natural, l);
     let sum = Wide::of(1.0).plus(&u, false, l);
     let inverse = inverse_wide(&sum, 1.0 / (1.0 + estimate), l);
     if t > 0.0 {

@@ -2451,11 +2451,23 @@ checked_block_kernel2!(
     atan2_block_avx512,
     atan2_block_avx2
 );
+/// The float32 nearest `log(e^a + e^b)`, for the kernel's lanes in doubt.
+#[cold]
+fn logaddexp_exact(a: f64, b: f64) -> f32 {
+    crate::ops::arithmetic::exact_sum::logaddexp_of::<f32>(a, b, true)
+}
+
+/// The float32 nearest `log2(2^a + 2^b)`, for the kernel's lanes in doubt.
+#[cold]
+fn logaddexp2_exact(a: f64, b: f64) -> f32 {
+    crate::ops::arithmetic::exact_sum::logaddexp_of::<f32>(a, b, false)
+}
+
 log_add_exp_kernel!(
     logaddexp_block,
     1.0,
     1.0,
-    crate::ops::util::log_add_exp,
+    logaddexp_exact,
     logaddexp_block_avx512,
     logaddexp_block_avx2
 );
@@ -2463,7 +2475,7 @@ log_add_exp_kernel!(
     logaddexp2_block,
     std::f64::consts::LN_2,
     LOG2E,
-    crate::ops::binary_math::logaddexp2_f64,
+    logaddexp2_exact,
     logaddexp2_block_avx512,
     logaddexp2_block_avx2
 );

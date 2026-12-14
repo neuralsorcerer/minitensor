@@ -708,7 +708,7 @@ pub fn logaddexp(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     // An integer beside a float32 result is evaluated with it in float64;
     // see `ops::util::widened_pair`.
     if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        return logaddexp(&lhs, &rhs)?.astype(DataType::Float32);
+        return crate::ops::binary_math::logaddexp_widened(&lhs, &rhs);
     }
     if lhs.device() != rhs.device() {
         return Err(MinitensorError::device_mismatch(

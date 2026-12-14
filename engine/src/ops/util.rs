@@ -441,11 +441,10 @@ pub(crate) fn stable_sigmoid_f64(x: f64) -> f64 {
     std::hint::select_unpredictable(x >= 0.0, 1.0, e) / (1.0 + e)
 }
 
-/// `log(exp(a) + exp(b))`, without forming either exponential.
-///
-/// One implementation for every caller that needs it -- the elementwise
-/// `logaddexp`, the CTC forward-backward, and the cumulative form. There were
-/// two before, and they were not equally right.
+/// `log(exp(a) + exp(b))`, without forming either exponential, in float64
+/// arithmetic within an ulp or two: the CTC forward-backward's step. The
+/// elementwise `logaddexp` rounds each value once instead; see
+/// `arithmetic::exact_sum::logaddexp_of`.
 ///
 /// `ln_1p` rather than `ln` of the sum is the whole point. Writing it as
 /// `max + ln(exp(a - max) + exp(b - max))` adds a number near 1 to a tiny one

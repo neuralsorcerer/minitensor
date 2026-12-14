@@ -413,6 +413,108 @@ pub(in crate::ops::arithmetic::exact_sum) fn share_pair(
     two_sum(scale(pair.0), scale(pair.1))
 }
 
+/// `log(e^a + e^b)`, or where not `natural` `log2(2^a + 2^b)`, the value of
+/// `T` nearest it: the larger operand plus `log_b(1 + u)`, `u = b^-m` for
+/// the exact difference `m` -- as a pair times a power of two, as
+/// [`share_pair`] takes it, and its `log1p` a pair, times `log2(e)` for base
+/// two -- the sum settled by a bound; where that cannot say, in whole
+/// numbers. A NaN is NaN, `+inf` takes anything and `-inf` adds nothing.
+/// Equal operands in base two are `a + 1`, rounded once; any other sum is
+/// irrational -- `log(1 + u)` of a positive algebraic `u` -- and never a
+/// float or a halfway point.
+pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
+    if a.is_nan() || b.is_nan() {
+        return T::narrow(f64::NAN);
+    }
+    let (high, low) = if a > b { (a, b) } else { (b, a) };
+    if high.is_infinite() || low == f64::NEG_INFINITY {
+        return T::narrow(high);
+    }
+    if !natural && a == b {
+        let (value, rest) = two_sum(a, 1.0);
+        return T::settle(value, rest, 0.0).unwrap_or(T::narrow(value));
+    }
+    let (d, e) = two_sum(low, -high);
+    let least = 2f64.powi(-1074);
+    // Past these `u` is below 2^-1442, and the sum is `high` within it.
+    let (value, rest, bound) = if -d > if natural { 1000.0 } else { 2200.0 } {
+        (high, 0.0, 2f64.powi(-1400))
+    } else {
+        let (power, k) = if natural {
+            let (p, n) = exp_split::<false>(Pair(d, e));
+            (p, -n)
+        } else {
+            let k = (-d).floor();
+            let (fraction, below) = two_sum(-d - k, -e);
+            let p = exp_pair::<false>(Pair(fraction, below).mul::<false>(LN_2).neg());
+            (p, k as i32)
+        };
+        // `u` scaled down, each part among the subnormals at most half the
+        // least one out, twice; and `log1p` moves it by at most as much.
+        let half = k / 2;
+        let scale = |v: f64| v * power_of_two(-half) * power_of_two(half - k);
+        let tail = ln_1p_pair::<false>(Pair(scale(power.0), scale(power.1)));
+        let tail = if natural {
+            tail
+        } else {
+            tail.mul::<false>(LOG2_E)
+        };
+        let (sum, error) = two_sum(high, tail.0);
+        let (value, rest) = two_sum(sum, error + tail.1);
+        (value, rest, tail.0.abs() * 2f64.powi(-90) + 8.0 * least)
+    };
+    let ordinary = value == 0.0 || value.abs() > 2f64.powi(-960);
+    if ordinary && let Some(settled) = T::settle(value, rest, bound) {
+        return settled;
+    }
+    T::narrow(exact_logaddexp(Pair(d, e), high, natural, rounding::<T>()))
+}
+
+/// [`logaddexp_of`] in whole numbers, rounded by `round`: `high` exactly,
+/// and `log_b(1 + u)` for `u = b^-|d|` from [`share_power`] and
+/// [`log1p_wide`], over `log 2` for base two, at both ends of what it may
+/// lack.
+#[cold]
+#[inline(never)]
+fn exact_logaddexp(d: Pair, high: f64, natural: bool, round: Quotient) -> f64 {
+    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let (u, _) = share_power(d.neg(), natural, l + 1);
+        let mut tail = log1p_wide(&u, l + 1);
+        if !natural {
+            let log_2 = log_2_wide(l + 1);
+            tail = tail.times(&inverse_wide(&log_2, LOG2_E.0, l + 1), l + 1);
+        }
+        put(&tail, &[(1.0, 0)], &[(1.0, 0)]);
+    };
+    settled_total(
+        &[([high, 1.0, 1.0, 1.0], 0)],
+        (&[], &[]),
+        &wides,
+        1.0,
+        round,
+    )
+}
+
+/// `u = b^-m` for `m` at least zero to `l` limbs, `b = e` where `natural`
+/// and two elsewhere, and a float near it: [`exp_neg`]'s, `m log 2` its
+/// argument for base two, within some 2^-(64 l - 1) of itself times its
+/// power of two -- under 2^52 -- and past 2^50, where it is below
+/// 2^-(2^50), nothing.
+pub(in crate::ops::arithmetic::exact_sum) fn share_power(
+    m: Pair,
+    natural: bool,
+    l: usize,
+) -> (Wide, f64) {
+    if m.0 > 2f64.powi(50) {
+        (Wide::of(0.0), 0.0)
+    } else if natural {
+        (exp_neg(&Wide::pair(m, 0, l), m.0, l), (-m.0).exp())
+    } else {
+        let y = Wide::pair(m, 0, l).times(&log_2_wide(l), l);
+        (exp_neg(&y, m.0 * LN_2.0, l), (-m.0).exp2())
+    }
+}
+
 /// [`share_slope`] in whole numbers, rounded by `round`: `u = b^-|t|` from
 /// [`exp_wide`] or [`power_wide`], and the slope at both ends of what it
 /// may lack, the exact value lying between them.

@@ -251,7 +251,7 @@ pub(crate) fn logaddexp_f64(
         lhs.shape(),
         rhs.shape(),
         output_shape,
-        crate::ops::util::log_add_exp,
+        |a, b| crate::ops::arithmetic::exact_sum::logaddexp_of::<f64>(a, b, true),
     )?;
     Ok(TensorData::from_vec::<f64>(
         out,

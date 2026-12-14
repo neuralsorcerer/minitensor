@@ -2705,13 +2705,18 @@ assert row_std.shape == (2, 3)
   and kept their error, an ulp of the larger: `logaddexp(-0.7, -0.69)` was
   some 270 ulps out, and near the zero of the result millions. Those are
   formed again with `exp` and `log1p` carried as pairs of floats, about 2^-100
-  of the operands, and the sum rounded once. A float32 result is the float32
-  nearest its value -- computed in float64, and where the float64 value
-  cannot settle the rounding, formed as the float64 one is -- and a float64
-  one is within an ulp or two; past a cancellation of 2^50, where `b^a + b^b`
-  is one to within the rounding of its operands, within 2^-100 of them.
-  `ctc_loss` adds the same way; `logcumsumexp` carries each whole prefix as
-  pairs and rounds it once, below. The gradients of both are `g` times each
+  of the operands, and the sum rounded once. Each value is the float
+  nearest the exact one: the power `b^-|a - b|` and its `log1p` carried as
+  pairs and the sum settled by a bound, and where the bound cannot say, in
+  whole numbers. Equal operands in base two are `a + 1`, rounded once. A
+  float64 value of the float64 arithmetic alone was within an ulp or two,
+  one in twelve not the nearest. A float32 result is computed in float64,
+  and where that cannot settle the float32 rounding, taken the same exact
+  way; an integer beside a float32 rounds straight to float32 rather than
+  to float64 and again, and so do `atan2`'s, the gradients of all three
+  included. `ctc_loss` adds with the float64 arithmetic, within an ulp or
+  two at each step of its recursion; `logcumsumexp` carries each whole
+  prefix as pairs and rounds it once, below. The gradients of both are `g` times each
   operand's share of the sum, `b^a / (b^a + b^b)`, each the float nearest
   its exact value: from `b^-|a - b|`, the difference exact, carried as a
   pair of floats, or in whole numbers where that cannot settle the

@@ -341,7 +341,13 @@ fn atan2_at<const FMA: bool>(y: f64, x: f64) -> f64 {
 #[cold]
 #[inline(never)]
 pub(crate) fn atan2_value_f32(y: f32, x: f32) -> f32 {
-    let (y, x) = (f64::from(y), f64::from(x));
+    atan2_narrow(f64::from(y), f64::from(x))
+}
+
+/// `atan2(y, x)` of two float64s, the float32 nearest the exact angle: the
+/// float64 one narrowed, unless that lies on a float32 halfway point, where
+/// the whole numbers round to float32 themselves.
+pub(crate) fn atan2_narrow(y: f64, x: f64) -> f32 {
     let wide = atan2_at::<false>(y, x);
     if halfway_f32(wide) {
         return exact_atan2(y, x, nearest_f32) as f32;
@@ -363,18 +369,18 @@ pub(crate) fn atan2_slope_x(y: f64, x: f64, g: f64) -> f64 {
 
 /// [`atan2_slope_y`] of three float32s, rounded once to float32.
 pub(crate) fn atan2_slope_y_f32(y: f32, x: f32, g: f32) -> f32 {
-    atan2_slope_f32(y, x, g, true)
+    atan2_slope_narrow((y.into(), x.into(), g.into()), true)
 }
 
 /// [`atan2_slope_x`] of three float32s, rounded once to float32.
 pub(crate) fn atan2_slope_x_f32(y: f32, x: f32, g: f32) -> f32 {
-    atan2_slope_f32(y, x, g, false)
+    atan2_slope_narrow((y.into(), x.into(), g.into()), false)
 }
 
-/// The float64 product narrowed, unless that lies on a float32 halfway
-/// point, where the exact quotient decides.
-fn atan2_slope_f32(y: f32, x: f32, g: f32, wrt_y: bool) -> f32 {
-    let (y, x, g) = (f64::from(y), f64::from(x), f64::from(g));
+/// [`atan2_slope_y`], or [`atan2_slope_x`] where not `wrt_y`, rounded once
+/// to float32: the float64 product narrowed, unless that lies on a float32
+/// halfway point, where the exact quotient decides.
+pub(crate) fn atan2_slope_narrow((y, x, g): (f64, f64, f64), wrt_y: bool) -> f32 {
     let wide = atan2_slope(y, x, g, wrt_y);
     if halfway_f32(wide) {
         return exact_atan2_slope(y, x, g, wrt_y, nearest_f32) as f32;
@@ -1544,8 +1550,8 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
-pub(super) use power::{log_wide, pow_rational, pow_term, pow_wide, share_pair};
-pub(crate) use power::{share_slope, xlogy_of};
+pub(super) use power::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
+pub(crate) use power::{logaddexp_of, share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
 const FRAC_2_SQRT_PI: Pair = Pair(std::f64::consts::FRAC_2_SQRT_PI, 1.533_545_961_316_588e-17);
