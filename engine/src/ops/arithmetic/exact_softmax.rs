@@ -36,7 +36,7 @@ use super::regression::in_range;
 use super::wide::{Wide, exp_wide, quotient, scaled_exp};
 use super::{Element, Output, Total, power_of_two, product_of, two_sum};
 use crate::ops::arithmetic::extended::{
-    LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu,
+    LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu, ln_1p_pair,
 };
 
 /// Below this difference from a slice's largest entry, its exponential is
@@ -80,6 +80,192 @@ pub(super) fn scaled_rest(d: &[(f64, f64)], top: Option<usize>) -> (Pair, f64) {
     }
     let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
     (rest, rest.0 * relative + far as f64 * 2f64.powi(-864))
+}
+
+/// The sum of `exp(z - m)` over `z` but its entry at `skip`, each from the
+/// exact difference as a pair within 2^-98 of itself; and how many were left
+/// out of it for lying past `FAR`, below `2^-864` each. An entry of `-inf`
+/// has no share, and is neither.
+pub(crate) fn exp_rest(z: &[f64], m: f64, skip: Option<usize>) -> (Pair, usize) {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+    fn fused(z: &[f64], m: f64, skip: Option<usize>) -> (Pair, usize) {
+        rest_lanes::<true>(z, m, skip)
+    }
+    if !cfg!(target_arch = "x86_64") || super::fused() {
+        // SAFETY: the CPU has avx2 and fma, or the target a fused
+        // multiply-add of its own.
+        #[allow(unused_unsafe)]
+        unsafe {
+            fused(z, m, skip)
+        }
+    } else {
+        rest_lanes::<false>(z, m, skip)
+    }
+}
+
+/// [`exp_rest`], [`WIDTH`] exponentials side by side.
+#[inline(always)]
+fn rest_lanes<const FMA: bool>(z: &[f64], m: f64, skip: Option<usize>) -> (Pair, usize) {
+    let mut sums = Pairs::of(|_| Pair(0.0, 0.0));
+    let mut far = 0;
+    for (index, block) in z.chunks(WIDTH).enumerate() {
+        let d = |lane: usize| block.get(lane).map_or((0.0, 0.0), |&x| two_sum(x, -m));
+        let near = |lane: usize| d(lane).0 >= FAR && Some(index * WIDTH + lane) != skip;
+        let argument = |lane: usize| {
+            let (high, low) = if near(lane) { d(lane) } else { (0.0, 0.0) };
+            Pair(high, low)
+        };
+        let values = if block.len() == WIDTH {
+            exp_lanes::<FMA>(Pairs::of(argument))
+        } else {
+            Pairs::of(|lane| exp_pair::<FMA>(argument(lane)))
+        };
+        sums = sums.add(Pairs::of(|lane| {
+            if lane < block.len() && near(lane) {
+                values.lane(lane)
+            } else {
+                Pair(0.0, 0.0)
+            }
+        }));
+        far += (block.iter().enumerate())
+            .filter(|&(lane, &x)| x != f64::NEG_INFINITY && d(lane).0 < FAR)
+            .count();
+    }
+    let lane = |k: usize| sums.lane(k);
+    let halves = [0, 2, 4, 6].map(|k| lane(k).add(lane(k + 1)));
+    (halves[0].add(halves[1]).add(halves[2].add(halves[3])), far)
+}
+
+/// `log(sum(exp(z)))` of a slice whose largest entry `m` is finite, the first
+/// of them at `top`, from `R`, the sum of the others' exponentials
+/// `exp(z - m)` that [`exp_rest`] gives, `far` of them left out of it:
+/// `m + log1p(R)`, the value of `T` nearest it. Where pairs leave which that
+/// is in doubt, it is taken again as [`exact_logsumexp`] takes it.
+pub(crate) fn logsumexp_value<T: Output>(
+    z: &[f64],
+    m: f64,
+    top: Option<usize>,
+    (rest, far): (Pair, usize),
+) -> T {
+    if rest.0 == 0.0 && far == 0 {
+        // The largest entry's own term alone, `m + log 1`.
+        return T::narrow(m + 0.0);
+    }
+    let offset = if !cfg!(target_arch = "x86_64") || super::fused() {
+        ln_1p_pair::<true>(rest)
+    } else {
+        ln_1p_pair::<false>(rest)
+    };
+    // `R` within 2^-95 of itself and what the far terms add, which move
+    // `log1p(R)` by less than they move `R`; and `log1p(R)` within 2^-95 of
+    // that.
+    let relative = 2f64.powi(-95) + z.len() as f64 * 2f64.powi(-103);
+    let slack = rest.0 * relative + far as f64 * 2f64.powi(-864) + offset.0 * 2f64.powi(-95);
+    let sum = Pair(m, 0.0).add(offset);
+    let (value, low) = two_sum(sum.0, sum.1);
+    settle::<T>(value, low, slack + value.abs() * 2f64.powi(-104))
+        .unwrap_or_else(|| T::narrow(exact_logsumexp(Width::of::<T>(), z, m, top, (rest, far))))
+}
+
+/// [`logsumexp_value`] where pairs leave the value in doubt. Where `R` lies
+/// below `2^-700` and `m` below `2^-600`, `log1p(R)` is `R` to within `R^2`,
+/// and `m + R` is taken at `2^SCALE` times itself with every term, as
+/// [`scaled_rest`] gives `R`. Otherwise, or where that leaves it in doubt
+/// too, in whole numbers: at each level `R` at either end of what its
+/// exponentials may lack, its `log1p` within 2^-(64 l - 96) of itself, and
+/// `m` plus that at both ends, between which the exact value lies, as it
+/// grows with `R`. Past the last level, the value at the exponentials
+/// themselves.
+#[cold]
+#[inline(never)]
+fn exact_logsumexp(
+    width: Width,
+    z: &[f64],
+    m: f64,
+    top: Option<usize>,
+    (rest, far): (Pair, usize),
+) -> f64 {
+    let mut d = Vec::with_capacity(z.len());
+    differences(z, m, &mut d);
+    if far > 0 && rest.0 < 2f64.powi(-700) && m.abs() < 2f64.powi(-600) {
+        let (scaled_sum, slack) = scaled_rest(&d, top);
+        if m == 0.0 && scaled_sum.0 == 0.0 {
+            // Every other term below `2^-1800`: above zero, and nearer it
+            // than to any value of either type.
+            return 0.0;
+        }
+        let (sum, carry) = two_sum(scaled(m, SCALE), scaled_sum.0);
+        let error = carry + scaled_sum.1;
+        let total = super::Carried {
+            sum,
+            error,
+            slack: slack + scaled_sum.0 * 2f64.powi(-699) + error.abs() * 2f64.powi(-52),
+        };
+        let one = super::Carried {
+            sum: 1.0,
+            error: 0.0,
+            slack: 0.0,
+        };
+        // Below a zero, `m` and `R` may cancel past what the bound tells
+        // apart, and a sign that is not settled is left to the whole numbers.
+        let signed = sum.abs() > 1.01 * total.slack + error.abs();
+        let settled = if !signed {
+            None
+        } else if width.single {
+            super::quotient_at::<f32>(total, one, SCALE).map(f64::from)
+        } else {
+            super::quotient_at::<f64>(total, one, SCALE)
+        };
+        if let Some(value) = settled {
+            return value;
+        }
+    }
+    let others: Vec<usize> = (0..d.len())
+        .filter(|&j| Some(j) != top && d[j].0 != f64::NEG_INFINITY)
+        .collect();
+    let one = Total::of_scaled(&[([1.0, 1.0, 1.0, 1.0], 0)]);
+    for level in 0..=LIMBS.len() {
+        let l = if level == 0 { 3 } else { LIMBS[level - 1] };
+        let floor = if level == 0 {
+            -200
+        } else {
+            -(64 * l as i64 + 40)
+        };
+        // `R` at its two ends and at the exponentials themselves.
+        let mut sides: [Vec<([f64; 4], i32)>; 3] = Default::default();
+        for &j in &others {
+            let (value, reach) = term(d[j], level, floor);
+            let [low, high, middle] = &mut sides;
+            for terms in [&mut *low, &mut *high, &mut *middle] {
+                push(terms, &value, 1.0, 0);
+            }
+            if let Some(reach) = reach {
+                push(low, &value, -1.0, reach);
+                push(high, &value, 1.0, reach);
+            }
+        }
+        let reach = 96 - 64 * l as i64;
+        let [low, high, middle] = sides.map(|terms| {
+            let (_, limbs, least) = Total::of_scaled(&terms).difference();
+            log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
+        });
+        let value = |log: &Wide, side: f64| {
+            let mut terms: Vec<_> = (log.parts(1.0, 0))
+                .chain(log.parts(side, reach).filter(|_| side != 0.0))
+                .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
+                .collect();
+            terms.push(([m, 1.0, 1.0, 1.0], 0));
+            width.round(Total::of_scaled(&terms), one.clone())
+        };
+        if level == LIMBS.len() {
+            return value(&middle, 0.0);
+        }
+        let below = value(&low, -1.0);
+        if below.to_bits() == value(&high, 1.0).to_bits() {
+            return below;
+        }
+    }
+    unreachable!("the last level returns")
 }
 
 /// `softmax`'s gradient in its input `z`, against the incoming gradient `g`,

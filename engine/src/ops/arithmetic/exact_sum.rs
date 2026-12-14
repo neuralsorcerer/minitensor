@@ -129,7 +129,8 @@ mod wide;
 #[path = "exact_softmax.rs"]
 mod softmax;
 pub(crate) use self::softmax::{
-    dense_entropy_slopes, softmax_row_values, softmax_slopes, softmax_values,
+    dense_entropy_slopes, exp_rest, logsumexp_value, softmax_row_values, softmax_slopes,
+    softmax_values,
 };
 
 #[path = "exact_standard.rs"]

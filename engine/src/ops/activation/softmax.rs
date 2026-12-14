@@ -57,6 +57,9 @@ pub(crate) trait ShiftedExp: Float {
     /// A float64 result rounded to this type, once.
     fn narrow(value: f64) -> Self;
 
+    /// The values themselves, where they are float64.
+    fn as_wide(values: &[Self]) -> Option<&[f64]>;
+
     /// Whether a total of this type's terms carries each addition's error: a
     /// float64 softmax's total is every probability's denominator, and its
     /// error is theirs, where a float32 one's is 29 bits below the rounding
@@ -138,6 +141,10 @@ impl ShiftedExp for f32 {
         value as f32
     }
 
+    fn as_wide(_: &[f32]) -> Option<&[f64]> {
+        None
+    }
+
     const CARRIES: bool = false;
 }
 
@@ -164,6 +171,10 @@ impl ShiftedExp for f64 {
     #[inline(always)]
     fn narrow(value: f64) -> f64 {
         value
+    }
+
+    fn as_wide(values: &[f64]) -> Option<&[f64]> {
+        Some(values)
     }
 
     const CARRIES: bool = true;

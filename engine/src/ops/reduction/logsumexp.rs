@@ -11,6 +11,8 @@ use crate::autograd::LogSumExpBackward;
 use crate::autograd::NanMeanBackward;
 use crate::autograd::ProdBackward;
 use crate::ops::activation::{EXP_GROUP, ShiftedExp, exp_columns_into, lanes_to_columns};
+use crate::ops::arithmetic::exact_sum::{exp_rest, logsumexp_value};
+use crate::ops::arithmetic::extended::Pair;
 use crate::ops::map::{par_map_indexed, par_out_chunks};
 use crate::ops::util::check_dim;
 use crate::ops::util::{RUN_SUM_CHUNK, accumulating_dtype, pairwise_fold, pairwise_fold_vectors};
@@ -296,10 +298,14 @@ fn logsumexp_fused_single_axis(tensor: &Tensor, axis: usize, keepdim: bool) -> R
 
 /// [`logsumexp_fused_single_axis`] over any set of axes: several are moved
 /// behind the rest and flattened into one, which holds each slice's terms in
-/// one contiguous run.
+/// one contiguous run -- and so is a float64 axis with others behind it, as
+/// [`lse_run`] takes a float64 run's exponentials as pairs.
 fn fused_logsumexp(tensor: &Tensor, dims: &[usize], keepdim: bool) -> Result<Tensor> {
-    if let [axis] = dims {
-        return logsumexp_fused_single_axis(tensor, *axis, keepdim);
+    let sizes = tensor.shape().dims();
+    if let [axis] = *dims
+        && (tensor.dtype() != DataType::Float64 || sizes[axis + 1..].iter().all(|&s| s == 1))
+    {
+        return logsumexp_fused_single_axis(tensor, axis, keepdim);
     }
     let (flat, _) = moved_behind(tensor, dims)?;
     let value = logsumexp_fused_single_axis(&flat, flat.ndim() - 1, false)?;
@@ -409,7 +415,10 @@ fn nan_max<T: num_traits::Float>(a: T, b: T) -> T {
 }
 
 /// Log-sum-exp of one contiguous run: every last-axis reduction, one output
-/// at a time.
+/// at a time, and every float64 one. The value is the float nearest the
+/// exact one: float32's from a float64 sum where a bound on its error settles
+/// that, and float64's, or float32's where it does not, from the
+/// exponentials as pairs; see `exact_sum::logsumexp_value`.
 ///
 /// [`lse_columns`] would do this as a one-column slab, but it sizes its
 /// buffers to a group of rows and folds them back to columns, which a row of
@@ -523,29 +532,49 @@ fn lse_run<T: ShiftedExp + Send + Sync>(run: &[T], spread: bool) -> T {
     // `log1p(2e-9)`, and the logarithm of the whole total gave 0 in float32.
     // See `ExpTotal`.
     let at = crate::ops::activation::first_position(run, top);
+    let skip = |index: usize| {
+        at.and_then(|at| at.checked_sub(index * RUN_SUM_CHUNK))
+            .filter(|&s| s < RUN_SUM_CHUNK)
+    };
+    let m = top.wide();
+    if let Some(values) = T::as_wide(run) {
+        // Float64: every exponential a pair, from the exact difference, and
+        // `m + log1p(R)` settled from their sum `R`; see
+        // `exact_sum::logsumexp_value`. Formed in float64, the logarithm and
+        // its sum with `m` rounded twice, and the terms' own roundings came
+        // to an ulp of the value.
+        let rest = pairwise_fold(
+            over_chunks(chunks, spread, &|index| {
+                let span = index * RUN_SUM_CHUNK..((index + 1) * RUN_SUM_CHUNK).min(values.len());
+                exp_rest(&values[span], m, skip(index))
+            }),
+            (Pair(0.0, 0.0), 0),
+            |a, b| (a.0.add(b.0), a.1 + b.1),
+        );
+        return T::narrow(logsumexp_value::<f64>(values, m, at, rest));
+    }
     let rest = pairwise_fold(
         over_chunks(chunks, spread, &|index| {
-            let skip = at.and_then(|at| at.checked_sub(index * RUN_SUM_CHUNK));
-            chunk_sum(chunk(index), top, skip.filter(|&s| s < RUN_SUM_CHUNK))
+            chunk_sum(chunk(index), top, skip(index))
         }),
         0.0,
         |a, b| a + b,
     );
     let log_total = crate::ops::activation::log1p_of_rest(rest);
-    let value = top.wide() + log_total;
-    if lse_settled::<T>(value, log_total) {
+    let value = m + log_total;
+    if lse_settled(value, log_total) {
         T::narrow(value)
     } else {
         let values: Vec<f64> = run.iter().map(|v| v.wide()).collect();
-        T::narrow(exact_logsumexp(&values, top.wide()))
+        let rest = exp_rest(&values, m, at);
+        T::narrow(f64::from(logsumexp_value::<f32>(&values, m, at, rest)))
     }
 }
 
-/// Whether a log-sum-exp's float64 `value` -- the maximum plus the logarithm
-/// of the total, `log_total` -- stands: for float64, where it has not
-/// cancelled, the sum at least the logarithm it was formed from; for float32,
-/// where its rounding is settled, the value moved either way by a bound on its
-/// error rounding the same way.
+/// Whether a float32 log-sum-exp's float64 `value` -- the maximum plus the
+/// logarithm of the total, `log_total` -- stands: where its rounding is
+/// settled, the value moved either way by a bound on its error rounding the
+/// same way, to the same bits, so that a zero's sign is settled too.
 ///
 /// A float32 total is a blocked float64 sum, a few hundred additions in a
 /// chain at most, so within 2^-44 of itself; the bound is twice that, and the
@@ -553,48 +582,11 @@ fn lse_run<T: ShiftedExp + Send + Sync>(run: &[T], spread: bool) -> T {
 /// smaller than the logarithm the bound is a larger share of it, but a float32
 /// value is in doubt only near a point where its rounding changes.
 #[inline]
-fn lse_settled<T: ShiftedExp>(value: f64, log_total: f64) -> bool {
-    if T::CARRIES {
-        value.is_nan() || value.abs() >= log_total
-    } else {
-        const TOTAL: f64 = 1.0 / 8_796_093_022_208.0; // 2^-43
-        const VALUE: f64 = 1.0 / 4_503_599_627_370_496.0; // 2^-52
-        let bound = log_total * TOTAL + value.abs() * VALUE;
-        value.is_nan() || (value - bound) as f32 == (value + bound) as f32
-    }
-}
-
-/// `log(sum(exp(x)))` of a slice whose float64 value did not stand -- see
-/// [`lse_settled`] -- formed again with every term `exp(x - top)` carried as
-/// a pair of floats, the logarithm of their total too, and its sum with `top`
-/// rounded once; see `arithmetic::extended`. `top` is the slice's maximum,
-/// finite.
-///
-/// The sum of log-probabilities' exponentials is one, less what rounding them
-/// left, and its logarithm the size of that rounding: float64 terms put an ulp
-/// of the logarithm of the largest into it, and a float64 `logsumexp` of
-/// normalised log-probabilities was hundreds of millions of ulps out.
-#[cold]
-fn exact_logsumexp(values: &[f64], top: f64) -> f64 {
-    use crate::ops::arithmetic::extended::{self, Pair};
-    use crate::ops::arithmetic::rounded_once::two_sum;
-    #[inline(always)]
-    fn body<const FMA: bool>(values: &[f64], top: f64) -> f64 {
-        // The total less one, so a total near one keeps its small part; the
-        // maximum's own term is one exactly. A term below `exp(-700)` is
-        // below anything the sum with `top` can hold.
-        let mut excess = Pair(-1.0, 0.0);
-        for &v in values {
-            let (d, e) = two_sum(v, -top);
-            if d >= -700.0 {
-                excess = excess.add(extended::exp::<FMA>(Pair(d, e)));
-            }
-        }
-        let l = extended::ln_1p::<FMA>(excess);
-        let (sum, error) = two_sum(top, l.0);
-        sum + (error + l.1)
-    }
-    extended::fused!(body(values: &[f64], top: f64) -> f64)
+fn lse_settled(value: f64, log_total: f64) -> bool {
+    const TOTAL: f64 = 1.0 / 8_796_093_022_208.0; // 2^-43
+    const VALUE: f64 = 1.0 / 4_503_599_627_370_496.0; // 2^-52
+    let bound = log_total * TOTAL + value.abs() * VALUE;
+    value.is_nan() || ((value - bound) as f32).to_bits() == ((value + bound) as f32).to_bits()
 }
 
 /// Log-sum-exp down each column of a row-major `(rows, cols)` slab; a single
@@ -677,8 +669,9 @@ fn lse_columns<T: ShiftedExp + Send + Sync>(slab: &[T], cols: usize, spread: boo
     );
 
     // The logarithm of each total split as `ExpTotal` splits it, so a total
-    // near one keeps its small part; a column whose value does not stand is
-    // formed again from its terms as pairs.
+    // near one keeps its small part; a column whose value does not stand, and
+    // a float64 one, which [`fused_logsumexp`] gives runs instead, is formed
+    // again from its terms as a run.
     maxima
         .iter()
         .zip(&totals)
@@ -689,16 +682,11 @@ fn lse_columns<T: ShiftedExp + Send + Sync>(slab: &[T], cols: usize, spread: boo
             }
             let log_total = t.ln();
             let value = m.wide() + log_total;
-            if lse_settled::<T>(value, log_total) {
+            if !T::CARRIES && lse_settled(value, log_total) {
                 T::narrow(value)
             } else {
-                let column: Vec<f64> = slab
-                    .iter()
-                    .skip(c)
-                    .step_by(cols)
-                    .map(|v| v.wide())
-                    .collect();
-                T::narrow(exact_logsumexp(&column, m.wide()))
+                let column: Vec<T> = slab.iter().skip(c).step_by(cols).copied().collect();
+                lse_run(&column, false)
             }
         })
         .collect()

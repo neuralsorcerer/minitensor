@@ -2573,15 +2573,19 @@ assert row_std.shape == (2, 3)
   prediction away, and the float32 log-probability of the logits
   `[20, 0 x 999]` came out 7% off -- and `cross_entropy` with it, which is
   now the float32 nearest its value too. `logsumexp` is `max + log1p(rest)`
-  the same way, so `logsumexp([0, -20])` is `2.06e-9` rather than 0; a
-  float32 one is the float32 nearest its value and a float64 one within an
-  ulp. Where the total is near one -- log-probabilities, whose exponentials
-  total one less what rounding them left -- the logarithm is many times
-  smaller than the maximum it is added to, and float64 terms put an ulp of
-  that into it: a float64 `logsumexp` of normalised log-probabilities was
-  hundreds of millions of ulps out. Such a sum, and a float32 one whose
-  float64 value cannot settle its rounding, is formed again with every term
-  carried as a pair of floats, as `logaddexp` is. A `logsumexp` takes this
+  the same way, so `logsumexp([0, -20])` is `2.06e-9` rather than 0, and it
+  is the float nearest its value, float32 and float64 alike. A float32 one
+  is formed in float64 and kept where a bound on its error settles its
+  rounding; a float64 one, and a float32 one the bound leaves in doubt, from
+  every exponential as a pair of floats, as `logaddexp` is, and where those
+  leave it in doubt, in whole numbers. Formed in float64, a float64 value
+  rounded its logarithm and then its sum with the maximum, and was an ulp
+  out for one slice in sixty of spread-out logits; where the total is near
+  one -- log-probabilities, whose exponentials total one less what rounding
+  them left -- the logarithm is many times smaller than the maximum it is
+  added to, and float64 terms put an ulp of that into it: a float64
+  `logsumexp` of normalised log-probabilities was hundreds of millions of
+  ulps out. A `logsumexp` takes this
   value over one axis or several, with a gradient wanted or not -- composed
   from `sub`, `exp` and `sum` in the input's dtype, the tracked one was
   1e16 ulps out on normalised log-probabilities -- and its gradient is the
