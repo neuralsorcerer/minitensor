@@ -93,7 +93,7 @@ pub(crate) use self::margin::{
 
 #[path = "exact_adam.rs"]
 mod adam;
-pub(crate) use self::adam::{AdamStep, adam_parameter};
+pub(crate) use self::adam::{AdaptiveStep, Scale, adaptive};
 
 #[path = "exact_lp.rs"]
 mod lp;

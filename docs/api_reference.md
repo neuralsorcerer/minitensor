@@ -4614,6 +4614,28 @@ hyperparameter at float32 first -- `1 - 0.9` as `0.10000002` -- and AdamW's
 decay and step rounded the parameter twice: a fifth of each step's values
 were not the nearest float.
 
+`Adagrad`, `Adamax` and `RMSprop` do the same, `g' = grad + weight_decay *
+param`:
+
+```text
+Adagrad   sum   = sum + g' ** 2
+          param = param - lr / (1 + (t - 1) * lr_decay) * g' / (sqrt(sum) + eps)
+Adamax    m     = beta1 * m + (1 - beta1) * g'
+          u     = max(beta2 * u, abs(g'))         (each side rounded once)
+          param = param - lr / (1 - beta1 ** t) * m / (u + eps)
+RMSprop   v     = alpha * v + (1 - alpha) * g' ** 2
+          c     = alpha * c + (1 - alpha) * g'    (centered)
+          buf   = momentum * buf + g' / (sqrt(v - c ** 2) + eps)
+          param = param - lr * buf                (with momentum)
+          param = param - lr * g' / (sqrt(v - c ** 2) + eps)
+```
+
+each line the float nearest its exact value in the values stored before
+it, the centered variance's difference taken exactly. Written out in the
+dtype, a centered variance that all but cancelled was its own roundings.
+`NAdam`, `RAdam` and `Adadelta` still take each operation in the
+parameter's dtype, a float32 parameter's hyperparameters at float32.
+
 `Lion` and `Rprop` store the nearest floats too. Lion's update direction is
 the sign of the exact `beta1 * m + (1 - beta1) * grad`, and its parameter
 and momentum are each a short sum of products rounded once; each Rprop step

@@ -7,12 +7,14 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, step_each_parameter};
+use super::utils::{
+    fixed_state_update, load_param_buffers, moment, save_param_buffers, step_each_parameter,
+};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
-    ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Scale, adaptive},
     tensor::Tensor,
 };
 use rustc_hash::FxHashMap;
@@ -153,65 +155,23 @@ impl Adagrad {
             }
         });
 
-        // The step count is already incremented for this step, so `step_count`
-        // is 1 on the first update and the decay factor starts at exactly `lr`.
-        let decayed_lr = lr / (1.0 + (self.step_count.saturating_sub(1) as f64) * self.lr_decay);
-
-        macro_rules! adagrad_arm {
-            ($ty:ty, $read:ident, $write:ident, $lr:expr, $eps:expr, $wd:expr) => {{
-                let (lr, eps, wd): ($ty, $ty, $ty) = ($lr, $eps, $wd);
-                let p = param.data_mut().$write().unwrap();
-                let g = grad.data().$read().unwrap();
-                let sum = state_sum.data_mut().$write().unwrap();
-                let len = p.len();
-
-                let step_chunk = |p: &mut [$ty], g: &[$ty], sum: &mut [$ty]| {
-                    for i in 0..p.len() {
-                        let p_i = &mut p[i];
-                        let g_val = g[i] + wd * *p_i;
-                        sum[i] += g_val * g_val;
-                        *p_i -= lr * g_val / (sum[i].sqrt() + eps);
-                    }
-                };
-
-                // Below the threshold rayon's split overhead dwarfs the
-                // arithmetic, so stay on the calling thread.
-                if len < PAR_THRESHOLD {
-                    step_chunk(p, g, sum);
-                } else {
-                    par_param_update(p, g, &mut [sum], PAR_CHUNK, &|p, g, state| {
-                        let [sum] = state else {
-                            unreachable!("one state buffer")
-                        };
-                        step_chunk(p, g, sum)
-                    });
-                }
-            }};
-        }
-
-        match param.dtype() {
-            crate::tensor::DataType::Float32 => adagrad_arm!(
-                f32,
-                as_f32_slice,
-                as_f32_slice_mut,
-                decayed_lr as f32,
-                self.epsilon as f32,
-                weight_decay as f32
-            ),
-            crate::tensor::DataType::Float64 => adagrad_arm!(
-                f64,
-                as_f64_slice,
-                as_f64_slice_mut,
-                decayed_lr,
-                self.epsilon,
-                weight_decay
-            ),
-            _ => {
-                return Err(crate::error::MinitensorError::invalid_operation(
-                    "Adagrad requires floating point parameters",
-                ));
-            }
-        }
+        // The step count is already incremented for this step, so the decay
+        // counts `step_count - 1` steps and starts at exactly `lr`.
+        let steps = self.step_count.saturating_sub(1) as f64;
+        let scales = (Scale::Decay(steps, self.lr_decay), Scale::One);
+        let step = AdaptiveStep::new(lr, self.epsilon, true, scales);
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given: the sum `s + g'^2`
+        // for `g' = g + wd p`, and `p - lr g' / ((1 + k decay) (sqrt(s) +
+        // eps))` from it; see `utils::moment` and `exact_sum::adaptive`.
+        // Written out in the dtype, a float32 parameter took each coefficient
+        // at float32 and every operation rounded.
+        fixed_state_update!("Adagrad", param, grad, [state_sum], [], |p, g, i, [sum]| {
+            let (x, d) = (p[i].wide(), g[i].wide());
+            let gradient = (d, weight_decay, x);
+            sum[i] = moment::<_, false>((1.0, (1.0, 0.0)), sum[i].wide(), gradient, true);
+            p[i] = adaptive(&[[1.0, x, 1.0]], gradient, (sum[i].wide(), 0.0), &step);
+        })?;
 
         Ok(())
     }

@@ -7,12 +7,12 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, settled, step_each_parameter};
+use super::utils::{load_param_buffers, moment, save_param_buffers, step_each_parameter};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
-    ops::arithmetic::exact_sum::{AdamStep, Element, Output, Term, adam_parameter},
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Output, Scale, adaptive},
     ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
     tensor::Tensor,
 };
@@ -213,19 +213,17 @@ impl Adam {
         } else {
             (weight_decay, 0.0)
         };
-        let moments = Moments::new(self.beta1, self.beta2, coupled);
-        let step = AdamStep::new(
-            (lr, self.epsilon, decay),
-            (self.beta1, self.beta2),
-            self.step_count as u64,
-        );
+        let moments = Moments::new(self.beta1, self.beta2, coupled, (lr, decay));
+        let t = self.step_count as f64;
+        let scales = (Scale::Bias(self.beta1, t), Scale::Bias(self.beta2, t));
+        let step = AdaptiveStep::new(lr, self.epsilon, true, scales);
         let setting = (moments, step);
 
         fn run<T: Element + Output>(
             p: &mut [T],
             g: &[T],
             mut state: Vec<&mut [T]>,
-            setting: &(Moments, AdamStep),
+            setting: &(Moments, AdaptiveStep),
         ) {
             let chunk = |p: &mut [T], g: &[T], state: &mut [&mut [T]]| {
                 let (moments, rest) = state.split_at_mut(2);
@@ -270,9 +268,10 @@ impl Adam {
     }
 }
 
-/// Adam's moment coefficients, read as given: `β1`, `β2`, `1 - β1` and
-/// `1 - β2` as two-sums' pairs, which hold them exactly, and the weight
-/// decay added to the gradient -- zero where it is decoupled.
+/// Adam's coefficients, read as given: `β1`, `β2`, `1 - β1` and `1 - β2` as
+/// two-sums' pairs, which hold them exactly, the weight decay added to the
+/// gradient -- zero where it is decoupled -- and the learning rate with the
+/// decoupled decay.
 #[derive(Clone, Copy)]
 struct Moments {
     beta1: f64,
@@ -280,10 +279,12 @@ struct Moments {
     rest1: (f64, f64),
     rest2: (f64, f64),
     coupled: f64,
+    lr: f64,
+    decay: f64,
 }
 
 impl Moments {
-    fn new(beta1: f64, beta2: f64, coupled: f64) -> Self {
+    fn new(beta1: f64, beta2: f64, coupled: f64, (lr, decay): (f64, f64)) -> Self {
         use crate::ops::arithmetic::rounded_once::two_sum;
         Self {
             beta1,
@@ -291,6 +292,8 @@ impl Moments {
             rest1: two_sum(1.0, -beta1),
             rest2: two_sum(1.0, -beta2),
             coupled,
+            lr,
+            decay,
         }
     }
 }
@@ -302,7 +305,7 @@ fn adam_slices<T: Element + Output>(
     p: &mut [T],
     g: &[T],
     state: (&mut [T], &mut [T], Option<&mut [T]>),
-    setting: &(Moments, AdamStep),
+    setting: &(Moments, AdaptiveStep),
 ) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -311,7 +314,7 @@ fn adam_slices<T: Element + Output>(
             p: &mut [T],
             g: &[T],
             state: (&mut [T], &mut [T], Option<&mut [T]>),
-            setting: &(Moments, AdamStep),
+            setting: &(Moments, AdaptiveStep),
         ) {
             adam_elements::<T, true>(p, g, state, setting);
         }
@@ -339,25 +342,20 @@ fn adam_slices<T: Element + Output>(
 /// decoupled weight decay. The moments are short sums of products rounded
 /// once (see `exact_sum::terms_lane`), `w p` split exactly into a pair in
 /// `g'^2`; the parameter is settled from pairs (see
-/// `exact_sum::adam_parameter`). Written out in the dtype, every operation
+/// `exact_sum::adaptive`). Written out in the dtype, every operation
 /// rounded, a float32 parameter taking every coefficient at float32 first,
 /// and AdamW's decay and step were two roundings of the parameter.
 fn adam_elements<T: Element + Output, const FMA: bool>(
     p: &mut [T],
     g: &[T],
     (m, v, mut largest): (&mut [T], &mut [T], Option<&mut [T]>),
-    (k, step): &(Moments, AdamStep),
+    (k, step): &(Moments, AdaptiveStep),
 ) {
-    let ((a1, b1), (a2, b2)) = (k.rest1, k.rest2);
     for i in 0..p.len() {
         let (x, d) = (p[i].wide(), g[i].wide());
-        let (first, second) = if k.coupled == 0.0 {
-            let first = [[k.beta1, m[i].wide(), 1.0], [a1, d, 1.0], [b1, d, 1.0]];
-            let second = [[k.beta2, v[i].wide(), 1.0], [a2, d, d], [b2, d, d]];
-            (settled::<T, FMA>(&first), settled::<T, FMA>(&second))
-        } else {
-            coupled::<T, FMA>(k, (x, d), (m[i].wide(), v[i].wide()))
-        };
+        let gradient = (d, k.coupled, x);
+        let first: T = moment::<T, FMA>((k.beta1, k.rest1), m[i].wide(), gradient, false);
+        let second: T = moment::<T, FMA>((k.beta2, k.rest2), v[i].wide(), gradient, true);
         m[i] = first;
         v[i] = second;
         let below = match largest.as_deref_mut() {
@@ -369,44 +367,17 @@ fn adam_elements<T: Element + Output, const FMA: bool>(
             }
             None => second,
         };
-        p[i] = adam_parameter::<T>(x, first.widen(), below.widen(), step);
+        // `p - lr λ p`, with no term at all for a decay of zero, less the
+        // step; see `exact_sum::adaptive`.
+        let shrink = [[1.0, x, 1.0], [-k.lr, k.decay, x]];
+        let kept = if k.decay == 0.0 { 1 } else { 2 };
+        p[i] = adaptive::<T>(
+            &shrink[..kept],
+            (first.widen(), 0.0, 0.0),
+            (below.widen(), 0.0),
+            step,
+        );
     }
-}
-
-/// The new moments with a coupled weight decay `w`, `g' = d + h + l` for
-/// `w x = h + l` split exactly, `g'^2` multiplied out over its three parts.
-#[inline(never)]
-fn coupled<T: Output, const FMA: bool>(
-    k: &Moments,
-    (x, d): (f64, f64),
-    (m, v): (f64, f64),
-) -> (T, T) {
-    use crate::ops::arithmetic::rounded_once::product_error;
-    let ((a1, b1), (a2, b2)) = (k.rest1, k.rest2);
-    let w = k.coupled;
-    let h = w * x;
-    let l = product_error(w, x, h);
-    let first: [Term; 5] = [
-        [k.beta1, m, 1.0],
-        [a1, d, 1.0],
-        [b1, d, 1.0],
-        [a1, w, x],
-        [b1, w, x],
-    ];
-    let mut second: [Term; 13] = [[0.0; 3]; 13];
-    second[0] = [k.beta2, v, 1.0];
-    for (n, c) in [a2, b2].into_iter().enumerate() {
-        let at = 1 + 6 * n;
-        second[at..at + 6].copy_from_slice(&[
-            [c, d, d],
-            [c, h, h],
-            [c, l, l],
-            [2.0 * c, d, h],
-            [2.0 * c, d, l],
-            [2.0 * c, h, l],
-        ]);
-    }
-    (settled::<T, FMA>(&first), settled::<T, FMA>(&second))
 }
 
 /// Decoupled Adam optimizer (AdamW)

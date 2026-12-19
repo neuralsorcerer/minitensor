@@ -7,11 +7,13 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, step_each_parameter};
+use super::utils::{load_param_buffers, moment, save_param_buffers, settled, step_each_parameter};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Scale, adaptive},
+    ops::arithmetic::rounded_once::two_sum,
     ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
     tensor::Tensor,
 };
@@ -184,6 +186,20 @@ impl RMSprop {
         // Perform RMSprop update directly
         check_param_grad_match(param, grad)?;
 
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given: the averages of
+        // `g'^2` and `g'` for `g' = g + wd p`, each rounded once, and the step
+        // `g' / (sqrt(v - a^2) + eps)` into the momentum buffer or `lr` of it
+        // into the parameter, the variance's difference taken exactly; see
+        // `utils::moment` and `exact_sum::adaptive`. Written out in the
+        // dtype, a float32 parameter took each coefficient at float32, every
+        // operation rounded, and a centered variance that all but cancelled
+        // was its roundings.
+        let (alpha, momentum) = (self.alpha, self.momentum);
+        let rest = two_sum(1.0, -alpha);
+        let into_buffer = AdaptiveStep::new(-1.0, self.epsilon, true, (Scale::One, Scale::One));
+        let into_parameter = AdaptiveStep::new(lr, self.epsilon, true, (Scale::One, Scale::One));
+
         /// One dtype arm. The four state combinations (momentum buffer and/or
         /// centering average) used to be four near-identical rayon pipelines
         /// per dtype — eight copies of the same recurrence. They collapse into
@@ -191,11 +207,7 @@ impl RMSprop {
         /// the chunk loop stays on the calling thread for small parameters,
         /// where rayon's split overhead dwarfs the arithmetic.
         macro_rules! rmsprop_arm {
-            ($ty:ty, $read:ident, $write:ident, $lr:expr, $alpha:expr, $mom:expr, $eps:expr,
-             $wd:expr) => {{
-                let (lr, alpha, momentum, eps, wd): ($ty, $ty, $ty, $ty, $ty) =
-                    ($lr, $alpha, $mom, $eps, $wd);
-                let one_minus_alpha = 1.0 - alpha;
+            ($ty:ty, $read:ident, $write:ident) => {{
                 let p = param.data_mut().$write().unwrap();
                 let g = grad.data().$read().unwrap();
                 let sq = square_avg.data_mut().$write().unwrap();
@@ -209,25 +221,30 @@ impl RMSprop {
                                   mut mb: Option<&mut [$ty]>,
                                   mut ga: Option<&mut [$ty]>| {
                     for i in 0..p.len() {
-                        let p_i = &mut p[i];
-                        let g_val = g[i] + wd * *p_i;
-                        sq[i] = alpha * sq[i] + one_minus_alpha * g_val * g_val;
+                        let (x, d) = (p[i].wide(), g[i].wide());
+                        let gradient = (d, weight_decay, x);
+                        let square = (alpha, rest);
+                        sq[i] = moment::<$ty, false>(square, sq[i].wide(), gradient, true);
                         // Centered RMSprop divides by the running *variance*:
                         // mean of squares minus the square of the mean.
-                        let variance = match ga.as_deref_mut() {
+                        let mean = match ga.as_deref_mut() {
                             Some(ga) => {
-                                ga[i] = alpha * ga[i] + one_minus_alpha * g_val;
-                                sq[i] - ga[i] * ga[i]
+                                ga[i] = moment::<$ty, false>(square, ga[i].wide(), gradient, false);
+                                ga[i].wide()
                             }
-                            None => sq[i],
+                            None => 0.0,
                         };
-                        let denom = variance.sqrt() + eps;
+                        let below = (sq[i].wide(), mean);
                         match mb.as_deref_mut() {
                             Some(mb) => {
-                                mb[i] = momentum * mb[i] + g_val / denom;
-                                *p_i -= lr * mb[i];
+                                let kept = [[momentum, mb[i].wide(), 1.0]];
+                                mb[i] = adaptive(&kept, gradient, below, &into_buffer);
+                                let terms = [[1.0, x, 1.0], [-lr, mb[i].wide(), 1.0]];
+                                p[i] = settled::<$ty, false>(&terms);
                             }
-                            None => *p_i -= lr * g_val / denom,
+                            None => {
+                                p[i] = adaptive(&[[1.0, x, 1.0]], gradient, below, &into_parameter)
+                            }
                         }
                     }
                 };
@@ -262,26 +279,8 @@ impl RMSprop {
         }
 
         match param.dtype() {
-            crate::tensor::DataType::Float32 => rmsprop_arm!(
-                f32,
-                as_f32_slice,
-                as_f32_slice_mut,
-                lr as f32,
-                self.alpha as f32,
-                self.momentum as f32,
-                self.epsilon as f32,
-                weight_decay as f32
-            ),
-            crate::tensor::DataType::Float64 => rmsprop_arm!(
-                f64,
-                as_f64_slice,
-                as_f64_slice_mut,
-                lr,
-                self.alpha,
-                self.momentum,
-                self.epsilon,
-                weight_decay
-            ),
+            crate::tensor::DataType::Float32 => rmsprop_arm!(f32, as_f32_slice, as_f32_slice_mut),
+            crate::tensor::DataType::Float64 => rmsprop_arm!(f64, as_f64_slice, as_f64_slice_mut),
             _ => {
                 return Err(crate::error::MinitensorError::invalid_operation(
                     "RMSprop only supports float32/float64 tensors",

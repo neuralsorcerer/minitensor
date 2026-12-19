@@ -461,6 +461,54 @@ fn unsettled<T: crate::ops::arithmetic::exact_sum::Output, const FMA: bool>(
     crate::ops::arithmetic::exact_sum::terms_rounded::<T, FMA>(terms)
 }
 
+/// `β s + (1 - β) g'` -- or `g'^2` where `squared` -- rounded once to `T`, for
+/// a stored `s`, the gradient with its weight decay `g' = d + w x`, and
+/// `1 - β` as a two-sum's pair that holds it exactly: an adaptive optimizer's
+/// running moment. `w x` is split exactly into `h + l` and `g'^2` multiplied
+/// out over the three parts; a decay of zero has no terms at all.
+#[inline(always)]
+pub(crate) fn moment<T, const FMA: bool>(
+    (beta, rest): (f64, (f64, f64)),
+    s: f64,
+    (d, w, x): (f64, f64, f64),
+    squared: bool,
+) -> T
+where
+    T: crate::ops::arithmetic::exact_sum::Output,
+{
+    use crate::ops::arithmetic::exact_sum::Term;
+    let mut terms: [Term; 13] = [[0.0; 3]; 13];
+    terms[0] = [beta, s, 1.0];
+    let mut len = 1;
+    let (h, l) = if w == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let h = w * x;
+        (
+            h,
+            crate::ops::arithmetic::rounded_once::product_error(w, x, h),
+        )
+    };
+    for c in [rest.0, rest.1] {
+        let parts: &[Term] = match (squared, w == 0.0) {
+            (false, true) => &[[c, d, 1.0]],
+            (false, false) => &[[c, d, 1.0], [c, w, x]],
+            (true, true) => &[[c, d, d]],
+            (true, false) => &[
+                [c, d, d],
+                [c, h, h],
+                [c, l, l],
+                [2.0 * c, d, h],
+                [2.0 * c, d, l],
+                [2.0 * c, h, l],
+            ],
+        };
+        terms[len..len + parts.len()].copy_from_slice(parts);
+        len += parts.len();
+    }
+    settled::<T, FMA>(&terms[..len])
+}
+
 /// `x c` rounded once to `T`, for a stored `x` and a float64 `c` read as it
 /// was given: the float64 product and its exact error, settled as a pair.
 /// A float32 step size times `1.2` took the float32 `1.2000000477` and

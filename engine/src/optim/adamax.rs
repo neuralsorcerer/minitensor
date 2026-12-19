@@ -8,10 +8,17 @@ use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
 use super::utils::{
-    fixed_state_update, load_param_buffers, save_param_buffers, step_each_parameter,
+    fixed_state_update, load_param_buffers, moment, product, save_param_buffers, settled,
+    step_each_parameter,
 };
 use crate::serialization::OptimizerState;
-use crate::{autograd::TensorId, error::Result, tensor::Tensor};
+use crate::{
+    autograd::TensorId,
+    error::Result,
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Scale, adaptive},
+    ops::arithmetic::rounded_once::two_sum,
+    tensor::Tensor,
+};
 use rustc_hash::FxHashMap;
 
 /// Adamax: Adam with the second moment measured by the infinity norm.
@@ -124,42 +131,46 @@ impl Adamax {
         let exp_avg = self.exp_avg.entry(param_id).or_insert_with(zeros);
         let exp_inf = self.exp_inf.entry(param_id).or_insert_with(zeros);
 
-        // The one bias correction Adamax needs, folded into the step size so
-        // the element loop does no work that is the same for every element.
-        let bias_correction = 1.0 - self.beta1.powi(self.step_count as i32);
-        let corrected_lr = lr / bias_correction;
-
-        fixed_state_update!(
-            "Adamax",
-            param,
-            grad,
-            [exp_avg, exp_inf],
-            [
-                lr = corrected_lr,
-                beta1 = self.beta1,
-                beta2 = self.beta2,
-                eps = self.epsilon,
-                wd = weight_decay
-            ],
-            |p, g, i, [avg, inf]| {
-                let value = &mut p[i];
-                let gradient = g[i] + wd * *value;
-                avg[i] = beta1 * avg[i] + (1.0 - beta1) * gradient;
-                // The infinity norm: whichever is larger, the decayed running
-                // maximum or this gradient's magnitude. `max` here also keeps
-                // a NaN gradient from silently becoming the denominator, since
-                // a comparison against NaN is false and the running value
-                // wins.
-                let decayed = beta2 * inf[i];
-                let magnitude = gradient.abs();
-                inf[i] = if magnitude > decayed {
-                    magnitude
-                } else {
-                    decayed
-                };
-                *value -= lr * avg[i] / (inf[i] + eps);
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given: the moment and
+        // the infinity norm each rounded once, and `p - lr m / ((1 - β1^t) (u
+        // + eps))` from them; see `utils::moment` and `exact_sum::adaptive`.
+        // Written out in the dtype, a float32 parameter took each coefficient
+        // at float32 and every operation rounded.
+        let (beta1, beta2) = (self.beta1, self.beta2);
+        let rest = two_sum(1.0, -beta1);
+        let scales = (Scale::Bias(beta1, self.step_count as f64), Scale::One);
+        let step = AdaptiveStep::new(lr, self.epsilon, false, scales);
+        fixed_state_update!("Adamax", param, grad, [exp_avg, exp_inf], [], |p,
+                                                                            g,
+                                                                            i,
+                                                                            [
+            avg,
+            inf,
+        ]| {
+            let (x, d) = (p[i].wide(), g[i].wide());
+            let gradient = (d, weight_decay, x);
+            avg[i] = moment::<_, false>((beta1, rest), avg[i].wide(), gradient, false);
+            // The infinity norm: whichever is larger, the decayed running
+            // maximum or this gradient's magnitude, each rounded once --
+            // which rounding, monotone, leaves the larger's nearest float.
+            // A comparison against NaN is false, so a NaN gradient leaves
+            // the running value, rather than silently becoming the
+            // denominator. A decay of zero adds no term at all.
+            let decayed = product(inf[i], beta2);
+            let mut magnitude = g[i];
+            if weight_decay != 0.0 {
+                magnitude = settled::<_, false>(&[[1.0, d, 1.0], [weight_decay, x, 1.0]]);
             }
-        )
+            let magnitude = magnitude.abs();
+            inf[i] = if magnitude > decayed {
+                magnitude
+            } else {
+                decayed
+            };
+            let state = (avg[i].wide(), 0.0, 0.0);
+            p[i] = adaptive(&[[1.0, x, 1.0]], state, (inf[i].wide(), 0.0), &step);
+        })
     }
 }
 
