@@ -439,6 +439,44 @@ where
     Ok(())
 }
 
+/// A short sum of products rounded once to `T`: the lane's value where its
+/// bound settles it, and otherwise [`unsettled`]'s, kept out of line so that
+/// an optimizer's loop around the lane stays small.
+#[inline(always)]
+pub(crate) fn settled<T: crate::ops::arithmetic::exact_sum::Output, const FMA: bool>(
+    terms: &[crate::ops::arithmetic::exact_sum::Term],
+) -> T {
+    match crate::ops::arithmetic::exact_sum::terms_lane::<T, FMA>(terms) {
+        (value, true) => value,
+        _ => unsettled::<T, FMA>(terms),
+    }
+}
+
+/// [`settled`] where the lane's bound does not settle it.
+#[cold]
+#[inline(never)]
+fn unsettled<T: crate::ops::arithmetic::exact_sum::Output, const FMA: bool>(
+    terms: &[crate::ops::arithmetic::exact_sum::Term],
+) -> T {
+    crate::ops::arithmetic::exact_sum::terms_rounded::<T, FMA>(terms)
+}
+
+/// `x c` rounded once to `T`, for a stored `x` and a float64 `c` read as it
+/// was given: the float64 product and its exact error, settled as a pair.
+/// A float32 step size times `1.2` took the float32 `1.2000000477` and
+/// rounded at float32.
+pub(crate) fn product<T>(x: T, c: f64) -> T
+where
+    T: crate::ops::arithmetic::exact_sum::Element + crate::ops::arithmetic::exact_sum::Output,
+{
+    let (x, high) = (x.wide(), x.wide() * c);
+    let low = crate::ops::arithmetic::rounded_once::product_error(x, c, high);
+    if !low.is_finite() {
+        return T::narrow(high);
+    }
+    T::settle(high, low, 0.0).unwrap_or_else(|| T::narrow(high))
+}
+
 /// One float width's arm of [`fixed_state_update!`]. Not called directly.
 ///
 /// Split out only because a macro cannot easily expand a nested `macro_rules!`

@@ -8,7 +8,7 @@ use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
 use super::utils::{
-    fixed_state_update, load_param_buffers, save_param_buffers, step_each_parameter,
+    fixed_state_update, load_param_buffers, product, save_param_buffers, step_each_parameter,
 };
 use crate::serialization::OptimizerState;
 use crate::{autograd::TensorId, error::Result, tensor::Tensor};
@@ -149,28 +149,28 @@ impl Rprop {
             buffer
         });
 
+        // The factors as given; see `utils::product`.
+        let (grow, shrink) = (self.eta_plus, self.eta_minus);
         fixed_state_update!(
             "Rprop",
             param,
             grad,
             [prev_grad, step_size],
-            [
-                eta_plus = self.eta_plus,
-                eta_minus = self.eta_minus,
-                step_min = self.step_min,
-                step_max = self.step_max
-            ],
+            [step_min = self.step_min, step_max = self.step_max],
             |p, g, i, [previous, size]| {
                 let agreement = g[i] * previous[i];
                 // A gradient that kept its direction earns a longer step; one
                 // that reversed means the last step overshot, so the step is
                 // shortened and *not taken* -- and the gradient is forgotten,
                 // so the step after it cannot count the same reversal twice.
+                // Each new size the float nearest the exact product clamped
+                // to the bounds as the dtype holds them, which rounding,
+                // monotone, leaves the nearest to the exact clamp.
                 let gradient = if agreement > 0.0 {
-                    size[i] = (size[i] * eta_plus).min(step_max);
+                    size[i] = product(size[i], grow).min(step_max);
                     g[i]
                 } else if agreement < 0.0 {
-                    size[i] = (size[i] * eta_minus).max(step_min);
+                    size[i] = product(size[i], shrink).max(step_min);
                     0.0
                 } else {
                     // Exactly zero: either the first step, or a gradient that

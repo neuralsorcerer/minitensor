@@ -4614,6 +4614,14 @@ hyperparameter at float32 first -- `1 - 0.9` as `0.10000002` -- and AdamW's
 decay and step rounded the parameter twice: a fifth of each step's values
 were not the nearest float.
 
+`Lion` and `Rprop` store the nearest floats too. Lion's update direction is
+the sign of the exact `beta1 * m + (1 - beta1) * grad`, and its parameter
+and momentum are each a short sum of products rounded once; each Rprop step
+size is the float nearest the exact product with `eta_plus` or `eta_minus`
+as given, clamped to the step bounds as the dtype holds them. Written out in
+the dtype, a float32 parameter took each at float32 -- `eta_plus=1.2` as
+`1.2000000477` -- and Lion's direction was the sign of a rounded sum.
+
 `NAdam` (Dozat, 2016) is Adam with Nesterov momentum: the step uses the momentum
 the *next* iterate will carry rather than the current one, so it begins
 decelerating before overshooting rather than after. Its momentum coefficient is

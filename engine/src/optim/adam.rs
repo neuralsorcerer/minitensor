@@ -7,14 +7,12 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, step_each_parameter};
+use super::utils::{load_param_buffers, save_param_buffers, settled, step_each_parameter};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
-    ops::arithmetic::exact_sum::{
-        AdamStep, Element, Output, Term, adam_parameter, terms_lane, terms_rounded,
-    },
+    ops::arithmetic::exact_sum::{AdamStep, Element, Output, Term, adam_parameter},
     ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
     tensor::Tensor,
 };
@@ -373,24 +371,6 @@ fn adam_elements<T: Element + Output, const FMA: bool>(
         };
         p[i] = adam_parameter::<T>(x, first.widen(), below.widen(), step);
     }
-}
-
-/// A short sum of products rounded once: the lane's value where its bound
-/// settles it, and otherwise [`unsettled`]'s, kept out of the loop so that
-/// the lane's code stays small.
-#[inline(always)]
-fn settled<T: Output, const FMA: bool>(terms: &[Term]) -> T {
-    match terms_lane::<T, FMA>(terms) {
-        (value, true) => value,
-        _ => unsettled::<T, FMA>(terms),
-    }
-}
-
-/// [`settled`] where the lane's bound does not settle it.
-#[cold]
-#[inline(never)]
-fn unsettled<T: Output, const FMA: bool>(terms: &[Term]) -> T {
-    terms_rounded::<T, FMA>(terms)
 }
 
 /// The new moments with a coupled weight decay `w`, `g' = d + h + l` for

@@ -7,11 +7,13 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, step_each_parameter};
+use super::utils::{load_param_buffers, save_param_buffers, settled, step_each_parameter};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
+    ops::arithmetic::exact_sum::{Element, Output, terms_sign},
+    ops::arithmetic::rounded_once::two_sum,
     ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
     tensor::Tensor,
 };
@@ -49,39 +51,6 @@ pub struct Lion {
     step_count: usize,
     /// Gradient clipping configuration.
     gradient_clipping: GradientClipping,
-}
-
-/// The direction of the update: `1`, `-1`, `0` for a zero, and NaN for NaN.
-///
-/// NaN has no direction, and answering zero for it hid a diverged gradient
-/// for good: the NaN stays in the momentum, so every later update direction
-/// is NaN too, and a zero there froze the parameter where it stood while every
-/// other optimizer here would have shown the NaN. Carried through, the
-/// parameter reports it.
-#[inline(always)]
-fn sign_f32(x: f32) -> f32 {
-    if x > 0.0 {
-        1.0
-    } else if x < 0.0 {
-        -1.0
-    } else if x == 0.0 {
-        0.0
-    } else {
-        x
-    }
-}
-
-#[inline(always)]
-fn sign_f64(x: f64) -> f64 {
-    if x > 0.0 {
-        1.0
-    } else if x < 0.0 {
-        -1.0
-    } else if x == 0.0 {
-        0.0
-    } else {
-        x
-    }
 }
 
 impl Lion {
@@ -153,71 +122,89 @@ impl Lion {
         });
 
         check_param_grad_match(param, grad)?;
-
-        let beta1 = self.beta1;
-        let beta2 = self.beta2;
-
-        /// One dtype arm. The math lives in a single chunk closure; the chunk
-        /// loop stays on the calling thread for small parameters, where
-        /// rayon's split overhead dwarfs the arithmetic, and fans out only
-        /// above `PAR_THRESHOLD`.
-        macro_rules! lion_arm {
-            ($ty:ty, $read:ident, $write:ident, $sign:ident, $lr:expr, $b1:expr, $b2:expr,
-             $wd:expr) => {{
-                let (lr, beta1, beta2, wd): ($ty, $ty, $ty, $ty) = ($lr, $b1, $b2, $wd);
-                let p = param.data_mut().$write().unwrap();
-                let g = grad.data().$read().unwrap();
-                let m_buf = m.data_mut().$write().unwrap();
-                let step_chunk = |p: &mut [$ty], g: &[$ty], m: &mut [$ty]| {
-                    for ((p_i, &g_i), m_i) in p.iter_mut().zip(g.iter()).zip(m.iter_mut()) {
-                        let m_old = *m_i;
-                        let update = $sign(beta1 * m_old + (1.0 - beta1) * g_i);
-                        *p_i -= lr * (update + wd * *p_i);
-                        *m_i = beta2 * m_old + (1.0 - beta2) * g_i;
-                    }
+        let step = LionStep {
+            lr,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            rest1: two_sum(1.0, -self.beta1),
+            rest2: two_sum(1.0, -self.beta2),
+            decay: weight_decay,
+        };
+        fn run<T: Element + Output>(p: &mut [T], g: &[T], m: &mut [T], step: &LionStep) {
+            let chunk = |p: &mut [T], g: &[T], state: &mut [&mut [T]]| {
+                let [m] = state else {
+                    unreachable!("one state buffer")
                 };
-                if p.len() < PAR_THRESHOLD {
-                    step_chunk(p, g, m_buf);
-                } else {
-                    par_param_update(p, g, &mut [m_buf], PAR_CHUNK, &|p, g, state| {
-                        let [m] = state else {
-                            unreachable!("one state buffer")
-                        };
-                        step_chunk(p, g, m)
-                    });
-                }
+                lion_elements(p, g, m, step);
+            };
+            let mut state = [m];
+            if p.len() < PAR_THRESHOLD {
+                chunk(p, g, &mut state);
+            } else {
+                par_param_update(p, g, &mut state, PAR_CHUNK, &chunk);
+            }
+        }
+        let unreadable = || {
+            crate::error::MinitensorError::invalid_operation(
+                "Lion only supports float32/float64 tensors",
+            )
+        };
+        macro_rules! arm {
+            ($read:ident, $write:ident) => {{
+                let m = m.data_mut().$write().ok_or_else(unreadable)?;
+                let g = grad.data().$read().ok_or_else(unreadable)?;
+                let p = param.data_mut().$write().ok_or_else(unreadable)?;
+                run(p, g, m, &step);
             }};
         }
-
         match param.dtype() {
-            crate::tensor::DataType::Float32 => lion_arm!(
-                f32,
-                as_f32_slice,
-                as_f32_slice_mut,
-                sign_f32,
-                lr as f32,
-                beta1 as f32,
-                beta2 as f32,
-                weight_decay as f32
-            ),
-            crate::tensor::DataType::Float64 => lion_arm!(
-                f64,
-                as_f64_slice,
-                as_f64_slice_mut,
-                sign_f64,
-                lr,
-                beta1,
-                beta2,
-                weight_decay
-            ),
-            _ => {
-                return Err(crate::error::MinitensorError::invalid_operation(
-                    "Lion only supports float32/float64 tensors",
-                ));
-            }
+            crate::tensor::DataType::Float32 => arm!(as_f32_slice, as_f32_slice_mut),
+            crate::tensor::DataType::Float64 => arm!(as_f64_slice, as_f64_slice_mut),
+            _ => return Err(unreadable()),
         }
 
         Ok(())
+    }
+}
+
+/// Lion's coefficients, read as given: `1 - β1` and `1 - β2` as two-sums'
+/// pairs, which hold them exactly, and the decoupled weight decay.
+struct LionStep {
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    rest1: (f64, f64),
+    rest2: (f64, f64),
+    decay: f64,
+}
+
+/// One Lion step over a parameter's elements, each new value the float
+/// nearest its exact formula in the values stored before it:
+///
+/// ```text
+/// p' = p - lr (sign(β1 m + (1 - β1) g) + λ p)
+/// m' = β2 m + (1 - β2) g
+/// ```
+///
+/// the sign that of the exact sum (see `exact_sum::terms_sign`), and each
+/// new value a short sum of products rounded once. Written out in the dtype,
+/// a float32 parameter took every coefficient at float32, the sign was that
+/// of a rounded sum, and each step rounded. A weight decay of zero has no
+/// term at all, so an infinite parameter stays infinite rather than meeting
+/// `0 * inf`. A NaN has no direction, and its sign is NaN, carried into the
+/// parameter: answering zero for it hid a diverged gradient for good, the NaN
+/// staying in the momentum while the parameter froze where it stood.
+fn lion_elements<T: Element + Output>(p: &mut [T], g: &[T], m: &mut [T], k: &LionStep) {
+    let ((a1, b1), (a2, b2)) = (k.rest1, k.rest2);
+    for i in 0..p.len() {
+        let (x, d, old) = (p[i].wide(), g[i].wide(), m[i].wide());
+        let sign = terms_sign::<false>(&[[k.beta1, old, 1.0], [a1, d, 1.0], [b1, d, 1.0]]);
+        p[i] = if k.decay == 0.0 {
+            settled::<T, false>(&[[1.0, x, 1.0], [-k.lr, sign, 1.0]])
+        } else {
+            settled::<T, false>(&[[1.0, x, 1.0], [-k.lr, sign, 1.0], [-k.lr, k.decay, x]])
+        };
+        m[i] = settled::<T, false>(&[[k.beta2, old, 1.0], [a2, d, 1.0], [b2, d, 1.0]]);
     }
 }
 

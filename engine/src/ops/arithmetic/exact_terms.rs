@@ -186,6 +186,39 @@ fn pair_lane<T: Output, const FMA: bool>(terms: &[Term]) -> (T, bool) {
     )
 }
 
+/// The sign of the exact sum of the products of `terms`: one of either sign,
+/// zero for a sum that is exactly zero, and where a factor is not finite the
+/// plain float64 sum's -- NaN for a NaN, or for infinities of both signs.
+/// From pairs where their bound places the sum's sign, and otherwise in
+/// whole numbers.
+pub(crate) fn terms_sign<const FMA: bool>(terms: &[Term]) -> f64 {
+    let sign = |x: f64| {
+        if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            x * 0.0
+        }
+    };
+    let sum = pair_sum::<FMA>(terms);
+    if !sum.finite {
+        return sign(sum.plain);
+    }
+    if sum.zeros {
+        return 0.0;
+    }
+    if sum.ordinary && sum.signed() {
+        return sign(sum.value);
+    }
+    let products: Vec<(f64, f64, f64)> = terms.iter().map(|&[a, b, c]| (a, b, c)).collect();
+    match super::softmax::sign(&Total::of_terms(&products)) {
+        Some(true) => -1.0,
+        Some(false) => 1.0,
+        None => 0.0,
+    }
+}
+
 /// The value of `T` nearest the exact sum of the products of `terms`, all
 /// finite, in whole numbers: `+0` for a sum that cancels. Terms that are
 /// all zeros do not come here; the lanes settle those.
