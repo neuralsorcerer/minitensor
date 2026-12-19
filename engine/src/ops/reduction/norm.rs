@@ -10,7 +10,7 @@ use crate::{
     error::{MinitensorError, Result},
     ops::{
         activation, arithmetic,
-        map::{EXPENSIVE_PAR_THRESHOLD, PAR_CHUNK, PAR_THRESHOLD, par_out_chunks, unary_map},
+        map::{par_out_chunks, unary_map},
         reduction,
     },
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -77,67 +77,6 @@ fn reduce_extremum(tensor: &Tensor, dims: &[usize], is_max: bool) -> Result<Tens
     Ok(acc)
 }
 
-/// Replace scale factors that cannot be divided by with ones.
-///
-/// The scale is the largest magnitude in a slice, and it is used both to divide
-/// the slice and to multiply the result back up. Two values leave it unusable:
-///
-/// * Zero, meaning a slice of all zeros. Dividing by one instead leaves
-///   `0 / 1 = 0` and the norm still comes out zero, without the `0 / 0` the raw
-///   scale would produce.
-/// * Infinity, meaning the slice contains one. Dividing by it gave `inf / inf`
-///   for that element and `finite / inf = 0` for the rest, so the norm of a
-///   slice holding an infinity came back NaN where `inf` is the right answer.
-///   With a scale of one the accumulation runs unscaled, `inf` survives the
-///   sum and the root, and the final multiply by one keeps it -- while a NaN
-///   elsewhere in the slice still poisons the sum and wins.
-///
-/// Neither substitution weakens the overflow guard, which only ever mattered
-/// for a finite scale: every `|x| <= m` gives `|x / m| <= 1`.
-fn unusable_scales_to_ones(tensor: &Tensor) -> Result<Tensor> {
-    let data = match tensor.dtype() {
-        DataType::Float32 => {
-            let src = tensor.data().as_f32_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f32 slice from scale")
-            })?;
-            TensorData::from_vec::<f32>(
-                unary_map(
-                    src,
-                    |v: f32| if v == 0.0 || v.is_infinite() { 1.0 } else { v },
-                ),
-                DataType::Float32,
-                tensor.device(),
-            )
-        }
-        DataType::Float64 => {
-            let src = tensor.data().as_f64_slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get f64 slice from scale")
-            })?;
-            TensorData::from_vec::<f64>(
-                unary_map(
-                    src,
-                    |v: f64| if v == 0.0 || v.is_infinite() { 1.0 } else { v },
-                ),
-                DataType::Float64,
-                tensor.device(),
-            )
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "norm requires floating point tensors",
-            ));
-        }
-    };
-
-    Ok(Tensor::new(
-        Arc::new(data),
-        tensor.shape().clone(),
-        tensor.dtype(),
-        tensor.device(),
-        false,
-    ))
-}
-
 /// The largest magnitude along `dims`, without materialising `|x|`.
 ///
 /// `max|x|` is `max(max(x), -min(x))`, and both reductions read the input
@@ -149,133 +88,6 @@ fn abs_max_over(tensor: &Tensor, dims: &[usize]) -> Result<Tensor> {
     let highest = reduce_extremum(tensor, dims, true)?;
     let lowest = reduce_extremum(tensor, dims, false)?;
     crate::ops::minmax::maximum(&highest, &arithmetic::neg(&lowest)?)
-}
-
-/// How `scale` broadcasts back over the input it was reduced from.
-enum ScaleLayout {
-    /// Every axis reduced, so the scale is one value for the whole tensor.
-    Scalar,
-    /// One axis reduced: input position `(o, i, r)` divides by `scale[o, r]`.
-    Axis { dim_size: usize, inner: usize },
-}
-
-/// Build `|x / scale|^p` in one pass and one allocation.
-///
-/// This is `abs` -> `div` -> `powf` collapsed into a single kernel. Those were
-/// three full-size temporaries, and on a 4096x1024 f32 tensor the allocations
-/// cost more than the arithmetic they carried: `norm(2, dim=1)` took 8.88 ms,
-/// and the identical code took 3.63 ms with glibc told to keep large blocks
-/// resident instead of returning their pages. One buffer per call is recycled
-/// between calls; three overlapping ones are not.
-///
-/// Only the two layouts whose index arithmetic is cheap are handled here, which
-/// between them cover `norm(x)` and `norm(x, dim)`; [`norm`] keeps the general
-/// composition for a reduction over some other subset of the axes.
-///
-/// The small-integer exponents match the fast paths in
-/// [`crate::ops::activation::pow`] exactly -- repeated multiplication, not
-/// `powf` -- so which route a norm takes cannot change the value it returns.
-fn scaled_powers(input: &Tensor, scale: &Tensor, p: f64, dims: &[usize]) -> Result<Option<Tensor>> {
-    let shape = input.shape().dims();
-    let layout = if dims.len() == shape.len() {
-        ScaleLayout::Scalar
-    } else if dims.len() == 1 {
-        let d = dims[0];
-        ScaleLayout::Axis {
-            dim_size: shape[d],
-            inner: shape[d + 1..].iter().product::<usize>(),
-        }
-    } else {
-        return Ok(None);
-    };
-
-    macro_rules! build {
-        ($ty:ty, $slice:ident, $from_vec:ident) => {{
-            let src = input.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get input slice for norm")
-            })?;
-            let scales = scale.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get scale slice for norm")
-            })?;
-            let mut out = vec![<$ty>::default(); src.len()];
-
-            // `$power` is chosen once, outside the loops, so the exponent never
-            // costs a branch per element.
-            macro_rules! fill {
-                ($power:expr, $threshold:expr) => {{
-                    let power = $power;
-                    match layout {
-                        ScaleLayout::Scalar => {
-                            let s = scales[0];
-                            let run = |base: usize, chunk: &mut [$ty]| {
-                                for (k, slot) in chunk.iter_mut().enumerate() {
-                                    *slot = power(src[base + k].abs() / s);
-                                }
-                            };
-                            if src.len() < $threshold {
-                                run(0, &mut out);
-                            } else {
-                                par_out_chunks(&mut out, PAR_CHUNK.max(1), &run);
-                            }
-                        }
-                        ScaleLayout::Axis { dim_size, inner } => {
-                            let block = dim_size * inner;
-                            let run = |first: usize, chunk: &mut [$ty]| {
-                                let o = first / block;
-                                let base = o * block;
-                                for i in 0..dim_size {
-                                    let row = i * inner;
-                                    for r in 0..inner {
-                                        let s = scales[o * inner + r];
-                                        chunk[row + r] = power(src[base + row + r].abs() / s);
-                                    }
-                                }
-                            };
-                            if src.len() < $threshold {
-                                out.chunks_mut(block)
-                                    .enumerate()
-                                    .for_each(|(o, chunk)| run(o * block, chunk));
-                            } else {
-                                par_out_chunks(&mut out, block, &run);
-                            }
-                        }
-                    }
-                }};
-            }
-
-            let exponent = p as $ty;
-            if exponent == 2.0 {
-                fill!(|v: $ty| v * v, PAR_THRESHOLD)
-            } else if exponent == 1.0 {
-                fill!(|v: $ty| v, PAR_THRESHOLD)
-            } else if exponent == 3.0 {
-                fill!(|v: $ty| v * v * v, PAR_THRESHOLD)
-            } else {
-                // `powf` is a transcendental, so it repays parallelism far
-                // sooner than the multiply-only exponents do.
-                fill!(move |v: $ty| v.powf(exponent), EXPENSIVE_PAR_THRESHOLD)
-            }
-            TensorData::$from_vec(out, input.device())
-        }};
-    }
-
-    let data = match input.dtype() {
-        DataType::Float32 => build!(f32, as_f32_slice, from_vec_f32),
-        DataType::Float64 => build!(f64, as_f64_slice, from_vec_f64),
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "norm requires floating point tensors",
-            ));
-        }
-    };
-
-    Ok(Some(Tensor::new(
-        Arc::new(data),
-        input.shape().clone(),
-        input.dtype(),
-        input.device(),
-        false,
-    )))
 }
 
 /// Count the non-zero entries along `dims`, as a float tensor of the same dtype.
@@ -404,6 +216,15 @@ pub(crate) fn euclidean_norm_gradient(
     grad: &Tensor,
     dims: &[usize],
 ) -> Result<Tensor> {
+    let (source, len, order) = runs_over(input, dims)?;
+    let slopes = super::distance_impl::norm_slope_rows(&source, None, 0.0, grad, len, false)?;
+    moved_back(slopes, order)
+}
+
+/// `input` with the axes in `dims` moved behind the rest and contiguous, so
+/// that each slice over them is a run; the runs' length; and the order the
+/// axes were put in, where that moved any.
+fn runs_over(input: &Tensor, dims: &[usize]) -> Result<(Tensor, usize, Option<Vec<usize>>)> {
     let shape = input.shape().dims();
     let order: Vec<usize> = (0..shape.len())
         .filter(|d| !dims.contains(d))
@@ -417,15 +238,128 @@ pub(crate) fn euclidean_norm_gradient(
     }
     .contiguous()?;
     let len = dims.iter().map(|&d| shape[d]).product();
-    let slopes = super::distance_impl::norm_slope_rows(&source, None, 0.0, grad, len, false)?;
-    if !moved {
-        return Ok(slopes);
-    }
+    Ok((source, len, moved.then_some(order)))
+}
+
+/// A tensor laid out as [`runs_over`] laid its input, its axes put back.
+fn moved_back(tensor: Tensor, order: Option<Vec<usize>>) -> Result<Tensor> {
+    let Some(order) = order else {
+        return Ok(tensor);
+    };
     let mut back = vec![0isize; order.len()];
     for (place, &axis) in order.iter().enumerate() {
         back[axis] = place as isize;
     }
-    slopes.permute(back)?.contiguous()
+    tensor.permute(back)?.contiguous()
+}
+
+/// The p-norm over `dims` of a float tensor for a finite order other than 0,
+/// 1 and 2, each the float nearest the exact `(Σ |x|^p)^(1 / p)` of its
+/// slice; see `arithmetic::exact_sum::lp_norm`. The slices are read from a
+/// copy with the reduced axes moved last where they are not already.
+fn lp_norm_over(input: &Tensor, dims: &[usize], p: f64) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::lp_norm;
+    let (source, len, _) = runs_over(input, dims)?;
+    let rows = source.numel().checked_div(len).unwrap_or(0);
+    let rows_per_task = (16_384 / len.max(1)).max(1);
+    macro_rules! norms {
+        ($accessor:ident, $from_vec:ident, $ty:ty) => {{
+            let data = source.data().$accessor().ok_or_else(|| {
+                MinitensorError::internal_error("norm: tensor data did not match its dtype")
+            })?;
+            let mut out = vec![<$ty>::default(); rows];
+            par_out_chunks(&mut out, rows_per_task, &|start, block| {
+                for (offset, slot) in block.iter_mut().enumerate() {
+                    let first = (start + offset) * len;
+                    let row = wide_run(&data[first..first + len]);
+                    *slot = lp_norm::<$ty>(&row, p, true);
+                }
+            });
+            TensorData::$from_vec(out, input.device())
+        }};
+    }
+    let data = match input.dtype() {
+        DataType::Float32 => norms!(as_f32_slice, from_vec_f32, f32),
+        DataType::Float64 => norms!(as_f64_slice, from_vec_f64, f64),
+        _ => {
+            return Err(MinitensorError::invalid_operation(
+                "norm requires floating point tensors",
+            ));
+        }
+    };
+    Ok(Tensor::new(
+        Arc::new(data),
+        keepdim_shape(input.shape(), dims),
+        input.dtype(),
+        input.device(),
+        false,
+    ))
+}
+
+/// A run of float32s or float64s in float64: the float64s themselves.
+fn wide_run<T: crate::ops::arithmetic::exact_sum::Element>(
+    run: &[T],
+) -> std::borrow::Cow<'_, [f64]> {
+    match T::as_wide(run) {
+        Some(wide) => std::borrow::Cow::Borrowed(wide),
+        None => std::borrow::Cow::Owned(run.iter().map(|v| v.wide()).collect()),
+    }
+}
+
+/// The p-norm's gradient over `dims` of a float tensor for a finite order
+/// other than 0, 1 and 2 at `grad`, a value a reduced position at the
+/// reduced rank: each entry the float nearest `g sign(x) (|x| / N)^(p - 1)`,
+/// `N` the exact norm of its slice; see `arithmetic::exact_sum::lp_slopes`.
+/// The slices are read from a copy with the reduced axes moved last where
+/// they are not already, and the gradient moved back.
+pub(crate) fn lp_norm_gradient(
+    input: &Tensor,
+    grad: &Tensor,
+    dims: &[usize],
+    p: f64,
+) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::lp_slopes;
+    let (source, len, order) = runs_over(input, dims)?;
+    let flows = grad.astype(DataType::Float64)?.contiguous()?;
+    let flows = flows.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("norm backward: a float64 tensor's values")
+    })?;
+    let rows_per_task = (16_384 / len.max(1)).max(1);
+    macro_rules! slopes {
+        ($accessor:ident, $from_vec:ident, $ty:ty) => {{
+            let data = source.data().$accessor().ok_or_else(|| {
+                MinitensorError::internal_error("norm: tensor data did not match its dtype")
+            })?;
+            let mut out = vec![<$ty>::default(); data.len()];
+            if len > 0 {
+                par_out_chunks(&mut out, rows_per_task * len, &|start, block| {
+                    for (offset, slots) in block.chunks_mut(len).enumerate() {
+                        let row = start / len + offset;
+                        let run = wide_run(&data[row * len..(row + 1) * len]);
+                        lp_slopes::<$ty>(&run, flows[row], p, slots, true);
+                    }
+                });
+            }
+            TensorData::$from_vec(out, input.device())
+        }};
+    }
+    let data = match input.dtype() {
+        DataType::Float32 => slopes!(as_f32_slice, from_vec_f32, f32),
+        DataType::Float64 => slopes!(as_f64_slice, from_vec_f64, f64),
+        _ => {
+            return Err(MinitensorError::invalid_operation(
+                "norm requires floating point tensors",
+            ));
+        }
+    };
+    let slopes = Tensor::new(
+        Arc::new(data),
+        source.shape().clone(),
+        input.dtype(),
+        input.device(),
+        false,
+    );
+    moved_back(slopes, order)
 }
 
 /// Vector p-norm over `dim`, or over the flattened tensor when `dim` is `None`.
@@ -437,15 +371,12 @@ pub(crate) fn euclidean_norm_gradient(
 /// returning something differentiable-looking would be worse than an error.
 ///
 /// The 2-norm is the float nearest the exact `sqrt(Σ x²)`; see
-/// [`euclidean_norm`]. Another finite order is computed as
-/// `m * (Σ (|x| / m)^p)^(1/p)` with `m = max|x|` rather than as
-/// `(Σ |x|^p)^(1/p)`: raising first overflows once `|x|^p` passes the range,
-/// so the direct form reports `inf` for a norm that is perfectly
-/// representable -- and `norm` is exactly what you call to *detect* a
-/// blow-up, so saturating right at that point defeats the purpose. Scaling by
-/// the largest magnitude keeps every intermediate inside the range. When that
-/// magnitude is itself zero or infinite there is nothing to scale by, and
-/// [`unusable_scales_to_ones`] stands one in for it.
+/// [`euclidean_norm`]. Another finite order is the float nearest the exact
+/// `(Σ |x|^p)^(1/p)` too, taken as `m (Σ (|x| / m)^p)^(1/p)` with
+/// `m = max|x|`, so that no term leaves the range: raising first overflows
+/// once `|x|^p` passes it, and `norm` is what you call to *detect* a blow-up,
+/// so saturating right at that point would defeat the purpose. See
+/// [`lp_norm_over`].
 pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
     // An integer argument widens rather than being refused, the rule `mean`
     // already follows: a variance, a norm and a log-sum-exp of integers are
@@ -493,13 +424,8 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
         } else if p == 0.0 {
             count_nonzero_over(&input, &dims)?
         } else if p == 1.0 {
-            // The sum of the magnitudes *is* the answer, so there is no power
-            // to take and nothing to scale: `|x|^p` can leave the exponent
-            // range where the answer does not, which is what the scaled route
-            // below exists for, and at `p == 1` it cannot. Taking that route
-            // anyway cost a max over the input, a full-size `(|x| / s)^1`, a
-            // sum and two more elementwise passes -- 5.6ms on four million
-            // float32 against 0.94 for `abs(x).sum()` spelled out.
+            // The sum of the magnitudes *is* the answer, each of them exact,
+            // so there is no power to take and the sum rounds once.
             let dims_isize: Vec<isize> = dims.iter().map(|&d| d as isize).collect();
             reduction::sum(&activation::abs(&input)?, Some(dims_isize), true)?
         } else if let Some(exact) = (p == 2.0)
@@ -509,19 +435,7 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
         {
             exact
         } else {
-            let scale = unusable_scales_to_ones(&abs_max_over(&input, &dims)?)?;
-            let powered = match scaled_powers(&input, &scale, p, &dims)? {
-                Some(fused) => fused,
-                None => {
-                    let abs_x = activation::abs(&input)?;
-                    let scaled = arithmetic::div(&abs_x, &scale)?;
-                    activation::powf(&scaled, p)?
-                }
-            };
-            let dims_isize: Vec<isize> = dims.iter().map(|&d| d as isize).collect();
-            let summed = reduction::sum(&powered, Some(dims_isize), true)?;
-            let rooted = activation::powf(&summed, 1.0 / p)?;
-            arithmetic::mul(&scale, &rooted)?
+            lp_norm_over(&input, &dims, p)?
         }
     };
 

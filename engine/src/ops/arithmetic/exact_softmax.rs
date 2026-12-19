@@ -1135,7 +1135,7 @@ fn settle<T: Output>(value: f64, rest: f64, bound: f64) -> Option<T> {
 /// where the bound settles it and the value lies well inside float64's
 /// range, where the scaling is exact but for the trailing part's last bits.
 #[inline(always)]
-fn finish<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
+pub(super) fn finish<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
     let (value, rest, reach) = if (-1022..=1023).contains(&power) {
         let factor = f64::from_bits(((power + 1023) as u64) << 52);
         (w.0 * factor, w.1 * factor, bound * factor)

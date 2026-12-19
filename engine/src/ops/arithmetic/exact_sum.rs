@@ -91,6 +91,10 @@ pub(crate) use self::margin::{
     hinge_losses, ranking_active, ranking_losses, soft_margin_losses, soft_margin_slopes,
 };
 
+#[path = "exact_lp.rs"]
+mod lp;
+pub(crate) use self::lp::{lp_norm, lp_slopes};
+
 #[path = "exact_norm.rs"]
 mod norm;
 pub(crate) use self::norm::{Nearest, cross_norm_slopes, hypot_slope, row_norm_slopes};

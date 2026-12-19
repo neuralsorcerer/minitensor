@@ -2408,7 +2408,9 @@ Two behaviours are worth knowing:
   reports a gradient of `0` — the subgradient of least magnitude. Building the same quantity out of `(x * x).sum().sqrt()` yields
   `0 / 0 = NaN` instead, which then spreads to everything downstream. `std` of
   a constant slice, `hypot(0, 0)`, `x ** 0` at `x = 0` and `0 ** y` with
-  respect to `y` follow the same rule.
+  respect to `y` follow the same rule. For an order below one every entry of
+  zero is such a corner, steep without bound on either side, and its gradient
+  is `0` too, where `0 * inf` made it NaN.
 - The 2-norm is the float nearest the exact `sqrt(sum(x ** 2))`, over any
   set of axes. The squares are summed in float64 with a bound -- plainly for
   float32, whose squares are exact there, and carried with each square's
@@ -2420,8 +2422,18 @@ Two behaviours are worth knowing:
   returns `1.41e20`, where `(x * x).sum().sqrt()` returns `inf`, and a float64
   norm of `1e200`s or `1e-200`s is rounded once too. Since detecting a
   blow-up is the usual reason to take a norm, saturating exactly then would
-  defeat the purpose. Another finite order scales by the largest magnitude
-  first, for the same reason.
+  defeat the purpose. Another finite order is the float nearest the exact
+  `(sum(|x| ** p)) ** (1 / p)` as well, taken as `m (1 + R) ** (1 / p)` for
+  `m` the largest magnitude and `R` the sum of the others' `(|x| / m) ** p`,
+  so that no term leaves the range either: each term a pair of floats --
+  products of pairs for an order of whole and half numbers, an exponential
+  of `p (log |x| - log m)` for any other -- and the norm settled by a bound,
+  or where the bound cannot say, taken in whole numbers. Formed as tensor
+  operations, each step rounded, two float64 norms in five were not the
+  nearest float. Its gradient, `g sign(x) (|x| / N) ** (p - 1)`, is the float
+  nearest its exact value too, from the same pairs, where it was `powf` of
+  the ratio to the rounded norm, rounded at each step. An infinite entry makes
+  the norm infinite, its own slope NaN and the others' their limits.
 - The 2-norm's gradient is the float nearest the exact `g * x / N`, `N` the
   exact norm of each slice and `g` the incoming gradient, over any set of
   axes. It was `g * x / n` in the dtype, two roundings against the norm `n`

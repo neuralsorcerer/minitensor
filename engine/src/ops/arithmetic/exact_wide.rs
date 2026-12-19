@@ -15,11 +15,11 @@ use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 /// `log 2`'s third float64, past [`LN_2`]'s two, which leave out 2^-164.
 const LN_2_THIRD: f64 = 5.707_708_438_416_212e-34;
 
-/// `e^-y` for `y = high + low` from 0 to 2980, `low` within half an ulp of
-/// `high`, as a pair and a power of two, `v 2^-k`, within 2^-100 of it:
+/// `e^-y` for `y = high + low` from -2980 to 2980, `low` within half an ulp
+/// of `high`, as a pair and a power of two, `v 2^-k`, within 2^-100 of it:
 /// `y - k log 2`, at most a half of `log 2` in size, as a pair from `log 2`
 /// in three floats, and its exponential. A pair of `e^-y` itself holds only
-/// its last few bits past 670.
+/// its last few bits past 670, and leaves the range past -709.
 pub(super) fn scaled_exp((high, low): (f64, f64)) -> (Pair, i32) {
     let k = (high * LOG2_E.0).round();
     let (lead, middle) = (k * LN_2.0, k * LN_2.1);

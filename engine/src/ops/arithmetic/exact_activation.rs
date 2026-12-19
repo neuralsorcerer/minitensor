@@ -1550,7 +1550,9 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
-pub(super) use power::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
+pub(super) use power::{
+    exp_up, log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power,
+};
 pub(crate) use power::{logaddexp_of, share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.

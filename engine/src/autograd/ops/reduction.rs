@@ -730,10 +730,14 @@ impl GradientFunction for QuantileBackward {
 ///
 /// written with the ratio inside the power rather than as
 /// `|x_i|^(p-1) / ||x||^(p-1)`: the ratio is bounded by 1, so neither half can
-/// overflow on its own for large `p` or large inputs. For `p = 2` each entry
-/// is the float nearest `g x_i / N`, `N` the exact norm of its slice, where
-/// `g x / n` in the dtype rounded twice against the norm itself rounded; see
-/// `ops::reduction::euclidean_norm_gradient`.
+/// overflow on its own for large `p` or large inputs. Each entry is the float
+/// nearest `g` times it, `g` the incoming gradient: for `p = 2` the nearest
+/// `g x_i / N`, `N` the exact norm of its slice, where `g x / n` in the dtype
+/// rounded twice against the norm itself rounded (see
+/// `ops::reduction::euclidean_norm_gradient`); for `p = 1` the exact
+/// `g sign(x_i)`; and for any other finite order from the same pairs as the
+/// norm, where it was the dtype's `powf` of the ratio to the rounded norm,
+/// rounded at each step (see `ops::reduction::lp_norm_gradient`).
 ///
 /// Two points are genuinely undefined rather than merely awkward, and both are
 /// resolved deliberately:
@@ -742,7 +746,9 @@ impl GradientFunction for QuantileBackward {
 ///   reported as 0 (the subgradient of least magnitude). Composing this out of
 ///   `sqrt(sum(x*x))` instead yields `0/0` = NaN, which then poisons every
 ///   parameter it touches — a weight-decay term on a freshly zeroed parameter
-///   is enough to trigger it.
+///   is enough to trigger it. For an order below one each entry of zero is
+///   such a corner, steep without bound either side, and takes 0 too, where
+///   `0 * inf` made it NaN.
 /// * For `p = ±inf` the norm depends only on the extreme entries, so the
 ///   gradient is zero elsewhere. When several entries tie, the gradient is
 ///   split equally among them, matching the min/max reductions in this crate.
@@ -792,6 +798,13 @@ impl GradientFunction for NormBackward {
             gradients.insert(self.input_id, grad);
             return Ok(gradients);
         }
+        if self.p.is_finite() && self.p != 1.0 {
+            // A value a slice, against the slices themselves.
+            let grad =
+                crate::ops::reduction::lp_norm_gradient(&self.input, &grad_kd, &self.dims, self.p)?;
+            gradients.insert(self.input_id, grad);
+            return Ok(gradients);
+        }
         let grad_full = grad_kd.expand(full_dims.clone())?.contiguous()?;
         let norm_full = self.norm.expand(full_dims.clone())?.contiguous()?;
 
@@ -802,9 +815,9 @@ impl GradientFunction for NormBackward {
             let dims_isize: Vec<isize> = self.dims.iter().map(|&d| d as isize).collect();
             let counts = reduction::sum(&mask, Some(dims_isize), true)?;
             let counts_full = counts.expand(full_dims)?.contiguous()?;
-            norm_grad_kernel(&self.input, &counts_full, &grad_full, self.p, Some(&mask))?
+            norm_grad_kernel(&self.input, &counts_full, &grad_full, Some(&mask))?
         } else {
-            norm_grad_kernel(&self.input, &norm_full, &grad_full, self.p, None)?
+            norm_grad_kernel(&self.input, &norm_full, &grad_full, None)?
         };
 
         gradients.insert(self.input_id, grad_input);
@@ -859,15 +872,13 @@ fn extremum_mask(input: &Tensor, extremum: &Tensor) -> Result<Tensor> {
     ))
 }
 
-/// The elementwise gradient itself. `divisor` is the broadcast norm for a
-/// finite order other than 2, whose gradient `euclidean_norm_gradient`
-/// rounds once, or the broadcast tie count when `mask` is supplied for
-/// `p = ±inf`.
+/// The elementwise gradient itself: `g sign(x)` for the 1-norm, `divisor`
+/// its broadcast norm, or with `mask` for `p = ±inf` the tie count's share
+/// of `g`, `divisor` the broadcast tie count.
 fn norm_grad_kernel(
     input: &Tensor,
     divisor: &Tensor,
     grad: &Tensor,
-    p: f64,
     mask: Option<&Tensor>,
 ) -> Result<Tensor> {
     macro_rules! grad_for {
@@ -881,8 +892,6 @@ fn norm_grad_kernel(
             let g = grad.data().$slice().ok_or_else(|| {
                 MinitensorError::internal_error("Failed to get slice from norm grad")
             })?;
-            let p_ty = p as $ty;
-
             // Each element on its own, in parallel above the map threshold.
             let values: Vec<$ty> = match mask {
                 Some(mask) => {
@@ -898,14 +907,10 @@ fn norm_grad_kernel(
                 None => crate::ops::map::ternary_map(x, d, g, move |x: $ty, n: $ty, g: $ty| {
                     if n == 0.0 {
                         // Every entry of this slice is zero: the norm has a
-                        // corner here, so take the zero subgradient rather
-                        // than dividing 0 by 0.
+                        // corner here, so take the zero subgradient.
                         0.0
-                    } else if p == 1.0 {
-                        g * sign_of(x)
                     } else {
-                        let ratio = x.abs() / n;
-                        g * sign_of(x) * ratio.powf(p_ty - 1.0)
+                        g * sign_of(x)
                     }
                 }),
             };

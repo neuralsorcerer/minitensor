@@ -240,11 +240,18 @@ fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
     if below != (y.0 < 0.0) {
         return (exp_neg(&t, approx, l), log, below);
     }
+    (exp_up(&t, approx, l), log, below)
+}
+
+/// `e^t` to `l` limbs for `t` at least zero, `approx` near it: `2^j e^(t -
+/// j log 2)` by [`exp_series`], `j` one short of `t / log 2`, so that the
+/// series' argument lies from `log 2` to `log 4`.
+pub(in crate::ops::arithmetic::exact_sum) fn exp_up(t: &Wide, approx: f64, l: usize) -> Wide {
     let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
     let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
     let mut power = exp_series(&r, l);
     power.e += j as i64;
-    (power, log, below)
+    power
 }
 
 /// `x ** (-n / d)` to `l` limbs for a positive, finite `x` other than one
@@ -260,11 +267,7 @@ pub(super) fn rational_power_wide(x: f64, (n, d): (u64, u64), l: usize) -> Wide 
     if !below {
         return exp_neg(&t, approx, l);
     }
-    let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
-    let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
-    let mut power = exp_series(&r, l);
-    power.e += j as i64;
-    power
+    exp_up(&t, approx, l)
 }
 
 /// `x log y` for a finite `x` other than zero and a positive finite `y`
