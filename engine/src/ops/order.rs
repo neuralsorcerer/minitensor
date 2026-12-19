@@ -99,6 +99,9 @@ pub(crate) fn bool_key(value: bool) -> u32 {
 pub(crate) trait Entry: Ord + Copy + Send + Sync {
     /// Where this element sat in the slice before ordering.
     fn position(self) -> usize;
+
+    /// The order key above the position, which equal elements share.
+    fn key(self) -> u64;
 }
 
 impl Entry for u64 {
@@ -106,12 +109,22 @@ impl Entry for u64 {
     fn position(self) -> usize {
         (self & u32::MAX as u64) as usize
     }
+
+    #[inline(always)]
+    fn key(self) -> u64 {
+        self >> 32
+    }
 }
 
 impl Entry for u128 {
     #[inline(always)]
     fn position(self) -> usize {
         (self & u64::MAX as u128) as usize
+    }
+
+    #[inline(always)]
+    fn key(self) -> u64 {
+        (self >> 64) as u64
     }
 }
 

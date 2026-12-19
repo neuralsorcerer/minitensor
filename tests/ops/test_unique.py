@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 
 import minitensor as mt
+from minitensor import _indexing
 
 
 def _t(a):
@@ -193,6 +194,72 @@ def test_the_inverse_still_rebuilds_an_input_holding_nans():
     assert np.array_equal(rebuilt[~np.isnan(rebuilt)], data[~np.isnan(data)])
 
 
+def _bits(array):
+    return array.view(np.uint32 if array.dtype == np.float32 else np.uint64)
+
+
+_kernel = _indexing._unique_kernel
+
+
+_KERNEL_ASKS = [
+    (False, False, False),
+    (False, True, False),
+    (True, False, False),
+    (False, False, True),
+    (True, True, True),
+]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("asks", _KERNEL_ASKS)
+def test_the_zero_and_the_nan_are_the_first_of_their_group(dtype, asks):
+    """Both zeros are one value, as are NaNs with different bits, and the one
+    reported is the first of its group in the input -- whichever of the
+    kernel's paths answers: the one that carries positions through the sort
+    for an index or an inverse, and the one that sorts the values alone.
+
+    The kernel is called directly: `unique` hands floats it needs no
+    positions for to another path, which the tests above cover."""
+    unsigned = np.uint32 if dtype == np.float32 else np.uint64
+    width = 8 * np.dtype(dtype).itemsize
+    # Every exponent bit and the quiet bit, the top of the significand.
+    quiet = (1 << (width - 1)) - (1 << (np.finfo(dtype).nmant - 1))
+    early = np.array([quiet | 0x1234], dtype=unsigned).view(dtype)[0]
+    late = np.array([(1 << (width - 1)) | quiet | 1], dtype=unsigned).view(dtype)
+    # Long enough that the sort splits and moves equal members past each
+    # other, which a handful of elements never does.
+    long = np.random.default_rng(7).integers(-3, 4, 40_000).astype(dtype)
+    long[3::11], long[5::13], long[::17] = late[0], early, -0.0
+    long[:2] = early, -0.0
+    for data in (
+        [3.0, late[0], -0.0, early, 0.0, -1.0],
+        [0.0, -0.0, early, 2.0, late[0]],
+        [-0.0, 0.0, 1.0, late[0], early],
+        long,
+    ):
+        data = np.array(data, dtype=dtype)
+        found = _kernel(mt.from_numpy(data), *asks)
+        values = (found[0] if isinstance(found, tuple) else found).numpy()
+        zero = data[np.argmax(data == 0)]
+        nan = data[np.argmax(np.isnan(data))]
+        assert _bits(values[values == 0]).tolist() == _bits(np.array([zero])).tolist()
+        assert (
+            _bits(values[np.isnan(values)]).tolist() == _bits(np.array([nan])).tolist()
+        )
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_the_extreme_integers_come_back_whole(dtype):
+    """Integers are walked by an order key; the ends of the range are where a
+    key that did not map back exactly would show."""
+    info = np.iinfo(dtype)
+    data = np.array([info.max, info.min, 0, -1, 1, info.min, info.max], dtype=dtype)
+    for asks in _KERNEL_ASKS:
+        found = _kernel(mt.from_numpy(data), *asks)
+        values = (found[0] if isinstance(found, tuple) else found).numpy()
+        assert values.tolist() == sorted(set(data.tolist()))
+
+
 # --------------------------------------------------------------------------
 # unique_consecutive
 # --------------------------------------------------------------------------
@@ -239,6 +306,14 @@ def test_consecutive_collapses_adjacent_nans():
     got = mt.unique_consecutive(_t(data)).numpy()
     assert got.size == 3
     assert np.isnan(got[0]) and got[1] == 1.0 and np.isnan(got[2])
+
+
+def test_a_run_is_reported_as_its_first_member():
+    bits = np.array(
+        [0x8000_0000, 0, 0x3F80_0000, 0xFFC0_0001, 0x7FC0_1234], dtype=np.uint32
+    )
+    got = mt.unique_consecutive(_t(bits.view(np.float32))).numpy()
+    assert got.view(np.uint32).tolist() == [0x8000_0000, 0x3F80_0000, 0xFFC0_0001]
 
 
 # --------------------------------------------------------------------------

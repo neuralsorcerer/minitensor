@@ -33,7 +33,8 @@
 //! back, so they detach.
 
 use crate::ops::order::{
-    bool_key, float_key32, float_key64, int_key32, int_key64, sorts_in_parallel,
+    Entry, bool_key, float_key32, float_key64, int_key32, int_key64, pack32, pack64,
+    sorts_in_parallel,
 };
 use crate::{
     error::{MinitensorError, Result},
@@ -105,31 +106,6 @@ fn walk_runs<T: Orderable, F: FnMut(usize, usize)>(values: &[T], mut visit: F) {
     }
 }
 
-/// The values in ascending order, and -- only if `positions` is asked for --
-/// where each of them came from.
-///
-/// Both halves matter. This used to sort a permutation of indices, which reads
-/// the value it is comparing out of the original buffer -- two dependent loads
-/// from anywhere in the tensor, per comparison -- where sorting the values
-/// themselves reads what it compares. And when nobody wants the positions,
-/// building them is work for no reader: `unique` over two million floats spent
-/// 397ms sorting a permutation it then discarded. It is 37ms now.
-///
-/// Ties need no rule here: equal values are equal by the comparison this module
-/// uses -- `NaN` included -- so which of them comes out first cannot change an
-/// answer built from runs of them.
-fn in_order<T: Orderable + Send>(values: &[T], positions: bool) -> (Vec<T>, Vec<usize>) {
-    if positions {
-        let mut pairs: Vec<(T, usize)> = values.iter().copied().zip(0..).collect();
-        crate::parallel::sort_unstable_by(&mut pairs, |left, right| compare(left.0, right.0));
-        pairs.into_iter().unzip()
-    } else {
-        let mut sorted = values.to_vec();
-        crate::parallel::sort_unstable_by(&mut sorted, |&left, &right| compare(left, right));
-        (sorted, Vec::new())
-    }
-}
-
 /// Build a tensor of `int64` from a vector.
 fn indices_tensor(values: Vec<i64>, shape: Shape, device: crate::device::Device) -> Result<Tensor> {
     let mut data = TensorData::zeros_on_device(values.len(), DataType::Int64, device);
@@ -186,93 +162,315 @@ pub fn unique_consecutive(tensor: &Tensor, wanted: UniqueWanted) -> Result<Uniqu
 
 /// Both flavours of `unique`, which differ only in whether the walk is over the
 /// input or over its sorted order.
+///
+/// Every dtype is walked as its order key (see `order::float_key32` and its
+/// neighbours): an integer of the dtype's own width that sorts as the values
+/// do and folds together exactly the values the comparison here calls equal,
+/// `-0.0` with `0.0` and every NaN with every other. So a run of equal values
+/// is a run of equal keys, and two widths of walk serve the five dtypes.
+///
+/// A key cannot say which member of a folded group the input held, so each
+/// distinct value is the first occurrence of its group, read back out of the
+/// input: the zero reported is `-0.0` if a `-0.0` came first, and the NaN
+/// carries the first NaN's own bits.
 fn run_lengths(tensor: &Tensor, wanted: UniqueWanted, sorted: bool) -> Result<UniqueParts> {
     let contiguous = tensor.contiguous()?;
-    let count = tensor.numel();
+    let data = contiguous.data();
     let device = tensor.device();
-
-    macro_rules! collect {
-        ($accessor:ident, $accessor_mut:ident, $ty:ty) => {{
-            let values = contiguous.data().$accessor().ok_or_else(|| {
-                MinitensorError::internal_error("unique: dtype does not match the input")
-            })?;
-            // Sorting puts equal values next to each other, which is the only
-            // thing separating this from the consecutive form. The positions
-            // come back only when the inverse map is wanted, since that is the
-            // only thing that reads them.
-            let positions = wanted.inverse || wanted.index;
-            let (arranged, order): (Vec<$ty>, Vec<usize>) = if sorted {
-                in_order(values, positions)
-            } else if positions {
-                (values.to_vec(), (0..count).collect())
-            } else {
-                (values.to_vec(), Vec::new())
-            };
-
-            let mut distinct: Vec<$ty> = Vec::new();
-            let mut counts: Vec<i64> = Vec::new();
-            let mut first: Vec<i64> = Vec::new();
-            let mut inverse = vec![0i64; if wanted.inverse { count } else { 0 }];
-            walk_runs(&arranged, |start, stop| {
-                if wanted.inverse {
-                    for position in &order[start..stop] {
-                        inverse[*position] = distinct.len() as i64;
-                    }
-                }
-                if wanted.index {
-                    // The sort does not keep equal values in their original
-                    // order, so "where it first occurred" is the smallest
-                    // position in the run rather than the one that landed
-                    // first in it.
-                    first.push(order[start..stop].iter().copied().min().unwrap_or(start) as i64);
-                }
-                distinct.push(arranged[start]);
-                // A tensor of all-distinct values has one count per element,
-                // which is a buffer the size of the input to build and throw
-                // away when nobody asked for the counts.
-                if wanted.counts {
-                    counts.push((stop - start) as i64);
-                }
+    let missing = || MinitensorError::internal_error("unique: dtype does not match the input");
+    let (values, extras) = match tensor.dtype() {
+        DataType::Float32 => {
+            let input = data.as_f32_slice().ok_or_else(missing)?;
+            let (firsts, extras) = runs(
+                input.iter().map(|&v| float_key32(v)).collect(),
+                wanted,
+                sorted,
+            );
+            let values = float_values(firsts, input, |key: u32| {
+                f32::from_bits(if key >> 31 == 1 {
+                    key ^ (1 << 31)
+                } else {
+                    !key
+                })
             });
+            (
+                TensorData::from_vec::<f32>(values, DataType::Float32, device),
+                extras,
+            )
+        }
+        DataType::Float64 => {
+            let input = data.as_f64_slice().ok_or_else(missing)?;
+            let (firsts, extras) = runs(
+                input.iter().map(|&v| float_key64(v)).collect(),
+                wanted,
+                sorted,
+            );
+            let values = float_values(firsts, input, |key: u64| {
+                f64::from_bits(if key >> 63 == 1 {
+                    key ^ (1 << 63)
+                } else {
+                    !key
+                })
+            });
+            (
+                TensorData::from_vec::<f64>(values, DataType::Float64, device),
+                extras,
+            )
+        }
+        DataType::Int32 => {
+            let input = data.as_i32_slice().ok_or_else(missing)?;
+            let (firsts, extras) = runs(
+                input.iter().map(|&v| int_key32(v)).collect(),
+                wanted,
+                sorted,
+            );
+            let values = firsts.read(input, |key| (key ^ (1 << 31)) as i32);
+            (
+                TensorData::from_vec::<i32>(values, DataType::Int32, device),
+                extras,
+            )
+        }
+        DataType::Int64 => {
+            let input = data.as_i64_slice().ok_or_else(missing)?;
+            let (firsts, extras) = runs(
+                input.iter().map(|&v| int_key64(v)).collect(),
+                wanted,
+                sorted,
+            );
+            let values = firsts.read(input, |key| (key ^ (1 << 63)) as i64);
+            (
+                TensorData::from_vec::<i64>(values, DataType::Int64, device),
+                extras,
+            )
+        }
+        DataType::Bool => {
+            let input = data.as_bool_slice().ok_or_else(missing)?;
+            let (firsts, extras) =
+                runs(input.iter().map(|&v| bool_key(v)).collect(), wanted, sorted);
+            let values = firsts.read(input, |key| key != 0);
+            (
+                TensorData::from_vec::<bool>(values, DataType::Bool, device),
+                extras,
+            )
+        }
+    };
+    let (first, inverse, counts) = extras;
+    let distinct = Shape::new(vec![values.len()]);
+    let values = Tensor::new(
+        Arc::new(values),
+        distinct.clone(),
+        tensor.dtype(),
+        device,
+        false,
+    );
+    let index = first
+        .map(|first| indices_tensor(first, distinct.clone(), device))
+        .transpose()?;
+    let inverse = inverse
+        .map(|inverse| indices_tensor(inverse, tensor.shape().clone(), device))
+        .transpose()?;
+    let counts = counts
+        .map(|counts| indices_tensor(counts, distinct, device))
+        .transpose()?;
+    Ok((values, index, inverse, counts))
+}
 
-            let shape = Shape::new(vec![distinct.len()]);
-            let mut data = TensorData::zeros_on_device(distinct.len(), tensor.dtype(), device);
-            if !distinct.is_empty() {
-                let slice = data.$accessor_mut().ok_or_else(|| {
-                    MinitensorError::internal_error("unique: dtype does not match the output")
-                })?;
-                slice.copy_from_slice(&distinct);
-            }
-            let values_out = Tensor::new(Arc::new(data), shape, tensor.dtype(), device, false);
+/// Where each distinct value first occurred, which distinct value each input
+/// element was, and how many times each occurred: whichever was asked for.
+type Extras = (Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>);
 
-            let index_out = if wanted.index {
-                let shape = Shape::new(vec![first.len()]);
-                Some(indices_tensor(first, shape, device)?)
-            } else {
-                None
-            };
-            let inverse_out = if wanted.inverse {
-                Some(indices_tensor(inverse, tensor.shape().clone(), device)?)
-            } else {
-                None
-            };
-            let counts_out = if wanted.counts {
-                let shape = Shape::new(vec![counts.len()]);
-                Some(indices_tensor(counts, shape, device)?)
-            } else {
-                None
-            };
-            (values_out, index_out, inverse_out, counts_out)
-        }};
+/// The first element of each run: where it sat in the input, when the walk
+/// knows, and its key otherwise.
+enum Firsts<K> {
+    At(Vec<usize>),
+    Keyed(Vec<K>),
+}
+
+impl<K: Copy> Firsts<K> {
+    /// Each run's value: read out of the input where its position is known,
+    /// and rebuilt from its key by `unkey` where it is not.
+    fn read<T: Copy>(self, input: &[T], unkey: impl Fn(K) -> T) -> Vec<T> {
+        match self {
+            Firsts::At(positions) => positions.iter().map(|&at| input[at]).collect(),
+            Firsts::Keyed(keys) => keys.iter().map(|&key| unkey(key)).collect(),
+        }
     }
+}
 
-    Ok(match tensor.dtype() {
-        DataType::Float32 => collect!(as_f32_slice, as_f32_slice_mut, f32),
-        DataType::Float64 => collect!(as_f64_slice, as_f64_slice_mut, f64),
-        DataType::Int32 => collect!(as_i32_slice, as_i32_slice_mut, i32),
-        DataType::Int64 => collect!(as_i64_slice, as_i64_slice_mut, i64),
-        DataType::Bool => collect!(as_bool_slice, as_bool_slice_mut, bool),
-    })
+/// The distinct floats, as [`Firsts::read`] gives them -- except that a value
+/// rebuilt from a key is that key's one stand-in, where the key folded several
+/// values together, so the zero and the NaN are then made the first zero and
+/// the first NaN of the input, bit for bit.
+fn float_values<T: num_traits::Float, K: Copy>(
+    firsts: Firsts<K>,
+    input: &[T],
+    unkey: impl Fn(K) -> T,
+) -> Vec<T> {
+    let rebuilt = matches!(firsts, Firsts::Keyed(_));
+    let mut values = firsts.read(input, unkey);
+    if rebuilt {
+        let zero = values.partition_point(|&value| value < T::zero());
+        if values.get(zero).is_some_and(|value| value.is_zero())
+            && let Some(&first) = input.iter().find(|value| value.is_zero())
+        {
+            values[zero] = first;
+        }
+        if let Some(last) = values.last_mut().filter(|value| value.is_nan())
+            && let Some(&first) = input.iter().find(|value| value.is_nan())
+        {
+            *last = first;
+        }
+    }
+    values
+}
+
+/// An order key of one of the two widths.
+trait Key: Copy + Ord + Send + Sync {
+    /// The runs of `keys` once sorted with their positions: where each run
+    /// first occurred, and what `wanted` asks for.
+    fn positioned(keys: &[Self], wanted: UniqueWanted) -> (Vec<usize>, Extras);
+}
+
+impl Key for u32 {
+    fn positioned(keys: &[u32], wanted: UniqueWanted) -> (Vec<usize>, Extras) {
+        // Eight bytes an entry while every position fits below the key, as in
+        // the tensor sort; sixteen past that.
+        if keys.len() <= u32::MAX as usize {
+            positioned_runs(
+                keys.iter()
+                    .zip(0..)
+                    .map(|(&key, at)| pack32(key, at))
+                    .collect(),
+                wanted,
+            )
+        } else {
+            let entries = keys
+                .iter()
+                .zip(0..)
+                .map(|(&key, at)| pack64(u64::from(key), at));
+            positioned_runs(entries.collect(), wanted)
+        }
+    }
+}
+
+impl Key for u64 {
+    fn positioned(keys: &[u64], wanted: UniqueWanted) -> (Vec<usize>, Extras) {
+        positioned_runs(
+            keys.iter()
+                .zip(0..)
+                .map(|(&key, at)| pack64(key, at))
+                .collect(),
+            wanted,
+        )
+    }
+}
+
+/// The runs of `keys` -- in input order, or sorted -- as each run's first
+/// element and whatever `wanted` asks for.
+///
+/// Sorting puts equal values next to each other, which is the only thing
+/// separating this from the consecutive form. Positions go through the sort
+/// only where an index or the inverse map is wanted, since nothing else reads
+/// them: sorting a permutation that is then discarded cost `unique` over two
+/// million floats ten times what sorting the keys themselves does.
+fn runs<K: Key>(mut keys: Vec<K>, wanted: UniqueWanted, sorted: bool) -> (Firsts<K>, Extras) {
+    if sorted && (wanted.index || wanted.inverse) {
+        let (firsts, extras) = K::positioned(&keys, wanted);
+        return (Firsts::At(firsts), extras);
+    }
+    if sorted {
+        if sorts_in_parallel(std::mem::size_of_val(keys.as_slice())) {
+            crate::parallel::install(|| keys.par_sort_unstable());
+        } else {
+            keys.sort_unstable();
+        }
+    }
+    let count = keys.len();
+    let mut starts = Vec::new();
+    let mut counts = Vec::new();
+    let mut inverse = vec![0i64; if wanted.inverse { count } else { 0 }];
+    let mut start = 0;
+    while start < count {
+        let mut stop = start + 1;
+        while stop < count && keys[stop] == keys[start] {
+            stop += 1;
+        }
+        if wanted.inverse {
+            inverse[start..stop].fill(starts.len() as i64);
+        }
+        // A tensor of all-distinct values has one count per element, which
+        // is a buffer the size of the input to build and throw away when
+        // nobody asked for the counts.
+        if wanted.counts {
+            counts.push((stop - start) as i64);
+        }
+        starts.push(start);
+        start = stop;
+    }
+    let index = wanted
+        .index
+        .then(|| starts.iter().map(|&at| at as i64).collect());
+    let extras = (
+        index,
+        wanted.inverse.then_some(inverse),
+        wanted.counts.then_some(counts),
+    );
+    if sorted {
+        (
+            Firsts::Keyed(starts.iter().map(|&at| keys[at]).collect()),
+            extras,
+        )
+    } else {
+        (Firsts::At(starts), extras)
+    }
+}
+
+/// The runs of `entries` -- keys packed above their positions, as the tensor
+/// sort packs them -- once sorted: where each run first occurred, and what
+/// `wanted` asks for.
+///
+/// The position below the key orders a run's members by where they sat, so
+/// the first entry of a run is its first occurrence, and no two entries tie:
+/// the answer is the same however the sort happens to split.
+fn positioned_runs<E: Entry>(mut entries: Vec<E>, wanted: UniqueWanted) -> (Vec<usize>, Extras) {
+    if sorts_in_parallel(std::mem::size_of_val(entries.as_slice())) {
+        crate::parallel::sort_unstable_by(&mut entries, E::cmp);
+    } else {
+        entries.sort_unstable();
+    }
+    let count = entries.len();
+    let mut firsts = Vec::new();
+    let mut counts = Vec::new();
+    let mut inverse = vec![0i64; if wanted.inverse { count } else { 0 }];
+    let mut start = 0;
+    while start < count {
+        let key = entries[start].key();
+        let mut stop = start + 1;
+        while stop < count && entries[stop].key() == key {
+            stop += 1;
+        }
+        if wanted.inverse {
+            for entry in &entries[start..stop] {
+                inverse[entry.position()] = firsts.len() as i64;
+            }
+        }
+        if wanted.counts {
+            counts.push((stop - start) as i64);
+        }
+        firsts.push(entries[start].position());
+        start = stop;
+    }
+    let index = wanted
+        .index
+        .then(|| firsts.iter().map(|&at| at as i64).collect());
+    (
+        firsts,
+        (
+            index,
+            wanted.inverse.then_some(inverse),
+            wanted.counts.then_some(counts),
+        ),
+    )
 }
 
 /// The value occurring most often along `dim`, and where it is.
