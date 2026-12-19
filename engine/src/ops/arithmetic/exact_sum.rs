@@ -91,6 +91,10 @@ pub(crate) use self::margin::{
     hinge_losses, ranking_active, ranking_losses, soft_margin_losses, soft_margin_slopes,
 };
 
+#[path = "exact_adam.rs"]
+mod adam;
+pub(crate) use self::adam::{AdamStep, adam_parameter};
+
 #[path = "exact_lp.rs"]
 mod lp;
 pub(crate) use self::lp::{lp_norm, lp_slopes};

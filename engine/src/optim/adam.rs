@@ -12,6 +12,9 @@ use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
+    ops::arithmetic::exact_sum::{
+        AdamStep, Element, Output, Term, adam_parameter, terms_lane, terms_rounded,
+    },
     ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
     tensor::Tensor,
 };
@@ -205,145 +208,225 @@ impl Adam {
             None
         };
 
-        // Perform Adam update directly
         check_param_grad_match(param, grad)?;
+        let decoupled = self.decoupled_weight_decay && weight_decay != 0.0;
+        let (coupled, decay) = if decoupled {
+            (0.0, weight_decay)
+        } else {
+            (weight_decay, 0.0)
+        };
+        let moments = Moments::new(self.beta1, self.beta2, coupled);
+        let step = AdamStep::new(
+            (lr, self.epsilon, decay),
+            (self.beta1, self.beta2),
+            self.step_count as u64,
+        );
+        let setting = (moments, step);
 
-        let step = self.step_count as i32;
-        let beta1 = self.beta1;
-        let beta2 = self.beta2;
-        let eps = self.epsilon;
-        let beta1_pow = beta1.powi(step);
-        let beta2_pow = beta2.powi(step);
-        let bc1_inv = 1.0 / (1.0 - beta1_pow);
-        let bc2_inv = 1.0 / (1.0 - beta2_pow);
-        let use_decoupled_weight_decay = self.decoupled_weight_decay && weight_decay != 0.0;
-
-        /// One dtype arm. The per-element math lives in a single closure over
-        /// whole chunks; the chunk loop runs on the calling thread for small
-        /// parameters — the common case (biases, norm scales, small layers),
-        /// where rayon's split overhead dwarfed the arithmetic — and fans out
-        /// over rayon only once the tensor is large enough to pay for it.
-        macro_rules! adam_arm {
-            ($ty:ty, $read:ident, $write:ident, $lr:expr, $b1:expr, $b2:expr, $bc1:expr,
-             $bc2:expr, $eps:expr, $wd:expr) => {{
-                let (lr, beta1, beta2, bc1_inv, bc2_inv, eps, wd): (
-                    $ty,
-                    $ty,
-                    $ty,
-                    $ty,
-                    $ty,
-                    $ty,
-                    $ty,
-                ) = ($lr, $b1, $b2, $bc1, $bc2, $eps, $wd);
-                let p = param.data_mut().$write().unwrap();
-                let g = grad.data().$read().unwrap();
-                let m_buf = m.data_mut().$write().unwrap();
-                let v_buf = v.data_mut().$write().unwrap();
-                let len = p.len();
-
-                let step_chunk = |p: &mut [$ty],
-                                  g: &[$ty],
-                                  m: &mut [$ty],
-                                  v: &mut [$ty],
-                                  mut vhat: Option<&mut [$ty]>| {
-                    for i in 0..p.len() {
-                        let p_i = &mut p[i];
-                        if use_decoupled_weight_decay {
-                            *p_i -= lr * wd * *p_i;
-                        }
-                        let g_val = if use_decoupled_weight_decay {
-                            g[i]
-                        } else {
-                            g[i] + wd * *p_i
-                        };
-                        m[i] = beta1 * m[i] + (1.0 - beta1) * g_val;
-                        v[i] = beta2 * v[i] + (1.0 - beta2) * g_val * g_val;
-                        let second_moment = match vhat.as_deref_mut() {
-                            Some(vhat) => {
-                                if v[i] > vhat[i] {
-                                    vhat[i] = v[i];
-                                }
-                                vhat[i]
-                            }
-                            None => v[i],
-                        };
-                        let m_hat = m[i] * bc1_inv;
-                        let v_hat_corr = second_moment * bc2_inv;
-                        *p_i -= lr * m_hat / (v_hat_corr.sqrt() + eps);
-                    }
+        fn run<T: Element + Output>(
+            p: &mut [T],
+            g: &[T],
+            mut state: Vec<&mut [T]>,
+            setting: &(Moments, AdamStep),
+        ) {
+            let chunk = |p: &mut [T], g: &[T], state: &mut [&mut [T]]| {
+                let (moments, rest) = state.split_at_mut(2);
+                let [m, v] = moments else {
+                    unreachable!("two moment buffers")
                 };
-
-                match v_hat_opt {
-                    Some(vhat) => {
-                        let vhat = vhat.data_mut().$write().unwrap();
-                        if len < PAR_THRESHOLD {
-                            step_chunk(p, g, m_buf, v_buf, Some(vhat));
-                        } else {
-                            let state = &mut [m_buf, v_buf, vhat];
-                            par_param_update(p, g, state, PAR_CHUNK, &|p, g, state| {
-                                let [m, v, vhat] = state else {
-                                    unreachable!("three state buffers")
-                                };
-                                step_chunk(p, g, m, v, Some(vhat))
-                            });
-                        }
-                    }
-                    None => {
-                        if len < PAR_THRESHOLD {
-                            step_chunk(p, g, m_buf, v_buf, None);
-                        } else {
-                            par_param_update(
-                                p,
-                                g,
-                                &mut [m_buf, v_buf],
-                                PAR_CHUNK,
-                                &|p, g, state| {
-                                    let [m, v] = state else {
-                                        unreachable!("two state buffers")
-                                    };
-                                    step_chunk(p, g, m, v, None)
-                                },
-                            );
-                        }
-                    }
+                let largest = rest.first_mut().map(|largest| &mut **largest);
+                adam_slices(p, g, (m, v, largest), setting);
+            };
+            if p.len() < PAR_THRESHOLD {
+                chunk(p, g, &mut state);
+            } else {
+                par_param_update(p, g, &mut state, PAR_CHUNK, &chunk);
+            }
+        }
+        let unreadable = || {
+            crate::error::MinitensorError::invalid_operation(
+                "Adam only supports float32/float64 tensors",
+            )
+        };
+        macro_rules! arm {
+            ($read:ident, $write:ident) => {{
+                let mut state = vec![
+                    m.data_mut().$write().ok_or_else(unreadable)?,
+                    v.data_mut().$write().ok_or_else(unreadable)?,
+                ];
+                if let Some(largest) = v_hat_opt {
+                    state.push(largest.data_mut().$write().ok_or_else(unreadable)?);
                 }
+                let g = grad.data().$read().ok_or_else(unreadable)?;
+                let p = param.data_mut().$write().ok_or_else(unreadable)?;
+                run(p, g, state, &setting);
             }};
         }
-
         match param.dtype() {
-            crate::tensor::DataType::Float32 => adam_arm!(
-                f32,
-                as_f32_slice,
-                as_f32_slice_mut,
-                lr as f32,
-                beta1 as f32,
-                beta2 as f32,
-                bc1_inv as f32,
-                bc2_inv as f32,
-                eps as f32,
-                weight_decay as f32
-            ),
-            crate::tensor::DataType::Float64 => adam_arm!(
-                f64,
-                as_f64_slice,
-                as_f64_slice_mut,
-                lr,
-                beta1,
-                beta2,
-                bc1_inv,
-                bc2_inv,
-                eps,
-                weight_decay
-            ),
-            _ => {
-                return Err(crate::error::MinitensorError::invalid_operation(
-                    "Adam only supports float32/float64 tensors",
-                ));
-            }
+            crate::tensor::DataType::Float32 => arm!(as_f32_slice, as_f32_slice_mut),
+            crate::tensor::DataType::Float64 => arm!(as_f64_slice, as_f64_slice_mut),
+            _ => return Err(unreadable()),
         }
 
         Ok(())
     }
+}
+
+/// Adam's moment coefficients, read as given: `β1`, `β2`, `1 - β1` and
+/// `1 - β2` as two-sums' pairs, which hold them exactly, and the weight
+/// decay added to the gradient -- zero where it is decoupled.
+#[derive(Clone, Copy)]
+struct Moments {
+    beta1: f64,
+    beta2: f64,
+    rest1: (f64, f64),
+    rest2: (f64, f64),
+    coupled: f64,
+}
+
+impl Moments {
+    fn new(beta1: f64, beta2: f64, coupled: f64) -> Self {
+        use crate::ops::arithmetic::rounded_once::two_sum;
+        Self {
+            beta1,
+            beta2,
+            rest1: two_sum(1.0, -beta1),
+            rest2: two_sum(1.0, -beta2),
+            coupled,
+        }
+    }
+}
+
+/// [`adam_elements`] in the widest build the CPU runs: with fused
+/// multiply-adds on an x86-64 that has them, and without on one that does
+/// not -- the same values either way.
+fn adam_slices<T: Element + Output>(
+    p: &mut [T],
+    g: &[T],
+    state: (&mut [T], &mut [T], Option<&mut [T]>),
+    setting: &(Moments, AdamStep),
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn fused<T: Element + Output>(
+            p: &mut [T],
+            g: &[T],
+            state: (&mut [T], &mut [T], Option<&mut [T]>),
+            setting: &(Moments, AdamStep),
+        ) {
+            adam_elements::<T, true>(p, g, state, setting);
+        }
+        if crate::ops::simd::simd_capabilities().avx2_fma {
+            // SAFETY: avx2 and fma were detected on this CPU.
+            return unsafe { fused(p, g, state, setting) };
+        }
+        adam_elements::<T, false>(p, g, state, setting);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    adam_elements::<T, { cfg!(target_arch = "aarch64") }>(p, g, state, setting);
+}
+
+/// One Adam step over a parameter's elements, each new value the float
+/// nearest its exact formula in the values stored before it, `g' = g + w p`
+/// for a coupled weight decay `w`:
+///
+/// ```text
+/// m' = β1 m + (1 - β1) g'
+/// v' = β2 v + (1 - β2) g'^2
+/// p' = p - lr λ p - lr m' / (1 - β1^t) / (sqrt(v'' / (1 - β2^t)) + ε)
+/// ```
+///
+/// `v''` the larger of `v'` and the largest so far for AMSGrad, and `λ` a
+/// decoupled weight decay. The moments are short sums of products rounded
+/// once (see `exact_sum::terms_lane`), `w p` split exactly into a pair in
+/// `g'^2`; the parameter is settled from pairs (see
+/// `exact_sum::adam_parameter`). Written out in the dtype, every operation
+/// rounded, a float32 parameter taking every coefficient at float32 first,
+/// and AdamW's decay and step were two roundings of the parameter.
+fn adam_elements<T: Element + Output, const FMA: bool>(
+    p: &mut [T],
+    g: &[T],
+    (m, v, mut largest): (&mut [T], &mut [T], Option<&mut [T]>),
+    (k, step): &(Moments, AdamStep),
+) {
+    let ((a1, b1), (a2, b2)) = (k.rest1, k.rest2);
+    for i in 0..p.len() {
+        let (x, d) = (p[i].wide(), g[i].wide());
+        let (first, second) = if k.coupled == 0.0 {
+            let first = [[k.beta1, m[i].wide(), 1.0], [a1, d, 1.0], [b1, d, 1.0]];
+            let second = [[k.beta2, v[i].wide(), 1.0], [a2, d, d], [b2, d, d]];
+            (settled::<T, FMA>(&first), settled::<T, FMA>(&second))
+        } else {
+            coupled::<T, FMA>(k, (x, d), (m[i].wide(), v[i].wide()))
+        };
+        m[i] = first;
+        v[i] = second;
+        let below = match largest.as_deref_mut() {
+            Some(largest) => {
+                if second.widen() > largest[i].widen() {
+                    largest[i] = second;
+                }
+                largest[i]
+            }
+            None => second,
+        };
+        p[i] = adam_parameter::<T>(x, first.widen(), below.widen(), step);
+    }
+}
+
+/// A short sum of products rounded once: the lane's value where its bound
+/// settles it, and otherwise [`unsettled`]'s, kept out of the loop so that
+/// the lane's code stays small.
+#[inline(always)]
+fn settled<T: Output, const FMA: bool>(terms: &[Term]) -> T {
+    match terms_lane::<T, FMA>(terms) {
+        (value, true) => value,
+        _ => unsettled::<T, FMA>(terms),
+    }
+}
+
+/// [`settled`] where the lane's bound does not settle it.
+#[cold]
+#[inline(never)]
+fn unsettled<T: Output, const FMA: bool>(terms: &[Term]) -> T {
+    terms_rounded::<T, FMA>(terms)
+}
+
+/// The new moments with a coupled weight decay `w`, `g' = d + h + l` for
+/// `w x = h + l` split exactly, `g'^2` multiplied out over its three parts.
+#[inline(never)]
+fn coupled<T: Output, const FMA: bool>(
+    k: &Moments,
+    (x, d): (f64, f64),
+    (m, v): (f64, f64),
+) -> (T, T) {
+    use crate::ops::arithmetic::rounded_once::product_error;
+    let ((a1, b1), (a2, b2)) = (k.rest1, k.rest2);
+    let w = k.coupled;
+    let h = w * x;
+    let l = product_error(w, x, h);
+    let first: [Term; 5] = [
+        [k.beta1, m, 1.0],
+        [a1, d, 1.0],
+        [b1, d, 1.0],
+        [a1, w, x],
+        [b1, w, x],
+    ];
+    let mut second: [Term; 13] = [[0.0; 3]; 13];
+    second[0] = [k.beta2, v, 1.0];
+    for (n, c) in [a2, b2].into_iter().enumerate() {
+        let at = 1 + 6 * n;
+        second[at..at + 6].copy_from_slice(&[
+            [c, d, d],
+            [c, h, h],
+            [c, l, l],
+            [2.0 * c, d, h],
+            [2.0 * c, d, l],
+            [2.0 * c, h, l],
+        ]);
+    }
+    (settled::<T, FMA>(&first), settled::<T, FMA>(&second))
 }
 
 /// Decoupled Adam optimizer (AdamW)

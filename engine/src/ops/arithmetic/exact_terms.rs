@@ -94,7 +94,30 @@ fn plain_lane<T: Output>(terms: &[Term]) -> (T, bool) {
     )
 }
 
-/// [`terms_lane`] from pairs.
+/// A sum of products as [`pair_lane`] forms it: a two-sum's pair, the bound
+/// on how far the exact sum lies from it, the plain float64 sum, and whether
+/// every factor is finite, no product's error is magnified among the
+/// subnormals, and every term has a zero factor.
+struct PairSum {
+    value: f64,
+    rest: f64,
+    bound: f64,
+    plain: f64,
+    finite: bool,
+    ordinary: bool,
+    zeros: bool,
+}
+
+impl PairSum {
+    /// Whether the pair's sign is past its bound: short of the bound by
+    /// more than the subtraction's rounding.
+    #[inline(always)]
+    fn signed(&self) -> bool {
+        (self.value.abs() - self.rest.abs()) * const { 1.0 - power(-50) } > self.bound
+    }
+}
+
+/// The sum of the products of `terms` from pairs.
 ///
 /// Each product is split exactly, its leading part added by a two-sum and its
 /// error -- exact for two factors, rounded once with a third -- with the
@@ -104,7 +127,7 @@ fn plain_lane<T: Output>(terms: &[Term]) -> (T, bool) {
 /// zero, and a sum of zeros is negative only where every one of them is, as
 /// it is in IEEE arithmetic.
 #[inline(always)]
-fn pair_lane<T: Output, const FMA: bool>(terms: &[Term]) -> (T, bool) {
+fn pair_sum<const FMA: bool>(terms: &[Term]) -> PairSum {
     let (mut high, mut low) = (0.0f64, 0.0f64);
     let (mut small, mut rounded) = (0.0f64, 0.0f64);
     let (mut plain, mut finite, mut negative_zeros) = (-0.0f64, 0.0f64, true);
@@ -137,14 +160,29 @@ fn pair_lane<T: Output, const FMA: bool>(terms: &[Term]) -> (T, bool) {
     let bound = (2.0 * n * small + rounded) * const { power(-52) * (1.0 + power(-40)) }
         + 16.0 * n * f64::from_bits(1);
     let (value, rest) = two_sum(high, low);
-    let value = if negative_zeros { -0.0 } else { value };
-    let (settled, clear) = T::settle_lanes(value, rest, bound);
-    // Short of the bound by more than the subtraction's rounding.
-    let signed = (value.abs() - rest.abs()) * const { 1.0 - power(-50) } > bound;
-    let finite = finite == 0.0;
+    PairSum {
+        value: if negative_zeros { -0.0 } else { value },
+        rest,
+        bound,
+        plain,
+        finite: finite == 0.0,
+        ordinary,
+        zeros,
+    }
+}
+
+/// [`terms_lane`] from pairs: [`pair_sum`] settled where its bound says.
+#[inline(always)]
+fn pair_lane<T: Output, const FMA: bool>(terms: &[Term]) -> (T, bool) {
+    let sum = pair_sum::<FMA>(terms);
+    let (settled, clear) = T::settle_lanes(sum.value, sum.rest, sum.bound);
     (
-        if finite { settled } else { T::narrow(plain) },
-        (clear & ordinary & signed) | zeros | !finite,
+        if sum.finite {
+            settled
+        } else {
+            T::narrow(sum.plain)
+        },
+        (clear & sum.ordinary & sum.signed()) | sum.zeros | !sum.finite,
     )
 }
 
@@ -164,10 +202,28 @@ pub(crate) fn terms_exact<T: Output>(terms: &[Term]) -> T {
 /// with a coefficient like `0.01`, near `1 / 100`, lands within `2^-55` of
 /// a halfway point between float32s about once in a hundred and twenty-five,
 /// too near for the plain bound and far enough for the pairs'.
+///
+/// A pair whose leading part is itself a float32 halfway point -- one in
+/// twenty of the float64 sums `0.9 m + 0.1 g` of float32s, an Adam step's
+/// first moment -- is settled by its trailing part where that lies past the
+/// bound, rather than in whole numbers.
 #[inline(always)]
 pub(crate) fn terms_rounded<T: Output, const FMA: bool>(terms: &[Term]) -> T {
-    match pair_lane::<T, FMA>(terms) {
-        (value, true) => value,
-        _ => terms_exact::<T>(terms),
+    let sum = pair_sum::<FMA>(terms);
+    let (settled, clear) = T::settle_lanes(sum.value, sum.rest, sum.bound);
+    let signed = sum.signed();
+    if (clear & sum.ordinary & signed) | sum.zeros | !sum.finite {
+        return if sum.finite {
+            settled
+        } else {
+            T::narrow(sum.plain)
+        };
     }
+    if sum.ordinary
+        && signed
+        && let Some(value) = T::past_halfway(sum.value, sum.rest, sum.bound)
+    {
+        return value;
+    }
+    terms_exact::<T>(terms)
 }

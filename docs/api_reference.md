@@ -4593,6 +4593,27 @@ negative zero only where every product in its formula, the parentheses
 multiplied out, is one; a step that rounds to zero keeps the sign of its
 exact value.
 
+Each `Adam` and `AdamW` step does the same, for step `t`:
+
+```text
+g'    = grad + weight_decay * param                       (Adam's decay)
+m     = beta1 * m + (1 - beta1) * g'
+v     = beta2 * v + (1 - beta2) * g' ** 2
+param = param - lr * weight_decay * param                 (AdamW's decay)
+              - lr * m / (1 - beta1 ** t) / (sqrt(v / (1 - beta2 ** t)) + eps)
+```
+
+each line the float nearest its exact value in the values stored before it
+-- the new `m` and `v` in the parameter's step, and for `amsgrad=True` the
+largest `v` so far -- with the hyperparameters read as the float64s they were
+given. The bias corrections are taken as `-expm1(t log beta)`, which keeps
+the digits of a `beta ** t` near one, the step as pairs of floats settled by
+a bound, and in whole numbers where the bound cannot say. Written out in the
+parameter's dtype, every operation rounded, a float32 parameter taking every
+hyperparameter at float32 first -- `1 - 0.9` as `0.10000002` -- and AdamW's
+decay and step rounded the parameter twice: a fifth of each step's values
+were not the nearest float.
+
 `NAdam` (Dozat, 2016) is Adam with Nesterov momentum: the step uses the momentum
 the *next* iterate will carry rather than the current one, so it begins
 decelerating before overshooting rather than after. Its momentum coefficient is
