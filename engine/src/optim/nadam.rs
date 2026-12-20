@@ -7,12 +7,17 @@
 use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
-use super::utils::{load_param_buffers, save_param_buffers, step_each_parameter};
+use super::utils::{
+    fixed_state_update, load_param_buffers, moment, save_param_buffers, step_each_parameter,
+};
 use crate::serialization::OptimizerState;
 use crate::{
     autograd::TensorId,
     error::Result,
-    ops::map::{PAR_CHUNK, PAR_THRESHOLD, par_param_update},
+    ops::arithmetic::exact_sum::{
+        AdaptiveStep, Element, Nesterov, Scale, nesterov, scheduled_product,
+    },
+    ops::arithmetic::rounded_once::two_sum,
     tensor::Tensor,
 };
 use rustc_hash::FxHashMap;
@@ -34,6 +39,10 @@ use rustc_hash::FxHashMap;
 /// steps while the moment estimates are still poor. The running product of every
 /// `mu` so far replaces Adam's `beta1^t` in the bias correction, so it is kept as
 /// optimizer state rather than recomputed.
+///
+/// Every stored value -- the moments, the parameter and the running product --
+/// is the float nearest its exact formula in the values stored before it, with
+/// `0.96^(t * momentum_decay)` taken to as many digits as that needs.
 pub struct NAdam {
     /// Parameter groups, their reverse index, and the defaults for a
     /// parameter in none of them.
@@ -56,18 +65,6 @@ pub struct NAdam {
     step_count: usize,
     /// Gradient clipping configuration
     gradient_clipping: GradientClipping,
-}
-
-/// The scheduled momentum coefficients for a given step.
-struct MomentumSchedule {
-    /// `mu_t`
-    current: f64,
-    /// `mu_{t+1}`, the look-ahead coefficient Nesterov needs
-    next: f64,
-    /// `prod_{i<=t} mu_i`
-    product: f64,
-    /// `product * next`
-    product_next: f64,
 }
 
 impl NAdam {
@@ -140,23 +137,18 @@ impl NAdam {
         self.momentum_decay
     }
 
-    /// Advance the momentum schedule by one step and return this step's terms.
+    /// Advance the momentum schedule by one step and return this step's terms:
+    /// the running product of every `mu` so far, the float64 nearest the one
+    /// stored before it times this step's `mu`, and the coefficients the step
+    /// takes from it.
     ///
     /// The product accumulates across steps, so this must be called exactly once
     /// per `step` — never per parameter, or parameters later in the list would
     /// each see a further-advanced schedule.
-    fn advance_schedule(&mut self) -> MomentumSchedule {
+    fn advance_schedule(&mut self) -> Nesterov {
         let t = self.step_count as f64;
-        let decay = |k: f64| self.beta1 * (1.0 - 0.5 * 0.96f64.powf(k * self.momentum_decay));
-        let current = decay(t);
-        let next = decay(t + 1.0);
-        self.mu_product *= current;
-        MomentumSchedule {
-            current,
-            next,
-            product: self.mu_product,
-            product_next: self.mu_product * next,
-        }
+        self.mu_product = scheduled_product(self.mu_product, self.beta1, self.momentum_decay, t);
+        Nesterov::new(self.beta1, self.momentum_decay, t, self.mu_product)
     }
 
     /// Apply the NAdam update to one parameter
@@ -166,82 +158,47 @@ impl NAdam {
         grad: &Tensor,
         lr: f64,
         weight_decay: f64,
-        schedule: &MomentumSchedule,
+        schedule: &Nesterov,
     ) -> Result<()> {
-        let param_id = param.id();
-
         check_param_grad_match(param, grad)?;
+        let param_id = param.id();
+        let zeros = || Tensor::zeros(param.shape().clone(), param.dtype(), param.device(), false);
+        let exp_avg = self.m.entry(param_id).or_insert_with(zeros);
+        let exp_avg_sq = self.v.entry(param_id).or_insert_with(zeros);
 
-        let m = self.m.entry(param_id).or_insert_with(|| {
-            Tensor::zeros(param.shape().clone(), param.dtype(), param.device(), false)
-        });
-        let v = self.v.entry(param_id).or_insert_with(|| {
-            Tensor::zeros(param.shape().clone(), param.dtype(), param.device(), false)
-        });
-
-        let beta2_correction = 1.0 - self.beta2.powi(self.step_count as i32);
-        // The gradient and the momentum are scaled differently — that split is
-        // what makes this Nesterov rather than plain Adam.
-        let grad_scale = (1.0 - schedule.current) / (1.0 - schedule.product);
-        let momentum_scale = schedule.next / (1.0 - schedule.product_next);
-
-        macro_rules! nadam_arm {
-            ($ty:ty, $read:ident, $write:ident) => {{
-                let (lr, beta1, beta2, eps, wd): ($ty, $ty, $ty, $ty, $ty) = (
-                    lr as $ty,
-                    self.beta1 as $ty,
-                    self.beta2 as $ty,
-                    self.epsilon as $ty,
-                    weight_decay as $ty,
-                );
-                let (grad_scale, momentum_scale, bc2): ($ty, $ty, $ty) = (
-                    grad_scale as $ty,
-                    momentum_scale as $ty,
-                    beta2_correction as $ty,
-                );
-                let p = param.data_mut().$write().unwrap();
-                let g = grad.data().$read().unwrap();
-                let m_buf = m.data_mut().$write().unwrap();
-                let v_buf = v.data_mut().$write().unwrap();
-                let len = p.len();
-
-                let step_chunk = |p: &mut [$ty], g: &[$ty], m: &mut [$ty], v: &mut [$ty]| {
-                    for i in 0..p.len() {
-                        let p_i = &mut p[i];
-                        let g_val = g[i] + wd * *p_i;
-                        m[i] = beta1 * m[i] + (1.0 - beta1) * g_val;
-                        v[i] = beta2 * v[i] + (1.0 - beta2) * g_val * g_val;
-                        let denom = (v[i] / bc2).sqrt() + eps;
-                        *p_i -= lr * (grad_scale * g_val + momentum_scale * m[i]) / denom;
-                    }
-                };
-
-                // Below the threshold rayon's split overhead dwarfs the
-                // arithmetic, so stay on the calling thread.
-                if len < PAR_THRESHOLD {
-                    step_chunk(p, g, m_buf, v_buf);
-                } else {
-                    par_param_update(p, g, &mut [m_buf, v_buf], PAR_CHUNK, &|p, g, state| {
-                        let [m, v] = state else {
-                            unreachable!("two state buffers")
-                        };
-                        step_chunk(p, g, m, v)
-                    });
-                }
-            }};
-        }
-
-        match param.dtype() {
-            crate::tensor::DataType::Float32 => nadam_arm!(f32, as_f32_slice, as_f32_slice_mut),
-            crate::tensor::DataType::Float64 => nadam_arm!(f64, as_f64_slice, as_f64_slice_mut),
-            _ => {
-                return Err(crate::error::MinitensorError::invalid_operation(
-                    "NAdam requires floating point parameters",
-                ));
-            }
-        }
-
-        Ok(())
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given, `g' = g + wd p`:
+        //
+        //     m' = β1 m + (1 - β1) g'
+        //     v' = β2 v + (1 - β2) g'^2
+        //     p' = p - lr (a g' + b m') / (sqrt(v' / (1 - β2^t)) + eps)
+        //
+        // the gradient and the momentum scaled apart -- what makes this
+        // Nesterov rather than plain Adam -- by the schedule's `a` and `b`
+        // (see `exact_sum::Nesterov`); see `utils::moment` and
+        // `exact_sum::nesterov`. Written out in the dtype, a float32
+        // parameter took each coefficient at float32 and every operation
+        // rounded.
+        let (beta1, beta2) = (self.beta1, self.beta2);
+        let (rest1, rest2) = (two_sum(1.0, -beta1), two_sum(1.0, -beta2));
+        let t = self.step_count as f64;
+        let scales = (Scale::One, Scale::Bias(beta2, t));
+        let step = AdaptiveStep::new(lr, self.epsilon, true, scales);
+        let schedule = *schedule;
+        fixed_state_update!("NAdam", param, grad, [exp_avg, exp_avg_sq], [], |p,
+                                                                              g,
+                                                                              i,
+                                                                              [
+            avg,
+            avg_sq,
+        ]| {
+            let (x, d) = (p[i].wide(), g[i].wide());
+            let gradient = (d, weight_decay, x);
+            avg[i] = moment::<_, false>((beta1, rest1), avg[i].wide(), gradient, false);
+            avg_sq[i] = moment::<_, false>((beta2, rest2), avg_sq[i].wide(), gradient, true);
+            let moments = (avg[i].wide(), avg_sq[i].wide());
+            p[i] = nesterov(x, (d, weight_decay), moments, &step, &schedule);
+        })
     }
 }
 

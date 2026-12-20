@@ -19,9 +19,9 @@
 //! Adagrad's decayed rate `1 / (1 + k decay)` -- and the new value settled by
 //! a bound; where the bound cannot say, it is taken in whole numbers.
 
-use super::activation::{pair_of, reciprocal};
+use super::activation::{log_wide, pair_of, reciprocal};
 use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio, settled_ratio_or, whole};
-use super::wide::{Wide, inverse_sqrt_wide};
+use super::wide::{Wide, exp_neg, inverse_sqrt_wide};
 use super::{Output, Term, Total, two_sum};
 use crate::ops::arithmetic::extended::{Pair, expm1};
 use crate::ops::arithmetic::rounded_once::{product_error, significand};
@@ -877,6 +877,409 @@ fn compare(a: &Wide, b: &Wide) -> Ordering {
     }
 }
 
+/// The base of NAdam's momentum schedule `μ_k = β1 (1 - 0.96^(k ψ) / 2)`,
+/// read as the float64 nearest it: an odd fifty-bit number over `2^50`.
+const SCHEDULE: f64 = 0.96;
+
+/// `kψ` where it is a whole number whose power of [`SCHEDULE`] has at most
+/// [`DIGITS`] bits, fifty for each; otherwise that power is not rational,
+/// or too long to compare exactly.
+fn whole_exponent(k: f64, decay: f64) -> Option<f64> {
+    let high = k * decay;
+    let exact = product_error(k, decay, high) == 0.0;
+    (exact && high.fract() == 0.0 && 50.0 * high <= DIGITS).then_some(high)
+}
+
+/// `0.96^(kψ)` to `l` limbs: by squaring where [`whole_exponent`] gives the
+/// exponent, exactly once the limbs hold every digit; otherwise
+/// `e^(-kψ |log 0.96|)`, within some 2^-(64 l - 90) of itself. Past 2980 in
+/// that exponent the power lies below 2^-4299, further below its terms than
+/// any level reaches, and stands as 2^-4400, which no level tells from it.
+fn schedule_power(k: f64, decay: f64, l: usize) -> Wide {
+    if let Some(n) = whole_exponent(k, decay) {
+        return power_of(SCHEDULE, n, l);
+    }
+    let approx = k * decay * -SCHEDULE.ln();
+    if approx > 2980.0 {
+        let mut tiny = Wide::of(1.0);
+        tiny.e -= 4400;
+        return tiny;
+    }
+    let (log, _) = log_wide(SCHEDULE, l);
+    let y = log.times(&Wide::of(k), l).times(&Wide::of(decay), l);
+    exp_neg(&y, approx, l)
+}
+
+/// NAdam's running product of its momentum schedule after step `t`: the
+/// float64 nearest `P μ_t` for the product `P` stored before it -- exactly
+/// at a halfway point, which `0.96^(tψ)` may put it on where `tψ` is a whole
+/// number, and otherwise a number that is never one. Off the betas, decays
+/// and products NAdam takes, the plain float64 formula's.
+pub(crate) fn scheduled_product(product: f64, beta: f64, decay: f64, step: f64) -> f64 {
+    let usual = (0.0..=1.0).contains(&product)
+        && (0.0..1.0).contains(&beta)
+        && decay >= 0.0
+        && decay.is_finite()
+        && step >= 1.0
+        && step.is_finite();
+    if !usual {
+        return product * beta * (1.0 - 0.5 * SCHEDULE.powf(step * decay));
+    }
+    if product == 0.0 || beta == 0.0 {
+        return 0.0;
+    }
+    // `P β1` exactly, less `P β1 q / 2`.
+    let exact = [([product, beta, 1.0, 1.0], 0)];
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        let l = l + 2;
+        let part = schedule_power(step, decay, l).times(&Wide::of(product), l);
+        put(&part, &[(-beta, -1)], &[(beta, -1)]);
+    };
+    let decide = |_: f64, _: f64| {
+        let n = whole_exponent(step, decay)?;
+        let mut products = exact.to_vec();
+        let power = power_of(SCHEDULE, n, ALL);
+        products
+            .extend((power.parts(1.0, 0)).map(|(part, at)| ([-product, beta, part, 1.0], at - 1)));
+        Some(Total::of_scaled(&products).rounded::<f64>())
+    };
+    let one = [([1.0, 1.0, 1.0, 1.0], 0)];
+    settled_ratio_or(&exact, (&[], &[]), &wides, &one, rounding::<f64>(), &decide)
+}
+
+/// NAdam's momentum schedule at a step `t`: the coefficients of the
+/// gradient and of the first moment in its step,
+///
+/// ```text
+/// a = (1 - μ_t) / (1 - P)        b = μ_(t+1) / (1 - P μ_(t+1))
+/// ```
+///
+/// for `μ_k = β1 (1 - 0.96^(kψ) / 2)` and the running product `P` stored
+/// after the step, each as a pair within 2^-104 of itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Nesterov {
+    beta: f64,
+    decay: f64,
+    step: f64,
+    product: f64,
+    pairs: (Pair, Pair),
+    usual: bool,
+}
+
+impl Nesterov {
+    /// The schedule for `β1`, the decay `ψ`, the step `t` and the product
+    /// `P` stored after it.
+    pub(crate) fn new(beta: f64, decay: f64, step: f64, product: f64) -> Self {
+        let usual = (0.0..1.0).contains(&beta)
+            && (0.0..1.0).contains(&product)
+            && decay >= 0.0
+            && decay.is_finite()
+            && step >= 1.0
+            && step.is_finite();
+        let mut schedule = Self {
+            beta,
+            decay,
+            step,
+            product,
+            pairs: (Pair(f64::NAN, 0.0), Pair(f64::NAN, 0.0)),
+            usual,
+        };
+        if usual {
+            let (a, b) = schedule.wide(4);
+            schedule.pairs = (pair_of(&a, false), pair_of(&b, false));
+        }
+        schedule
+    }
+
+    /// The plain float64 formula's coefficients.
+    fn plain(&self) -> (f64, f64) {
+        let mu = |k: f64| self.beta * (1.0 - 0.5 * SCHEDULE.powf(k * self.decay));
+        let next = mu(self.step + 1.0);
+        let a = (1.0 - mu(self.step)) / (1.0 - self.product);
+        (a, next / (1.0 - self.product * next))
+    }
+
+    /// `a` and `b` to `l` limbs, within some 2^-(64 l - 120) of themselves:
+    /// `1 - μ_t = (1 - β1) + β1 q / 2` and `μ_(t+1)` sums of positive parts,
+    /// `1 - P` exact, and `1 - P μ_(t+1)`, at least `1 - β1`, magnifying
+    /// what `P μ_(t+1)` lacks by under 2^53.
+    fn wide(&self, l: usize) -> (Wide, Wide) {
+        let w = Wide::of;
+        let half = |q: Wide| {
+            let mut half = q.times(&w(self.beta), l);
+            half.e -= 1;
+            half
+        };
+        let now = half(schedule_power(self.step, self.decay, l));
+        let next = half(schedule_power(self.step + 1.0, self.decay, l));
+        let kept = w(1.0).plus(&w(self.beta), true, l).plus(&now, false, l);
+        let mu = w(self.beta).plus(&next, true, l);
+        let a = kept.times(&reciprocal(&w(1.0).plus(&w(self.product), true, l), l), l);
+        let rest = w(1.0).plus(&mu.times(&w(self.product), l), true, l);
+        (a, mu.times(&reciprocal(&rest, l), l))
+    }
+
+    /// `a` as `A / Â` and `b` as `B / B̂` exactly, each where its term
+    /// needs it -- one where the gradient is zero, the other where the
+    /// moment is -- and its power of 0.96 is rational and short enough.
+    fn exact(&self, gradient: bool, moment: bool) -> Option<((Wide, Wide), (Wide, Wide))> {
+        let w = Wide::of;
+        // `β1 q / 2`, nothing for a `β1` of zero whatever `q` is.
+        let half = |k: f64| -> Option<Wide> {
+            if self.beta == 0.0 {
+                return Some(w(0.0));
+            }
+            let power = power_of(SCHEDULE, whole_exponent(k, self.decay)?, ALL);
+            let mut half = power.times(&w(self.beta), ALL);
+            half.e -= 1;
+            Some(half)
+        };
+        let (none, one) = (w(0.0), w(1.0));
+        let a = if gradient {
+            let kept = one
+                .plus(&w(self.beta), true, ALL)
+                .plus(&half(self.step)?, false, ALL);
+            (kept, one.plus(&w(self.product), true, ALL))
+        } else {
+            (none.clone(), one.clone())
+        };
+        let b = if moment {
+            let mu = w(self.beta).plus(&half(self.step + 1.0)?, true, ALL);
+            let rest = one.plus(&mu.times(&w(self.product), ALL), true, ALL);
+            (mu, rest)
+        } else {
+            (none, one)
+        };
+        Some((a, b))
+    }
+}
+
+/// `a g' + b m'` for `g' = d + w x` and coefficients `a` and `b` as wide
+/// numbers -- exactly, as products of their parts -- whether it is below
+/// zero and its size to `l` limbs, and `a (|d| + |w x|) + b |m'|`, which
+/// it cannot cancel below.
+fn nesterov_numerator(
+    (a, b): (&Wide, &Wide),
+    (d, w, x, m): (f64, f64, f64, f64),
+    l: usize,
+) -> (bool, Wide, Wide) {
+    let (mut terms, mut sizes) = (Vec::new(), Vec::new());
+    for (part, at) in a.parts(1.0, 0) {
+        terms.extend([([part, d, 1.0, 1.0], at), ([part, w, x, 1.0], at)]);
+        sizes.extend([
+            ([part, d.abs(), 1.0, 1.0], at),
+            ([part, w.abs(), x.abs(), 1.0], at),
+        ]);
+    }
+    for (part, at) in b.parts(1.0, 0) {
+        terms.push(([part, m, 1.0, 1.0], at));
+        sizes.push(([part, m.abs(), 1.0, 1.0], at));
+    }
+    let (negative, numerator) = signed(&terms, l);
+    (negative, numerator, signed(&sizes, l).1)
+}
+
+/// NAdam's step, `x - s (a g' + b m') / (sqrt(c2 v) + ε)` for the parameter
+/// `x`, `g' = d + w x`, its moments `m` and `v` as stored and the step's
+/// `s`, `ε` and second scale `c2 = 1 / (1 - β2^t)`: the value of `T` nearest
+/// it -- for float32 from plain float64 first, then pairs, and to as many
+/// limbs as it takes where neither settles it. Where a value is not
+/// finite, `v` is below zero or the step divides by zero, or the schedule
+/// or scales are not ones NAdam takes, the plain float64 formula's.
+#[inline(always)]
+pub(crate) fn nesterov<T: Output>(
+    x: f64,
+    (d, w): (f64, f64),
+    (m, v): (f64, f64),
+    step: &AdaptiveStep,
+    schedule: &Nesterov,
+) -> T {
+    let usual = step.usual && schedule.usual && v >= 0.0;
+    let (a, b, scale) = if usual {
+        (schedule.pairs.0.0, schedule.pairs.1.0, step.pairs.1.0)
+    } else {
+        let (a, b) = schedule.plain();
+        let scale = match step.scales.1 {
+            Scale::Bias(beta, t) => 1.0 / (1.0 - beta.powf(t)),
+            _ => 1.0,
+        };
+        (a, b, scale)
+    };
+    let below = step.plain_below(v, scale);
+    let quick = step.factor * (a * (d + w * x) + b * m) / below;
+    let plain = x - quick;
+    let finite = [x, d, w, m, v].iter().all(|v| v.is_finite());
+    if !(finite && usual) {
+        return T::narrow(plain);
+    }
+    if T::PLAIN && below > 0.0 {
+        // The step within some ten roundings, each measured against the
+        // step taken at the sizes of its terms -- which `a g' + b m'` and
+        // `d + w x` cancelling do not shrink -- and half the least
+        // subnormal where `w x` underflows; the sum's own rounding.
+        let rate = (step.factor / below).abs();
+        let reach = rate * (a * (d.abs() + (w * x).abs() + f64::MIN_POSITIVE) + (b * m).abs());
+        let bound = (reach + plain.abs()) * 2f64.powi(-48) + f64::MIN_POSITIVE;
+        if let Some(value) = T::settle(plain, 0.0, bound) {
+            return value;
+        }
+    }
+    nesterov_paired::<T>(x, (d, w), (m, v), step, schedule)
+}
+
+/// [`nesterov`] where plain float64 does not settle it: pairs, and the wide
+/// numbers where they do not either.
+#[inline(never)]
+fn nesterov_paired<T: Output>(
+    x: f64,
+    (d, w): (f64, f64),
+    (m, v): (f64, f64),
+    step: &AdaptiveStep,
+    schedule: &Nesterov,
+) -> T {
+    let (a, b) = schedule.pairs;
+    let values = [x, d, w, w * x, m, v, step.factor, step.eps];
+    if values.iter().all(|&v| ordinary(v)) && (w * x != 0.0 || w == 0.0 || x == 0.0) {
+        let product = |p: f64, q: f64| Pair(p, 0.0).mul::<false>(Pair(q, 0.0));
+        // `g'` exactly where `d + w x` cancels and within some 2^-105 of
+        // itself otherwise.
+        let gradient = Pair(d, 0.0).add(product(w, x)).mul::<false>(a);
+        let moment = Pair(m, 0.0).mul::<false>(b);
+        let scaled = Pair(v, 0.0).mul::<false>(step.pairs.1);
+        let below = if v == 0.0 {
+            Pair(step.eps, 0.0)
+        } else {
+            root(scaled).add(Pair(step.eps, 0.0))
+        };
+        if below.0 > 0.0 {
+            let quick = (gradient.add(moment))
+                .mul::<false>(Pair(step.factor, 0.0))
+                .div::<false>(below);
+            let total = Pair(x, 0.0).add(quick.neg());
+            let (value, rest) = two_sum(total.0, total.1);
+            // The coefficients within 2^-104, the scale within 2^-96 and
+            // some ten products' and quotients' 2^-104, each measured
+            // against the terms before they cancel -- which, clear of the
+            // subnormals, keep every part's bits -- and the sum's own.
+            let terms = gradient.0.abs() + moment.0.abs();
+            let reach = terms * (step.factor / below.0).abs();
+            let bound = reach * 2f64.powi(-94) + (x.abs() + value.abs()) * 2f64.powi(-103);
+            if ordinary(terms)
+                && ordinary(reach)
+                && ordinary(value)
+                && let Some(settled) = T::settle(value, rest, bound)
+            {
+                return settled;
+            }
+        }
+    }
+    T::narrow(nesterov_exact(
+        x,
+        (d, w),
+        (m, v),
+        step,
+        schedule,
+        (rounding::<T>(), T::PLAIN),
+    ))
+}
+
+/// [`nesterov`] in wide numbers, rounded by `round` to float32 where
+/// `single` and to float64 otherwise: `x` exactly, less the step to two
+/// limbs past each level's, what it may lack measured against its terms'
+/// sizes; where a level leaves it between two values and the schedule's
+/// powers of 0.96 are rational, as [`Exactly`] compares it with their
+/// halfway point. A step that divides by zero is an infinity of its sign,
+/// or NaN for a zero over a zero.
+#[cold]
+#[inline(never)]
+fn nesterov_exact(
+    x: f64,
+    (d, w): (f64, f64),
+    (m, v): (f64, f64),
+    step: &AdaptiveStep,
+    schedule: &Nesterov,
+    (round, single): (Quotient, bool),
+) -> f64 {
+    let (_, second) = step.scales;
+    let g = signed(&[([d, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], 1).1;
+    let (gradient, moment) = (!empty(&g), m != 0.0);
+    let known = OnceCell::new();
+    let exact = || {
+        known.get_or_init(|| {
+            let ((a, a_below), (b, b_below)) = schedule.exact(gradient, moment)?;
+            let (a, b) = (a.times(&b_below, ALL), b.times(&a_below, ALL));
+            let (negative, size, _) = nesterov_numerator((&a, &b), (d, w, x, m), ALL);
+            Some((negative, size, a_below.times(&b_below, ALL)))
+        })
+    };
+    if v == 0.0 && step.eps == 0.0 {
+        let (negative, zero) = match exact() {
+            Some((negative, size, _)) => (*negative, empty(size)),
+            None => {
+                let (a, b) = schedule.wide(4);
+                let (negative, size, _) = nesterov_numerator((&a, &b), (d, w, x, m), 4);
+                (negative, empty(&size))
+            }
+        };
+        let sign = if negative != (step.factor < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        let zero = zero || step.factor == 0.0;
+        return x - if zero { f64::NAN } else { sign * f64::INFINITY };
+    }
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        let l = l + 2;
+        let (a, b) = schedule.wide(l);
+        let (negative, numerator, reach) = nesterov_numerator((&a, &b), (d, w, x, m), l);
+        let below = if v == 0.0 {
+            Wide::of(step.eps)
+        } else {
+            let root = root_wide(&Wide::of(v).times(&second.wide(l), l), l);
+            root.plus(&Wide::of(step.eps), false, l)
+        };
+        let rate = Wide::of(step.factor.abs()).times(&reciprocal(&below, l), l);
+        let sign = if negative != (step.factor < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        put(&numerator.times(&rate, l), &[(-sign, 0)], &[]);
+        put(&reach.times(&rate, l), &[], &[(1.0, 0)]);
+    };
+    let exactly = OnceCell::new();
+    let decide = |low: f64, high: f64| {
+        if second.digits() > DIGITS {
+            return None;
+        }
+        let exactly = exactly.get_or_init(|| {
+            let (negative, size, below) = exact().clone()?;
+            Some(Exactly {
+                size: size.times(&Wide::of(step.factor.abs()), ALL),
+                negative: negative != (step.factor < 0.0),
+                inside: Wide::of(v),
+                eps: Wide::of(step.eps),
+                below: (below, second.below(ALL)),
+                rate: None,
+                root: true,
+            })
+        });
+        exactly
+            .as_ref()?
+            .settle(&[[1.0, x, 1.0]], single, (low, high))
+    };
+    let one = [([1.0, 1.0, 1.0, 1.0], 0)];
+    settled_ratio_or(
+        &[([1.0, x, 1.0, 1.0], 0)],
+        (&[], &[]),
+        &wides,
+        &one,
+        round,
+        &decide,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1442,128 @@ mod tests {
             (0.5, 2f64.powi(600), 2f64.powi(600)),
             (0.0, 1.0),
         );
+    }
+
+    /// NAdam's running product rounds once: on the halfway points the first
+    /// step's `0.96` puts `β1 (1 - 0.96 / 2)` on for `β1` of four bits, to
+    /// the even float on either side; as the float64 product `P β1 / 2`
+    /// where the schedule is constant; and to zero where either factor is.
+    #[test]
+    fn scheduled_products_round_once() {
+        let float = |bits: u64| bits as f64 * 2f64.powi(-54);
+        assert_eq!(
+            scheduled_product(1.0, 0.9375, 1.0, 1.0),
+            float(8782019273372468)
+        );
+        assert_eq!(
+            scheduled_product(1.0, 0.8125, 1.0, 1.0),
+            float(7611083370256138)
+        );
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let (product, beta) = (drawn(&mut next, true), drawn(&mut next, true));
+            let step = 1.0 + (next() % 1000) as f64;
+            assert_eq!(
+                scheduled_product(product, beta, 0.0, step),
+                product * beta * 0.5
+            );
+        }
+        assert_eq!(scheduled_product(0.0, 0.9, 0.004, 3.0), 0.0);
+        assert_eq!(scheduled_product(0.5, 0.0, 0.004, 3.0), 0.0);
+    }
+
+    /// NAdam's step as its fast tiers give it and as the whole numbers do,
+    /// bit for bit.
+    fn nadam_agrees<T: Output + PartialEq + std::fmt::Debug>(
+        (lr, eps, beta): (f64, f64, f64),
+        schedule: &Nesterov,
+        (x, d, w): (f64, f64, f64),
+        (m, v): (f64, f64),
+    ) -> T {
+        let scales = (Scale::One, Scale::Bias(beta, schedule.step));
+        let step = AdaptiveStep::new(lr, eps, true, scales);
+        let fast = nesterov::<T>(x, (d, w), (m, v), &step, schedule);
+        let round = (rounding::<T>(), T::PLAIN);
+        let exact = T::narrow(nesterov_exact(x, (d, w), (m, v), &step, schedule, round));
+        assert_eq!(fast, exact, "{:?}", (lr, eps, beta, x, d, w, m, v));
+        fast
+    }
+
+    /// NAdam's step agrees with the whole numbers from every tier -- where
+    /// the weight decay all but cancels the gradient, where the momentum
+    /// all but cancels the gradient's term, and on ordinary values, for
+    /// float32 and float64 and schedules whose powers of 0.96 are rational
+    /// or not -- and goes to the even float halfway between two, whatever
+    /// the power where `β1` is zero.
+    #[test]
+    fn nadam_steps_agree_with_the_whole_numbers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let schedules = [
+            (0.9, 0.004, 1.0),
+            (0.9, 0.0, 3.0),
+            (0.95, 1.0, 2.0),
+            (0.8, 0.5, 7.0),
+        ];
+        let schedules = schedules.map(|(beta, decay, t)| {
+            let mut product = 1.0;
+            for k in 1..=t as usize {
+                product = scheduled_product(product, beta, decay, k as f64);
+            }
+            Nesterov::new(beta, decay, t, product)
+        });
+        for case in 0..2000 {
+            let wide = case % 2 == 1;
+            let schedule = &schedules[(case / 2) % schedules.len()];
+            let (a, b) = (schedule.pairs.0.0, schedule.pairs.1.0);
+            let x = (1.0 + drawn(&mut next, wide)) * if case % 3 == 0 { -1.0 } else { 1.0 };
+            let w = [0.0, 0.1 + drawn(&mut next, true) * 2f64.powi(-20)][(case / 3) % 2];
+            let d = match case % 4 {
+                // `-w x` rounded to the grid, which `g'` cancels to its error.
+                0 if wide => -(w * x),
+                0 => -f64::from((w * x) as f32),
+                _ => drawn(&mut next, wide) - 0.5,
+            };
+            let g = d + w * x;
+            let m = match case % 5 {
+                // `-a g' / b` rounded to the grid, which the numerator
+                // cancels to its error.
+                0 if wide => -(a * g / b),
+                0 => -f64::from((a * g / b) as f32),
+                1 => 0.0,
+                _ => drawn(&mut next, wide) - 0.5,
+            };
+            let v = drawn(&mut next, wide) * [1e-3, 1e-18, 1.0][(case / 5) % 3];
+            let eps = [1e-8, 1e-6, 1e-30][case % 3];
+            let lr = [2e-3, 1.0, 2f64.powi(-14)][(case / 3) % 3];
+            let beta = [0.999, 0.75, 0.9][(case / 7) % 3];
+            nadam_agrees::<f32>((lr, eps, beta), schedule, (x, d, w), (m, v));
+            nadam_agrees::<f64>((lr, eps, beta), schedule, (x, d, w), (m, v));
+        }
+        // No momentum: `a = 1`, `b = 0`, and `g' = 2` over `sqrt(4) + 1`,
+        // 8.5 units in the last place below one from one and a unit below
+        // it, to the even float -- and a step that cancels its parameter,
+        // to `+0`.
+        let schedule = Nesterov::new(0.0, 0.004, 1.0, 0.0);
+        let (unit, lr) = (2f64.powi(-53), 51.0 * 2f64.powi(-55));
+        for (below, even) in [(0.0, 8.0), (1.0, 10.0)] {
+            let x = 1.0 - below * unit;
+            let got = nadam_agrees::<f64>((lr, 1.0, 0.75), &schedule, (x, 2.0, 0.0), (2.0, 1.0));
+            assert_eq!(got, 1.0 - even * unit);
+        }
+        let (x, lr) = (-17.0 * 2f64.powi(-11), 51.0 * 2f64.powi(-12));
+        let got = nadam_agrees::<f64>((lr, 1.0, 0.75), &schedule, (x, -2.0, 0.0), (-2.0, 1.0));
+        assert_eq!(got.to_bits(), 0.0f64.to_bits());
     }
 }

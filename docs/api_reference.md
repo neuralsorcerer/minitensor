@@ -4665,9 +4665,28 @@ u     = rho * u + (1 - rho) * g' ** 2 * (u + eps) / (v + eps)
 
 each line the float nearest its exact value in the values stored before it
 -- the new `v` in both later lines, the old `u` -- and a step exactly
-halfway between two floats going to the even one. `NAdam` still takes each
-operation in the parameter's dtype, a float32 parameter's hyperparameters
-at float32.
+halfway between two floats going to the even one.
+
+`NAdam` does the same, `g' = grad + weight_decay * param`, for step `t`:
+
+```text
+mu_k    = beta1 * (1 - 0.96 ** (k * momentum_decay) / 2)
+product = product * mu_t                     (float64, starting at one)
+m       = beta1 * m + (1 - beta1) * g'
+v       = beta2 * v + (1 - beta2) * g' ** 2
+param   = param - lr * (a * g' + b * m) / (sqrt(v / (1 - beta2 ** t)) + eps)
+```
+
+for `a = (1 - mu_t) / (1 - product)` and `b = mu_(t+1) / (1 - product *
+mu_(t+1))` in the new `product`: each line the float nearest its exact value
+in the values stored before it, `0.96` the float64 nearest it and its powers
+taken to as many digits as that needs. A step exactly halfway between two
+floats goes to the even one, and one that cancels the parameter leaves
+`+0`, where the powers of 0.96 it takes are rational -- `k *
+momentum_decay` a whole number up to 1,310 -- or `beta1` is zero, its bias
+correction as short as Adam's needs. Written out in the dtype, a float32
+parameter took its coefficients at float32 and every operation rounded, and
+the running product multiplied in each `mu` already rounded.
 
 Each of these steps takes `g' = grad + weight_decay * param` exactly:
 where the decay all but cancels the gradient, rounding `weight_decay *
