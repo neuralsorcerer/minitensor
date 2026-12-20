@@ -1129,9 +1129,8 @@ fn kl_values(targets: &Tensor, predictions: &Tensor, reduction: &str) -> Result<
 /// targets where `wanted[1]`, the reduction having divided by `divisor`:
 /// `-t g / (p n)` and `(1 + log(t / p)) g / n`, `g` the incoming gradient,
 /// one value or one a term. The first is the float nearest its exact value
-/// where the incoming gradient shares the operands' dtype, and the second
-/// wherever a bound settles which that is; see
-/// `arithmetic::exact_sum::kl_target_slopes`. A zero target's term is zero
+/// where the incoming gradient shares the operands' dtype, and so is the
+/// second; see `arithmetic::exact_sum::kl_target_slopes`. A zero target's term is zero
 /// whatever the prediction, and so is its gradient in the prediction, signed
 /// as `-t g` signs it: it was `-(0 / 0)` against a zero prediction, NaN.
 pub(crate) fn kl_gradients(
@@ -1477,9 +1476,8 @@ fn regression_backward(
 /// A regression loss's gradients, in its predictions where `wanted[0]` and in
 /// its targets where `wanted[1]`: each the float nearest `s(p - t) g / n` --
 /// `s` the term's slope, `g` the incoming gradient, one value or one a term,
-/// and `n` the count for a `mean` -- and its negative; for log-cosh's
-/// `tanh`, wherever a bound settles which that is. A float32 loss reads its
-/// limit at float32, as its forward does.
+/// and `n` the count for a `mean` -- and its negative. A float32 loss reads
+/// its limit at float32, as its forward does.
 pub(crate) fn regression_gradients(
     (predictions, targets): (&Tensor, &Tensor),
     grad_output: &Tensor,

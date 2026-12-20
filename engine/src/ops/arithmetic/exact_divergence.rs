@@ -26,7 +26,8 @@
 //! below 2^-20, it is `log1p((e t - p) / p)` instead, the numerator exact in
 //! whole numbers but for the 2^-217 of `e` its four floats leave out: the
 //! slope of float64 operands comes within some 2^-112 of zero, past the reach
-//! of any pair of `log 2`'s size.
+//! of any pair of `log 2`'s size. Where the bound does not settle the value it
+//! is taken in whole numbers, the logarithm to as many limbs as it takes.
 
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, log_2_wide, log1p_wide};
@@ -45,12 +46,9 @@ const E: [f64; 4] = [
 ];
 
 /// Each `(1 + log(t / p)) g / count`, `g` one incoming gradient for every
-/// term or each term's own: the value of `T` nearest it wherever a bound
-/// settles which that is, as it has for every input tried, and otherwise the
-/// value nearest the slope's pair times `g / count` -- within `2^-98 (1 +
-/// |log(t / p)|)` of the slope, and within 2^-96 of it where it is below
-/// 2^-20. A target or prediction that is zero or not finite takes the
-/// formula's value.
+/// term or each term's own: the value of `T` nearest it wherever 65 limbs
+/// settle which that is, as they have for every input tried. A target or
+/// prediction that is zero or not finite takes the formula's value.
 pub(crate) fn kl_target_slopes<T: Element + Output>(
     (t, p): (&[T], &[T]),
     upstream: &[f64],
@@ -128,7 +126,7 @@ fn target_slope<T: Output>(
         .flatten();
     match total.and_then(rounded::<T>) {
         Some(value) => value,
-        None => exact_target_slope(slope, g, count),
+        None => T::narrow(exact_target_slope((t, p), g, count, rounding::<T>())),
     }
 }
 
@@ -213,13 +211,43 @@ fn slope_near_zero(t: f64, p: f64, fma: bool) -> Pair {
     }
 }
 
-/// [`target_slope`] past what the bound settles: the slope's pair times `g`
-/// over the count, in whole numbers.
+/// [`target_slope`] past what the bound settles, for `t` and `p` positive
+/// and finite and `g` not zero, in whole numbers (see [`settled_total`]):
+/// `g` and its product with `log(t / p)`, taken as [`log_parts`] does. Where
+/// `t` and `p` are unequal the logarithm is irrational, so that no value is
+/// a halfway point, nor zero.
 #[cold]
 #[inline(never)]
-fn exact_target_slope<T: Output>(slope: Pair, g: f64, count: f64) -> T {
-    let numerator = Total::of_terms(&[(slope.0, g, 1.0), (slope.1, g, 1.0)]);
-    numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
+fn exact_target_slope(operands: (f64, f64), g: f64, count: f64, quotient: Quotient) -> f64 {
+    let (sign, k, n, s) = log_parts(operands);
+    let k = f64::from(k);
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        let u = Wide::of(n as f64).over(s, l);
+        put(&log1p_wide(&u, l), &[(sign * g, 0)], &[(g.abs(), 0)]);
+    };
+    settled_total(
+        &[([g, 1.0, 1.0, 1.0], 0)],
+        (
+            &[([sign * g, k, 1.0, 1.0], 0)],
+            &[([g.abs(), k, 1.0, 1.0], 0)],
+        ),
+        &wides,
+        count,
+        quotient,
+    )
+}
+
+/// `log(t / p)` for `t` and `p` positive and finite, as `σ (k log 2 +
+/// log1p(n / s))`: the larger of the two over the smaller as `2^k (1 + n /
+/// s)`, for whole numbers `n` below `s`, and `σ` one where `t` is the larger.
+fn log_parts((t, p): (f64, f64)) -> (f64, i32, u64, u64) {
+    let (sign, larger, smaller) = if t > p { (1.0, t, p) } else { (-1.0, p, t) };
+    let ((b, eb), (s, es)) = (whole(larger), whole(smaller));
+    if b >= s {
+        (sign, eb - es, b - s, s)
+    } else {
+        (sign, eb - es - 1, 2 * b - s, s)
+    }
 }
 
 /// The limbs [`settled_total`] takes its parts to, level by level.
@@ -599,13 +627,7 @@ fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
     // target, target and `u`.
     let (mut multiple, mut size, mut terms) = (Vec::new(), Vec::new(), Vec::new());
     for &(t, p) in pairs {
-        let (sign, larger, smaller) = if t > p { (1.0, t, p) } else { (-1.0, p, t) };
-        let ((b, eb), (s, es)) = (whole(larger), whole(smaller));
-        let (n, k) = if b >= s {
-            (b - s, eb - es)
-        } else {
-            (2 * b - s, eb - es - 1)
-        };
+        let (sign, k, n, s) = log_parts((t, p));
         if k != 0 {
             multiple.push(([sign * t, f64::from(k), 1.0, 1.0], 0));
             size.push(([t, f64::from(k), 1.0, 1.0], 0));
@@ -753,4 +775,95 @@ pub(super) fn settled_ratio_or(
         }
     }
     unreachable!("the last level returns")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::arithmetic::exact_sum::log_cosh::tests::draw;
+
+    #[test]
+    fn target_slopes_are_the_nearest_floats() {
+        let tiny = f64::from_bits(1);
+        // `(t, p, g, count)` and the nearest float64 and float32.
+        let cases = [
+            (
+                1.0,
+                std::f64::consts::E,
+                1.0,
+                1.0,
+                5.318237706605891e-17,
+                5.318237641784749e-17,
+            ),
+            (0.3, 0.3, 1.0, 3.0, 0.3333333333333333, 0.3333333432674408),
+            (
+                0.2,
+                0.7,
+                -2.0,
+                5.0,
+                0.10110518739814715,
+                0.10110519081354141,
+            ),
+            (
+                1e-300,
+                0.5,
+                1.0,
+                1.0,
+                -689.0823807176538,
+                -689.0823974609375,
+            ),
+            (0.5, 1e-300, 1.0, 1.0, 691.0823807176538, 691.0823974609375),
+            (
+                0.1,
+                0.27182818284590454,
+                3.0,
+                1.0,
+                -4.150481839534371e-17,
+                -4.150481955625263e-17,
+            ),
+            (tiny, 1.0, 1.0, 1.0, -743.4400719213812, -743.4400634765625),
+            // A halfway point, which goes to the even float.
+            (0.25, 0.25, 3.0 * tiny, 2.0, 2.0 * tiny, 0.0),
+        ];
+        for (t, p, g, count, wide, narrow) in cases {
+            let fast: f64 = target_slope((t, p, g), (count, 1.0 / count), false);
+            let fast32: f32 = target_slope((t, p, g), (count, 1.0 / count), false);
+            let exact = exact_target_slope((t, p), g, count, rounding::<f64>());
+            let exact32 = exact_target_slope((t, p), g, count, rounding::<f32>());
+            assert_eq!(fast.to_bits(), wide.to_bits(), "{t:e} {p:e} {g:e} {count}");
+            assert_eq!(exact.to_bits(), wide.to_bits(), "{t:e} {p:e} {g:e} {count}");
+            assert_eq!(fast32.to_bits(), (narrow as f32).to_bits(), "{t:e} {p:e}");
+            assert_eq!(
+                exact32.to_bits(),
+                f64::from(narrow as f32).to_bits(),
+                "{t:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_numbers_agree_with_the_settled_pairs() {
+        let mut state = 11;
+        for k in 0..1500 {
+            let t = draw(&mut state, [(-1074, 0), (-8, 0), (-2, 0)][k % 3]).abs();
+            // Near `p = e t` every third time, where the slope is near zero.
+            let p = if k % 3 == 2 {
+                t * std::f64::consts::E * (1.0 + draw(&mut state, (-60, -20)))
+            } else {
+                draw(&mut state, (-1074, 0)).abs()
+            };
+            let g = draw(&mut state, (-60, 60));
+            let count = (1 + k % 89) as f64;
+            let fast: f64 = target_slope((t, p, g), (count, 1.0 / count), false);
+            let exact = exact_target_slope((t, p), g, count, rounding::<f64>());
+            assert_eq!(fast.to_bits(), exact.to_bits(), "{t:e} {p:e} {g:e} {count}");
+            let fast32: f32 = target_slope((t, p, g), (count, 1.0 / count), false);
+            let exact32 = exact_target_slope((t, p), g, count, rounding::<f32>());
+            assert_eq!(
+                f64::from(fast32).to_bits(),
+                exact32.to_bits(),
+                "{t:e} {p:e}"
+            );
+        }
+    }
 }

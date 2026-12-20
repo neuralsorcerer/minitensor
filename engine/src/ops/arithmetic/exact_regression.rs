@@ -84,9 +84,8 @@ impl Slope {
 /// in its predictions `p`, each target `high + low` exactly -- a float, or an
 /// integer as two -- and `g` one upstream gradient for every term or each
 /// term's own. Each is the value of `T` nearest its exact one -- for
-/// log-cosh's `tanh`, wherever a bound settles which that is, as
-/// [`super::log_cosh`] says -- and where an operand is not finite, the
-/// formula's. The products' errors are taken by fused multiply-adds where
+/// log-cosh's `tanh` as [`super::log_cosh`] takes it -- and where an operand
+/// is not finite, the formula's. The products' errors are taken by fused multiply-adds where
 /// the CPU has them, the same to the bit.
 pub(crate) fn regression_slopes<I: Element, T: Output>(
     predictions: &[I],

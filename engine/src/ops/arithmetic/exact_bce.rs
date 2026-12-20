@@ -22,10 +22,12 @@
 //! bound does not settle it -- and the target's is a pair of floats, as
 //! `log1p((1 - 2p) / p)` near a half, where the two logarithms all but
 //! cancel, its product with the incoming gradient and quotient by the count
-//! carried with a bound.
+//! carried with a bound, and taken in whole numbers, the logarithms to as many
+//! limbs as they take, where the bound does not settle it.
 
 use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, one_by_one, settled_losses, settled_total, times, whole,
+    Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses, settled_total, times,
+    whole,
 };
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, log1p_wide};
@@ -36,9 +38,8 @@ use std::mem::MaybeUninit;
 /// Each term's slope in its prediction, or with `of_target` in its target,
 /// times `g / count`, `g` one incoming gradient for every term or each term's
 /// own: in the prediction the value of `T` nearest it, and in the target the
-/// value nearest it wherever a bound settles which that is, as it has for
-/// every input tried, and otherwise the value nearest the slope's pair times
-/// `g / count`, within 2^-96 of the slope. With `weights`, one a term, each
+/// value nearest it wherever 65 limbs settle which that is, as they have for
+/// every input tried. With `weights`, one a term, each
 /// slope is the weighted term's, `w g` taken exactly as a pair. Where an
 /// operand or a weight is not finite, or `g` or the weight is zero, it is the
 /// formula's.
@@ -208,8 +209,7 @@ fn exact_prediction_slope<T: Output>(
 }
 
 /// One slope in the target: the slope as a pair, within 2^-96 of it, times
-/// `g` and over the count with the bound; past it, the pair's product in
-/// whole numbers.
+/// `g` and over the count with the bound; past it, in whole numbers.
 #[inline(always)]
 fn target_slope<T: Output>(
     p: f64,
@@ -275,17 +275,76 @@ fn target_slope<T: Output>(
         .flatten();
     match total.and_then(rounded::<T>) {
         Some(value) => value,
-        None => exact_target_slope(slope, (g, w), count),
+        None => T::narrow(exact_target_slope(p, (g, w), count, rounding::<T>())),
     }
 }
 
-/// [`target_slope`] past what the bound settles: the slope's pair times
-/// `g w` over the count, in whole numbers.
+/// [`target_slope`] past what the bound settles, for finite `g` and `w`
+/// neither zero, in whole numbers (see [`settled_total`]): `log(1 - p) - log
+/// p` times `g w` over the count, each logarithm `k log 2 + log1p(u)` as
+/// [`exact_losses`] takes it, or its floor. Away from 0, a half and 1 the
+/// slope is irrational, so that no value is a halfway point.
 #[cold]
 #[inline(never)]
-fn exact_target_slope<T: Output>(slope: Pair, (g, w): (f64, f64), count: f64) -> T {
-    let numerator = Total::of_terms(&[(slope.0, g, w), (slope.1, g, w)]);
-    numerator.quotient::<T>(Total::of_terms(&[(count, 1.0, 1.0)]))
+fn exact_target_slope(p: f64, (g, w): (f64, f64), count: f64, quotient: Quotient) -> f64 {
+    let (above, below) = unfloored(p);
+    // `g w` as `m 2^e`, `m` an exact pair from 1 to 4.
+    let (eg, ew) = (
+        super::binary_exponent(g.abs()),
+        super::binary_exponent(w.abs()),
+    );
+    let (x, y) = (libm::scalbn(g, -eg), libm::scalbn(w, -ew));
+    let (m, e) = ([x * y, product_error(x, y, x * y)], eg + ew);
+    // The floors' multiple of `g w`, that of `log 2`, and each `u`, signed.
+    let (mut floors, mut k, mut logs) = (0.0, 0, Vec::new());
+    if !below {
+        floors -= 100.0;
+    } else if p > 0.0 {
+        let (power, limbs, least) = below_one(p);
+        k += power;
+        logs.push((limbs, i64::from(least), 1.0));
+    }
+    if !above {
+        floors += 100.0;
+    } else if p < 1.0 {
+        let (b, power) = whole(p);
+        k -= power + 52;
+        logs.push((vec![b - (1 << 52)], -52, -1.0));
+    }
+    let k = f64::from(k);
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        for (limbs, least, sign) in &logs {
+            let log = log1p_wide(&Wide::cut(limbs.clone(), *least, l + 1), l);
+            put(&log, &m.map(|m| (sign * m, e)), &m.map(|m| (m.abs(), e)));
+        }
+    };
+    settled_total(
+        &[([floors, g, w, 1.0], 0)],
+        (
+            &[([k, g, w, 1.0], 0)],
+            &[([k.abs(), g.abs(), w.abs(), 1.0], 0)],
+        ),
+        &wides,
+        count,
+        quotient,
+    )
+}
+
+/// `1 - p` for a `p` from zero to below one as `2^k (1 + u)`: `k`, and `u`,
+/// from zero to below one, as limbs with the place of the least.
+fn below_one(p: f64) -> (i32, Vec<u64>, i32) {
+    let one = ([1.0, 1.0, 1.0, 1.0], 0);
+    let rest = Total::of_scaled(&[one, ([-p, 1.0, 1.0, 1.0], 0)]);
+    let (_, limbs, least) = rest.difference();
+    let top = limbs.iter().rposition(|&limb| limb != 0).expect("positive");
+    let k = least + 64 * top as i32 + 63 - limbs[top].leading_zeros() as i32;
+    let u = Total::of_scaled(&[
+        ([1.0, 1.0, 1.0, 1.0], -k),
+        ([-p, 1.0, 1.0, 1.0], -k),
+        ([-1.0, 1.0, 1.0, 1.0], 0),
+    ]);
+    let (_, limbs, least) = u.difference();
+    (k, limbs, least)
 }
 
 /// `binary_cross_entropy`'s loss for predictions `p` and targets `t` from 0
@@ -454,20 +513,11 @@ fn exact_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> 
             exact.push(([100.0, w, 1.0, 1.0], 0));
             exact.push(([-t, 100.0, w, 1.0], 0));
         } else if p > 0.0 {
-            let rest = Total::of_scaled(&[([1.0, 1.0, 1.0, 1.0], 0), ([-p, 1.0, 1.0, 1.0], 0)]);
-            let (_, limbs, least) = rest.difference();
-            let top = limbs.iter().rposition(|&limb| limb != 0).expect("positive");
-            let k = least + 64 * top as i32 + 63 - limbs[top].leading_zeros() as i32;
+            let (k, limbs, least) = below_one(p);
             for (factor, size_of) in [(-1.0, 1.0), (t, t)] {
                 multiple.push(([factor, f64::from(k), w, 1.0], 0));
                 size.push(([size_of, f64::from(k.abs()), w.abs(), 1.0], 0));
             }
-            let u = Total::of_scaled(&[
-                ([1.0, 1.0, 1.0, 1.0], -k),
-                ([-p, 1.0, 1.0, 1.0], -k),
-                ([-1.0, 1.0, 1.0, 1.0], 0),
-            ]);
-            let (_, limbs, least) = u.difference();
             let factors = [(-m, m.abs()), (tw, tw.abs()), (tw_low, tw_low.abs())];
             logs.push((limbs, i64::from(least), factors, e));
         }
@@ -485,4 +535,98 @@ fn exact_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> 
         }
     };
     settled_total(&exact, (&multiple, &size), &wides, divisor, quotient)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::arithmetic::exact_sum::log_cosh::tests::draw;
+
+    #[test]
+    fn target_slopes_are_the_nearest_floats() {
+        let tiny = f64::from_bits(1);
+        // `(p, g, w, count)` and the nearest float64 and float32.
+        let cases = [
+            (0.3, 1.0, 1.0, 1.0, 0.8472978603872037, 0.8472978472709656),
+            (
+                0.4999999999999999,
+                1.0,
+                1.0,
+                1.0,
+                4.440892098500626e-16,
+                4.440892098500626e-16,
+            ),
+            (
+                0.5000000000000001,
+                2.0,
+                3.0,
+                7.0,
+                -3.806478941571965e-16,
+                -3.806478979385936e-16,
+            ),
+            (1e-20, 1.0, 1.0, 1.0, 46.051701859880914, 46.051700592041016),
+            (
+                0.9999999999999999,
+                1.0,
+                1.0,
+                1.0,
+                -36.7368005696771,
+                -36.73680114746094,
+            ),
+            (1e-50, 1.0, 1.0, 1.0, 100.0, 100.0),
+            (
+                0.75,
+                -1.5,
+                0.25,
+                9.0,
+                0.0457755120278379,
+                0.045775510370731354,
+            ),
+            // Halfway points, at each floor, which go to the even float.
+            (0.0, 3.0 * tiny, 1.0, 200.0, 2.0 * tiny, 0.0),
+            (1.0, 3.0 * tiny, 1.0, 200.0, -2.0 * tiny, -0.0),
+        ];
+        for (p, g, w, count, wide, narrow) in cases {
+            let fast: f64 = target_slope(p, (g, w), (count, 1.0 / count), false);
+            let fast32: f32 = target_slope(p, (g, w), (count, 1.0 / count), false);
+            let exact = exact_target_slope(p, (g, w), count, rounding::<f64>());
+            let exact32 = exact_target_slope(p, (g, w), count, rounding::<f32>());
+            assert_eq!(fast.to_bits(), wide.to_bits(), "{p:e} {g:e} {w:e} {count}");
+            assert_eq!(exact.to_bits(), wide.to_bits(), "{p:e} {g:e} {w:e} {count}");
+            assert_eq!(fast32.to_bits(), (narrow as f32).to_bits(), "{p:e} {g:e}");
+            assert_eq!(
+                exact32.to_bits(),
+                f64::from(narrow as f32).to_bits(),
+                "{p:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_numbers_agree_with_the_settled_pairs() {
+        let mut state = 13;
+        for k in 0..1500 {
+            let p = match k % 4 {
+                0 => draw(&mut state, (-1074, 0)).abs(),
+                1 => 0.5 + draw(&mut state, (-60, -2)),
+                2 => 1.0 - draw(&mut state, (-53, -1)).abs(),
+                _ => draw(&mut state, (-160, -140)).abs(),
+            };
+            let (g, w) = (draw(&mut state, (-60, 60)), draw(&mut state, (-8, 8)));
+            let count = (1 + k % 83) as f64;
+            if p == 0.5 {
+                continue;
+            }
+            let fast: f64 = target_slope(p, (g, w), (count, 1.0 / count), false);
+            let exact = exact_target_slope(p, (g, w), count, rounding::<f64>());
+            assert_eq!(fast.to_bits(), exact.to_bits(), "{p:e} {g:e} {w:e} {count}");
+            let fast32: f32 = target_slope(p, (g, w), (count, 1.0 / count), false);
+            let exact32 = exact_target_slope(p, (g, w), count, rounding::<f32>());
+            assert_eq!(
+                f64::from(fast32).to_bits(),
+                exact32.to_bits(),
+                "{p:e} {g:e}"
+            );
+        }
+    }
 }

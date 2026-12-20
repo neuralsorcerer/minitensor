@@ -16,11 +16,10 @@
 //! of the rounded difference, times a rounded `1 / n`, times `g`: up to 2.3
 //! ulps out. Here `tanh` is taken of the exact difference as a pair of floats
 //! within 2^-97 of it, and its product with `g` and the quotient by the count
-//! are carried with a bound. Where the bound does not settle the value, the
-//! pair's product over the count is rounded in whole numbers; where `tanh`
-//! is all but the difference, the difference less its cube over three is,
-//! and where it is all but one, the exact value is.
+//! are carried with a bound. Where the bound does not settle the value it is
+//! taken in whole numbers, `tanh` to as many limbs as it takes.
 
+use super::activation::{alternating, reciprocal};
 use super::divergence::{
     Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
 };
@@ -41,10 +40,8 @@ const TINY: f64 = 1.0 / (1u64 << 48) as f64;
 
 /// A run of log-cosh's gradients in its predictions, each `tanh(p - t) g /
 /// count`, the operands as [`super::regression_slopes`] takes them: the
-/// value of `T` nearest each where a bound settles which that is, as it has
-/// for every input tried, and otherwise the value nearest one within 2^-97
-/// of it -- within `2 d^4 / 15` of it where the difference `d` is below
-/// 2^-48 in size, and the exact value itself past 354.
+/// value of `T` nearest each wherever 65 limbs settle which that is, as they
+/// have for every input tried.
 #[inline(always)]
 pub(super) fn tanh_slopes<I: Element, T: Output, const FMA: bool>(
     (x, (highs, lows), upstream): Operands<'_, I>,
@@ -277,37 +274,34 @@ fn finish<T: Output, const FMA: bool>(
 /// quotient of `g` less `nudge` of it: a halfway point that `g / count` is
 /// exactly goes toward zero, as the exact value does, and every other is
 /// over 2^-107 of it away, beyond what the nudge or `tanh` moves -- and for
-/// an infinite difference, whose `tanh` is one, a nudge of zero. Below
-/// `|d| = 2^-48` it is `(3 d - d^3) g / (3 count)`, within `2 d^4 / 15` of
-/// the exact value, which takes a halfway point `d g / count` is toward
-/// zero as well; and between, the product of [`tanh_term`]'s pair.
+/// an infinite difference, whose `tanh` is one, a nudge of zero. Up to there
+/// `tanh |d|` is `u / (2 - u)` for `u = 1 - e^(-2|d|)`, to as many limbs as
+/// it takes (see [`settled_total`]): `u` as its series up to `|d| = 1/4`, its
+/// terms falling from `2|d|` with nothing to cancel, and past it from the
+/// exponential. `tanh` of a difference that is not zero is irrational, so
+/// that no value is a halfway point.
 #[cold]
 #[inline(never)]
 fn exact_slope((head, tail): (f64, f64), g: f64, count: f64, nudge: f64, round: Quotient) -> f64 {
     let size = head.abs();
     let sign = 1f64.copysign(head);
-    let numerator = if size > 354.0 {
-        Total::of_terms(&[(sign, g, 1.0), (-sign, g, nudge)])
-    } else if size < TINY {
-        let (h, t) = (head, tail);
-        // `(h + t)^3`, its terms three times over as one and two.
-        let numerator = Total::of_quads(&[
-            [h, g, 3.0, 1.0],
-            [t, g, 3.0, 1.0],
-            [-h, h, h, g],
-            [-h, h, t, g],
-            [-h, h, 2.0 * t, g],
-            [-h, t, t, g],
-            [-2.0 * h, t, t, g],
-            [-t, t, t, g],
-        ]);
-        return round(numerator, Total::of_terms(&[(count, 3.0, 1.0)]));
-    } else {
-        let m = expm1::<false>(Pair(-2.0 * size, -2.0 * sign * tail));
-        let th = m.neg().div::<false>(Pair(2.0, 0.0).add(m));
-        Total::of_terms(&[(sign * th.0, g, 1.0), (sign * th.1, g, 1.0)])
+    if size > 354.0 {
+        let numerator = Total::of_terms(&[(sign, g, 1.0), (-sign, g, nudge)]);
+        return round(numerator, Total::of_terms(&[(count, 1.0, 1.0)]));
+    }
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        let l = l + 1;
+        // `2|d|`, exactly.
+        let x = Wide::of(2.0 * size).plus(&Wide::of(2.0 * tail.abs()), sign * tail < 0.0, l);
+        let u = if size <= 0.25 {
+            alternating(x.clone(), &x, |n| n + 1, l)
+        } else {
+            Wide::of(1.0).plus(&exp_neg(&x, 2.0 * size, l), true, l)
+        };
+        let tanh = u.times(&reciprocal(&Wide::of(2.0).plus(&u, true, l), l), l);
+        put(&tanh, &[(sign * g, 0)], &[(g.abs(), 0)]);
     };
-    round(numerator, Total::of_terms(&[(count, 1.0, 1.0)]))
+    settled_total(&[], (&[], &[]), &wides, count, round)
 }
 
 /// `log_cosh_loss`'s loss for predictions `p` and targets `high + low` -- an
@@ -545,4 +539,135 @@ fn plain_term(head: f64, tail: f64) -> f64 {
     let series = SERIES.iter().rev().fold(0.0, |acc, &c| acc * s + c) * s * s;
     let (c, c_low) = two_sum(leading, product_error(magnitude, half, leading) + series);
     c.ln_1p() + (c_low / (1.0 + c) + slope)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A float of either sign, its exponent drawn from `low..high` and its
+    /// 52 bits from `state`, which steps as a splitmix generator.
+    pub(in crate::ops::arithmetic::exact_sum) fn draw(
+        state: &mut u64,
+        (low, high): (i32, i32),
+    ) -> f64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let power = low + (z % (high - low) as u64) as i32;
+        let value = libm::scalbn(1.0 + (z >> 12) as f64 * 2f64.powi(-52), power);
+        if z >> 11 & 1 == 0 { value } else { -value }
+    }
+
+    #[test]
+    fn slopes_are_the_nearest_floats() {
+        // `(p, t, g, count)` and the nearest float64 and float32.
+        let cases = [
+            (0.3, 0.0, 1.0, 1.0, 0.2913126124515909, 0.2913126051425934),
+            (1e-20, 0.0, 1.0, 1.0, 1e-20, 9.999999682655225e-21),
+            (
+                2.5,
+                0.0,
+                -3.0,
+                7.0,
+                -0.42283469920775585,
+                -0.42283469438552856,
+            ),
+            (100.0, 0.0, 1.0, 3.0, 0.3333333333333333, 0.3333333432674408),
+            (1.0, 1e-17, 1.0, 1.0, 0.7615941559557649, 0.7615941762924194),
+            (
+                0.2,
+                0.1,
+                5.0,
+                11.0,
+                0.04530363392043447,
+                0.04530363529920578,
+            ),
+            (
+                -0.7,
+                2.0,
+                1.0,
+                1000.0,
+                -0.0009910074536781176,
+                -0.000991007429547608,
+            ),
+            (3e-310, 0.0, 1.0, 1.0, 3e-310, 0.0),
+            (
+                0.25,
+                0.0,
+                1.0,
+                1.0,
+                0.24491866240370913,
+                0.24491865932941437,
+            ),
+            (
+                0.2500000000000001,
+                0.0,
+                1.0,
+                1.0,
+                0.24491866240370924,
+                0.24491865932941437,
+            ),
+            // `g / count` on a halfway point, `tanh` all but one: toward zero.
+            (
+                400.0,
+                0.0,
+                3.0 * f64::from_bits(1),
+                2.0,
+                f64::from_bits(1),
+                0.0,
+            ),
+        ];
+        for (p, t, g, count, wide, narrow) in cases {
+            let operands = (g, count);
+            let fast: f64 = tanh_term::<f64, false>(p, (t, 0.0), g, (count, 1.0 / count));
+            let fast32: f32 = tanh_term::<f32, false>(p, (t, 0.0), g, (count, 1.0 / count));
+            let pair = difference(p, (t, 0.0));
+            let exact = exact_slope(pair, g, count, 2f64.powi(-200), rounding::<f64>());
+            let exact32 = exact_slope(pair, g, count, 2f64.powi(-200), rounding::<f32>());
+            assert_eq!(fast.to_bits(), wide.to_bits(), "{p:e} {t:e} {operands:?}");
+            assert_eq!(exact.to_bits(), wide.to_bits(), "{p:e} {t:e} {operands:?}");
+            assert_eq!(fast32.to_bits(), (narrow as f32).to_bits(), "{p:e} {t:e}");
+            assert_eq!(
+                exact32.to_bits(),
+                f64::from(narrow as f32).to_bits(),
+                "{p:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_numbers_agree_with_the_settled_pairs() {
+        // The pairs are right wherever their bound settles, which is all but
+        // everywhere, so that the whole numbers must agree with them there.
+        let mut state = 7;
+        for k in 0..1500 {
+            let reach = [(-1074, -40), (-40, -1), (-3, 9), (-1, 2)][k % 4];
+            let p = draw(&mut state, reach);
+            let t = if k % 3 == 0 {
+                0.0
+            } else {
+                draw(&mut state, reach)
+            };
+            let g = draw(&mut state, (-60, 60));
+            let count = (1 + k % 97) as f64;
+            let pair = difference(p, (t, 0.0));
+            if pair.0 == 0.0 {
+                continue;
+            }
+            let inverse = 1.0 / count;
+            let fast: f64 = tanh_term::<f64, false>(p, (t, 0.0), g, (count, inverse));
+            let exact = exact_slope(pair, g, count, 2f64.powi(-200), rounding::<f64>());
+            assert_eq!(fast.to_bits(), exact.to_bits(), "{p:e} {t:e} {g:e} {count}");
+            let fast32: f32 = tanh_term::<f32, false>(p, (t, 0.0), g, (count, inverse));
+            let exact32 = exact_slope(pair, g, count, 2f64.powi(-200), rounding::<f32>());
+            assert_eq!(
+                f64::from(fast32).to_bits(),
+                exact32.to_bits(),
+                "{p:e} {t:e} {g:e}"
+            );
+        }
+    }
 }
