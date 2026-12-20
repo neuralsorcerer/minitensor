@@ -133,6 +133,25 @@ def test_pairwise_distance_takes_its_shift_exactly(dtype, p):
     assert got == [_exact(a[0], b[i], p, dtype, 1e-6) for i in range(30)]
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("p", [1, 2])
+def test_a_shift_that_cancels_a_difference(dtype, p):
+    # With `a = -eps` the shifted difference `a - b + eps` is `-b`, exactly.
+    # Some `b` lie so far below `a` that `a - b` rounds, in float64 or in
+    # pairs, and a shift that cancels `a` leaves that rounding as a share
+    # of the difference: the leading digits of `b` and nothing of the rest.
+    rng = np.random.default_rng(491)
+    eps = 1e-6
+    shift = float(np.asarray(eps, dtype=dtype))
+    places = (50, 70) if dtype == "float32" else (60, 100)
+    b = rng.uniform(1, 2, size=(40, 3)) * 2.0 ** -rng.integers(*places, size=(40, 3))
+    b = b.astype(dtype)
+    a = np.full((40, 3), -shift, dtype=dtype)
+    tensors = mt.Tensor(a, dtype=dtype), mt.Tensor(b, dtype=dtype)
+    got = mt.pairwise_distance(*tensors, p=p, eps=eps).tolist()
+    assert got == [_exact(a[i], b[i], p, dtype, eps) for i in range(40)]
+
+
 def test_the_ends_of_the_range():
     largest = float(np.finfo(np.float64).max)
     big = mt.tensor([largest, 1.0], dtype="float64")

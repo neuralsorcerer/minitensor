@@ -4531,11 +4531,16 @@ fn distance_part<I: Element>(x: &[I], y: &[I], euclidean: bool, shift: f64) -> D
 
 /// A float32 distance taken plainly in float64, when its bound settles it.
 ///
-/// Each difference is rounded at most twice and each square once more, and
-/// the sum of `n` of them, in lanes, `n` times: so `(n + 6) u` of the sum
+/// Each difference `d` is rounded at most twice and each square once more,
+/// and the sum of `n` of them, in lanes, `n` times: so `(n + 6) u` of the sum
 /// bounds it, with the least subnormal for each square that may have
-/// underflowed. A zero is the answer only unshifted, where a rounded
-/// difference is zero only if the exact one is.
+/// underflowed. Shifted, the first rounding is `a - b`'s, by up to
+/// `u |a - b|`, which is at most `u (|d| + |shift|)` and no smaller where the
+/// shift all but cancels `a - b`: `u |shift|` more for each difference, and
+/// for each square `2 u |shift| |d|`, whose sum is at most
+/// `2 u |shift| sqrt(n s)` for the squares' sum `s`. A zero is the answer
+/// only unshifted, where a rounded difference is zero only if the exact one
+/// is.
 fn plain_distance<I: Element, T: Output>(
     x: &[I],
     y: &[I],
@@ -4556,10 +4561,13 @@ fn plain_distance<I: Element, T: Output>(
         return (shift == 0.0).then(|| T::narrow(0.0));
     }
     let depth = (x.len() + blocks + LANES) as f64;
+    let (n, shift) = (x.len() as f64, shift.abs());
     if !euclidean {
-        return T::settle(sum, 0.0, sum * (depth + 4.0) * 2f64.powi(-52));
+        let bound = sum * (depth + 4.0) * 2f64.powi(-52) + n * shift * 2f64.powi(-52);
+        return T::settle(sum, 0.0, bound);
     }
-    let bound = sum * (depth + 6.0) * 2f64.powi(-52) + depth * f64::from_bits(2);
+    let shifted = shift * ((n * sum).sqrt() * 2f64.powi(-51) + n * shift * 2f64.powi(-104));
+    let bound = sum * (depth + 6.0) * 2f64.powi(-52) + depth * f64::from_bits(2) + shifted;
     let clear = sum > 4.0 * bound;
     if !clear {
         return None;
