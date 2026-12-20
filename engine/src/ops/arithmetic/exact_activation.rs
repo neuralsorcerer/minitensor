@@ -1478,8 +1478,8 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
-pub(super) use trig::pair_of;
 pub(crate) use trig::rotary;
+pub(super) use trig::{alternating, pair_of};
 use trig::{
     angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, exact_sinc,
     exact_sinc_slope, sinc_slope, sinc_value, trig_slope, trig_value, trig_wide,

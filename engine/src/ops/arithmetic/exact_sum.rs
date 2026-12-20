@@ -100,6 +100,9 @@ pub(crate) use self::adam::{
 #[path = "exact_clip.rs"]
 mod clip;
 pub(crate) use self::clip::{Gradients, NormClip};
+#[path = "exact_schedule.rs"]
+mod schedule;
+pub(crate) use self::schedule::{annealed, decayed, polynomial, warmed};
 
 #[path = "exact_lp.rs"]
 mod lp;

@@ -932,8 +932,13 @@ mod tests {
         let expected = (past as f64 * gamma.ln()).exp();
         let lr = ExponentialLR::new(gamma).get_lr(past, 1.0);
         assert!((lr - expected).abs() < 1e-9, "{lr} vs {expected}");
-        // Counts in range are unchanged.
-        assert_eq!(ExponentialLR::new(0.9).get_lr(7, 1.0), 0.9f64.powi(7));
+        // Counts in range give the float nearest the exact power: 0.9^7 is
+        // 0.4782969000000001, where seven roundings made it one ulp more.
+        assert_eq!(
+            ExponentialLR::new(0.9).get_lr(7, 1.0),
+            0.478_296_900_000_000_1
+        );
+        assert_eq!(0.9f64.powi(7), 0.478_296_900_000_000_14);
         assert_eq!(
             MultiStepScheduler::new(vec![2, 5], 0.1).get_lr(9, 1.0),
             0.1f64.powi(2)

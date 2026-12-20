@@ -28,7 +28,8 @@ use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule as Pyo3Module};
 
-/// Base class for learning-rate schedulers.
+/// Base class for learning-rate schedulers. Each rate is the float64 nearest
+/// its schedule's exact value.
 #[pyclass(name = "LRScheduler", module = "minitensor.optim", subclass)]
 pub struct PyLRScheduler {
     inner: Box<dyn LearningRateScheduler + Send + Sync>,

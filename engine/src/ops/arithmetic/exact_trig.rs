@@ -314,7 +314,12 @@ pub(super) fn trig_wide(x: f64, l: usize) -> ((Wide, bool), (Wide, bool)) {
 /// `Σ (-1)^n t_n` for `t_0 = first` and `t_n = t_(n-1) q / divisor(n)`, to
 /// `l` limbs, its positive and negative terms apart: the series of a sine,
 /// a cosine and their quotients, the terms falling from the first.
-pub(super) fn alternating(first: Wide, q: &Wide, divisor: impl Fn(u64) -> u64, l: usize) -> Wide {
+pub(in crate::ops::arithmetic::exact_sum) fn alternating(
+    first: Wide,
+    q: &Wide,
+    divisor: impl Fn(u64) -> u64,
+    l: usize,
+) -> Wide {
     let (mut term, mut sum) = (first.clone(), [first, Wide::of(0.0)]);
     // Below the first's last limb, or zero, whose place is far below all.
     let floor = (sum[0].top() - 64 * l as i64 - 16).max(i64::MIN / 8);

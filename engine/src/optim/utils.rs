@@ -8,7 +8,7 @@ use super::optimizer::LearningRateScheduler;
 use crate::{
     autograd::{self, TensorId},
     error::Result,
-    ops::arithmetic::exact_sum::{Gradients, NormClip},
+    ops::arithmetic::exact_sum::{self, Gradients, NormClip},
     serialization::OptimizerState,
     tensor::Tensor,
 };
@@ -208,11 +208,11 @@ impl LinearWarmupScheduler {
 
 impl LearningRateScheduler for LinearWarmupScheduler {
     fn get_lr(&self, step: usize, base_lr: f64) -> f64 {
-        if step < self.warmup_steps {
-            base_lr * (step as f64 / self.warmup_steps as f64)
-        } else {
-            base_lr
+        if step >= self.warmup_steps {
+            return base_lr;
         }
+        let warmed = exact_sum::warmed(base_lr, step as u64, self.warmup_steps as u64);
+        warmed.unwrap_or_else(|| base_lr * (step as f64 / self.warmup_steps as f64))
     }
 
     fn hyperparameters(&self) -> String {
@@ -243,9 +243,16 @@ impl LearningRateScheduler for PolynomialDecayScheduler {
         if step >= self.decay_steps {
             return self.end_lr;
         }
-
-        let decay_factor = (1.0 - step as f64 / self.decay_steps as f64).powf(self.power);
-        (base_lr - self.end_lr) * decay_factor + self.end_lr
+        if step == 0 {
+            return base_lr;
+        }
+        let (end, power) = (self.end_lr, self.power);
+        let decayed =
+            exact_sum::polynomial(base_lr, end, step as u64, self.decay_steps as u64, power);
+        decayed.unwrap_or_else(|| {
+            let factor = (1.0 - step as f64 / self.decay_steps as f64).powf(power);
+            (base_lr - end) * factor + end
+        })
     }
 
     fn hyperparameters(&self) -> String {
@@ -277,7 +284,7 @@ impl LearningRateScheduler for MultiStepScheduler {
             .iter()
             .filter(|&&milestone| step >= milestone)
             .count();
-        base_lr * super::optimizer::gamma_power(self.gamma, decay_count)
+        super::optimizer::decayed(base_lr, self.gamma, decay_count)
     }
 
     fn hyperparameters(&self) -> String {

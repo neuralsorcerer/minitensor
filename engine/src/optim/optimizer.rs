@@ -310,11 +310,18 @@ pub trait LearningRateScheduler: Send + Sync {
 /// Counts that fit keep `powi`'s exact repeated multiplication; beyond that the
 /// exponent goes to `powf` whole, since clamping it would be wrong for a
 /// `gamma` close enough to 1 that the extra steps still matter.
-pub(crate) fn gamma_power(gamma: f64, times: usize) -> f64 {
+fn gamma_power(gamma: f64, times: usize) -> f64 {
     match i32::try_from(times) {
         Ok(times) => gamma.powi(times),
         Err(_) => gamma.powf(times as f64),
     }
+}
+
+/// `base γ^n`: the float64 nearest it for a `base` and `γ` finite and at
+/// least zero, and otherwise `base` times [`gamma_power`].
+pub(crate) fn decayed(base: f64, gamma: f64, times: usize) -> f64 {
+    crate::ops::arithmetic::exact_sum::decayed(base, gamma, times as u64)
+        .unwrap_or_else(|| base * gamma_power(gamma, times))
 }
 
 /// Constant learning rate scheduler
@@ -345,7 +352,7 @@ impl LearningRateScheduler for StepLR {
         if self.step_size == 0 {
             return base_lr;
         }
-        base_lr * gamma_power(self.gamma, step / self.step_size)
+        decayed(base_lr, self.gamma, step / self.step_size)
     }
 
     fn hyperparameters(&self) -> String {
@@ -367,7 +374,7 @@ impl ExponentialLR {
 
 impl LearningRateScheduler for ExponentialLR {
     fn get_lr(&self, step: usize, base_lr: f64) -> f64 {
-        base_lr * gamma_power(self.gamma, step)
+        decayed(base_lr, self.gamma, step)
     }
 
     fn hyperparameters(&self) -> String {
@@ -394,15 +401,19 @@ impl LearningRateScheduler for CosineAnnealingLR {
             return base_lr;
         }
 
-        let t = step.min(self.t_max) as f64;
-        let t_max = self.t_max as f64;
-
-        // Standard cosine annealing formula
-        // At t=0: cos(0) = 1, lr = base_lr
-        // At t=t_max/2: cos(π/2) = 0, lr = (base_lr + eta_min)/2
-        // At t=t_max: cos(π) = -1, lr = eta_min
-        self.eta_min
-            + (base_lr - self.eta_min) * (1.0 + (std::f64::consts::PI * t / t_max).cos()) / 2.0
+        // `η + (b - η) (1 + cos(π t / T)) / 2`: the base rate at the start,
+        // halfway between at `T / 2`, and `η` from `T` on.
+        let t = step.min(self.t_max);
+        let annealed = crate::ops::arithmetic::exact_sum::annealed(
+            base_lr,
+            self.eta_min,
+            t as u64,
+            self.t_max as u64,
+        );
+        annealed.unwrap_or_else(|| {
+            let cosine = (std::f64::consts::PI * t as f64 / self.t_max as f64).cos();
+            self.eta_min + (base_lr - self.eta_min) * (1.0 + cosine) / 2.0
+        })
     }
 
     fn hyperparameters(&self) -> String {

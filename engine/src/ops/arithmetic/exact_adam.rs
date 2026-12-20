@@ -33,7 +33,7 @@ pub(super) const ALL: usize = 1 << 40;
 
 /// The most bits the scales' exact denominators may have for a step to be
 /// compared exactly: some 2^16.
-const DIGITS: f64 = 65536.0;
+pub(super) const DIGITS: f64 = 65536.0;
 
 /// A factor of an adaptive step, as its optimizer takes it.
 #[derive(Clone, Copy)]
@@ -57,17 +57,21 @@ pub(crate) enum Scale {
     Ratio(f64, f64, f64),
 }
 
-/// `β^t` to `l` limbs by squaring, within some `2 log2(t) 2^-(64 l - 64)` of
-/// itself, and exactly where they hold all of its digits.
+/// `β^t` to `l` limbs, as [`raised`] takes it.
 fn power_of(beta: f64, step: f64, l: usize) -> Wide {
-    let mut power = Wide::of(1.0);
-    let (mut base, mut t) = (Wide::of(beta), step as u64);
-    while t > 0 {
-        if t & 1 == 1 {
+    raised(&Wide::of(beta), step as u64, l)
+}
+
+/// `x^n` to `l` limbs by squaring, within some `2 log2(n) 2^-(64 l - 64)` of
+/// itself, and exactly where they hold all of its digits.
+pub(super) fn raised(x: &Wide, mut n: u64, l: usize) -> Wide {
+    let (mut power, mut base) = (Wide::of(1.0), x.clone());
+    while n > 0 {
+        if n & 1 == 1 {
             power = power.times(&base, l);
         }
-        t >>= 1;
-        if t > 0 {
+        n >>= 1;
+        if n > 0 {
             base = base.times(&base, l);
         }
     }

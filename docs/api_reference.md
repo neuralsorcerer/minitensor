@@ -4839,6 +4839,17 @@ scheduler was constructed (`scheduler.base_lr`); assigning to `optimizer.lr`
 afterwards does not move the schedule. `get_lr(step)` evaluates the schedule at
 any step without applying it, and `get_last_lr()` returns what was last written.
 
+Each rate is the float64 nearest its formula's exact value, ties to even:
+`base_lr * gamma ** n` from the exact power, the cosine of the exact
+`pi * t / t_max` (exact where `t / t_max` is 0, 1/3, 1/2, 2/3 or 1, the steps
+where the cosine is rational), `base_lr * t / warmup_steps` as an exact
+ratio, and `(1 - t / decay_steps) ** power` from the exact quotient. In plain
+float64 each rate was rounded several times: once for each multiplication of
+a power, `pi * t / t_max` before its cosine, `t / warmup_steps` before its
+product and `1 - t / decay_steps` before its power. So `ExponentialLR` with
+`gamma=0.9` gives `0.4782969000000001` at step 7, where seven multiplications
+gave one ulp more.
+
 ```python
 import minitensor as mt
 from minitensor import optim
