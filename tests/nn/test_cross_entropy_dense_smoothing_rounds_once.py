@@ -162,6 +162,28 @@ def test_scores_smoothed_in_the_kernel(dtype, reduction, epsilon):
             np.testing.assert_array_equal(np.signbit(value), np.signbit(expected))
 
 
+def test_an_incoming_gradient_among_the_subnormals():
+    # `(1 - ε) g` below 2^-960, where the error of that product lies past the
+    # least subnormal: the slopes in the scores, which logits far apart lift
+    # back into the normal range, are taken in whole numbers, and each slope
+    # is the nearest float.
+    rng = np.random.default_rng(1291)
+    z = rng.standard_normal((4, 5)) * np.array([[1e40], [1e100], [3.0], [1e20]])
+    z[2, 1] += 760.0
+    t = rng.random((4, 5))
+    t /= t.sum(1, keepdims=True)
+    t[2] = [0.0, 1.0, 0.0, 0.0, 0.0]
+    g = np.array([1e-310, 3e-312, 5e-324, 1e-300])
+    x = mt.Tensor(z, dtype="float64", requires_grad=True)
+    target = mt.Tensor(t, dtype="float64", requires_grad=True)
+    loss = F.cross_entropy(x, target, reduction="none", label_smoothing=0.1)
+    (loss * mt.Tensor(g, dtype="float64")).sum().backward()
+    _, gz, gt = _expected(z, t, 0.1, "none", g, "float64")
+    for value, expected in ((x.grad.numpy(), gz), (target.grad.numpy(), gt)):
+        np.testing.assert_array_equal(value, expected)
+        np.testing.assert_array_equal(np.signbit(value), np.signbit(expected))
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
 def test_float_indices_smoothed_as_integer_ones(dtype, reduction):

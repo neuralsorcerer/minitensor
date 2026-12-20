@@ -324,3 +324,49 @@ def test_rows_whose_products_leave_the_range(scales):
             assert out.tolist()[r] == _nearest(cos, "float64")
             _check(f"row {r} in input1", g1[r], [_nearest(s, "float64") for s in da])
             _check(f"row {r} in input2", g2[r], [_nearest(s, "float64") for s in db])
+
+
+@pytest.mark.parametrize(
+    "size, incoming",
+    [
+        (1e-300, 1e-320),
+        (1e-290, 5e-324),
+        (1e-250, 1e-300),
+        (1e-200, 3e-310),
+        (1e100, 1e300),
+    ],
+)
+def test_incoming_gradients_past_the_pairs_range(size, incoming):
+    # An incoming gradient among the subnormals, or past 2^900, over rows
+    # whose norms bring the slopes back into the range: a pair formed from
+    # the gradient would hold its low part among the subnormals, or
+    # overflow splitting it, and each slope is the nearest float all the
+    # same.
+    rng = np.random.default_rng(67)
+    base = rng.standard_normal((5, 6))
+    a = base * size
+    b = (1.3 * base + 0.3 * rng.standard_normal((5, 6))) * size
+    eps = 1e-320
+    x1 = mt.tensor(a.tolist(), dtype="float64", requires_grad=True)
+    x2 = mt.tensor(b.tolist(), dtype="float64", requires_grad=True)
+    out = F.cosine_similarity(x1, x2, 1, eps)
+    out.backward(mt.tensor([incoming] * len(a), dtype="float64"))
+    g1, g2 = np.array(x1.grad.tolist()), np.array(x2.grad.tolist())
+    mt.clear_autograd_graph()
+    with localcontext() as context:
+        context.prec = PREC
+        context.Emin = -(10**6)
+        context.Emax = 10**6
+        factor = Decimal(incoming)
+        for r in range(len(a)):
+            _, da, db = _pair(a[r], b[r], "float64", eps)
+            _check(
+                f"row {r} in input1",
+                g1[r],
+                [_nearest(factor * s, "float64") for s in da],
+            )
+            _check(
+                f"row {r} in input2",
+                g2[r],
+                [_nearest(factor * s, "float64") for s in db],
+            )

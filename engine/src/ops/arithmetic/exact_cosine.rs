@@ -35,6 +35,7 @@
 //! zero adding nothing.
 
 use super::norm::{LIMBS, Nearest, even, inverse_root, settled};
+use super::regression::in_range;
 use super::wide::Wide;
 use super::{
     Carried, Cosine, Exact, Measured, Scaled, Total, add_shifted, binary_exponent, edges, measured,
@@ -697,7 +698,9 @@ pub(crate) fn embedding_losses(
 /// formed once for the row where they leave some open, give the pairs
 /// again within a rounding of their low parts, and those settle nearly all
 /// the rest; a slope left past both is formed from `1 / (A B)` to more
-/// limbs, times the pieces of the exact sums.
+/// limbs, times the pieces of the exact sums. An `F` past `2^±900` takes
+/// every slope the last way: a pair formed from it would hold its low part
+/// among the subnormals, or overflow splitting it.
 pub(crate) fn cosine_row_slopes(
     (a, b): (&[f64], &[f64]),
     floor: f64,
@@ -715,13 +718,15 @@ pub(crate) fn cosine_row_slopes(
     }
     let mut slots: Vec<usize> = (0..out.len()).collect();
     let mut scratch = Scratch::default();
+    let factor = Pair(g, 0.0).div::<false>(Pair(count as f64, 0.0));
+    let ranged = in_range(factor.0);
     match measured(a, b, floor, &mut scratch) {
         Measured::Exactly(cosine) if cosine.is_nan() => return out.fill(f64::NAN),
-        Measured::Carried(scaled) => {
+        Measured::Carried(scaled) if ranged => {
             let (lost, below) = edges(a, b, floor);
             if let Some(cosine) = scaled.quotient::<false>(lost, floor, below) {
                 let pairs = (&cosine, scaled.scales);
-                slots = pair_slopes(pairs, (a, b), (g, count), which, nearest, out, &slots);
+                slots = pair_slopes(pairs, (a, b), factor, which, nearest, out, &slots);
             }
         }
         _ => {}
@@ -730,23 +735,23 @@ pub(crate) fn cosine_row_slopes(
         return;
     }
     let sums = Sums::of(a, b, floor);
-    if let Some(rescaled) = sums.rescaled(a, b) {
+    if ranged && let Some(rescaled) = sums.rescaled(a, b) {
         let pairs = (&rescaled, &sums);
-        slots = triple_slopes(pairs, (a, b), (g, count), which, nearest, out, &slots);
+        slots = triple_slopes(pairs, (a, b), factor, which, nearest, out, &slots);
     }
     if !slots.is_empty() {
         exact_slot_slopes((a, b), &sums, (g, count), which, nearest, out, &slots);
     }
 }
 
-/// The slopes of [`cosine_row_slopes`] at `slots` from a cosine's pairs,
-/// the rows taken at the `scales` the pairs were, each rounded where its
-/// bound settles it -- every slope zero for rows exactly along one line --
-/// and the slots the bounds leave open.
+/// The slopes of [`cosine_row_slopes`] at `slots` from a cosine's pairs and
+/// `factor`, `F` as a pair, the rows taken at the `scales` the pairs were,
+/// each rounded where its bound settles it -- every slope zero for rows
+/// exactly along one line -- and the slots the bounds leave open.
 fn pair_slopes(
     (cosine, scales): (&Cosine, [(f64, f64); 2]),
     (a, b): (&[f64], &[f64]),
-    (g, count): (f64, u64),
+    factor: Pair,
     which: usize,
     nearest: Nearest,
     out: &mut [f64],
@@ -754,7 +759,6 @@ fn pair_slopes(
 ) -> Vec<usize> {
     // Each row was scaled by a power of two, taken as two factors in the
     // range, before the cosine's pairs were taken from it.
-    let factor = Pair(g, 0.0).div::<false>(Pair(count as f64, 0.0));
     let (this, other) = if which == 0 { (a, b) } else { (b, a) };
     let (this_scale, other_scale) = (scales[which], scales[1 - which]);
     let scaled = |v: f64, (first, second): (f64, f64)| v * first * second;
@@ -808,7 +812,8 @@ fn pair_slopes(
         let slope = factor.mul::<false>(r).div::<false>(lengths);
         let relative = (bound / size + length_bound) * (1.0 + 2f64.powi(-38)) + 2f64.powi(-98);
         let (value, rest) = two_sum(scaled(slope.0, this_scale), scaled(slope.1, this_scale));
-        let ordinary = (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs());
+        let ordinary =
+            (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs()) && in_range(slope.0);
         match ordinary
             .then(|| (nearest.settle)(value, rest, value.abs() * relative))
             .flatten()
@@ -821,16 +826,17 @@ fn pair_slopes(
 }
 
 /// The slopes of [`cosine_row_slopes`] at `slots` as `F N / (|a|² A B)`,
-/// `N = b_k |a|² - dot a_k`, from the sums in whole numbers: `|a|²` and the
-/// dot each taken to three floats, scaled as the cosine's pairs were, each
-/// product of an entry with one of them split exactly -- the third's
-/// rounded -- and `N` their total carried, within the three floats' bounds.
+/// `F` as the pair `factor` and `N = b_k |a|² - dot a_k`, from the sums in
+/// whole numbers: `|a|²` and the dot each taken to three floats, scaled as
+/// the cosine's pairs were, each product of an entry with one of them split
+/// exactly -- the third's rounded -- and `N` their total carried, within the
+/// three floats' bounds.
 /// Each slope is rounded where its bound settles it; the slots the bounds
 /// leave open are returned. A norm the floor holds up leaves them all.
 fn triple_slopes(
     (rescaled, sums): (&Rescaled, &Sums),
     (a, b): (&[f64], &[f64]),
-    (g, count): (f64, u64),
+    factor: Pair,
     which: usize,
     nearest: Nearest,
     out: &mut [f64],
@@ -849,7 +855,6 @@ fn triple_slopes(
     let powers = rescaled.powers;
     let (squares, square_bound) = parts_of(&sums.squares[which], 2 * powers[which]);
     let (dot, dot_bound) = parts_of(&sums.dot, powers[0] + powers[1]);
-    let factor = Pair(g, 0.0).div::<false>(Pair(count as f64, 0.0));
     let (this_scale, other_scale) = (rescaled.scales[which], rescaled.scales[1 - which]);
     let scaled = |v: f64, (first, second): (f64, f64)| v * first * second;
     // `|a|² A B` as a pair, and its bound.
@@ -898,7 +903,8 @@ fn triple_slopes(
         let slope = factor.mul::<false>(Pair(r1, r2)).div::<false>(denominator);
         let relative = (slack / size + denominator_bound) * (1.0 + 2f64.powi(-38)) + 2f64.powi(-98);
         let (value, rest) = two_sum(scaled(slope.0, this_scale), scaled(slope.1, this_scale));
-        let ordinary = (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs());
+        let ordinary =
+            (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs()) && in_range(slope.0);
         match ordinary
             .then(|| (nearest.settle)(value, rest, value.abs() * relative))
             .flatten()

@@ -1983,6 +1983,9 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     } else {
         2f64.powi(-104) * (1.0 + g.abs() / head.abs())
     };
+    // Below 2^-960 the product's error may lie past the least subnormal, and
+    // the targets' slopes are taken in whole numbers.
+    let whole_factor = head.abs() >= 2f64.powi(-960) || keep == 0.0;
     let Scratch {
         d,
         g: targets,
@@ -2253,6 +2256,9 @@ fn dense_row<T: Element + Output, const FMA: bool>(
         let most = (log.0 + log.1 + slack) * (1.0 + 2f64.powi(-50));
         let lifted = far > 0 && rest.0 < 2f64.powi(-700);
         pending.retain(|&c| {
+            if !whole_factor {
+                return true;
+            }
             let (high, low) = d[c];
             // Where the far terms may outweigh the others' sum, the largest's
             // `log S = log1p(R)` from `R` at `2^SCALE` times itself, within
@@ -2337,10 +2343,11 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     let scale = scaled(g, power);
     // The largest logit, where every other target is a zero and the far
     // terms may outweigh the others' sum `R`: its slope `-t R / S` with `R` at
-    // `2^SCALE` times itself, its factor `t g` as a pair.
+    // `2^SCALE` times itself, its factor `t g` as a pair -- exact from 2^-960.
     let alone = top.filter(|&top| {
         let rest = total.0 - 1.0 + total.1;
-        far > 0 && rest < 2f64.powi(-700) && (0..n).all(|j| j == top || targets[j] == 0.0)
+        let whole = (targets[top] * g).abs() >= 2f64.powi(-960) || targets[top] == 0.0;
+        whole && far > 0 && rest < 2f64.powi(-700) && (0..n).all(|j| j == top || targets[j] == 0.0)
     });
     let factor = alone.map_or((0.0, 0.0), |top| {
         let product = targets[top] * g;

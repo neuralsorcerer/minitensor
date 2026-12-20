@@ -166,6 +166,45 @@ def test_weighted_far_logits_and_hard_labels(dtype):
     _check(x, t, v, "sum", dtype)
 
 
+def test_weighted_gradients_among_the_subnormals():
+    # The incoming gradient times the weight below 2^-960, where the error of
+    # that product lies past the least subnormal: it is taken at a power of
+    # two that holds it whole, and each slope is the nearest float -- those
+    # among the subnormals, and those a target far past one or a weight far
+    # out lifts back into the normal range.
+    rng = np.random.default_rng(29)
+    x = rng.standard_normal((3, 4)) * 4
+    t = rng.uniform(0, 1, (3, 4))
+    t[0] = [1e250, -3e200, 0.5, 2.0]
+    v = rng.uniform(0.1, 3.0, (3, 4))
+    v[1] = [1e-200, 3e-250, 0.77, 1e-310]
+    grad = rng.uniform(0.5, 2.0, (3, 4)) * np.array([[1e-310], [1e-100], [5e-324]])
+    _check(x, t, v, "none", "float64", grad=grad)
+    _check(x, t, v, "none", "float64", rng.uniform(0.5, 4.0, (4,)), grad=grad)
+
+
+def test_weighted_mean_of_a_subnormal_gradient():
+    # The same through a mean, whose count divides the product exactly.
+    rng = np.random.default_rng(31)
+    x = rng.standard_normal(6) * 4
+    t = np.array([0.25, 1e200, 0.5, 0.75, -2e180, 0.125])
+    v = rng.uniform(0.1, 3.0, 6)
+    X = mt.Tensor(x, dtype="float64", requires_grad=True)
+    T = mt.Tensor(t, dtype="float64", requires_grad=True)
+    loss = F.binary_cross_entropy_with_logits(
+        X, T, reduction="mean", weight=mt.Tensor(v, dtype="float64")
+    )
+    flow = 3e-310
+    loss.backward(mt.Tensor(flow, dtype="float64"))
+    with decimal.localcontext(prec=60):
+        slopes = [_slopes(float(a), float(b), 1.0) for a, b in zip(x, t)]
+    shares = [Fraction(flow) * Fraction(float(w)) / 6 for w in v]
+    want_x = [_nearest(s * by_x, "float64") for s, (by_x, _) in zip(shares, slopes)]
+    want_t = [_nearest(s * by_t, "float64") for s, (_, by_t) in zip(shares, slopes)]
+    np.testing.assert_array_equal(X.grad.numpy(), want_x)
+    np.testing.assert_array_equal(T.grad.numpy(), want_t)
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_weights_that_are_not_finite(dtype):
     x = mt.Tensor([0.3, 0.3, -2.0], dtype=dtype)
