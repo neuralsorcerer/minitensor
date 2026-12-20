@@ -372,7 +372,9 @@ type Terms = (Pair, Pair, f64);
 /// A class's [`Terms`] from its difference `d` and exponential `e`, one for
 /// all the classes of the largest logit, kept in `tied`: None past `FAR`,
 /// where a pair does not hold `e`, and where `γ L` passes 600, where it does
-/// not hold `(1 - p)^γ`.
+/// not hold `(1 - p)^γ`. `A`, the product of that and `-log p`, may fall
+/// below float64's normals, where a pair does not hold it either, and is
+/// taken only from 2^-900 up.
 ///
 /// Each step adds at most `ρ` to the error of what it forms, relative to it,
 /// beside its operands': `-log p` within `2ρ`, `R_c` within `5ρ`, its being
@@ -489,7 +491,7 @@ fn loss<const FMA: bool>(row: &Row<'_>, kind: Kind, s: &mut Scratch) -> Part {
             return Part::Exact;
         };
         let product = a.0 * t;
-        if !in_range(product) {
+        if !(in_range(a.0) && in_range(product)) {
             return Part::Exact;
         }
         total = total.merge(Carried {
@@ -533,9 +535,9 @@ fn targets<const FMA: bool>(
         };
         let a = match x {
             None => None,
-            Some(x) if d.0 >= FAR => {
-                terms::<FMA>(&x, d, s.e[c], row.gamma, &mut tied).map(|(a, _, bound)| (a, bound))
-            }
+            Some(x) if d.0 >= FAR => terms::<FMA>(&x, d, s.e[c], row.gamma, &mut tied)
+                .filter(|(a, _, _)| in_range(a.0))
+                .map(|(a, _, bound)| (a, bound)),
             // `(1 - p)^γ` within `γ x` of one below it, `x = e / R_c` under
             // 2^-865: `A` is `-log p` that near.
             Some(x) if d.0 > f64::MIN => Some((

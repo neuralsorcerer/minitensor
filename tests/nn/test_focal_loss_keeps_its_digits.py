@@ -135,9 +135,10 @@ def _run(z, t, alpha, gamma, dtype, reduction, up):
     return values, slopes, target_slopes
 
 
-def _check(z, t, alpha, gamma, dtype, rng):
+def _check(z, t, alpha, gamma, dtype, rng, scale=1.0):
     """Every reduction of the rows `z` against targets `t` (class indices, or
-    a value per class), with the incoming gradients drawn from `rng`."""
+    a value per class), with the incoming gradients drawn from `rng`, from a
+    half to twice `scale` in size."""
 
     z = np.asarray(z, dtype=dtype)
     hard = np.asarray(t).dtype.kind == "i"
@@ -153,9 +154,8 @@ def _check(z, t, alpha, gamma, dtype, rng):
         ]
     for reduction in _REDUCTIONS:
         shape = (rows,) if reduction == "none" else ()
-        up = (rng.uniform(0.5, 2.0, shape) * rng.choice([-1.0, 1.0], shape)).astype(
-            dtype
-        )
+        sign = rng.choice([-1.0, 1.0], shape)
+        up = (rng.uniform(0.5, 2.0, shape) * sign * scale).astype(dtype)
         values, slopes, target_slopes = _run(z, t, alpha, gamma, dtype, reduction, up)
         weights = up.astype(np.float64).reshape(-1)
         if reduction != "none":
@@ -173,9 +173,9 @@ def _check(z, t, alpha, gamma, dtype, rng):
                 assert _same(values[k], want), (reduction, k, values[k], want)
             for r in range(rows):
                 w = float(weights[r])
-                scale = Decimal(w) / divisor
+                factor = Decimal(w) / divisor
                 for c in range(n):
-                    want = _rounded(exact[r][1][c] * scale, dtype, w)
+                    want = _rounded(exact[r][1][c] * factor, dtype, w)
                     assert _same(slopes[r, c], want), (
                         reduction,
                         r,
@@ -186,7 +186,7 @@ def _check(z, t, alpha, gamma, dtype, rng):
                     if target_slopes is None:
                         continue
                     slope = exact[r][2][c]
-                    want = slope * w if isinstance(slope, float) else slope * scale
+                    want = slope * w if isinstance(slope, float) else slope * factor
                     want = _rounded(want, dtype, w)
                     assert _same(target_slopes[r, c], want), (reduction, r, c)
 
@@ -264,6 +264,17 @@ def test_far_logits(gamma, dtype):
         [0.5, 0.5, 0.0, 0.0],
     ]
     _check(z, t, 0.25, gamma, dtype, rng)
+
+
+@pytest.mark.parametrize("gamma", [1.1, 1.3, 1.7])
+def test_a_vanishing_term_times_a_huge_factor(gamma):
+    # A class certain to within 2^-490 has `(1 - p)^gamma (-ln p)` below
+    # float64's normals, and a huge target or incoming gradient brings the
+    # loss and its slopes back among them, every bit of them.
+    rng = np.random.default_rng(59)
+    z = [[0.0, -320.0], [0.0, -330.0], [0.0, -340.0], [0.0, -345.0]]
+    t = [[2.0**600, 0.0], [2.0**300, 0.0], [1.0, 0.0], [0.5, 0.0]]
+    _check(z, t, 0.25, gamma, "float64", rng, scale=2.0**600)
 
 
 def test_a_confident_float32_row_loses_nothing():
