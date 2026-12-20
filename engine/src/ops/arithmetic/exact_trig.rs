@@ -126,9 +126,14 @@ fn reduced_wide(m: f64, l: usize) -> ((Wide, bool), u64) {
     ((fraction.times(&half_pi, l + 1), negative), k)
 }
 
-/// A positive number, to 2^-128 of itself, as a pair of floats of its sign.
+/// A positive number as a pair of floats of its sign, within some 2^-105 of
+/// itself: its five leading halves of limbs that are not zero, within
+/// 2^-128 of it, added from the smallest up.
 pub(crate) fn pair_of(wide: &Wide, negative: bool) -> Pair {
-    let parts: Vec<_> = wide.parts(1.0, 0).collect();
+    let mut parts: Vec<_> = (wide.parts(1.0, 0))
+        .filter(|&(part, _)| part != 0.0)
+        .collect();
+    parts.sort_unstable_by_key(|&(_, place)| place);
     let mut sum = Pair(0.0, 0.0);
     for &(part, place) in parts.iter().rev().take(5).rev() {
         sum = sum.add(Pair(part * power_of_two(place), 0.0));
@@ -1222,6 +1227,34 @@ mod tests {
         (0..count)
             .map(|_| next() * 2f64.powi((next() * 40.0) as i32))
             .collect()
+    }
+
+    /// A number whose leading limb holds a single bit, or a full one, comes
+    /// out of [`pair_of`] within 2^-103 of itself: its five leading halves
+    /// of limbs that are not zero, the high half of a limb above its low.
+    #[test]
+    fn pairs_of_wide_numbers_keep_their_leading_digits() {
+        for top in [1, 0xffff, 0xffff_ffff, u64::MAX] {
+            let limbs = vec![
+                0xdead_beef_0bad_f00d,
+                0x1234_5678_9abc_def1,
+                0x0fed_cba9_8765_4321,
+                top,
+            ];
+            let wide = Wide::cut(limbs, -200, 4);
+            let back = Wide::pair(pair_of(&wide, false), 0, 8);
+            let (larger, smaller) = if back.exceeds(&wide) {
+                (&back, &wide)
+            } else {
+                (&wide, &back)
+            };
+            let gap = larger.plus(smaller, true, 8);
+            assert!(
+                gap.top() <= wide.top() - 103,
+                "{top:#x}: {}",
+                wide.top() - gap.top()
+            );
+        }
     }
 
     /// Every value of [`rotary`], settled from the angles' pairs or not, is
