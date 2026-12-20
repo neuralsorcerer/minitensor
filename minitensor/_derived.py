@@ -250,10 +250,11 @@ class _Normalized(_Function):
         (tensor,) = ctx.saved_tensors
         # Over its norm, which the forward decided exactly, the length moves
         # with the slice: along its own direction for the 2-norm, and along
-        # the signs for the 1-norm. Over the floor it does not. The incoming
-        # gradient less its part along that direction is formed whole, where
-        # as tensor operations it was two terms that all but cancel for a
-        # gradient almost along it.
+        # the signs for the 1-norm. Over the floor it does not. Each entry of
+        # the incoming gradient less its part along that direction, over the
+        # norm, is the float nearest its exact value, where as tensor
+        # operations it was two terms that all but cancel for a gradient
+        # almost along it.
         grad = _F._normalized_backward(
             tensor,
             grad_output.astype(str(tensor.dtype)),
@@ -280,8 +281,9 @@ def normalize(
     the element by the exact norm, or by `eps` as the dtype holds it where
     the norm is smaller; any other `p` divides by the norm as computed. The
     gradient there is the incoming one less its part along the slice's
-    direction -- its signs for the 1-norm -- over the norm, that difference
-    formed whole rather than as two terms that all but cancel.
+    direction -- its signs for the 1-norm -- over the norm, each entry the
+    float nearest its exact value and an exact zero `+0`, and the incoming
+    one over `eps`, rounded once, where the floor holds.
     """
 
     tensor = _require_float(_atleast_tensor(input), "normalize")

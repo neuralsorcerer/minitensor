@@ -11,16 +11,15 @@ A slice taken over its norm moves by `(g - d (x . g) / |x|) / |x|` -- `d` its
 direction for the 2-norm and its signs for the 1-norm -- times the cap for
 `renorm`. Formed as tensor operations, `g - d (x . g) / |x|` was two terms
 that all but cancel for a gradient almost along `d`: up to 1.8e8 ulps out in
-float32 and 2.6e8 in float64. It is now formed whole, `g`'s part at right
-angles to `x` for the 2-norm and `g` less the signs times a pair for the
-1-norm, and rounded once.
+float32 and 2.6e8 in float64. Formed whole in float64 it was within two ulps,
+and a float32 slope was rounded twice. Each slope is now the float nearest its
+exact value, `c (g_k S - x_k D) / S^(3/2)` for the 2-norm and `c (g_k L -
+sign(x_k) D) / L²` for the 1-norm, an exact zero `+0`.
 """
 
 from __future__ import annotations
 
-import decimal
 import math
-from decimal import Decimal
 from fractions import Fraction
 
 import numpy as np
@@ -31,12 +30,12 @@ import minitensor as mt
 _DIGITS = {"float32": (24, -149, 128), "float64": (53, -1074, 1024)}
 
 
-def _rounded(value: Decimal, dtype: str) -> float:
-    """The float nearest a decimal value, ties to even, rounded once."""
+def _float(value: Fraction, dtype: str) -> float:
+    """The float nearest `value`, ties to even."""
 
     if value == 0:
         return 0.0
-    exact = Fraction(abs(value))
+    exact = abs(value)
     digits, least, top = _DIGITS[dtype]
     e = exact.numerator.bit_length() - exact.denominator.bit_length()
     if Fraction(2) ** e > exact:
@@ -47,27 +46,55 @@ def _rounded(value: Decimal, dtype: str) -> float:
     return -out if value < 0 else out
 
 
-def _close(got: float, want: Decimal, dtype: str) -> bool:
-    """Within an ulp of the exact value in float32, and four in float64."""
+def _root(square: Fraction, dtype: str) -> float:
+    """The float nearest the root of `square`, which is not negative."""
 
-    expected = _rounded(want, dtype)
-    unit = float(np.spacing(np.array(abs(expected), dtype=dtype)))
-    return abs(got - expected) <= (1 if dtype == "float32" else 4) * unit
-
-
-def _moving(x, g, p: float, scale: Decimal):
-    """`scale (g - d (x . g) / |x|) / |x|` of one slice, exactly, and its norm."""
-
-    xs = [Decimal(float(v)) for v in x]
-    gs = [Decimal(float(v)) for v in g]
-    norm = sum(v * v for v in xs).sqrt() if p == 2 else sum(abs(v) for v in xs)
-    unit = [v / norm for v in xs]
-    if p == 2:
-        direction = unit
+    if square == 0:
+        return 0.0
+    # The root's leading eighty bits or more, and whether anything is left.
+    bits = (square.numerator.bit_length() - square.denominator.bit_length()) // 2
+    shift = 80 - bits
+    scaled = square * Fraction(4) ** shift
+    whole = math.isqrt(scaled.numerator // scaled.denominator)
+    if Fraction(whole) ** 2 == scaled:
+        root = Fraction(whole)
     else:
-        direction = [Decimal((v > 0) - (v < 0)) for v in xs]
-    along = sum(a * b for a, b in zip(unit, gs))
-    return [scale * (w - d * along) / norm for w, d in zip(gs, direction)], norm
+        # Strictly between `whole` and the next, it rounds as the point
+        # halfway between them does: no halfway point of the dtype lies
+        # between two whole numbers this far down.
+        root = Fraction(2 * whole + 1, 2)
+    return _float(root / Fraction(2) ** shift, dtype)
+
+
+def _moving(x, g, p: float, scale: Fraction, dtype: str):
+    """Each slope of one slice over its norm, times `scale`, as the float
+    nearest its exact value; and whether its norm exceeds `scale`."""
+
+    xs = [Fraction(float(v)) for v in x]
+    gs = [Fraction(float(v)) for v in g]
+    dot = sum(a * b for a, b in zip(xs, gs))
+    if p == 1:
+        length = sum(abs(a) for a in xs)
+        slopes = [
+            _float(scale * (b * length - ((a > 0) - (a < 0)) * dot) / length**2, dtype)
+            for a, b in zip(xs, gs)
+        ]
+        return slopes, length > scale
+    squares = sum(a * a for a in xs)
+    slopes = []
+    for a, b in zip(xs, gs):
+        n = scale * (b * squares - a * dot)
+        size = _root(n * n / squares**3, dtype)
+        slopes.append(-size if n < 0 else size)
+    return slopes, squares > scale * scale
+
+
+def _same(got, want) -> bool:
+    """Whether two runs of floats agree, the signs of zeros with them."""
+
+    return list(map(float, got)) == list(want) and all(
+        math.copysign(1.0, a) == math.copysign(1.0, b) for a, b in zip(got, want)
+    )
 
 
 def _along(x: np.ndarray, p: float, spread: float, rng) -> np.ndarray:
@@ -95,11 +122,9 @@ def test_normalize(spread, dim, p, dtype):
     mt.normalize(t, p, dim).backward(mt.Tensor(g, dtype=dtype))
     got = t.grad.numpy().astype(np.float64)
     got = got if dim == 1 else got.T
-    with decimal.localcontext(prec=80):
-        for r in range(rows.shape[0]):
-            want, _ = _moving(rows[r], upstream[r], p, Decimal(1))
-            for k, w in enumerate(want):
-                assert _close(got[r, k], w, dtype), (r, k, got[r, k], float(w))
+    for r in range(rows.shape[0]):
+        want, _ = _moving(rows[r], upstream[r], p, Fraction(1), dtype)
+        assert _same(got[r], want), (r, got[r].tolist(), want)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -112,12 +137,12 @@ def test_normalize_under_its_floor(dtype):
     t = mt.Tensor(x, dtype=dtype, requires_grad=True)
     mt.normalize(t, 2.0, 1, eps).backward(mt.Tensor(g, dtype=dtype))
     got = t.grad.numpy().astype(np.float64)
-    floor = float(np.array(eps, dtype=dtype))
+    floor = Fraction(float(np.array(eps, dtype=dtype)))
     for r in (0, 1):
-        for k in range(3):
-            assert _close(got[r, k], Decimal(g[r, k]) / Decimal(floor), dtype)
-    # A gradient exactly along a slice's direction moves it nowhere.
-    assert np.all(np.abs(got[2]) <= 4 * np.spacing(np.array(1.0, dtype=dtype)))
+        want = [_float(Fraction(v) / floor, dtype) for v in g[r]]
+        assert _same(got[r], want), (r, got[r].tolist(), want)
+    # A gradient exactly along a slice's direction moves it nowhere, exactly.
+    assert _same(got[2], [0.0, 0.0, 0.0])
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -169,12 +194,10 @@ def test_renorm_with_a_cap_past_the_middle_of_float64(p):
     t = mt.Tensor(subs, dtype="float64", requires_grad=True)
     mt.renorm(t, p, 0, 1e300).backward(mt.Tensor(upstream, dtype="float64"))
     got = t.grad.numpy()
-    with decimal.localcontext(prec=80):
-        for r in range(4):
-            want, norm = _moving(subs[r], upstream[r], p, Decimal(1e300))
-            assert norm > Decimal(1e300)
-            for k, w in enumerate(want):
-                assert _close(got[r, k], w, "float64"), (r, k, got[r, k], float(w))
+    for r in range(4):
+        want, over = _moving(subs[r], upstream[r], p, Fraction(1e300), "float64")
+        assert over
+        assert _same(got[r], want), (r, got[r].tolist(), want)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -194,11 +217,50 @@ def test_renorm(axis, p, dtype):
     mt.renorm(t, p, axis, maxnorm).backward(mt.Tensor(g, dtype=dtype))
     got = t.grad.numpy().astype(np.float64)
     got = got if axis == 0 else got.T
-    cap = Decimal(float(np.array(maxnorm, dtype=dtype)))
-    with decimal.localcontext(prec=80):
-        for r in range(subs.shape[0]):
-            want, norm = _moving(subs[r], upstream[r], p, cap)
-            if norm <= cap:
-                want = [Decimal(float(v)) for v in upstream[r]]
-            for k, w in enumerate(want):
-                assert _close(got[r, k], w, dtype), (r, k, got[r, k], float(w))
+    cap = Fraction(float(np.array(maxnorm, dtype=dtype)))
+    for r in range(subs.shape[0]):
+        want, over = _moving(subs[r], upstream[r], p, cap, dtype)
+        if not over:
+            want = [float(v) for v in upstream[r]]
+        assert _same(got[r], want), (r, got[r].tolist(), want)
+
+
+@pytest.mark.parametrize("p", [2.0, 1.0])
+def test_float32_slopes_round_once(p):
+    # The first slope of the 1-norm is exactly `1 + 2^-24 + 2^-60`: a float64
+    # on the way to it is the halfway point `1 + 2^-24`, which float32 takes
+    # to 1, where the slope itself lies past it, nearest `1 + 2^-23`.
+    x = [[1.0, 1.0, 1.0]]
+    g = [[4.5, -9 * 2.0**-24, -9 * 2.0**-60]]
+    t = mt.Tensor(np.array(x), dtype="float32", requires_grad=True)
+    mt.normalize(t, p, 1).backward(mt.Tensor(np.array(g), dtype="float32"))
+    got = t.grad.numpy().astype(np.float64)[0]
+    want, _ = _moving(x[0], g[0], p, Fraction(1), "float32")
+    assert _same(got, want), (got.tolist(), want)
+    if p == 1:
+        assert got[0] == 1 + 2.0**-23
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("p", [2.0, 1.0])
+def test_slopes_out_of_the_middle_of_the_range(p, dtype):
+    # Slopes among the subnormals and past the largest float, slices with an
+    # entry far below the rest, and a slice of one entry, whose slope is
+    # zero whatever moves it.
+    big, small = (1e30, 1e-30) if dtype == "float32" else (1e300, 1e-300)
+    wide = 1e20 if dtype == "float32" else 1e200
+    cases = [
+        ([big, -big, 0.3 * big], [1e-10, 3e-10, 0.0]),
+        ([small, 3 * small], [5 * wide, -wide]),
+        ([2.0, small, -3.0], [1.0, 7.0, 0.5]),
+        ([small, 2.0, small], [1.0, -1.0, 2.0]),
+        ([-2.5], [3.0]),
+    ]
+    for x, g in cases:
+        x = np.array([x], dtype=dtype).astype(np.float64)
+        g = np.array([g], dtype=dtype).astype(np.float64)
+        t = mt.Tensor(x, dtype=dtype, requires_grad=True)
+        mt.normalize(t, p, 1, 0.0).backward(mt.Tensor(g, dtype=dtype))
+        got = t.grad.numpy().astype(np.float64)[0]
+        want, _ = _moving(x[0], g[0], p, Fraction(1), dtype)
+        assert _same(got, want), (x[0].tolist(), got.tolist(), want)

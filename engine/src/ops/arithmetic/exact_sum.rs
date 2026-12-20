@@ -112,6 +112,10 @@ pub(crate) use self::lp::{lp_norm, lp_slopes};
 mod norm;
 pub(crate) use self::norm::{Nearest, cross_norm_slopes, hypot_slope, row_norm_slopes};
 
+#[path = "exact_normalize.rs"]
+mod normalize_slopes;
+pub(crate) use self::normalize_slopes::normalized_slopes;
+
 #[path = "exact_pool.rs"]
 mod pool;
 pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotient};

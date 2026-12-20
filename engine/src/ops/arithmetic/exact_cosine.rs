@@ -385,7 +385,7 @@ struct Rescaled {
 /// The power of two that brings the largest magnitude of `row` into `[1,
 /// 2)`, and the two floats in the normal range it is applied as; none for
 /// a row of zeros.
-fn power_into(row: &[f64]) -> (i32, (f64, f64)) {
+pub(super) fn power_into(row: &[f64]) -> (i32, (f64, f64)) {
     let largest = row
         .iter()
         .fold(0f64, |largest, value| largest.max(value.abs()));
@@ -455,7 +455,7 @@ fn take(total: &mut Total, x: f64, y: f64) {
 
 /// A sum's value as the halves of its limbs: floats of at most 32 bits,
 /// signed as the sum is, each with the power of two it stands at.
-fn pieces(total: &Total) -> Vec<(f64, i32)> {
+pub(super) fn pieces(total: &Total) -> Vec<(f64, i32)> {
     let (negative, limbs, least) = total.clone().difference();
     let sign = if negative { -1.0 } else { 1.0 };
     let mut out = Vec::new();

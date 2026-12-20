@@ -1005,8 +1005,8 @@ pub fn instance_running_rounded(
 /// The gradient of `_normalized`'s quotients in their input at `grad`, each
 /// slice along `dim` taken by its flag in `over` as the forward returned it:
 /// `scale` times `g` less its part along the slice's direction, over its
-/// norm, where the flag is set, and `g / under` where it is not -- formed in
-/// float64 without cancelling, and rounded once.
+/// norm, where the flag is set, and `g / under` where it is not -- each entry
+/// the value of the dtype nearest its exact value, an exact zero `+0`.
 #[pyfunction]
 #[pyo3(name = "_normalized_backward", signature = (input, grad, over, p, dim, scale, under))]
 pub fn normalized_backward_rounded(

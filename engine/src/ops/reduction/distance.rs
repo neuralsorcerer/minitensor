@@ -17,10 +17,9 @@ use std::sync::Arc;
 
 use crate::{
     error::{MinitensorError, Result},
-    ops::activation::CarriedSum,
-    ops::arithmetic::exact_sum::{Element, Output, cosine, distance, normalized},
-    ops::arithmetic::extended::{error_of, fused},
-    ops::arithmetic::rounded_once::two_sum,
+    ops::arithmetic::exact_sum::{
+        Element, Output, cosine, distance, normalized, normalized_slopes,
+    },
     ops::map::{PAR_THRESHOLD, par_out_chunks_gated},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
@@ -566,13 +565,12 @@ pub(crate) fn cosine_gradient_slices(
 /// slice taken over its norm, with no floor, moves by NaN, as its quotients
 /// are NaN.
 ///
-/// The difference is formed whole: for the 2-norm it is `g`'s part at right
-/// angles to `x`, by `across`, and for the 1-norm `g` less the
-/// signs times `x . g / |x|_1`, a pair. As `g - d (x . g) / |x|` in the dtype
-/// it was two terms that all but cancel for an incoming gradient almost
-/// along `d`. In float64, each slice scaled into range by a power of two,
-/// and rounded once; an infinite incoming gradient is taken as
-/// `unbounded_slope` says.
+/// Each slope of a slice taken over its norm is the value of the dtype
+/// nearest its exact value, an exact zero `+0`: see
+/// `arithmetic::exact_sum::normalized_slopes`. As `g - d (x . g) / |x|` in
+/// the dtype it was two terms that all but cancel for an incoming gradient
+/// almost along `d`. `g / under` is rounded once, and an infinite incoming
+/// gradient is taken as `unbounded_slope` says.
 pub fn normalized_gradient_slices(
     x: &Tensor,
     grad: &Tensor,
@@ -651,6 +649,7 @@ fn normalized_gradient_pairs<T: Element + Output>(
         let mut room = vec![0.0f64; 3 * len];
         let (xs, rest) = room.split_at_mut(len);
         let (gs, slope) = rest.split_at_mut(len);
+        let mut scratch = (Vec::new(), Vec::new());
         for (j, o) in o.chunks_mut(block).enumerate() {
             let outer = start / block + j;
             let at = outer * block;
@@ -659,8 +658,20 @@ fn normalized_gradient_pairs<T: Element + Output>(
                     xs[k] = x[at + i + k * inner].wide();
                     gs[k] = grad[at + i + k * inner].wide();
                 }
-                let over = over[outer * inner + i];
-                normalized_slope(xs, gs, over, (taxicab, scale, under), slope);
+                let slice = (&*xs, &*gs);
+                if !over[outer * inner + i] {
+                    // Divided by the floor, or by one: rounded once.
+                    for (slot, &value) in slope.iter_mut().zip(slice.1) {
+                        *slot = value / under;
+                    }
+                } else if scale.is_nan() || slice.0.iter().chain(slice.1).any(|v| !v.is_finite()) {
+                    unbounded_slope(slice.0, slice.1, scale, slope);
+                } else if slice.0.iter().all(|&v| v == 0.0) {
+                    // A zero slice with no floor: its quotients are zero over zero.
+                    slope.fill(f64::NAN);
+                } else {
+                    normalized_slopes::<T>(slice, taxicab, scale, &mut scratch, slope);
+                }
                 for (k, &value) in slope.iter().enumerate() {
                     o[i + k * inner] = T::narrow(value);
                 }
@@ -669,68 +680,8 @@ fn normalized_gradient_pairs<T: Element + Output>(
     });
 }
 
-/// One slice of [`normalized_gradient_slices`], `x` and `g` widened to
-/// float64 and scaled in place, into `out`.
-#[inline(never)]
-fn normalized_slope(
-    x: &mut [f64],
-    g: &mut [f64],
-    over: bool,
-    (taxicab, scale, under): (bool, f64, f64),
-    out: &mut [f64],
-) {
-    if !over {
-        for (slot, &value) in out.iter_mut().zip(g.iter()) {
-            *slot = value / under;
-        }
-        return;
-    }
-    let Some(pair) = CosinePair::new(x, g) else {
-        unbounded_slope(x, g, scale, out);
-        return;
-    };
-    let (x, g) = (&*x, &*g);
-    let length = if taxicab {
-        let dot = pair.dot;
-        fused!(taxicab_part(x: &[f64], g: &[f64], dot: (f64, f64), out: &mut [f64]) -> f64)
-    } else {
-        across(x, g, pair.squares[0], pair.dot, out);
-        pair.norms[0]
-    };
-    if length == 0.0 {
-        // A zero slice with no floor: its quotients are zero over zero.
-        out.fill(f64::NAN);
-        return;
-    }
-    // The scaled slices give the gradient times `2^(shift_g - shift_x)`, and
-    // the cap is taken as `m 2^e`, `m` in `[1, 2)`, so that no product on the
-    // way to an entry leaves the range where the entry does not.
-    let e = if scale.is_finite() && scale > 0.0 {
-        binary_exponent(scale)
-    } else {
-        0
-    };
-    let factor = libm::scalbn(scale, -e) / length;
-    times_scaled(out, factor, pair.shifts[0] - pair.shifts[1] + e);
-}
-
-/// Each of `out` times `factor 2^shift`, rounded once: by their product
-/// where that is a normal float, and otherwise by `factor` and then the
-/// power, so that nothing on the way leaves the range where the entry does
-/// not.
-pub(super) fn times_scaled(out: &mut [f64], factor: f64, shift: i32) {
-    let fold = libm::scalbn(factor, shift);
-    if fold.is_normal() {
-        out.iter_mut().for_each(|slot| *slot *= fold);
-    } else {
-        for slot in out.iter_mut() {
-            *slot = libm::scalbn(*slot * factor, shift);
-        }
-    }
-}
-
-/// [`normalized_slope`] of a slice taken over its norm where `x` or `g` is
-/// not finite: NaN where either holds a NaN, `x` an infinity or the cap is
+/// The slopes of [`normalized_gradient_slices`] for a slice taken over its
+/// norm where `x` or `g` is not finite: NaN where either holds a NaN, `x` an infinity or the cap is
 /// zero, and otherwise -- `g` holding infinities -- each entry the sum of its
 /// row of the slope times `g` as float sums take it: an infinity where the
 /// infinite entries' terms share a sign, NaN where they do not or one meets
@@ -784,43 +735,6 @@ fn unbounded_slope(x: &[f64], g: &[f64], scale: f64, out: &mut [f64]) {
             f64::NEG_INFINITY
         };
     }
-}
-
-/// `g - sign(x) (x . g) / |x|_1` into `out`, for `dot` the pair `x . g`, and
-/// the 1-norm `|x|_1`: the quotient a pair, so that where `g` lies almost
-/// along the signs each entry is formed whole.
-#[inline(always)]
-fn taxicab_part<const FMA: bool>(
-    x: &[f64],
-    g: &[f64],
-    (dot, dot_lo): (f64, f64),
-    out: &mut [f64],
-) -> f64 {
-    let (mut sum, mut sum_lo) = (0.0f64, 0.0f64);
-    for &value in x {
-        let (total, error) = two_sum(sum, value.abs());
-        (sum, sum_lo) = (total, sum_lo + error);
-    }
-    let (sum, sum_lo) = two_sum(sum, sum_lo);
-    let (multiple, multiple_lo) = if sum > 0.0 {
-        let q = dot / sum;
-        let p = q * sum;
-        let remainder = (dot - p) - error_of::<FMA>(q, sum, p);
-        (q, (remainder + dot_lo - q * sum_lo) / sum)
-    } else {
-        (0.0, 0.0)
-    };
-    for ((slot, &value), &w) in out.iter_mut().zip(x).zip(g) {
-        let sign = if value > 0.0 {
-            1.0
-        } else if value < 0.0 {
-            -1.0
-        } else {
-            0.0
-        };
-        *slot = (w - sign * multiple) - sign * multiple_lo;
-    }
-    sum
 }
 
 /// Two tensors of one shape and float dtype made contiguous, and the
@@ -889,150 +803,6 @@ fn gradient_pairs<T: Element + Output>(
             }
         }
     });
-}
-
-/// A pair of slices' sums, in float64, each slice scaled by a power of two
-/// that keeps its sum of squares inside the range: each norm, the dot and
-/// the sums of squares, from which a gradient is formed with the scaled
-/// slices.
-struct CosinePair {
-    shifts: [i32; 2],
-    /// The sums of squares and the dot, each as a pair `hi + lo`.
-    squares: [(f64, f64); 2],
-    dot: (f64, f64),
-    norms: [f64; 2],
-}
-
-impl CosinePair {
-    /// The pair's sums, `a` and `b` scaled in place; `None` where either
-    /// holds a NaN or an infinity.
-    #[inline(never)]
-    fn new(a: &mut [f64], b: &mut [f64]) -> Option<Self> {
-        let shifts = [into_range(a)?, into_range(b)?];
-        let (a, b) = (&*a, &*b);
-        let [squares_a, squares_b, dot] =
-            fused!(pair_sums(a: &[f64], b: &[f64]) -> [(f64, f64); 3]);
-        let squares = [squares_a, squares_b];
-        Some(Self {
-            shifts,
-            squares,
-            dot,
-            norms: [squares[0].0.sqrt(), squares[1].0.sqrt()],
-        })
-    }
-}
-
-/// `other - (dot / squares) this`, the part of `other` at right angles to
-/// `this` for `dot` their dot and `squares` `this`'s sum of squares, each a
-/// pair `hi + lo`, into `out`, and the sum of its squares.
-///
-/// The multiple is a pair too, and each entry is the difference with the
-/// product's rounding and the multiple's low part put back, so that where
-/// `other` lies almost along `this` its small difference is formed whole --
-/// a rounding of its own size -- rather than as what two roundings the size
-/// of `other` leave of it. What the multiple's error leaves along `this` is
-/// some `2^-104` of `other`, and moves the sum of squares, at right angles to
-/// it, by the square of that.
-#[inline(never)]
-fn across(
-    this: &[f64],
-    other: &[f64],
-    squares: (f64, f64),
-    dot: (f64, f64),
-    out: &mut [f64],
-) -> f64 {
-    fused!(
-        orthogonal_part(
-            this: &[f64],
-            other: &[f64],
-            squares: (f64, f64),
-            dot: (f64, f64),
-            out: &mut [f64],
-        ) -> f64
-    )
-}
-
-/// [`across`], the products' errors by a fused multiply-add where `FMA`.
-#[inline(always)]
-fn orthogonal_part<const FMA: bool>(
-    this: &[f64],
-    other: &[f64],
-    (squares, squares_lo): (f64, f64),
-    (dot, dot_lo): (f64, f64),
-    out: &mut [f64],
-) -> f64 {
-    let (multiple, multiple_lo) = if squares > 0.0 {
-        // The quotient's float, and what it leaves of the whole over the
-        // squares: the remainder of a float division is a float.
-        let q = dot / squares;
-        let p = q * squares;
-        let remainder = (dot - p) - error_of::<FMA>(q, squares, p);
-        (q, (remainder + dot_lo - q * squares_lo) / squares)
-    } else {
-        (0.0, 0.0)
-    };
-    let mut total = CarriedSum::default();
-    for ((slot, &x), &y) in out.iter_mut().zip(this).zip(other) {
-        let p = multiple * x;
-        *slot = (y - p) - (error_of::<FMA>(multiple, x, p) + multiple_lo * x);
-        total.add(*slot * *slot);
-    }
-    total.value()
-}
-
-/// The sums of `a`'s squares, `b`'s and their products, in one pass and each
-/// as a pair `hi + lo`: every addition's rounding and every product's carried
-/// beside it.
-#[inline(always)]
-fn pair_sums<const FMA: bool>(a: &[f64], b: &[f64]) -> [(f64, f64); 3] {
-    let mut sums = [(0.0f64, 0.0f64); 3];
-    for (&x, &y) in a.iter().zip(b) {
-        for (sum, (p, q)) in sums.iter_mut().zip([(x, x), (y, y), (x, y)]) {
-            let product = p * q;
-            let (hi, error) = two_sum(sum.0, product);
-            *sum = (hi, sum.1 + (error + error_of::<FMA>(p, q, product)));
-        }
-    }
-    sums.map(|(hi, lo)| two_sum(hi, lo))
-}
-
-/// Scales `values` in place by the power of two that brings its largest
-/// magnitude into `[1, 2)` where that lies outside `[2^-400, 2^400]` -- where
-/// its sum of squares could overflow or fall below the normal range -- and
-/// returns the power; `None` where it holds a NaN or an infinity.
-pub(super) fn into_range(values: &mut [f64]) -> Option<i32> {
-    let mut largest = 0.0f64;
-    for &value in values.iter() {
-        if !value.is_finite() {
-            return None;
-        }
-        largest = largest.max(value.abs());
-    }
-    if largest == 0.0 || (2f64.powi(-400)..=2f64.powi(400)).contains(&largest) {
-        return Some(0);
-    }
-    let shift = -binary_exponent(largest);
-    let [low, high] = powers_of_two(shift);
-    for value in values.iter_mut() {
-        *value = *value * low * high;
-    }
-    Some(shift)
-}
-
-/// The exponent `e` of a positive, finite `x`, `2^e <= x < 2^(e + 1)`.
-pub(super) fn binary_exponent(x: f64) -> i32 {
-    if x < f64::MIN_POSITIVE {
-        return binary_exponent(x * 2f64.powi(64)) - 64;
-    }
-    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
-}
-
-/// Two powers of two whose product is `2^k`, each a float for any `k` a
-/// scaling here asks for: multiplying by both is exact wherever the result
-/// is a normal float.
-fn powers_of_two(k: i32) -> [f64; 2] {
-    let half = k / 2;
-    [2f64.powi(half), 2f64.powi(k - half)]
 }
 
 /// [`cosine_slices`] of `a` and `b` laid out `[outer, len, inner]`, along
