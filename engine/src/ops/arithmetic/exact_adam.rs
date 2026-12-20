@@ -24,7 +24,7 @@ use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio, settled
 use super::wide::{Wide, inverse_sqrt_wide};
 use super::{Output, Term, Total, two_sum};
 use crate::ops::arithmetic::extended::{Pair, expm1};
-use crate::ops::arithmetic::rounded_once::product_error;
+use crate::ops::arithmetic::rounded_once::{product_error, significand};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 
@@ -574,9 +574,9 @@ fn squared_step_paired<T: Output>(
 }
 
 /// [`squared_step`] in whole numbers: over `v + ε`, `β u (v + ε) + (1 - β)
-/// g'^2 (u + ε)`, each product exact, with `w x = (h + l) 2^-k` split
-/// exactly -- `w` scaled up first where `w x` would lie among the subnormals
-/// -- and `1 - β` a pair.
+/// g'^2 (u + ε)`, each product exact, with `w x = (h + l) 2^k` split exactly
+/// -- the product of `w`'s and `x`'s significands, from one to two, which
+/// splits exactly wherever `w x` lies -- and `1 - β` a pair.
 #[cold]
 #[inline(never)]
 fn squared_step_exact<T: Output>(
@@ -584,25 +584,26 @@ fn squared_step_exact<T: Output>(
     (d, w, x): (f64, f64, f64),
     (u, v, eps): (f64, f64, f64),
 ) -> T {
-    let (mut scaled, mut k) = (w, 0);
-    while x != 0.0 && (scaled * x).abs() < 2f64.powi(-900) && scaled != 0.0 {
-        (scaled, k) = (scaled * 2f64.powi(100), k + 100);
-    }
-    let high = scaled * x;
-    let low = product_error(scaled, x, high);
+    let ((a, i), (b, j)) = if w == 0.0 || x == 0.0 {
+        ((0.0, 0), (0.0, 0))
+    } else {
+        (significand(w), significand(x))
+    };
+    let (high, k) = (a * b, i + j);
+    let low = product_error(a, b, high);
     let mut over = vec![([beta, u, v, 1.0], 0), ([beta, u, eps, 1.0], 0)];
     for r in [rest.0, rest.1] {
         for z in [u, eps] {
             over.push(([r, d, d, z], 0));
             for (p, q, at) in [
-                (high, high, -2 * k),
-                (low, low, -2 * k),
-                (high, low, 1 - 2 * k),
+                (high, high, 2 * k),
+                (low, low, 2 * k),
+                (high, low, 1 + 2 * k),
             ] {
                 over.push(([r, p, q, z], at));
             }
             for p in [high, low] {
-                over.push(([r, d, p, z], 1 - k));
+                over.push(([r, d, p, z], 1 + k));
             }
         }
     }
@@ -1026,5 +1027,17 @@ mod tests {
         );
         let (w, x) = (2f64.powi(-940), 2f64.powi(-140));
         adadelta_agrees::<f32>((0.9, 2f64.powi(899), 2f64.powi(-42)), (d, w, x), (0.0, 0.0));
+        // A decay or a parameter too large to split as it stands, and a
+        // square too large for either float.
+        let (huge, small) = (2f64.powi(1000), 3.0 * 2f64.powi(-1001));
+        for (w, x) in [(huge, small), (small, huge)] {
+            adadelta_agrees::<f64>((0.9, 1.0, 1e-6), (0.5, w, x), (0.0, 1.0));
+        }
+        adadelta_agrees::<f32>((0.9, 1.0, 1e-6), (0.5, huge, 2f64.powi(-149)), (0.0, 1.0));
+        adadelta_agrees::<f64>(
+            (0.9, 1.0, 1e-6),
+            (0.5, 2f64.powi(600), 2f64.powi(600)),
+            (0.0, 1.0),
+        );
     }
 }

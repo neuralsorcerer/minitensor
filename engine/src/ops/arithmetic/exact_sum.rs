@@ -117,7 +117,7 @@ pub(crate) use self::regression::{Slope, regression_slopes};
 
 #[path = "exact_terms.rs"]
 mod terms;
-pub(crate) use self::terms::{Term, terms_lane, terms_rounded, terms_sign};
+pub(crate) use self::terms::{Term, products_exact, terms_lane, terms_rounded, terms_sign};
 
 #[path = "exact_scatter.rs"]
 mod scatter;

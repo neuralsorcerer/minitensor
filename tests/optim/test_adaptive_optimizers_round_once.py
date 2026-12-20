@@ -340,6 +340,28 @@ def test_a_decay_whose_product_underflows(dtype, value, wd, eps, optimizer):
     _agree(got, want)
 
 
+@pytest.mark.parametrize(
+    "dtype, value, wd, grad, lr",
+    [
+        ("float32", 2.0**-140, 2.0**-940, 4097 * 2.0**-12, 1 + 2474 * 2.0**-36),
+        ("float64", 2.0**-600, 2.0**-600, 94906267 * 2.0**-26, 1 + 2.0**-12),
+    ],
+)
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_square_halfway_between_floats_but_for_its_decay(
+    dtype, value, wd, grad, lr, sign
+):
+    # `grad^2` lies exactly halfway between two floats, and `g'^2` past it
+    # by about `2 grad wd p`, which lies below the least float64: its sign
+    # alone says which of the two floats the accumulator is, and a step at
+    # this rate tells them apart.
+    eps = 2.0**-42
+    settings = dict(lr=lr, eps=eps, weight_decay=wd)
+    got = _run([sign * value], [[grad]], dtype, mt.optim.Adagrad, **settings)
+    want = _adagrad([sign * value], [[grad]], dtype, lr, 0.0, wd, 0.0, eps)
+    _agree(got, want)
+
+
 def _squares_rounded_up(start: float, count: int) -> list:
     """The first `count` floats from `start` up whose squares rounded up."""
 

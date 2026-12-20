@@ -466,6 +466,12 @@ fn unsettled<T: crate::ops::arithmetic::exact_sum::Output, const FMA: bool>(
 /// `1 - β` as a two-sum's pair that holds it exactly: an adaptive optimizer's
 /// running moment. `w x` is split exactly into `h + l` and `g'^2` multiplied
 /// out over the three parts; a decay of zero has no terms at all.
+///
+/// The split is exact where `w x` lies at least `2^-960` from zero and has
+/// parts small enough to split, and [`moment_apart`] squares it otherwise:
+/// nearer the subnormals the split loses the product's least places, and
+/// below them all of it, which decided a square that lay halfway between
+/// two floats as if the decay were not there.
 #[inline(always)]
 pub(crate) fn moment<T, const FMA: bool>(
     (beta, rest): (f64, (f64, f64)),
@@ -489,6 +495,16 @@ where
             crate::ops::arithmetic::rounded_once::product_error(w, x, h),
         )
     };
+    if squared
+        && w != 0.0
+        && x != 0.0
+        && !(h.abs() >= 2f64.powi(-960) && l.is_finite())
+        && [beta, s, rest.0, rest.1, d, w, x]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return moment_apart::<T>((beta, rest), s, (d, w, x));
+    }
     for c in [rest.0, rest.1] {
         let parts: &[Term] = match (squared, w == 0.0) {
             (false, true) => &[[c, d, 1.0]],
@@ -507,6 +523,36 @@ where
         len += parts.len();
     }
     settled::<T, FMA>(&terms[..len])
+}
+
+/// [`moment`]'s squared moment, all of it finite, where `w x` does not split
+/// exactly as it stands: `w` and `x` taken apart into significands from one
+/// to two and powers of two, whose product splits exactly whatever the
+/// powers, and the square multiplied out over the parts with the powers
+/// carried whole.
+#[cold]
+#[inline(never)]
+fn moment_apart<T: crate::ops::arithmetic::exact_sum::Output>(
+    (beta, rest): (f64, (f64, f64)),
+    s: f64,
+    (d, w, x): (f64, f64, f64),
+) -> T {
+    use crate::ops::arithmetic::rounded_once::{product_error, significand};
+    let ((a, i), (b, j)) = (significand(w), significand(x));
+    let (h, k) = (a * b, i + j);
+    let l = product_error(a, b, h);
+    let mut products = vec![([beta, s, 1.0, 1.0], 0)];
+    for c in [rest.0, rest.1] {
+        products.extend([
+            ([c, d, d, 1.0], 0),
+            ([c, h, h, 1.0], 2 * k),
+            ([c, l, l, 1.0], 2 * k),
+            ([c, h, l, 1.0], 2 * k + 1),
+            ([c, d, h, 1.0], k + 1),
+            ([c, d, l, 1.0], k + 1),
+        ]);
+    }
+    crate::ops::arithmetic::exact_sum::products_exact(&products)
 }
 
 /// `x c` rounded once to `T`, for a stored `x` and a float64 `c` read as it
@@ -1051,5 +1097,86 @@ mod tests {
 
         assert_eq!(scheduler.get_lr(0, 0.3), 0.3);
         assert_eq!(scheduler.get_lr(4, 0.3), 0.3);
+    }
+
+    /// Squared moments `(d + w x)^2 / 2` whose `d^2 / 2` lies halfway
+    /// between two floats, the lower of them even, and whose `w x` lies near
+    /// or below the subnormals: the sign of `d w x` alone says which float
+    /// is nearer, however little of `w x` float64 holds.
+    #[test]
+    fn squared_moments_decided_by_a_decay_among_the_subnormals() {
+        use crate::ops::arithmetic::rounded_once::power_of_two;
+        let halves = (0.5, (0.5, 0.0));
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // A float64 significand from one to two, and a sign.
+        let mut draw = move || {
+            let bits = next();
+            let value = 1.0 + (bits >> 12) as f64 * 2f64.powi(-52);
+            if bits & 1 == 1 { -value } else { value }
+        };
+        // `d = 94906267 2^-26`: `d^2 2^52` is odd and of 54 bits.
+        let square = 94_906_267u64 * 94_906_267;
+        let (low, high) = (
+            (square / 2) as f64 * 2f64.powi(-52),
+            square.div_ceil(2) as f64 * 2f64.powi(-52),
+        );
+        let tiny = 2f64.powi(-600);
+        for (w, x) in [(tiny, tiny), (tiny, -tiny)] {
+            let d = 94_906_267.0 * 2f64.powi(-26);
+            let want = if x > 0.0 { high } else { low };
+            assert_eq!(moment::<f64, false>(halves, 0.0, (d, w, x), true), want);
+        }
+        for case in 0..400 {
+            let d = 94_906_267.0 * 2f64.powi(-26) * draw().signum();
+            // `w x` from `2^-1300` to `2^-961`, some of it on the subnormals'
+            // grid and some below it.
+            let place = -1300 + (case * 17 % 340);
+            let w = draw() * power_of_two(place / 2);
+            let x = draw() * power_of_two(place - place / 2);
+            let want = if d * w.signum() * x.signum() > 0.0 {
+                high
+            } else {
+                low
+            };
+            let got = moment::<f64, false>(halves, 0.0, (d, w, x), true);
+            assert_eq!(got, want, "d {d:e} w {w:e} x {x:e}");
+        }
+        // `d = 4097 2^-12`: `d^2 2^24` is odd and of 25 bits.
+        let (low, high) = (8_392_704.0 * 2f32.powi(-24), 8_392_705.0 * 2f32.powi(-24));
+        for case in 0..400 {
+            let d = 4097.0 * 2f64.powi(-12) * draw().signum();
+            // A float32 parameter, normal or subnormal, and a decay that
+            // takes `w x` from `2^-1190` to `2^-961`.
+            let shift = case % 24;
+            let x = f64::from((draw() * 2f64.powi(-shift)) as f32) * 2f64.powi(-125);
+            let place = -1190 + (case * 17 % 230);
+            let w = draw().abs() * power_of_two(place + 125 + shift);
+            assert!(w != 0.0 && x != 0.0);
+            let want = if d * x.signum() > 0.0 { high } else { low };
+            let got = moment::<f32, false>(halves, 0.0, (d, w, x), true);
+            assert_eq!(got, want, "d {d:e} w {w:e} x {x:e}");
+        }
+    }
+
+    /// A decay or a parameter too large for `w x` to split as it stands:
+    /// the square is what it is, finite where it is, and not a NaN.
+    #[test]
+    fn squared_moments_of_a_decay_too_large_to_split() {
+        let halves = (0.5, (0.5, 0.0));
+        let (w, x) = (2f64.powi(1000), 3.0 * 2f64.powi(-1001));
+        assert_eq!(moment::<f64, false>(halves, 0.0, (0.5, w, x), true), 2.0);
+        assert_eq!(moment::<f64, false>(halves, 0.0, (0.5, x, w), true), 2.0);
+        let big = 2f64.powi(600);
+        let infinite = moment::<f64, false>(halves, 0.0, (1.0, big, big), true);
+        assert_eq!(infinite, f64::INFINITY);
+        let infinite =
+            moment::<f32, false>(halves, 0.0, (0.5, 2f64.powi(997), 2f64.powi(-149)), true);
+        assert_eq!(infinite, f32::INFINITY);
     }
 }

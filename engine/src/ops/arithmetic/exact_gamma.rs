@@ -35,6 +35,7 @@ use std::sync::OnceLock;
 use super::trig::{alternating, pair_of};
 use super::*;
 use crate::ops::arithmetic::extended::{PI, sin_cos_pi};
+use crate::ops::arithmetic::rounded_once::significand;
 
 /// Below this in size each function is its series about zero, the terms it
 /// leaves out under 2^-110 of the whole.
@@ -190,19 +191,6 @@ fn ln_of<const FMA: bool>(w: Pair) -> (Pair, f64) {
     let tail = ln_1p_pair::<FMA>(rest);
     let whole = Pair(f64::from(k), 0.0).mul::<FMA>(LN_2);
     (whole.add(tail), whole.0.abs() + tail.0.abs())
-}
-
-/// `x = s 2^e` for a finite `x` that is not zero, `|s|` from one to under
-/// two.
-#[inline(always)]
-fn significand(x: f64) -> (f64, i32) {
-    let (x, shift) = if x.abs() < f64::MIN_POSITIVE {
-        (x * power_of_two(64), -64)
-    } else {
-        (x, 0)
-    };
-    let e = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-    (x * power_of_two(-e), e + shift)
 }
 
 one_copy! {

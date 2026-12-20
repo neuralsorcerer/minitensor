@@ -166,6 +166,19 @@ pub(crate) fn product_error(x: f64, y: f64, product: f64) -> f64 {
     ((x_high * y_high - product) + x_high * y_low + x_low * y_high) + x_low * y_low
 }
 
+/// `x = s 2^e` for a finite `x` that is not zero, `|s|` from one to under
+/// two.
+#[inline(always)]
+pub(crate) fn significand(x: f64) -> (f64, i32) {
+    let (x, shift) = if x.abs() < f64::MIN_POSITIVE {
+        (x * power_of_two(64), -64)
+    } else {
+        (x, 0)
+    };
+    let e = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    (x * power_of_two(-e), e + shift)
+}
+
 /// Whether `lhs op rhs` promoted the ordinary way would round an integer
 /// operand to `result` before the operation rounds it again.
 ///

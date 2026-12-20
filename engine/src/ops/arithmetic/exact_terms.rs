@@ -229,6 +229,15 @@ pub(crate) fn terms_exact<T: Output>(terms: &[Term]) -> T {
     Total::of_terms(&products).rounded::<T>()
 }
 
+/// The value of `T` nearest the exact sum of the products of `products`,
+/// four finite factors and a whole power of two each, in whole numbers:
+/// `+0` for a sum that cancels.
+#[cold]
+#[inline(never)]
+pub(crate) fn products_exact<T: Output>(products: &[([f64; 4], i32)]) -> T {
+    Total::of_scaled(products).rounded::<T>()
+}
+
 /// The value of `T` nearest the exact sum of the products of `terms`, where
 /// [`terms_lane`] has not settled it: from pairs, within some `2^-100` of
 /// the exact sum, and otherwise in whole numbers. A float32 sum of float32s
