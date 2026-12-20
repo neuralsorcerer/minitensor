@@ -281,6 +281,65 @@ def test_a_step_that_cancels_its_parameter_leaves_positive_zero(dtype, optimizer
     assert _same(got[0][0], 0.0), got
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "optimizer, settings",
+    [
+        ("Adagrad", dict(lr=1.0, eps=1e-30)),
+        ("RMSprop", dict(lr=1.0, eps=1e-30)),
+        ("RMSprop", dict(lr=1.0, eps=1e-30, centered=True)),
+        ("RMSprop", dict(lr=0.5, eps=1e-30, momentum=0.9)),
+    ],
+)
+def test_a_decay_that_all_but_cancels_the_gradient(dtype, optimizer, settings):
+    # Each gradient is `-wd p` rounded to the dtype, so `g' = g + wd p` is
+    # that rounding's error, a unit in the last place of `wd p` or less, and
+    # the step divides it by the root of its own square. `wd p` rounded to
+    # float64 is off by up to 2^-53 of itself, which is no small share of
+    # `g'`: a step with `wd p` rounded first lands thousands of units in
+    # the last place from the exact one.
+    rng = np.random.default_rng(12)
+    values = (1.0 + rng.integers(1, 2**20, 200) * 2.0**-23).astype(dtype)
+    wd = 0.1 + 2.0**-44
+    grads = [(-wd * values.astype(np.float64)).astype(dtype).tolist()]
+    values = values.tolist()
+    kind = getattr(mt.optim, optimizer)
+    got = _run(values, grads, dtype, kind, weight_decay=wd, **settings)
+    if optimizer == "Adagrad":
+        want = _adagrad(values, grads, dtype, 1.0, 0.0, wd, 0.0, 1e-30)
+    else:
+        momentum = settings.get("momentum", 0.0)
+        centered = settings.get("centered", False)
+        lr = settings["lr"]
+        want = _rmsprop(values, grads, dtype, lr, 0.99, 1e-30, wd, momentum, centered)
+    _agree(got, want)
+
+
+@pytest.mark.parametrize(
+    "dtype, value, wd, eps",
+    [
+        ("float32", 2.0**-140, 2.0**-940, 2.0**-42),
+        ("float64", 2.0**-600, 2.0**-600, 2.0**-100),
+    ],
+)
+@pytest.mark.parametrize("optimizer", ["Adagrad", "RMSprop"])
+def test_a_decay_whose_product_underflows(dtype, value, wd, eps, optimizer):
+    # With no gradient `g' = wd p` lies below the least float64, which
+    # takes it as zero, and its square below that again; the step
+    # `lr g' / (sqrt(s) + eps)` does not, and moves the parameter by more
+    # than it holds.
+    lr = 2.0**899
+    settings = dict(lr=lr, eps=eps, weight_decay=wd)
+    kind = getattr(mt.optim, optimizer)
+    got = _run([value], [[0.0]], dtype, kind, **settings)
+    if optimizer == "Adagrad":
+        want = _adagrad([value], [[0.0]], dtype, lr, 0.0, wd, 0.0, eps)
+    else:
+        want = _rmsprop([value], [[0.0]], dtype, lr, 0.99, eps, wd, 0.0, False)
+    assert want[0][0] < 0, want
+    _agree(got, want)
+
+
 def _squares_rounded_up(start: float, count: int) -> list:
     """The first `count` floats from `start` up whose squares rounded up."""
 

@@ -352,11 +352,15 @@ pub(crate) fn adaptive<T: Output>(
         (d + e * e) / inside.abs() * 2f64.powi(-52)
     };
     if T::PLAIN && lean < 2f64.powi(-30) && inside >= 0.0 && below > 0.0 {
-        // The step within some ten roundings and `d - e^2`'s lean, the
-        // products within two each, and the sum's own.
+        // The step within some ten roundings and `d - e^2`'s lean, each
+        // measured against the step taken at `|w x|` as well -- `w x`
+        // rounded is off by a share of itself that `n + w x` cancelling
+        // does not shrink, or by half the least subnormal where it
+        // underflows -- the products within two each, and the sum's own.
         let size: f64 = terms.iter().map(|&[a, b, c]| (a * b * c).abs()).sum();
-        let bound =
-            (quick.abs() * (1.0 + lean * 2f64.powi(48)) + size + plain.abs()) * 2f64.powi(-48);
+        let rate = (step.factor * first.0 / below).abs();
+        let reach = quick.abs() + rate * ((w * x).abs() + f64::MIN_POSITIVE);
+        let bound = (reach * (1.0 + lean * 2f64.powi(48)) + size + plain.abs()) * 2f64.powi(-48);
         if let Some(value) = T::settle(plain, 0.0, bound) {
             return value;
         }
@@ -375,9 +379,11 @@ fn paired<T: Output>(
     step: &AdaptiveStep,
 ) -> T {
     let (first, second) = step.pairs;
-    let values = [n, w, x, d, e, step.factor, step.eps];
-    let usable =
-        values.iter().all(|&v| ordinary(v)) && terms.iter().flatten().all(|&v| ordinary(v));
+    let values = [n, w, x, w * x, d, e, step.factor, step.eps];
+    // `w x` too, which is not zero unless `w` or `x` is.
+    let usable = values.iter().all(|&v| ordinary(v))
+        && (w * x != 0.0 || w == 0.0 || x == 0.0)
+        && terms.iter().flatten().all(|&v| ordinary(v));
     if usable {
         let product = |a: f64, b: f64| Pair(a, 0.0).mul::<false>(Pair(b, 0.0));
         // `d - e^2` exactly: `e^2` split exactly, and the difference of its
