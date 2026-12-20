@@ -8,7 +8,8 @@
 //! the slopes whose pairs of floats may not say which value is nearest, and
 //! the exponentials and logarithms they take.
 
-use super::divergence::Quotient;
+use super::divergence::{Quotient, fold};
+use super::softmax::sign;
 use super::{Exact, Total, at_least, product_error, product_of, shifted, subtract};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 
@@ -20,7 +21,15 @@ const LN_2_THIRD: f64 = 5.707_708_438_416_212e-34;
 /// `y - k log 2`, at most a half of `log 2` in size, as a pair from `log 2`
 /// in three floats, and its exponential. A pair of `e^-y` itself holds only
 /// its last few bits past 670, and leaves the range past -709.
-pub(super) fn scaled_exp((high, low): (f64, f64)) -> (Pair, i32) {
+pub(super) fn scaled_exp(y: (f64, f64)) -> (Pair, i32) {
+    let (value, k) = scaled_exp_any(y);
+    (value, k as i32)
+}
+
+/// [`scaled_exp`] for `y` up to `2^35` in size, `k` a whole float: the
+/// reduction keeps its 2^-100, `k LN_2_THIRD` rounding at 2^-128 and the
+/// three floats of `log 2` leaving out `k 2^-164`, under 2^-128 as well.
+pub(super) fn scaled_exp_any((high, low): (f64, f64)) -> (Pair, f64) {
     let k = (high * LOG2_E.0).round();
     let (lead, middle) = (k * LN_2.0, k * LN_2.1);
     // `high - lead` is exact: the two are within a factor of two of each
@@ -30,7 +39,7 @@ pub(super) fn scaled_exp((high, low): (f64, f64)) -> (Pair, i32) {
         .add(Pair(-product_error(k, LN_2.0, lead), 0.0))
         .add(Pair(-middle, -product_error(k, LN_2.1, middle)))
         .add(Pair(-k * LN_2_THIRD, 0.0));
-    (exp_pair_any_cpu(r.neg()), k as i32)
+    (exp_pair_any_cpu(r.neg()), k)
 }
 
 /// A positive number to some `64 l` bits, `m 2^e` with `m` in at most `l`
@@ -207,7 +216,9 @@ pub(super) fn exp_series(r: &Wide, l: usize) -> Wide {
 /// `high`: `2^-k e^r`, `r = k log 2 - y` from `log 2` to under `log 4` with `k`
 /// one past `high / log 2` taken upwards, and `log 2` as `2 atanh(1 / 3)`.
 /// Each step's rounding is below 2^-64(l - 1) of its result, and some ten
-/// thousand of them, `k` up to 4300, reach 2^-(64 l - 80).
+/// thousand of them, `k` up to 4300, reach 2^-(64 l - 80). Past 2980, to
+/// `2^35`, `k` times what `log 2` lacks adds up to 36 bits more, which a limb
+/// beyond those the result needs takes in.
 pub(super) fn exp_wide((high, low): (f64, f64), l: usize) -> Wide {
     let y = Wide::of(high).plus(&Wide::of(low.abs()), low < 0.0, l);
     exp_neg(&y, high, l)
@@ -376,6 +387,113 @@ pub(super) fn quotient(
         return 0.0 * g;
     }
     round(numerator, Total::of_scaled(divisor))
+}
+
+/// A positive quantity held between two wide numbers, the lower first.
+#[derive(Clone)]
+pub(super) struct Span(pub(super) [Wide; 2]);
+
+/// Whether a wide number is zero.
+pub(super) fn zero(w: &Wide) -> bool {
+    w.top() == i64::MIN / 4
+}
+
+/// `w` moved down, or with `up` up, by `2^(100 - 64 l)` of itself: past
+/// what each step at `l` limbs may lose, within 2^-(64 l - 96) of what it
+/// forms.
+pub(super) fn widen(w: Wide, up: bool, l: usize) -> Wide {
+    if zero(&w) {
+        return w;
+    }
+    let mut part = w.clone();
+    part.e += 100 - 64 * l as i64;
+    w.plus(&part, !up, l)
+}
+
+/// `a - b`, or zero where `b` is not below it.
+fn minus(a: &Wide, b: &Wide, l: usize) -> Wide {
+    if a.exceeds(b) {
+        a.plus(b, true, l)
+    } else {
+        Wide::of(0.0)
+    }
+}
+
+impl Span {
+    pub(super) fn exact(w: Wide) -> Self {
+        Span([w.clone(), w])
+    }
+
+    /// The span between two ends each within 2^-(64 l - 96) of what it
+    /// stands for, widened past that.
+    pub(super) fn out([low, high]: [Wide; 2], l: usize) -> Self {
+        Span([widen(low, false, l), widen(high, true, l)])
+    }
+
+    /// `f` of two spans, `f` rising in both.
+    fn by(&self, other: &Span, l: usize, f: impl Fn(&Wide, &Wide) -> Wide) -> Span {
+        Span::out([0, 1].map(|end| f(&self.0[end], &other.0[end])), l)
+    }
+
+    pub(super) fn times(&self, other: &Span, l: usize) -> Span {
+        self.by(other, l, |a, b| a.times(b, l))
+    }
+
+    pub(super) fn plus(&self, other: &Span, l: usize) -> Span {
+        self.by(other, l, |a, b| a.plus(b, false, l))
+    }
+
+    pub(super) fn less(&self, other: &Span, l: usize) -> Span {
+        Span::out(
+            [0, 1].map(|end| minus(&self.0[end], &other.0[1 - end], l)),
+            l,
+        )
+    }
+}
+
+/// The two ends a value lies between, as scaled products for
+/// [`Total::of_scaled`]: the first where each factor's quantity is at the
+/// end its sign takes down.
+#[derive(Default)]
+pub(super) struct Bracket(pub(super) [Vec<([f64; 4], i32)>; 2]);
+
+impl Bracket {
+    /// An exact `factor`, as halves, times a quantity in `span`, times both
+    /// of `scale`.
+    pub(super) fn add(&mut self, factor: &[(f64, i32)], span: &Span, scale: [f64; 2]) {
+        let negative = factor.iter().any(|&(part, _)| part < 0.0);
+        for (end, terms) in self.0.iter_mut().enumerate() {
+            let w = &span.0[usize::from((end == 1) != negative)];
+            for &(f, at) in factor {
+                let parts = w.parts(1.0, i64::from(at));
+                terms.extend(parts.map(|(part, place)| ([f, part, scale[0], scale[1]], place)));
+                fold(terms);
+            }
+        }
+    }
+
+    /// The values at both ends over `divisor`, each rounded by `round`, none
+    /// for an exact zero.
+    pub(super) fn rounded(&self, divisor: &Total, round: Quotient) -> [Option<f64>; 2] {
+        self.0.each_ref().map(|terms| {
+            let total = Total::of_scaled(terms);
+            sign(&total).map(|_| round(total, divisor.clone()))
+        })
+    }
+}
+
+/// The value settled from its ends, if they settle it: alike, both exact
+/// zeros, or one an exact zero and the other a zero of its sign -- of the
+/// value too, which is an exact zero only where both are; and at the last
+/// level the lower.
+pub(super) fn bracketed(ends: [Option<f64>; 2], g: f64, last: bool) -> Option<f64> {
+    match ends {
+        [None, None] => Some(0.0 * g),
+        [Some(v), None] | [None, Some(v)] if v == 0.0 => Some(v),
+        [Some(a), Some(b)] if a.to_bits() == b.to_bits() => Some(a),
+        [low, _] if last => Some(low.unwrap_or(0.0 * g)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -2730,9 +2730,9 @@ assert row_std.shape == (2, 3)
   and where that cannot settle the float32 rounding, taken the same exact
   way; an integer beside a float32 rounds straight to float32 rather than
   to float64 and again, and so do `atan2`'s, the gradients of all three
-  included. `ctc_loss` adds with the float64 arithmetic, within an ulp or
-  two at each step of its recursion; `logcumsumexp` carries each whole
-  prefix as pairs and rounds it once, below. The gradients of both are `g` times each
+  included. `ctc_loss` keeps each sum over paths as pairs and rounds its
+  losses once, below, and `logcumsumexp` each whole prefix, above. The
+  gradients of `logaddexp` and `logaddexp2` are `g` times each
   operand's share of the sum, `b^a / (b^a + b^b)`, each the float nearest
   its exact value: from `b^-|a - b|`, the difference exact, carried as a
   pair of floats, or in whole numbers where that cannot settle the
@@ -4128,11 +4128,34 @@ is the one loss here that is not an expression over tensors.
   modelling one, and left alone a single such sample takes the whole batch's
   gradient with it.
 
-Everything runs in the log domain and in `float64` regardless of the input's
-dtype. A path probability is a product of `steps` numbers below one, so at the
-few thousand steps of a real utterance it underflows `float64` many times over;
-an implementation that multiplied probabilities would report that every path
-had probability zero.
+A path probability is a product of `steps` numbers below one, so at the few
+thousand steps of a real utterance it underflows `float64` many times over; an
+implementation that multiplied probabilities would report that every path had
+probability zero. Each sum over paths here is kept as a pair of floats times a
+power of two of its own, which no product leaves, from each step's
+probabilities taken exactly relative to the largest among the classes some
+path can hold there; a class no path can hold at a step takes no part. Each
+loss, their sum or mean, and each gradient -- the incoming gradient times the
+slope, divided by the target length and the batch for a mean -- is the value
+of the input's dtype nearest its exact value, ties to even. Where the pairs
+cannot settle that, the sums are bounded in whole numbers at more and more
+digits until they do; where every such probability is its step's largest,
+they are counts of paths, held exactly. A target only one path spells has as
+its loss minus the sum of that path's log probabilities, rounded once, and a
+step every path crosses on one class gives that class minus the incoming
+gradient over the divisor, outright. A slope the bounds still cannot part from a
+halfway point at the last level, as only one exactly on it does -- where the
+paths split evenly --, is the even value beside it. Classes the target does
+not use, and steps past a sample's input length, have a gradient of zero, as
+does a sample whose loss is infinite.
+
+A probability `e^-2^34` of its step's largest or less, as where a class is
+masked with a huge negative log probability, counts as zero where the paths
+through such probabilities lie 1200 bits below the rest. Three cases are left
+to a `float64` recursion in the log domain, each step rounding at the size of
+its log probabilities: a NaN (which gives NaN) or `+inf` on a class the target
+uses, a target where those masked paths may not lie so far below the rest --
+every path needs one, say --, and a sample of `2^25` steps or more.
 
 ```python
 import minitensor as mt

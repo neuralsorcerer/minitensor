@@ -29,35 +29,43 @@
 //! that may stay put, step once, or skip a blank between two different symbols.
 //! The forward recursion sums those walks.
 //!
-//! ## Why it is all in the log domain
+//! ## Rounded once
 //!
 //! A path probability is a product of `T` numbers below one, so it underflows
 //! `f32` after a few dozen steps and `f64` after a few hundred -- and a real
-//! utterance is thousands of steps. The recursion therefore runs on log
-//! probabilities throughout, adding where the definition multiplies and using
-//! [`log_add_exp`] where it adds, float64 arithmetic within an ulp or two at
-//! each step. It never forms either exponential and never subtracts, so
-//! nothing cancels.
+//! utterance is thousands of steps. The recursions therefore keep each sum
+//! over paths as a pair of floats times a power of two of its own, which no
+//! product leaves, from each step's probabilities taken relative to its
+//! largest, exactly. Every term is positive, so nothing cancels, and each
+//! loss, their sum or mean, and each slope times the incoming gradient is the
+//! value of the input's dtype nearest its exact value, as `exact_ctc` sets
+//! out. A probability `e^-2^34` of its step's largest or less counts as zero
+//! where the paths through such probabilities lie 1200 bits below the rest.
+//! Where they may not -- every path needs one, say --, where a class the
+//! target uses has a NaN or `+inf`, or where a sample has `2^25` steps or
+//! more, the sample is [`align`]'s, the float64 recursion in the log domain.
 //!
-//! The whole computation is in `f64` regardless of the input's dtype. It is
-//! `O(T x S)` per sample against the `O(T x C)` of the layer that produced the
-//! input, so a wider accumulator costs nothing measurable and removes the one
-//! place where `f32` would show.
+//! Either dtype's log probabilities are read as float64, which holds both
+//! exactly. The recursions are `O(T x S)` per sample against the `O(T x C)`
+//! of the layer that produced the input, so carrying pairs costs little.
 //!
-//! ## Both directions, once
+//! ## Both directions
 //!
 //! The gradient of `-log p` with respect to the log probabilities is
 //! `-alpha_t(s) beta_t(s) / p` summed over the extended positions holding each
-//! class, where `beta` is the same recursion run backwards. So the backward
-//! pass is not a second traversal of a recorded graph: it is one more sweep of
-//! the same shape as the forward, done here, and the result is stored. That is
-//! why this loss carries a hand-written gradient node like the others in this
-//! directory rather than being differentiated by the engine.
+//! class, where `beta` is the same recursion run backwards. Each slope is
+//! rounded once together with the incoming gradient and, for a mean, the
+//! division by the target's length and the batch, so the backward pass runs
+//! both recursions again from the stored log probabilities rather than
+//! scaling a gradient the forward pass rounded. That is why this loss
+//! carries a hand-written gradient node like the others in this directory
+//! rather than being differentiated by the engine.
 
 use super::regression_impl::manual_backward_needed;
 use crate::{
     autograd::{CtcLossBackward, NoGradGuard, with_grad_fn},
     error::{MinitensorError, Result},
+    ops::arithmetic::exact_sum::{Batch, Rounding, ctc_losses, ctc_slopes},
     ops::util::log_add_exp,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
@@ -65,7 +73,10 @@ use std::sync::Arc;
 
 const NEG_INF: f64 = f64::NEG_INFINITY;
 
-/// One sample's forward-backward over the extended label sequence.
+/// One sample's forward-backward over the extended label sequence in the
+/// log domain, for the samples the exact recursions leave: adding where the
+/// definition multiplies and using [`log_add_exp`] where it adds, each step
+/// within an ulp or two of the size of its log probabilities.
 ///
 /// `logs` holds `steps` rows of `classes` log probabilities. `extended` is the
 /// target with blanks interleaved. Returns `-log p` and, when asked, the
@@ -357,155 +368,166 @@ pub fn ctc_loss(
         }
     }
 
-    // The recursion reads one contiguous (steps, classes) plane per batch
-    // element, so the time-major input is transposed once here rather than
-    // strided through steps x width times.
-    let contiguous = log_probs.contiguous()?;
-    let mut planes = vec![0.0f64; batch * steps * classes];
-    match log_probs.dtype() {
-        DataType::Float32 => {
-            let source = contiguous
-                .data()
-                .as_f32_slice()
-                .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-            transpose_planes(source, &mut planes, steps, batch, classes, |v| v as f64);
-        }
-        _ => {
-            let source = contiguous
-                .data()
-                .as_f64_slice()
-                .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-            transpose_planes(source, &mut planes, steps, batch, classes, |v| v);
-        }
-    }
-
-    let want_gradient = manual_backward_needed(&[log_probs]);
-    let plane = steps * classes;
-    let found: Vec<(f64, Vec<f64>)> = crate::ops::map::par_map_indexed(batch, &|index| {
-        let logs = &planes[index * plane..(index + 1) * plane];
-        let mut extended = Vec::with_capacity(2 * rows[index].len() + 1);
-        extended.push(blank);
-        for &symbol in &rows[index] {
-            extended.push(symbol);
+    let planes = planes_of(log_probs)?;
+    let extended: Vec<Vec<usize>> = rows
+        .iter()
+        .map(|row| {
+            let mut extended = Vec::with_capacity(2 * row.len() + 1);
             extended.push(blank);
-        }
-        let (loss, gradient) = align(
-            &logs[..input_len[index] * classes],
-            &extended,
-            input_len[index],
-            classes,
-            want_gradient,
-        );
-        if zero_infinity && !loss.is_finite() {
-            (0.0, Vec::new())
-        } else {
-            (loss, gradient)
-        }
-    });
-
-    let device = log_probs.device();
-    let dtype = log_probs.dtype();
-    let losses: Vec<f64> = found.iter().map(|(loss, _)| *loss).collect();
-
-    let scales: Vec<f64> = match reduction {
-        "none" => vec![1.0; batch],
-        "sum" => vec![1.0; batch],
-        // Dividing by the target length is what makes the average comparable
-        // across batches; an empty target divides by one rather than by zero.
-        _ => target_len
-            .iter()
-            .map(|&length| 1.0 / (length.max(1) * batch) as f64)
-            .collect(),
-    };
-
-    let value = match reduction {
-        "none" => losses.clone(),
-        "sum" => vec![losses.iter().sum()],
-        _ => vec![
-            losses
+            for &symbol in row {
+                extended.push(symbol);
+                extended.push(blank);
+            }
+            extended
+        })
+        .collect();
+    // A mean divides each loss by its own target's length, an empty target
+    // by one rather than by zero, and their sum by the batch: what makes the
+    // average comparable across batches.
+    let (per, whole): (Vec<u64>, f64) = match reduction {
+        "mean" => (
+            target_len
                 .iter()
-                .zip(&scales)
-                .map(|(loss, scale)| loss * scale)
-                .sum(),
-        ],
+                .map(|&length| length.max(1) as u64)
+                .collect(),
+            batch as f64,
+        ),
+        _ => (vec![1; batch], 1.0),
     };
+    let exact = Batch {
+        planes: &planes,
+        steps,
+        classes,
+        extended: &extended,
+        lengths: &input_len,
+        per: &per,
+        whole,
+        fallback: align,
+    };
+    let dtype = log_probs.dtype();
+    let (value, live) = ctc_losses(
+        &exact,
+        reduction != "none",
+        zero_infinity,
+        &rounding_of(dtype),
+    );
     let shape = if reduction == "none" {
         Shape::new(vec![batch])
     } else {
         Shape::new(vec![])
     };
-
     let loss = {
         let _guard = NoGradGuard::new();
-        let mut data = TensorData::zeros_on_device(value.len(), dtype, device);
-        match dtype {
-            DataType::Float32 => {
-                let out = data
-                    .as_f32_slice_mut()
-                    .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-                for (slot, item) in out.iter_mut().zip(&value) {
-                    *slot = *item as f32;
-                }
-            }
-            _ => {
-                let out = data
-                    .as_f64_slice_mut()
-                    .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-                out.copy_from_slice(&value);
-            }
-        }
-        Tensor::new(Arc::new(data), shape, dtype, device, false)
+        tensor_of(&value, shape, dtype, log_probs.device())?
     };
-
-    if !want_gradient {
+    if !manual_backward_needed(&[log_probs]) {
         return Ok(loss);
     }
-
-    // Back to time-major, with the per-sample scaling of the reduction already
-    // applied. Steps beyond a sample's own input length contributed nothing to
-    // the loss and stay zero -- and so does a sample with no gradient at all,
-    // which is an unreachable target, or one `zero_infinity` has cleared.
-    let mut spread = vec![0.0f64; steps * batch * classes];
-    for (index, (_, gradient)) in found.iter().enumerate() {
-        if gradient.is_empty() {
-            continue;
-        }
-        let scale = scales[index];
-        for step in 0..input_len[index] {
-            let from = &gradient[step * classes..(step + 1) * classes];
-            let into = &mut spread
-                [(step * batch + index) * classes..(step * batch + index) * classes + classes];
-            for (slot, item) in into.iter_mut().zip(from) {
-                *slot = item * scale;
-            }
-        }
-    }
-
-    let mut data = TensorData::zeros_on_device(spread.len(), dtype, device);
-    match dtype {
-        DataType::Float32 => {
-            let out = data
-                .as_f32_slice_mut()
-                .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-            for (slot, item) in out.iter_mut().zip(&spread) {
-                *slot = *item as f32;
-            }
-        }
-        _ => {
-            let out = data
-                .as_f64_slice_mut()
-                .ok_or_else(|| MinitensorError::internal_error("ctc_loss: dtype mismatch"))?;
-            out.copy_from_slice(&spread);
-        }
-    }
-    let gradient = Tensor::new(Arc::new(data), Shape::new(dims), dtype, device, false);
-
     let grad_fn = Arc::new(CtcLossBackward {
         input_id: log_probs.id(),
-        reduction: reduction.to_string(),
-        gradient,
+        log_probs: log_probs.detach(),
+        extended,
+        input_lengths: input_len,
+        per,
+        whole,
+        live,
     });
     with_grad_fn(loss.requires_grad_(true), grad_fn)
+}
+
+/// The slopes of a CTC loss in its log probabilities, for its incoming
+/// gradient: one per batch element after `"none"`, and one for them all
+/// otherwise. A sample's steps past its own input length, and the classes
+/// its target does not use, contributed nothing to the loss and have a
+/// slope of zero, as does a sample whose loss is not finite -- an
+/// unreachable target, or one `zero_infinity` has cleared.
+pub(crate) fn ctc_slopes_of(node: &CtcLossBackward, grad_output: &Tensor) -> Result<Tensor> {
+    let log_probs = &node.log_probs;
+    let dims = log_probs.shape().dims().to_vec();
+    let (steps, batch, classes) = (dims[0], dims[1], dims[2]);
+    let planes = planes_of(log_probs)?;
+    let up = grad_output.contiguous()?;
+    let mismatch = || MinitensorError::internal_error("ctc_loss: gradient dtype mismatch");
+    let up: Vec<f64> = match up.dtype() {
+        DataType::Float32 => (up.data().as_f32_slice().ok_or_else(mismatch)?)
+            .iter()
+            .map(|&g| f64::from(g))
+            .collect(),
+        _ => up.data().as_f64_slice().ok_or_else(mismatch)?.to_vec(),
+    };
+    let up = match up.len() {
+        1 => vec![up[0]; batch],
+        _ => up,
+    };
+    let exact = Batch {
+        planes: &planes,
+        steps,
+        classes,
+        extended: &node.extended,
+        lengths: &node.input_lengths,
+        per: &node.per,
+        whole: node.whole,
+        fallback: align,
+    };
+    let dtype = log_probs.dtype();
+    let wide = Rounding::of::<f64>();
+    let slopes = ctc_slopes(&exact, &node.live, &up, &rounding_of(dtype), &wide);
+    tensor_of(&slopes, Shape::new(dims), dtype, log_probs.device())
+}
+
+/// The rounding to a float dtype.
+fn rounding_of(dtype: DataType) -> Rounding {
+    match dtype {
+        DataType::Float32 => Rounding::of::<f32>(),
+        _ => Rounding::of::<f64>(),
+    }
+}
+
+/// The log probabilities as `batch` contiguous `(steps, classes)` planes of
+/// float64, which hold either dtype exactly: the recursions read one sample
+/// at a time, so the time-major input is transposed once here rather than
+/// strided through for every step and position.
+fn planes_of(log_probs: &Tensor) -> Result<Vec<f64>> {
+    let dims = log_probs.shape().dims();
+    let (steps, batch, classes) = (dims[0], dims[1], dims[2]);
+    let contiguous = log_probs.contiguous()?;
+    let mut planes = vec![0.0f64; batch * steps * classes];
+    let mismatch = || MinitensorError::internal_error("ctc_loss: dtype mismatch");
+    match log_probs.dtype() {
+        DataType::Float32 => {
+            let source = contiguous.data().as_f32_slice().ok_or_else(mismatch)?;
+            transpose_planes(source, &mut planes, steps, batch, classes, f64::from);
+        }
+        _ => {
+            let source = contiguous.data().as_f64_slice().ok_or_else(mismatch)?;
+            transpose_planes(source, &mut planes, steps, batch, classes, |v| v);
+        }
+    }
+    Ok(planes)
+}
+
+/// Values of the output's dtype, held as float64, as a tensor of `shape`.
+fn tensor_of(
+    values: &[f64],
+    shape: Shape,
+    dtype: DataType,
+    device: crate::device::Device,
+) -> Result<Tensor> {
+    let mut data = TensorData::zeros_on_device(values.len(), dtype, device);
+    let mismatch = || MinitensorError::internal_error("ctc_loss: dtype mismatch");
+    match dtype {
+        DataType::Float32 => {
+            let out = data.as_f32_slice_mut().ok_or_else(mismatch)?;
+            for (slot, &value) in out.iter_mut().zip(values) {
+                *slot = value as f32;
+            }
+        }
+        _ => data
+            .as_f64_slice_mut()
+            .ok_or_else(mismatch)?
+            .copy_from_slice(values),
+    }
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
 }
 
 /// `(steps, batch, classes)` to `batch` contiguous `(steps, classes)` planes.

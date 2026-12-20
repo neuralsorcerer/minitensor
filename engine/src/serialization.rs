@@ -690,43 +690,7 @@ impl OptimizerState {
 
     /// Write this state to `path`.
     pub fn save<P: AsRef<Path>>(&self, path: P, format: SerializationFormat) -> Result<()> {
-        let file = File::create(path).map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to create file: {}", e))
-        })?;
-        let mut writer = BufWriter::new(file);
-        match format {
-            SerializationFormat::Json => {
-                serde_json::to_writer_pretty(&mut writer, self).map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "JSON serialization failed: {}",
-                        e
-                    ))
-                })?
-            }
-            SerializationFormat::Binary => {
-                bincode::serde::encode_into_std_write(
-                    self,
-                    &mut writer,
-                    bincode::config::standard(),
-                )
-                .map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "Binary serialization failed: {}",
-                        e
-                    ))
-                })?;
-            }
-            SerializationFormat::MessagePack => rmp_serde::encode::write(&mut writer, self)
-                .map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "MessagePack serialization failed: {}",
-                        e
-                    ))
-                })?,
-        }
-        writer.flush().map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to flush writer: {}", e))
-        })
+        write_file(self, path.as_ref(), format)
     }
 
     /// Read a state back from `path`.
@@ -823,47 +787,7 @@ impl ModelSerializer {
         path: P,
         format: SerializationFormat,
     ) -> Result<()> {
-        let file = File::create(path).map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to create file: {}", e))
-        })?;
-        let mut writer = BufWriter::new(file);
-
-        match format {
-            SerializationFormat::Json => {
-                serde_json::to_writer_pretty(&mut writer, model).map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "JSON serialization failed: {}",
-                        e
-                    ))
-                })?;
-            }
-            SerializationFormat::Binary => {
-                bincode::serde::encode_into_std_write(
-                    model,
-                    &mut writer,
-                    bincode::config::standard(),
-                )
-                .map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "Binary serialization failed: {}",
-                        e
-                    ))
-                })?;
-            }
-            SerializationFormat::MessagePack => {
-                rmp_serde::encode::write(&mut writer, model).map_err(|e| {
-                    MinitensorError::serialization_error(format!(
-                        "MessagePack serialization failed: {}",
-                        e
-                    ))
-                })?;
-            }
-        }
-
-        writer.flush().map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to flush writer: {}", e))
-        })?;
-        Ok(())
+        write_file(model, path.as_ref(), format)
     }
 
     /// Load model from file
@@ -967,23 +891,7 @@ impl DeploymentModel {
 
     /// Save deployment model (always uses binary format for efficiency)
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let file = File::create(path).map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to create file: {}", e))
-        })?;
-        let mut writer = BufWriter::new(file);
-
-        bincode::serde::encode_into_std_write(self, &mut writer, bincode::config::standard())
-            .map_err(|e| {
-                MinitensorError::serialization_error(format!(
-                    "Deployment model serialization failed: {}",
-                    e
-                ))
-            })?;
-
-        writer.flush().map_err(|e| {
-            MinitensorError::serialization_error(format!("Failed to flush writer: {}", e))
-        })?;
-        Ok(())
+        write_file(self, path.as_ref(), SerializationFormat::Binary)
     }
 
     /// Load deployment model
@@ -1053,18 +961,17 @@ impl Loaded for DeploymentModel {
 /// against its shape before the value is handed back.
 ///
 /// `bincode` trusts the length prefix of a string or byte buffer and allocates
-/// that much before reading any of it, and its only guard is a compile-time
-/// read limit that the standard configuration leaves off. A flipped byte in a
-/// saved model asked for 3.6e18 bytes, which is not an error but an abort: the
-/// interpreter died on a corrupt file. The limit counts every byte decoded, so
-/// no one constant serves a kilobyte checkpoint and a ten-gigabyte one -- but
-/// the file's size is known before decoding starts, and nothing legitimate in
-/// it decodes to much more than that. The smallest rung of a ladder that
-/// covers it with room to spare is used, which bounds what a hostile file can
-/// make the decoder allocate to at most 128 times its own size. Five rungs, a
-/// factor of 64 apart, because each is another compilation of the decoder for
-/// every type read: seven measured 100KB of extension for a tighter bound that
-/// buys nothing an allocator's overcommit does not already absorb.
+/// that much before reading any of it, and its only guard is a read limit
+/// fixed where the decoder is compiled, which the standard configuration
+/// leaves off. A flipped byte in a saved model asked for 3.6e18 bytes, which
+/// is not an error but an abort: the interpreter died on a corrupt file. The
+/// limit counts every byte decoded, as it is held in memory, so no one
+/// constant serves a kilobyte checkpoint and a ten-gigabyte one -- but the
+/// file's size is known before decoding starts, and nothing in it decodes to
+/// more than eight times that, a varint integer of one byte held in eight.
+/// So the decoder is compiled once, at a limit of 2^46, and that limit is
+/// spent down to eight times the source's size before it starts, which
+/// bounds what a hostile file can make it allocate to that.
 fn read_file<T: Loaded>(path: &Path, format: SerializationFormat) -> Result<T> {
     let value: T = decode_file(path, format)?;
     value.check()?;
@@ -1078,28 +985,69 @@ fn decode_file<T: serde::de::DeserializeOwned>(
     let file = File::open(path)
         .map_err(|e| MinitensorError::serialization_error(format!("Failed to open file: {}", e)))?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-    decode_from(BufReader::new(file), size, format)
+    decode_from(&mut BufReader::new(file), size, format)
 }
 
 /// `value` in the binary encoding the files use, in memory.
 fn encode_binary<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(|e| {
-        MinitensorError::serialization_error(format!("Binary serialization failed: {}", e))
-    })
+    let mut bytes = Vec::new();
+    encode_to(value, &mut bytes, SerializationFormat::Binary)?;
+    Ok(bytes)
+}
+
+/// Write `value` to a new file at `path` in `format`.
+fn write_file<T: Serialize>(value: &T, path: &Path, format: SerializationFormat) -> Result<()> {
+    let file = File::create(path).map_err(|e| {
+        MinitensorError::serialization_error(format!("Failed to create file: {}", e))
+    })?;
+    let mut writer = BufWriter::new(file);
+    encode_to(value, &mut writer, format)?;
+    writer
+        .flush()
+        .map_err(|e| MinitensorError::serialization_error(format!("Failed to flush writer: {}", e)))
+}
+
+/// Encode `value` in `format` into `writer`: a file and memory are written
+/// through the one kind of writer, so that each encoder is compiled once for
+/// every type written rather than once for each destination.
+fn encode_to<T: Serialize>(
+    value: &T,
+    mut writer: &mut dyn Write,
+    format: SerializationFormat,
+) -> Result<()> {
+    let failed = |kind: &str, e: &dyn std::fmt::Display| {
+        MinitensorError::serialization_error(format!("{kind} serialization failed: {e}"))
+    };
+    match format {
+        SerializationFormat::Json => {
+            serde_json::to_writer_pretty(&mut writer, value).map_err(|e| failed("JSON", &e))
+        }
+        SerializationFormat::Binary => {
+            bincode::serde::encode_into_std_write(value, &mut writer, bincode::config::standard())
+                .map(|_| ())
+                .map_err(|e| failed("Binary", &e))
+        }
+        SerializationFormat::MessagePack => {
+            rmp_serde::encode::write(&mut writer, value).map_err(|e| failed("MessagePack", &e))
+        }
+    }
 }
 
 /// [`read_file`] for bytes already in memory -- a pickled state, say -- with
 /// the same allocation bound, set by their length.
-fn read_bytes<T: Loaded>(bytes: &[u8], format: SerializationFormat) -> Result<T> {
-    let value: T = decode_from(bytes, bytes.len() as u64, format)?;
+fn read_bytes<T: Loaded>(mut bytes: &[u8], format: SerializationFormat) -> Result<T> {
+    let size = bytes.len() as u64;
+    let value: T = decode_from(&mut bytes, size, format)?;
     value.check()?;
     Ok(value)
 }
 
 /// Decode `size` bytes from `reader`, bounding what the binary decoder may
-/// allocate by that size as [`read_file`] describes.
-fn decode_from<T: serde::de::DeserializeOwned, R: std::io::Read>(
-    mut reader: R,
+/// allocate by that size as [`read_file`] describes. A file and bytes in
+/// memory are read through the one kind of reader, so that each decoder is
+/// compiled once for every type read rather than once for each source.
+fn decode_from<T: serde::de::DeserializeOwned>(
+    mut reader: &mut dyn Read,
     size: u64,
     format: SerializationFormat,
 ) -> Result<T> {
@@ -1121,36 +1069,45 @@ fn decode_from<T: serde::de::DeserializeOwned, R: std::io::Read>(
             rmp_serde::decode::from_read(&mut reader).map_err(|e| failed("MessagePack", &e))
         }
         SerializationFormat::Binary => {
-            // Twice the file, for the transient claim a container of wide
-            // integers makes against its narrow varint encoding.
-            let need = size.saturating_mul(2);
-            // `1 << bits` in `u64`, clamped to what `usize` holds, so the
-            // ladder compiles on a 32-bit target as well.
-            const fn rung(bits: u32) -> usize {
-                let wide = 1u64 << bits;
-                if wide > usize::MAX as u64 {
-                    usize::MAX
-                } else {
-                    wide as usize
-                }
+            use bincode::{Decode, de::Decoder};
+            // `2^46` in `usize`, clamped to what it holds, so that this
+            // compiles on a 32-bit target as well.
+            const TOP: usize = if 1u64 << 46 > usize::MAX as u64 {
+                usize::MAX
+            } else {
+                1 << 46
+            };
+            // Eight times the source: a varint integer of one byte is held in
+            // eight, and nothing decodes to more for each byte it takes.
+            let budget = size.saturating_mul(8).saturating_add(1 << 10);
+            if budget > TOP as u64 {
+                return Err(MinitensorError::serialization_error(format!(
+                    "a {size}-byte binary model is past the 8 TiB this reader decodes"
+                )));
             }
-            macro_rules! within {
-                ($($bits:literal),+) => {
-                    $(
-                        if need <= 1u64 << $bits {
-                            let config = bincode::config::standard()
-                                .with_limit::<{ rung($bits) }>();
-                            return bincode::serde::decode_from_std_read(&mut reader, config)
-                                .map_err(|e| failed("Binary", &e));
-                        }
-                    )+
-                };
-            }
-            within!(20, 26, 32, 38, 44);
-            Err(MinitensorError::serialization_error(format!(
-                "a {size}-byte binary model is past the 8 TiB this reader decodes"
-            )))
+            let config = bincode::config::standard().with_limit::<TOP>();
+            let mut decoder = bincode::de::DecoderImpl::new(Source(reader), config, ());
+            decoder
+                .claim_bytes_read(TOP - budget as usize)
+                .map_err(|e| failed("Binary", &e))?;
+            bincode::serde::Compat::<T>::decode(&mut decoder)
+                .map(|value| value.0)
+                .map_err(|e| failed("Binary", &e))
         }
+    }
+}
+
+/// A source as the binary decoder reads one.
+struct Source<'a>(&'a mut dyn Read);
+
+impl bincode::de::read::Reader for Source<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::result::Result<(), bincode::error::DecodeError> {
+        self.0
+            .read_exact(bytes)
+            .map_err(|inner| bincode::error::DecodeError::Io {
+                inner,
+                additional: bytes.len(),
+            })
     }
 }
 

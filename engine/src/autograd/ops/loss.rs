@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
-    ops::{arithmetic, reduction},
+    ops::reduction,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
@@ -947,30 +947,31 @@ impl GradientFunction for FocalLossBackward {
 
 /// Gradient function for the CTC loss.
 ///
-/// The forward-backward pass already produced the exact gradient of the loss
-/// with respect to `log_probs`, with the reduction's per-sample scaling folded
-/// in, so nothing is recomputed here. What is left is the upstream factor --
-/// and for `"none"` that is one number per batch element, which has to meet the
-/// *batch* axis of a `(steps, batch, classes)` gradient rather than the last
-/// axis that broadcasting from the right would line it up with.
+/// The slopes are formed again here from the log probabilities, with the
+/// incoming gradient and the reduction's divisors inside them, so that each
+/// is rounded once rather than stored and then scaled; see
+/// [`crate::ops::loss::ctc_slopes_of`].
 pub struct CtcLossBackward {
     pub input_id: TensorId,
-    pub reduction: String,
-    pub gradient: Tensor,
+    pub log_probs: Tensor,
+    /// Each sample's target with a blank before, between and after its
+    /// symbols, and its input's length.
+    pub extended: Vec<Vec<usize>>,
+    pub input_lengths: Vec<usize>,
+    /// What each sample's loss is divided by -- one, or for a mean its
+    /// target's length -- and then their total: one, or for a mean the
+    /// batch.
+    pub per: Vec<u64>,
+    pub whole: f64,
+    /// Whether each sample's loss is finite; the others have no slope.
+    pub live: Vec<bool>,
 }
 
 impl GradientFunction for CtcLossBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let scaled = if self.reduction == "none" {
-            let batch = grad_output.numel();
-            let lined_up =
-                crate::ops::shape_ops::reshape(grad_output, Shape::new(vec![1, batch, 1]))?;
-            arithmetic::mul(&self.gradient, &lined_up)?
-        } else {
-            arithmetic::mul(&self.gradient, grad_output)?
-        };
+        let slopes = crate::ops::loss::ctc_slopes_of(self, grad_output)?;
         let mut gradients = FxHashMap::default();
-        accumulate_grad(&mut gradients, self.input_id, scaled)?;
+        accumulate_grad(&mut gradients, self.input_id, slopes)?;
         Ok(gradients)
     }
 

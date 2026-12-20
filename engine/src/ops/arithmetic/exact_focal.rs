@@ -38,11 +38,11 @@
 //! `T` the targets' sum on those logits and `T_0` on the rest, whole numbers
 //! but for `B`, so that its exact zeros come out as such.
 
-use super::divergence::{Quotient, fold};
+use super::divergence::fold;
 use super::entropy::{BEYOND, FAR, LIMBS, Rounding, Wides, chained, pair_rest, scan};
 use super::regression::in_range;
 use super::softmax::{halves, log1p_wide_any, sign};
-use super::wide::{Wide, exp_neg, exp_wide, scaled_exp};
+use super::wide::{Bracket, Span, Wide, bracketed, exp_neg, exp_wide, scaled_exp, widen, zero};
 use super::{Carried, Total};
 use crate::ops::activation::ShiftedExp;
 use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, ln_1p_pair};
@@ -1066,68 +1066,6 @@ fn far_logit<const FMA: bool>(
     (rounding.settled)(numerator, divisor, k)
 }
 
-/// A positive quantity held between two wide numbers, the lower first.
-#[derive(Clone)]
-struct Span([Wide; 2]);
-
-/// Whether a wide number is zero.
-fn zero(w: &Wide) -> bool {
-    w.top() == i64::MIN / 4
-}
-
-/// `w` moved down, or with `up` up, by `2^(100 - 64 l)` of itself: past
-/// what each step at `l` limbs may lose, within 2^-(64 l - 96) of what it
-/// forms.
-fn widen(w: Wide, up: bool, l: usize) -> Wide {
-    if zero(&w) {
-        return w;
-    }
-    let mut part = w.clone();
-    part.e += 100 - 64 * l as i64;
-    w.plus(&part, !up, l)
-}
-
-/// `a - b`, or zero where `b` is not below it.
-fn minus(a: &Wide, b: &Wide, l: usize) -> Wide {
-    if a.exceeds(b) {
-        a.plus(b, true, l)
-    } else {
-        Wide::of(0.0)
-    }
-}
-
-impl Span {
-    fn exact(w: Wide) -> Self {
-        Span([w.clone(), w])
-    }
-
-    /// The span between two ends each within 2^-(64 l - 96) of what it
-    /// stands for, widened past that.
-    fn out([low, high]: [Wide; 2], l: usize) -> Self {
-        Span([widen(low, false, l), widen(high, true, l)])
-    }
-
-    /// `f` of two spans, `f` rising in both.
-    fn by(&self, other: &Span, l: usize, f: impl Fn(&Wide, &Wide) -> Wide) -> Span {
-        Span::out([0, 1].map(|end| f(&self.0[end], &other.0[end])), l)
-    }
-
-    fn times(&self, other: &Span, l: usize) -> Span {
-        self.by(other, l, |a, b| a.times(b, l))
-    }
-
-    fn plus(&self, other: &Span, l: usize) -> Span {
-        self.by(other, l, |a, b| a.plus(b, false, l))
-    }
-
-    fn less(&self, other: &Span, l: usize) -> Span {
-        Span::out(
-            [0, 1].map(|end| minus(&self.0[end], &other.0[1 - end], l)),
-            l,
-        )
-    }
-}
-
 /// A wide number's value in float64, near enough to place an exponential's
 /// reduction.
 fn approx(w: &Wide) -> f64 {
@@ -1369,55 +1307,10 @@ fn held(grouped: &Grouped, gamma: f64, slopes: bool, l: usize) -> (Span, Vec<Hel
     (log, held)
 }
 
-/// The two ends a value lies between, as scaled products for
-/// [`Total::of_scaled`]: the first where each factor's quantity is at the
-/// end its sign takes down.
-#[derive(Default)]
-struct Ends([Vec<([f64; 4], i32)>; 2]);
-
-impl Ends {
-    /// An exact `factor`, as halves, times a quantity in `span`, times both
-    /// of `scale`.
-    fn add(&mut self, factor: &[(f64, i32)], span: &Span, scale: [f64; 2]) {
-        let negative = factor.iter().any(|&(part, _)| part < 0.0);
-        for (end, terms) in self.0.iter_mut().enumerate() {
-            let w = &span.0[usize::from((end == 1) != negative)];
-            for &(f, at) in factor {
-                let parts = w.parts(1.0, i64::from(at));
-                terms.extend(parts.map(|(part, place)| ([f, part, scale[0], scale[1]], place)));
-                fold(terms);
-            }
-        }
-    }
-
-    /// The values at both ends over `divisor`, each rounded by `round`, none
-    /// for an exact zero.
-    fn rounded(&self, divisor: &Total, round: Quotient) -> [Option<f64>; 2] {
-        self.0.each_ref().map(|terms| {
-            let total = Total::of_scaled(terms);
-            sign(&total).map(|_| round(total, divisor.clone()))
-        })
-    }
-}
-
-/// The value settled from its ends, if they settle it: alike, both exact
-/// zeros, or one an exact zero and the other a zero of its sign -- of the
-/// value too, which is an exact zero only where both are; and at the last
-/// level the lower.
-fn settled(ends: [Option<f64>; 2], g: f64, last: bool) -> Option<f64> {
-    match ends {
-        [None, None] => Some(0.0 * g),
-        [Some(v), None] | [None, Some(v)] if v == 0.0 => Some(v),
-        [Some(a), Some(b)] if a.to_bits() == b.to_bits() => Some(a),
-        [low, _] if last => Some(low.unwrap_or(0.0 * g)),
-        _ => None,
-    }
-}
-
 /// A row's loss at both ends: `T log S + Σ T_g a_g` where `γ` is zero, the
 /// second exactly, and otherwise `Σ T_g A_g`.
 fn push_loss(
-    ends: &mut Ends,
+    ends: &mut Bracket,
     grouped: &Grouped,
     (log, held): (&Span, &[Held]),
     gamma: f64,
@@ -1521,7 +1414,7 @@ impl Sides {
 /// groups' `T_g B_g`.
 #[allow(clippy::too_many_arguments)]
 fn push_logit(
-    ends: &mut Ends,
+    ends: &mut Bracket,
     grouped: &Grouped,
     j: usize,
     held: &Held,
@@ -1579,7 +1472,7 @@ fn exact_row(row: &Row<'_>, s: &mut Scratch, want: Focal, rounding: &Rounding, o
         let sides = (slopes && !tied && row.gamma != 0.0).then(|| Sides::of(&grouped, &held, l));
         let last = level + 1 == LIMBS.len();
         pending.retain(|&j| {
-            let mut ends = Ends::default();
+            let mut ends = Bracket::default();
             match want {
                 Focal::Logits => {
                     let group = grouped.of[j];
@@ -1590,7 +1483,7 @@ fn exact_row(row: &Row<'_>, s: &mut Scratch, want: Focal, rounding: &Rounding, o
                 Focal::Targets => ends.add(&[(1.0, 0)], &held[grouped.of[j]].a, scale),
                 _ => push_loss(&mut ends, &grouped, (&log, &held), row.gamma, scale),
             }
-            match settled(ends.rounded(&divisor, rounding.quotient), row.g, last) {
+            match bracketed(ends.rounded(&divisor, rounding.quotient), row.g, last) {
                 Some(value) => {
                     out[if want == Focal::Rows { 0 } else { j }] = value;
                     false
@@ -1626,7 +1519,7 @@ fn exact_total(
     let divisor = Total::of_scaled(&[([first.divisor, 1.0, 1.0, 1.0], 0)]);
     let scale = [first.alpha, first.g];
     for (level, &l) in LIMBS.iter().enumerate() {
-        let mut ends = Ends::default();
+        let mut ends = Bracket::default();
         for (end, terms) in ends.0.iter_mut().enumerate() {
             let slack = if end == 0 {
                 -carried.slack
@@ -1642,7 +1535,7 @@ fn exact_total(
             push_loss(&mut ends, grouped, (&log, &held), first.gamma, scale);
         }
         let last = level + 1 == LIMBS.len();
-        let value = settled(ends.rounded(&divisor, rounding.quotient), first.g, last);
+        let value = bracketed(ends.rounded(&divisor, rounding.quotient), first.g, last);
         if value.is_some() || carried.slack != 0.0 {
             return value;
         }

@@ -140,6 +140,10 @@ pub(crate) use self::terms::{Term, products_exact, terms_lane, terms_rounded, te
 mod scatter;
 pub(crate) use self::scatter::{Scatter, add_scattered, add_scattered_rows, multiply_scattered};
 
+#[path = "exact_ctc.rs"]
+mod ctc;
+pub(crate) use self::ctc::{Batch, ctc_losses, ctc_slopes};
+
 #[path = "exact_cosine.rs"]
 mod cosine_terms;
 pub(crate) use self::cosine_terms::{Embedding, cosine_row_slopes, embedding_losses};
