@@ -1478,6 +1478,7 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
+pub(super) use trig::pair_of;
 pub(crate) use trig::rotary;
 use trig::{
     angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, exact_sinc,
@@ -1894,6 +1895,18 @@ fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
 /// [`log1p_wide`] takes its reciprocal.
 pub(super) fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
     inverse_from(d, Wide::of(estimate), l)
+}
+
+/// `1 / d` to `l` limbs for a positive `d` of any size, by Newton's
+/// iteration from the float64 reciprocal of its leading digits, scaled to
+/// `[1/2, 1)` and back: within 2^-52 of it, and exact, as the iteration then
+/// keeps it, for a power of two.
+pub(super) fn reciprocal(d: &Wide, l: usize) -> Wide {
+    let mut scaled = d.clone();
+    scaled.e -= d.top();
+    let mut start = Wide::of(1.0 / pair_of(&scaled, false).0);
+    start.e -= d.top();
+    inverse_from(d, start, l)
 }
 
 /// [`inverse_wide`] from `start`, within a half of `1 / d`.

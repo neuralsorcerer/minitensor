@@ -684,14 +684,31 @@ pub(super) fn settled_total(
 /// which is not zero.
 pub(super) fn settled_ratio(
     exact: &Products,
-    (multiple, size): (&Products, &Products),
+    pieces: (&Products, &Products),
     wides: &dyn Fn(usize, i32, &mut Put<'_>),
     divisor: &Products,
     quotient: Quotient,
 ) -> f64 {
+    settled_ratio_or(exact, pieces, wides, divisor, quotient, &|_, _| None)
+}
+
+/// [`settled_ratio`], where at a level past the first whose ends round apart
+/// -- a total on the halfway point between two values, or near it -- `decide`
+/// may settle it by other means from the values the ends round to, `low` and
+/// `high`, asked once for each two it meets: the value it gives, or the next
+/// level where it gives none.
+pub(super) fn settled_ratio_or(
+    exact: &Products,
+    (multiple, size): (&Products, &Products),
+    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    divisor: &Products,
+    quotient: Quotient,
+    decide: &dyn Fn(f64, f64) -> Option<f64>,
+) -> f64 {
     let halves = |terms: &Products| super::softmax::halves(Total::of_scaled(terms));
     let (exact, multiple, size) = (halves(exact), halves(multiple), halves(size));
     let divisor = Total::of_scaled(divisor);
+    let mut asked = None;
     for (level, &l) in LIMBS.iter().enumerate() {
         let reach = 96 - 64 * l as i32;
         // The total at the parts, and what they may lack, in size.
@@ -724,6 +741,12 @@ pub(super) fn settled_ratio(
         let (low, high) = (end(-1.0), end(1.0));
         if low.to_bits() == high.to_bits() {
             return low;
+        }
+        if level > 0 && asked != Some((low.to_bits(), high.to_bits())) {
+            asked = Some((low.to_bits(), high.to_bits()));
+            if let Some(value) = decide(low, high) {
+                return value;
+            }
         }
         if level + 1 == LIMBS.len() {
             return end(0.0);

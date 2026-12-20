@@ -21,7 +21,7 @@
 //! as `q^(p - 1)` times `(m / N)^(p - 1)`, one exponential a slice: some
 //! twenty times faster than a logarithm and an exponential an entry.
 
-use super::activation::{exp_up, inverse_wide, log_wide};
+use super::activation::{exp_up, log_wide, pair_of, reciprocal};
 use super::divergence::{Put, Quotient, ln_pair, rounding, settled_total};
 use super::softmax::{finish, log1p_wide_any};
 use super::wide::{Wide, exp_neg, scaled_exp};
@@ -483,12 +483,16 @@ fn wide_share(x: &[f64], p: f64, (m, top): (f64, usize), l: usize) -> (Wide, f64
         let term = if a == m {
             Wide::of(1.0)
         } else {
-            exp_neg(&gap(&log_m, a, l).times(&power, l), estimate, l)
+            // The exponent's own leading digits place its reduction: the
+            // float64 estimate, `p` times a difference of logarithms, can
+            // stray by more than `log 2` for a large `p`.
+            let y = gap(&log_m, a, l).times(&power, l);
+            exp_neg(&y, pair_of(&y, false).0, l)
         };
         approx += (-estimate).exp();
         rest = rest.plus(&term, false, l);
     }
-    let over = inverse_wide(&power, 1.0 / p, l);
+    let over = reciprocal(&power, l);
     (log1p_wide_any(&rest, l).times(&over, l), approx.ln_1p() / p)
 }
 
@@ -527,14 +531,14 @@ fn exact_slope(
     };
     let wides = |l: usize, _: i32, put: &mut Put<'_>| {
         let l = l + margin(p);
-        let (u, approx) = wide_share(x, p, (m, top), l);
+        let (u, _) = wide_share(x, p, (m, top), l);
         let below = if a == m {
             u
         } else {
             gap(&signed_log(m, l), a, l).plus(&u, false, l)
         };
         let size = below.times(&Wide::pair(less, 0, l), l);
-        let estimate = less.0 * (m.ln() - a.ln() + approx);
+        let estimate = pair_of(&size, false).0;
         let factor = if p > 1.0 {
             exp_neg(&size, estimate, l)
         } else {

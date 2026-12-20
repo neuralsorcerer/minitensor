@@ -127,7 +127,7 @@ fn reduced_wide(m: f64, l: usize) -> ((Wide, bool), u64) {
 }
 
 /// A positive number, to 2^-128 of itself, as a pair of floats of its sign.
-pub(super) fn pair_of(wide: &Wide, negative: bool) -> Pair {
+pub(crate) fn pair_of(wide: &Wide, negative: bool) -> Pair {
     let parts: Vec<_> = wide.parts(1.0, 0).collect();
     let mut sum = Pair(0.0, 0.0);
     for &(part, place) in parts.iter().rev().take(5).rev() {

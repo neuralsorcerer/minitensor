@@ -557,15 +557,6 @@ fn bernoulli_wide(l: usize) -> Rc<Vec<Wide>> {
     })
 }
 
-/// `1 / d` to `l` limbs for a positive `d`, by Newton's iteration from
-/// three quarters of the power of two below `1/d`, which lies within a half
-/// of it.
-fn reciprocal(d: &Wide, l: usize) -> Wide {
-    let mut start = Wide::of(0.75);
-    start.e -= d.top() - 1;
-    inverse_from(d, start, l)
-}
-
 /// `which`'s series in `1/w²` at `w` to `l` limbs, its terms of each sign
 /// apart -- the first's sign's, then the other's -- to where a term falls
 /// below 2^-(64 l + 17) of the first: what it leaves out is under that.

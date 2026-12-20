@@ -176,3 +176,60 @@ def test_a_step_halfway_between_floats_rounds_to_even(dtype, optimizer, decayed)
         settings["weight_decay"] = 2.0 ** (k - bits)
     got = _run([1.0], [[1 - eps]], dtype, getattr(mt.optim, optimizer), **settings)
     assert _same(got[0][0], 1 - lr), (got, 1 - lr)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
+@pytest.mark.parametrize(
+    "grad", [3 * 2.0**-30, 5 * 2.0**-20, 7 * 2.0**-12, 9 * 2.0**-8]
+)
+@pytest.mark.parametrize("units", [3, 5, 7, 9])
+def test_a_step_halfway_through_a_root_rounds_to_even(dtype, optimizer, grad, units):
+    # With `eps = g` the first step is `lr g / (sqrt(g^2) + g)`, half the
+    # rate, and an odd number of units in the last place below one as the
+    # rate puts `1 - lr / 2` halfway between two floats. The root of `g^2`
+    # and the reciprocal of `|g| + eps` are no powers of two, so no
+    # truncated digits of theirs say which way the tie goes: the total is
+    # compared with the halfway point exactly, and goes to the even float.
+    unit = 2.0**-24 if dtype == "float32" else 2.0**-53
+    settings = dict(
+        lr=units * unit, betas=(0.5, 1 - 2.0**-10), eps=grad, weight_decay=0.0
+    )
+    got = _run([1.0], [[grad]], dtype, getattr(mt.optim, optimizer), **settings)
+    want = _nearest(1 - Fraction(units * unit) / 2, dtype)
+    assert _same(got[0][0], want), (got, want)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("optimizer", ["Adam", "AdamW"])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_step_that_cancels_its_parameter_leaves_positive_zero(dtype, optimizer, sign):
+    # The first step `lr g / (sqrt(g^2) + eps)` is three quarters of the
+    # rate for `g = 3` and `eps = 1`, exactly the parameter: the difference
+    # is an exact zero, `+0` for either sign.
+    lr = 2.0**-10
+    settings = dict(lr=lr, betas=(0.5, 0.75), eps=1.0, weight_decay=0.0)
+    values, grads = [sign * 0.75 * lr], [[sign * 3.0]]
+    got = _run(values, grads, dtype, getattr(mt.optim, optimizer), **settings)
+    assert _same(got[0][0], 0.0), got
+
+
+@pytest.mark.parametrize(
+    "grad, beta2, eps",
+    [
+        # The second moment rounds to zero and the first does not: the
+        # denominator is `eps` alone, whose reciprocal is past float64's.
+        (1e-200, 0.999, 5e-324),
+        # The second moment one subnormal unit, its bias-corrected value a
+        # unit and a half or more, which float64 holds only to its units.
+        (2.7e-162, 1 / 3, 1e-300),
+        (2.9e-162, 0.3, 1e-300),
+        (3.3e-162, 0.4, 1e-300),
+        (4.1e-162, 0.6, 1e-300),
+    ],
+)
+def test_a_second_moment_among_the_subnormals(grad, beta2, eps):
+    betas = (0.9, beta2)
+    got = _run([1.0], [[grad]], "float64", mt.optim.Adam, lr=1e-3, betas=betas, eps=eps)
+    want = _reference([1.0], [[grad]], "float64", 1e-3, betas, eps, 0.0, False, False)
+    assert _same(got[0][0], want[0][0]), (got, want)

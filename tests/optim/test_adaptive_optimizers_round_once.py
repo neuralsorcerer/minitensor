@@ -237,3 +237,70 @@ def test_a_step_halfway_between_floats_rounds_to_even(dtype, optimizer):
         grads, settings = [[1 - eps]], dict(lr=lr, betas=(1 - eps, 0.999), eps=eps)
     got = _run([1.0], grads, dtype, getattr(mt.optim, optimizer), **settings)
     assert _same(got[-1][0], 1 - lr), (got, 1 - lr)
+
+
+def _halfway_settings(optimizer: str, grad: float, lr: float) -> dict:
+    """Settings whose first step for `grad` is half the rate `lr`: `lr g /
+    (|g| + eps)` with `eps = g`."""
+
+    if optimizer == "Adagrad":
+        return dict(lr=lr, eps=grad)
+    if optimizer == "Adamax":
+        return dict(lr=lr, betas=(0.5, 0.999), eps=grad)
+    return dict(lr=lr, alpha=0.0, eps=grad)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("optimizer", ["Adagrad", "Adamax", "RMSprop"])
+@pytest.mark.parametrize("grad", [3 * 2.0**-30, 7 * 2.0**-12])
+@pytest.mark.parametrize("units", [3, 5, 7, 9])
+def test_a_step_halfway_through_a_root_rounds_to_even(dtype, optimizer, grad, units):
+    # Half the rate, an odd number of units in the last place below one,
+    # puts `1 - lr / 2` halfway between two floats, through a root of `g^2`
+    # -- Adamax's infinity norm `|g|` -- and a reciprocal of `|g| + eps`
+    # that are no powers of two: the total is compared with the halfway
+    # point exactly, and goes to the even float.
+    unit = 2.0**-24 if dtype == "float32" else 2.0**-53
+    settings = _halfway_settings(optimizer, grad, units * unit)
+    got = _run([1.0], [[grad]], dtype, getattr(mt.optim, optimizer), **settings)
+    want = _nearest(1 - Fraction(units * unit) / 2, dtype)
+    assert _same(got[0][0], want), (got, want)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("optimizer", ["Adagrad", "Adamax", "RMSprop"])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_step_that_cancels_its_parameter_leaves_positive_zero(dtype, optimizer, sign):
+    # The first step `lr g / (|g| + eps)` is three quarters of the rate for
+    # `g = 3` and `eps = 1`, exactly the parameter: the difference is an
+    # exact zero, `+0` for either sign.
+    lr = 2.0**-10
+    settings = _halfway_settings(optimizer, 1.0, lr)
+    values, grads = [sign * 0.75 * lr], [[sign * 3.0]]
+    got = _run(values, grads, dtype, getattr(mt.optim, optimizer), **settings)
+    assert _same(got[0][0], 0.0), got
+
+
+def _squares_rounded_up(start: float, count: int) -> list:
+    """The first `count` floats from `start` up whose squares rounded up."""
+
+    picks, g = [], start
+    while len(picks) < count:
+        if Fraction(g * g) > Fraction(g) ** 2:
+            picks.append(g)
+        g = float(np.nextafter(g, 1.0))
+    return picks
+
+
+@pytest.mark.parametrize("eps", [1e-8, 1e-300])
+def test_a_centered_variance_far_below_its_terms(eps):
+    # With `alpha` zero the centered variance `v - c^2` of a gradient `g` is
+    # `g^2`'s own rounding error: some units in the last place of `g^2`,
+    # which float64 takes as zero, and below 2^-900, where pairs of floats
+    # stop, so whole numbers take each step.
+    grads = [_squares_rounded_up(1.2345e-140, 6)]
+    values = [1.0] * len(grads[0])
+    settings = dict(lr=0.01, alpha=0.0, eps=eps, centered=True)
+    got = _run(values, grads, "float64", mt.optim.RMSprop, **settings)
+    want = _rmsprop(values, grads, "float64", 0.01, 0.0, eps, 0.0, 0.0, True)
+    _agree(got, want)

@@ -4608,7 +4608,11 @@ each line the float nearest its exact value in the values stored before it
 largest `v` so far -- with the hyperparameters read as the float64s they were
 given. The bias corrections are taken as `-expm1(t log beta)`, which keeps
 the digits of a `beta ** t` near one, the step as pairs of floats settled by
-a bound, and in whole numbers where the bound cannot say. Written out in the
+a bound, and in whole numbers where the bound cannot say: there a total on
+or beside the halfway point between two floats is compared with it exactly,
+for bias corrections whose `beta ** t` has at most some 65,000 bits -- 1,236
+steps of `beta=0.999` -- so that a step exactly halfway goes to the even
+float and one that cancels the parameter leaves `+0`. Written out in the
 parameter's dtype, every operation rounded, a float32 parameter taking every
 hyperparameter at float32 first -- `1 - 0.9` as `0.10000002` -- and AdamW's
 decay and step rounded the parameter twice: a fifth of each step's values

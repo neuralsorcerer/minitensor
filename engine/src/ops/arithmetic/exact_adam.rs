@@ -18,11 +18,20 @@
 //! Adagrad's decayed rate `1 / (1 + k decay)` -- and the new value settled by
 //! a bound; where the bound cannot say, it is taken in whole numbers.
 
-use super::activation::inverse_wide;
-use super::divergence::{Put, Quotient, ln_pair, rounding, settled_total};
+use super::activation::{pair_of, reciprocal};
+use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio_or, whole};
 use super::wide::{Wide, inverse_sqrt_wide};
 use super::{Output, Term, Total, two_sum};
 use crate::ops::arithmetic::extended::{Pair, expm1};
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+
+/// Limbs enough to hold every number here exactly.
+const ALL: usize = 1 << 40;
+
+/// The most bits the scales' exact denominators may have for a step to be
+/// compared exactly: some 2^16.
+const DIGITS: f64 = 65536.0;
 
 /// A factor of an adaptive step, as its optimizer takes it.
 #[derive(Clone, Copy)]
@@ -74,17 +83,11 @@ impl Scale {
         }
     }
 
-    /// The scale to `l` limbs: `β^t` by squaring, its errors -- some `2
-    /// log2(t) 2^-(64 l - 1)`, magnified by under `1 / (1 - β)` in the
-    /// difference -- far below the two limbs past each level's that the
-    /// callers keep.
-    fn wide(self, l: usize) -> Wide {
-        // The scale is the reciprocal of `below`, and Newton's iteration for
-        // it starts from the scale's own pair, already within 2^-96 of it.
-        let estimate = self.pair().0;
-        let below = match self {
-            Scale::One => return Wide::of(1.0),
-            Scale::Bias(0.0, _) => return Wide::of(1.0),
+    /// The scale's denominator to `l` limbs -- one, `1 - β^t` with `β^t` by
+    /// squaring, or `1 + k d` -- exactly where they hold all of its digits.
+    fn below(self, l: usize) -> Wide {
+        match self {
+            Scale::One | Scale::Bias(0.0, _) => Wide::of(1.0),
             Scale::Bias(beta, step) => {
                 let mut power = Wide::of(1.0);
                 let (mut base, mut t) = (Wide::of(beta), step as u64);
@@ -102,9 +105,44 @@ impl Scale {
             Scale::Decay(steps, rate) => {
                 Wide::of(1.0).plus(&Wide::of(steps).times(&Wide::of(rate), l), false, l)
             }
-        };
-        inverse_wide(&below, estimate, l)
+        }
     }
+
+    /// The bits of its exact denominator, to within a few thousand: `t`
+    /// times the place of `β`'s lowest bit for a bias correction, whose
+    /// `1 - β^t` has that many.
+    fn digits(self) -> f64 {
+        match self {
+            Scale::Bias(beta, step) if beta > 0.0 => {
+                let (whole, power) = whole(beta);
+                -f64::from(power + whole.trailing_zeros() as i32) * step
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The scale to `l` limbs: `β^t` by squaring, its errors -- some `2
+    /// log2(t) 2^-(64 l - 1)`, magnified by under `1 / (1 - β)` in the
+    /// difference -- far below the two limbs past each level's that the
+    /// callers keep.
+    fn wide(self, l: usize) -> Wide {
+        match self {
+            Scale::One | Scale::Bias(0.0, _) => Wide::of(1.0),
+            _ => reciprocal(&self.below(l), l),
+        }
+    }
+}
+
+/// `sqrt(w)` to `l` limbs for a positive `w` of any size: `w` times its
+/// inverse root, Newton's iteration on `w` scaled by an even power of two to
+/// `[1/2, 2)` from the float64 inverse root of its leading digits.
+fn root_wide(w: &Wide, l: usize) -> Wide {
+    let top = w.top() - w.top().rem_euclid(2);
+    let mut s = w.clone();
+    s.e -= top;
+    let mut inverse = inverse_sqrt_wide(&s, 1.0 / pair_of(&s, false).0.sqrt(), l);
+    inverse.e -= top / 2;
+    w.times(&inverse, l)
 }
 
 /// What an adaptive step takes beside each element's values: the signed
@@ -267,7 +305,14 @@ fn paired<T: Output>(
             return settled;
         }
     }
-    T::narrow(exact_step(terms, (n, w, x), (d, e), step, rounding::<T>()))
+    let single = T::PLAIN;
+    T::narrow(exact_step(
+        terms,
+        (n, w, x),
+        (d, e),
+        step,
+        (rounding::<T>(), single),
+    ))
 }
 
 /// [`adaptive`] where its denominator is zero, or roots a number below zero:
@@ -302,9 +347,11 @@ fn signed(products: &[([f64; 4], i32)], l: usize) -> (bool, Wide) {
     (negative, Wide::cut(limbs, i64::from(least), l))
 }
 
-/// [`adaptive`] in whole numbers, rounded by `round`: the products exactly,
-/// less the step `|s| c1 |n + w x| / (r + ε)` with the sign of `s (n + w x)`,
-/// to two limbs past each level's.
+/// [`adaptive`] in whole numbers, rounded by `round` to float32 where
+/// `single` and to float64 otherwise: the products exactly, less the step
+/// `|s| c1 |n + w x| / (r + ε)` with the sign of `s (n + w x)`, to two limbs
+/// past each level's; where a level leaves it between two values, or a zero
+/// of either sign, as [`Exactly`] compares it with their halfway point.
 #[cold]
 #[inline(never)]
 fn exact_step(
@@ -312,7 +359,7 @@ fn exact_step(
     (n, w, x): (f64, f64, f64),
     (d, e): (f64, f64),
     step: &AdaptiveStep,
-    round: Quotient,
+    (round, single): (Quotient, bool),
 ) -> f64 {
     let (below_zero, inside) = signed(&[([d, 1.0, 1.0, 1.0], 0), ([-e, e, 1.0, 1.0], 0)], 1);
     let empty = inside.top() < i64::MIN / 8;
@@ -321,7 +368,6 @@ fn exact_step(
     }
     let exact: Vec<([f64; 4], i32)> = terms.iter().map(|&[a, b, c]| ([a, b, c, 1.0], 0)).collect();
     let (first, second) = step.scales;
-    let rough = step.pairs.1.0 * (d - e * e);
     let wides = |l: usize, _: i32, put: &mut Put<'_>| {
         let l = l + 2;
         let (negative, numerator) = signed(&[([n, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], l);
@@ -334,17 +380,16 @@ fn exact_step(
         } else {
             let scaled = inside.times(&second.wide(l), l);
             if step.root {
-                scaled.times(&inverse_sqrt_wide(&scaled, 1.0 / rough.sqrt(), l), l)
+                root_wide(&scaled, l)
             } else {
                 scaled
             }
         };
         let below = scaled.plus(&Wide::of(step.eps), false, l);
-        let estimate = 1.0 / step.plain_below(d - e * e, step.pairs.1.0);
         let size = numerator
             .times(&Wide::of(step.factor.abs()), l)
             .times(&first.wide(l), l)
-            .times(&inverse_wide(&below, estimate, l), l);
+            .times(&reciprocal(&below, l), l);
         let sign = if negative != (step.factor < 0.0) {
             -1.0
         } else {
@@ -352,5 +397,168 @@ fn exact_step(
         };
         put(&size, &[(-sign, 0)], &[(1.0, 0)]);
     };
-    settled_total(&exact, (&[], &[]), &wides, 1.0, round)
+    let exactly = OnceCell::new();
+    let decide = |low: f64, high: f64| {
+        let (first, second) = step.scales;
+        if first.digits().max(second.digits()) > DIGITS {
+            return None;
+        }
+        exactly
+            .get_or_init(|| Exactly::of((n, w, x), (d, e), step))
+            .settle(terms, single, (low, high))
+    };
+    let one = [([1.0, 1.0, 1.0, 1.0], 0)];
+    settled_ratio_or(&exact, (&[], &[]), &wides, &one, round, &decide)
+}
+
+/// A step's parts in exact whole numbers, against which its total is
+/// compared with a point: `P = |s (n + w x)|`, whether the step is below
+/// zero, `D = d - e^2`, `ε`, and the scales' denominators `B1` and `B2`.
+struct Exactly {
+    size: Wide,
+    negative: bool,
+    inside: Wide,
+    eps: Wide,
+    below: (Wide, Wide),
+    root: bool,
+}
+
+impl Exactly {
+    fn of((n, w, x): (f64, f64, f64), (d, e): (f64, f64), step: &AdaptiveStep) -> Self {
+        let (negative, numerator) = signed(&[([n, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], ALL);
+        let (_, inside) = signed(&[([d, 1.0, 1.0, 1.0], 0), ([-e, e, 1.0, 1.0], 0)], ALL);
+        let (first, second) = step.scales;
+        Self {
+            size: numerator.times(&Wide::of(step.factor.abs()), ALL),
+            negative: negative != (step.factor < 0.0),
+            inside,
+            eps: Wide::of(step.eps),
+            below: (first.below(ALL), second.below(ALL)),
+            root: step.root,
+        }
+    }
+
+    /// How `Σ terms - s c1 N / (r + ε)` compares with `point`, a sum of
+    /// exact products. With `T = Σ terms - point` and the step `σ Q`, its
+    /// sign `σ`, the difference is `T - σ Q`: of `T`'s sign where that
+    /// differs from `σ`, and otherwise `σ (|T| - Q)`, whose sign is that of
+    /// `C r - X` for `C = |T| B1` and `X = P - ε C` -- for a root, above zero
+    /// where `X` is, and otherwise that of `D C^2 - X^2 B2`; without one,
+    /// that of `C (D + ε B2) - P B2`.
+    fn against(&self, terms: &[Term], point: &[([f64; 4], i32)]) -> Ordering {
+        let parts: Vec<_> = (terms.iter().map(|&[a, b, c]| ([a, b, c, 1.0], 0)))
+            .chain(point.iter().map(|&([a, b, c, f], at)| ([-a, b, c, f], at)))
+            .collect();
+        let (below_zero, gap) = signed(&parts, ALL);
+        let sign = |zero: bool, negative: bool| match (zero, negative) {
+            (true, _) => Ordering::Equal,
+            (false, true) => Ordering::Less,
+            (false, false) => Ordering::Greater,
+        };
+        let (apart, step) = (
+            sign(empty(&gap), below_zero),
+            sign(empty(&self.size), self.negative),
+        );
+        if apart != step || step == Ordering::Equal {
+            return if apart == Ordering::Equal {
+                step.reverse()
+            } else {
+                apart
+            };
+        }
+        let (first, second) = &self.below;
+        let c = gap.times(first, ALL);
+        let order = if self.root {
+            let reach = self.eps.times(&c, ALL);
+            if reach.exceeds(&self.size) {
+                Ordering::Greater
+            } else {
+                let rest = self.size.plus(&reach, true, ALL);
+                compare(
+                    &self.inside.times(&c, ALL).times(&c, ALL),
+                    &rest.times(&rest, ALL).times(second, ALL),
+                )
+            }
+        } else {
+            let scaled = self.inside.plus(&self.eps.times(second, ALL), false, ALL);
+            compare(&c.times(&scaled, ALL), &self.size.times(second, ALL))
+        };
+        if step == Ordering::Less {
+            order.reverse()
+        } else {
+            order
+        }
+    }
+
+    /// The value nearest the step's total where a level leaves it between
+    /// `low` and `high`, two neighbouring values of float32 where `single`
+    /// and of float64 otherwise -- the one on its side of their halfway
+    /// point, the even one on it -- or rounds it to zeros of both signs: a
+    /// zero takes the total's sign, and an exact zero is `+0`. None where
+    /// the values are further apart.
+    fn settle(&self, terms: &[Term], single: bool, (low, high): (f64, f64)) -> Option<f64> {
+        let zero = || {
+            if self.against(terms, &[]) == Ordering::Less {
+                -0.0
+            } else {
+                0.0
+            }
+        };
+        let (low, high) = (low.min(high), low.max(high));
+        if low == high {
+            return (low == 0.0).then(zero);
+        }
+        let next = if single {
+            f64::from((low as f32).next_up())
+        } else {
+            low.next_up()
+        };
+        if next != high {
+            return None;
+        }
+        // The halfway point, or past the largest finite value, where
+        // rounding reaches infinity, the largest's half gap beyond it.
+        let (edge, gap) = if single {
+            (f64::from(f32::MAX), 103)
+        } else {
+            (f64::MAX, 970)
+        };
+        let point = if high == f64::INFINITY {
+            [([edge, 1.0, 1.0, 1.0], 0), ([1.0, 1.0, 1.0, 1.0], gap)]
+        } else if low == f64::NEG_INFINITY {
+            [([-edge, 1.0, 1.0, 1.0], 0), ([-1.0, 1.0, 1.0, 1.0], gap)]
+        } else {
+            [([low, 1.0, 1.0, 1.0], -1), ([high, 1.0, 1.0, 1.0], -1)]
+        };
+        let even = |v: f64| {
+            if single {
+                (v as f32).to_bits() & 1 == 0
+            } else {
+                v.to_bits() & 1 == 0
+            }
+        };
+        let value = match self.against(terms, &point) {
+            Ordering::Greater => high,
+            Ordering::Less => low,
+            Ordering::Equal if even(low) => low,
+            Ordering::Equal => high,
+        };
+        Some(if value == 0.0 { zero() } else { value })
+    }
+}
+
+/// Whether a number is zero.
+fn empty(wide: &Wide) -> bool {
+    wide.top() < i64::MIN / 8
+}
+
+/// How two numbers compare.
+fn compare(a: &Wide, b: &Wide) -> Ordering {
+    if a.exceeds(b) {
+        Ordering::Greater
+    } else if b.exceeds(a) {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
 }
