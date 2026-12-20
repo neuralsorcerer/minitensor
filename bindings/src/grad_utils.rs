@@ -101,7 +101,8 @@ fn with_parameters<R>(
 /// Scale gradients in place so their combined L2 norm is at most `max_norm`.
 ///
 /// Returns the total norm *before* clipping, so a training loop can log it. Parameters without a gradient are skipped. Only float
-/// gradients participate.
+/// gradients participate. Where the exact norm `N` is above `max_norm`, each value `g` becomes
+/// the float nearest `g * max_norm / (N + 1e-6)`.
 #[pyfunction]
 #[pyo3(name = "clip_grad_norm_", signature = (parameters, max_norm))]
 pub fn clip_grad_norm(py: Python<'_>, parameters: &Bound<PyAny>, max_norm: f64) -> PyResult<f64> {

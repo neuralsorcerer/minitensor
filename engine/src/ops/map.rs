@@ -786,7 +786,8 @@ pub(crate) fn par_param_update<T: Send + Sync>(
 /// The chunk results are combined left to right, in chunk order, on every
 /// path, so the answer depends on the chunk width alone. That makes any
 /// `combine` reproducible, but a left fold of a long float sum loses accuracy
-/// with every chunk: `deterministic_par_sum` folds pairwise for that case.
+/// with every chunk: [`pairwise_fold`](crate::ops::util::pairwise_fold)
+/// combines as a tree for that case.
 pub(crate) fn par_fold_chunks<T, A>(
     data: &[T],
     chunk: usize,

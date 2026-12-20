@@ -29,7 +29,7 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 
 /// Limbs enough to hold every number here exactly.
-const ALL: usize = 1 << 40;
+pub(super) const ALL: usize = 1 << 40;
 
 /// The most bits the scales' exact denominators may have for a step to be
 /// compared exactly: some 2^16.
@@ -875,6 +875,50 @@ fn compare(a: &Wide, b: &Wide) -> Ordering {
     } else {
         Ordering::Equal
     }
+}
+
+/// `g c / (sqrt(S) + ε)` for the exact sum of squares `S`, above zero, the
+/// cap `c` and `ε`, rounded to `T`: a value gradient clipping scales, to
+/// two limbs past each level's; where a level leaves it between two values,
+/// or a zero of either sign, as [`Exactly`] compares it with their halfway
+/// point. A zero stays that zero.
+#[cold]
+#[inline(never)]
+pub(super) fn clipped_exact<T: Output>(g: f64, (cap, eps): (f64, f64), squares: &Wide) -> T {
+    if g == 0.0 {
+        return T::narrow(g);
+    }
+    let size = Wide::of(g.abs()).times(&Wide::of(cap), ALL);
+    let sign = if g < 0.0 { -1.0 } else { 1.0 };
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        let l = l + 2;
+        let below = root_wide(squares, l).plus(&Wide::of(eps), false, l);
+        put(
+            &size.times(&reciprocal(&below, l), l),
+            &[(sign, 0)],
+            &[(1.0, 0)],
+        );
+    };
+    // The value as no terms less a step `-g c / (sqrt(S) + ε)`.
+    let exactly = Exactly {
+        size: size.clone(),
+        negative: g > 0.0,
+        inside: squares.clone(),
+        eps: Wide::of(eps),
+        below: (Wide::of(1.0), Wide::of(1.0)),
+        rate: None,
+        root: true,
+    };
+    let decide = |low: f64, high: f64| exactly.settle(&[], T::PLAIN, (low, high));
+    let one = [([1.0, 1.0, 1.0, 1.0], 0)];
+    T::narrow(settled_ratio_or(
+        &[],
+        (&[], &[]),
+        &wides,
+        &one,
+        rounding::<T>(),
+        &decide,
+    ))
 }
 
 /// The base of NAdam's momentum schedule `μ_k = β1 (1 - 0.96^(k ψ) / 2)`,

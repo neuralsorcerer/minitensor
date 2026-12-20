@@ -4778,12 +4778,21 @@ In `minitensor.nn`:
 
 - `clip_grad_norm_(parameters, max_norm)` -- scales every gradient in place so
   their combined L2 norm is at most `max_norm`, and returns the norm *before*
-  clipping so a training loop can log it. The coefficient is
-  `max_norm / (total_norm + 1e-6)`.
+  clipping so a training loop can log it. Where the exact norm `N` is above
+  `max_norm`, each value `g` becomes the float nearest
+  `g * max_norm / (N + 1e-6)`, `1e-6` the float64 nearest it: one rounding,
+  from the exact `N` rather than a rounded one, and every value is read
+  before any is scaled. Whether to clip is decided on the exact norm too, so a
+  norm that rounds to `max_norm` is clipped only where it is above it. An
+  infinite value makes the norm infinite, so each finite value becomes a zero
+  of its sign and the infinite one NaN; a NaN leaves the norm NaN and every
+  value as it is.
 - `clip_grad_value_(parameters, clip_value)` -- clamps to
   `[-clip_value, clip_value]`. Pass `min_value=`/`max_value=` instead for an
   asymmetric range.
-- `grad_norm(parameters)` -- the same norm, without modifying anything.
+- `grad_norm(parameters)` -- the same norm, without modifying anything: the
+  float64 nearest the exact root of the sum of every value's square, however
+  far the squares fall outside the float64 range.
 - `count_parameters_with_gradients(parameters)` -- how many currently hold one.
 
 Parameters without a gradient are skipped rather than rejected, so passing

@@ -88,51 +88,6 @@ pub fn normalize_dim_named(dim: isize, ndim: usize, argument: &'static str) -> R
     }
 }
 
-/// Sum a float slice in parallel with a result that does not depend on how
-/// rayon schedules the work.
-///
-/// `par_iter().sum()` and `par_chunks(n).map(..).sum()` both look deterministic
-/// and are not. Chunking fixes the accumulation order *inside* a chunk, but
-/// `sum()` on a parallel iterator folds the chunk partials together in
-/// split-and-steal order, which varies between runs. Floating point addition is
-/// not associative, so the last bits of the total move with it: summing 10^7
-/// `f32` values here produced several distinct results across repeated calls on
-/// the same input, which is enough to make a seeded training run
-/// irreproducible.
-///
-/// Collecting the partials first pins them to chunk order -- `collect` on an
-/// indexed parallel iterator is order-preserving -- so the combination step is
-/// then fully determined by the input length. The extra allocation is one
-/// element per chunk (about 1200 floats for a 10^7-element input), which does
-/// not measurably change the timing.
-///
-/// `sum_chunk` may widen (`&[f32] -> f64`), which is how the gradient-norm
-/// accumulator squares `f32` parameters into an `f64` total.
-///
-/// Below [`FOLD_PAR_BYTES`](crate::ops::map::FOLD_PAR_BYTES) the same chunks
-/// are summed on the calling thread, in the same order, into the same pairwise
-/// combination -- so the answer is bit-for-bit the parallel one, without the
-/// pool. Entering the pool from the interpreter's thread averaged 30us under
-/// back-to-back calls here, against 5us for its best case: 65536 float64 took
-/// 42us through it and 13 without. The crossover is the fold's, 2 MiB.
-pub(crate) fn deterministic_par_sum<T, U, F>(data: &[T], chunk: usize, sum_chunk: F) -> U
-where
-    T: Sync,
-    U: Copy + Send + Default + std::ops::Add<Output = U>,
-    F: Fn(&[T]) -> U + Send + Sync,
-{
-    let partials: Vec<U> =
-        if std::mem::size_of_val(data) < crate::ops::map::FOLD_PAR_BYTES || data.len() <= chunk {
-            data.chunks(chunk).map(&sum_chunk).collect()
-        } else {
-            let len = data.len();
-            crate::parallel::map_tasks(len.div_ceil(chunk), &|nth| {
-                sum_chunk(&data[nth * chunk..(nth * chunk + chunk).min(len)])
-            })
-        };
-    pairwise_fold(partials, U::default(), |a, b| a + b)
-}
-
 /// The dtype an *accumulating* reduction reports.
 ///
 /// `sum`, `nansum`, `prod`, `cumsum` and `cumprod` build a running total, so
@@ -317,36 +272,31 @@ pub(crate) fn pairwise_fold_vectors<A: Copy>(
 
 /// Combine `values` with a fixed binary tree rather than a running total.
 ///
-/// The obvious way to finish `deterministic_par_sum` is a sequential fold over
-/// the partials, and it is deterministic -- but it is also a chain of one
-/// rounding error per chunk, so error grows with the number of chunks instead
-/// of with its logarithm. That measurably regressed accuracy: relative error on
-/// a 10^7-element `f32` sum went from 1.2e-08 to 8.1e-07, because rayon's own
-/// `sum()` had been reducing the partials as a tree all along. This keeps the
-/// tree and drops only the scheduling dependence, so the result is both stable
-/// across runs and as accurate as it was before.
+/// The obvious way to finish a chunked sum is a sequential fold over the
+/// partials, and it is deterministic -- but it is also a chain of one rounding
+/// error per chunk, so error grows with the number of chunks instead of with
+/// its logarithm: relative error on a 10^7-element `f32` sum measured 8.1e-07
+/// that way against 1.2e-08 through a tree. A fixed tree keeps that accuracy
+/// and makes the result depend on the length alone, never on how the work was
+/// scheduled.
 ///
 /// `combine` is passed explicitly because not every accumulator is `Add`:
 /// `nanmean` carries `(sum, count)` pairs through the same fold.
-/// Chunk length for [`accurate_run_sum`]. The same 8192 `deterministic_par_sum`
-/// uses, so a long run and a whole-tensor reduction accumulate the same way.
+/// Chunk length for [`accurate_run_sum`] and [`accurate_pair_sum`].
 pub(crate) const RUN_SUM_CHUNK: usize = 8192;
 
 /// Sum one contiguous run with the accuracy a whole-tensor reduction gets.
 ///
-/// `sum()` over a tensor and `sum(dim=0)` over the same tensor viewed as one
-/// axis are the same arithmetic, and they were not the same answer. The first
-/// goes through `deterministic_par_sum`, which folds 8192-element partials
-/// pairwise, so its error grows like `log n`. The second walked the run with a
-/// single `simd_sum`, whose eight accumulator lanes leave the error growing
-/// like `n`. Summing 4M positive float32 values, the axis form was **613 times**
-/// less accurate than the whole-tensor form on identical data (4.4e-6 against
-/// 7.1e-9), and a single long row inside a 2-D reduction had the same problem.
+/// The run is cut into `RUN_SUM_CHUNK` blocks, each reduced by `sum_run`, and
+/// the block results folded pairwise, so the error grows like `log n`. A single
+/// `simd_sum` over the whole run leaves its eight accumulator lanes growing
+/// like `n`: summing 4M positive float32 values that way was **613 times** less
+/// accurate on identical data (4.4e-6 against 7.1e-9), and a single long row
+/// inside a 2-D reduction had the same problem.
 ///
-/// This is `deterministic_par_sum`'s accumulation without its parallelism,
-/// because the caller is already inside a parallel loop over rows: the partials
-/// are pinned to chunk order and folded pairwise, so the result depends only on
-/// the run length. Short runs go straight to `sum_run`, which is every row of a
+/// There is no parallelism here, because the caller is already inside a
+/// parallel loop over rows: the partials are pinned to chunk order and folded
+/// pairwise, so the result depends only on the run length. Short runs go straight to `sum_run`, which is every row of a
 /// normal matrix -- the extra allocation only appears once a single run is long
 /// enough to need it, where it is amortized over at least 8192 elements.
 #[inline]

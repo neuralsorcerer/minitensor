@@ -97,6 +97,10 @@ pub(crate) use self::adam::{
     AdaptiveStep, Nesterov, Scale, adaptive, nesterov, rectified, scheduled_product, squared_step,
 };
 
+#[path = "exact_clip.rs"]
+mod clip;
+pub(crate) use self::clip::{Gradients, NormClip};
+
 #[path = "exact_lp.rs"]
 mod lp;
 pub(crate) use self::lp::{lp_norm, lp_slopes};

@@ -8,6 +8,7 @@ use super::optimizer::LearningRateScheduler;
 use crate::{
     autograd::{self, TensorId},
     error::Result,
+    ops::arithmetic::exact_sum::{Gradients, NormClip},
     serialization::OptimizerState,
     tensor::Tensor,
 };
@@ -35,25 +36,6 @@ pub struct GradientUtils;
 /// rayon's parked workers costs more than the whole loop.
 use crate::ops::map::PAR_THRESHOLD as GRAD_PAR_THRESHOLD;
 use crate::ops::map::{PAR_CHUNK, par_out_chunks};
-
-/// Sum of squares of a float slice, parallel above the threshold.
-fn sum_squares<T: Copy + Send + Sync + Into<f64>>(values: &[T]) -> f64 {
-    let square = |v: &T| {
-        let v: f64 = (*v).into();
-        v * v
-    };
-    if values.len() < GRAD_PAR_THRESHOLD {
-        values.iter().map(square).sum()
-    } else {
-        // Chunked and folded in index order: a gradient norm that shifts in
-        // its last bits between runs makes `clip_grad_norm_` scale by a
-        // slightly different factor each time, which is exactly the kind of
-        // irreproducibility a seeded training run is supposed to rule out.
-        crate::ops::util::deterministic_par_sum(values, 8192, |chunk| {
-            chunk.iter().map(square).sum::<f64>()
-        })
-    }
-}
 
 /// Apply `op` to every element, parallel above the threshold.
 fn map_in_place<T: Copy + Send + Sync>(values: &mut [T], op: impl Fn(T) -> T + Send + Sync) {
@@ -86,58 +68,63 @@ fn with_gradient_mut(param: &mut Tensor, transform: impl Fn(&mut Tensor)) {
 }
 
 impl GradientUtils {
-    fn compute_grad_norm_value(parameters: &[&Tensor]) -> f64 {
-        let total_sq_norm: f64 = parameters
-            .iter()
+    /// The parameters' gradients clipped to `cap`: the float64 nearest
+    /// their combined 2-norm, and, where it exceeds the cap, each value to
+    /// be scaled by `cap / (norm + 1e-6)` -- every value read before any is
+    /// scaled.
+    fn measured(parameters: &[&Tensor], cap: f64) -> NormClip {
+        let grads: Vec<Tensor> = (parameters.iter())
             .filter_map(|param| super::optimizer::parameter_gradient(param))
-            .map(|grad| match grad.dtype() {
-                crate::tensor::DataType::Float32 => {
-                    sum_squares(grad.data().as_f32_slice().unwrap_or_default())
-                }
-                crate::tensor::DataType::Float64 => {
-                    sum_squares(grad.data().as_f64_slice().unwrap_or_default())
-                }
-                _ => 0.0,
-            })
-            // Folded from +0.0: a float `sum` starts at -0.0, so with no
-            // gradient to add the norm came back as -0.0.
-            .fold(0.0, |total, part| total + part);
-        total_sq_norm.sqrt()
-    }
-
-    /// Compute the L2 norm of gradients across all parameters
-    pub fn compute_grad_norm(parameters: &[&Tensor]) -> Result<f64> {
-        Ok(Self::compute_grad_norm_value(parameters))
-    }
-
-    /// Apply gradient clipping by norm to a set of parameters
-    pub fn clip_grad_norm(parameters: &mut [&mut Tensor], max_norm: f64) -> Result<f64> {
-        let total_norm = {
-            let refs: Vec<&Tensor> = parameters.iter().map(|p| &**p).collect();
-            Self::compute_grad_norm_value(&refs)
+            .collect();
+        let mut gradients = Gradients {
+            single: Vec::new(),
+            double: Vec::new(),
         };
+        for grad in &grads {
+            if let Some(values) = grad.data().as_f32_slice() {
+                gradients.single.push(values);
+            } else if let Some(values) = grad.data().as_f64_slice() {
+                gradients.double.push(values);
+            }
+        }
+        NormClip::new(&gradients, cap, 1e-6)
+    }
 
-        if total_norm > max_norm {
-            let clip_coef = max_norm / (total_norm + 1e-6);
-            let coef_f32 = clip_coef as f32;
+    /// The combined 2-norm of the parameters' gradients: the float64
+    /// nearest the exact root of the sum of every value's square.
+    pub fn compute_grad_norm(parameters: &[&Tensor]) -> Result<f64> {
+        Ok(Self::measured(parameters, f64::INFINITY).norm)
+    }
+
+    /// Scale the parameters' gradients in place so their combined 2-norm is
+    /// at most `max_norm`, and return that norm as it was.
+    ///
+    /// Where the exact norm `N` exceeds the cap, each value `g` becomes the
+    /// value nearest `g max_norm / (N + 1e-6)`; the norm returned is the
+    /// float64 nearest `N`.
+    pub fn clip_grad_norm(parameters: &mut [&mut Tensor], max_norm: f64) -> Result<f64> {
+        let clip = {
+            let refs: Vec<&Tensor> = parameters.iter().map(|p| &**p).collect();
+            Self::measured(&refs, max_norm)
+        };
+        if clip.scales() {
             for param in parameters.iter_mut() {
                 with_gradient_mut(param, |grad| match grad.dtype() {
                     crate::tensor::DataType::Float32 => {
                         if let Some(g) = grad.data_mut().as_f32_slice_mut() {
-                            map_in_place(g, |v| v * coef_f32);
+                            map_in_place(g, |v| clip.scaled(f64::from(v)));
                         }
                     }
                     crate::tensor::DataType::Float64 => {
                         if let Some(g) = grad.data_mut().as_f64_slice_mut() {
-                            map_in_place(g, |v| v * clip_coef);
+                            map_in_place(g, |v| clip.scaled(v));
                         }
                     }
                     _ => {}
                 });
             }
         }
-
-        Ok(total_norm)
+        Ok(clip.norm)
     }
 
     /// Apply gradient clipping by value to a set of parameters
