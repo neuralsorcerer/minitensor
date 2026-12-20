@@ -4637,7 +4637,23 @@ RMSprop   v     = alpha * v + (1 - alpha) * g' ** 2
 each line the float nearest its exact value in the values stored before
 it, the centered variance's difference taken exactly. Written out in the
 dtype, a centered variance that all but cancelled was its own roundings.
-`NAdam`, `RAdam` and `Adadelta` still take each operation in the
+
+`RAdam` does the same as `Adam`, its decay coupled, its step rectified:
+
+```text
+rho   = 2 / (1 - beta2) - 1 - 2 * t * beta2 ** t / (1 - beta2 ** t)
+param = param - lr * r / (1 - beta1 ** t) * m / (sqrt(v / (1 - beta2 ** t)) + eps)
+                                                            (rho above five)
+param = param - lr / (1 - beta1 ** t) * m                   (otherwise)
+```
+
+for the rectifier `r = sqrt((rho - 4) (rho - 2) rho_inf / ((rho_inf - 4)
+(rho_inf - 2) rho))`, `rho_inf = 2 / (1 - beta2) - 1`, each parameter the
+float nearest its exact value and whether `rho` passes five decided on its
+exact value. Written out in float64, a `beta2 ** t` near one kept none of
+the digits that decide it -- for `beta2 = 1 - 2 ** -52` the fourth step's
+`rho` came out 7 rather than just under 4, and rectified steps began two
+steps early. `NAdam` and `Adadelta` still take each operation in the
 parameter's dtype, a float32 parameter's hyperparameters at float32.
 
 `Lion` and `Rprop` store the nearest floats too. Lion's update direction is

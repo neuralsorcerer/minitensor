@@ -8,10 +8,16 @@ use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
 use super::utils::{
-    fixed_state_update, load_param_buffers, save_param_buffers, step_each_parameter,
+    fixed_state_update, load_param_buffers, moment, save_param_buffers, step_each_parameter,
 };
 use crate::serialization::OptimizerState;
-use crate::{autograd::TensorId, error::Result, tensor::Tensor};
+use crate::{
+    autograd::TensorId,
+    error::Result,
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Scale, adaptive, rectified},
+    ops::arithmetic::rounded_once::two_sum,
+    tensor::Tensor,
+};
 use rustc_hash::FxHashMap;
 
 /// RAdam: Adam with its early steps corrected for a variance nobody has
@@ -36,15 +42,6 @@ pub struct RAdam {
     exp_avg_sq: FxHashMap<TensorId, Tensor>,
     step_count: usize,
     gradient_clipping: GradientClipping,
-}
-
-/// The step size and whether the adaptive denominator is usable at step `t`.
-struct Rectification {
-    /// Multiplier on the bias-corrected first moment.
-    scale: f64,
-    /// `None` once the variance estimate has too few effective samples to
-    /// divide by, in which case the step is the plain moving average.
-    second_moment_correction: Option<f64>,
 }
 
 impl RAdam {
@@ -122,44 +119,6 @@ impl RAdam {
         self.groups.set_default_weight_decay(weight_decay);
     }
 
-    /// How far to move at step `t`, and whether to divide by the variance
-    /// estimate at all.
-    ///
-    /// Everything here depends on the step number and nothing on the
-    /// parameter, so it is computed once per step rather than once per
-    /// element.
-    fn rectification(&self, lr: f64) -> Rectification {
-        let step = self.step_count as f64;
-        let bias_correction1 = 1.0 - self.beta1.powf(step);
-        let beta2_t = self.beta2.powf(step);
-        let bias_correction2 = 1.0 - beta2_t;
-
-        // The number of samples the second-moment estimate effectively has:
-        // its maximum, less the shortfall the geometric weighting leaves at
-        // this step.
-        let rho_infinity = 2.0 / (1.0 - self.beta2) - 1.0;
-        let rho = rho_infinity - 2.0 * step * beta2_t / bias_correction2;
-
-        // Below five the variance of the estimate is not defined -- the term
-        // under the root goes negative -- so the paper takes the plain
-        // non-adaptive step there, which is what makes the first few steps a
-        // warmup without one being scheduled.
-        if rho <= 5.0 {
-            return Rectification {
-                scale: lr / bias_correction1,
-                second_moment_correction: None,
-            };
-        }
-
-        let rectifier = (((rho - 4.0) * (rho - 2.0) * rho_infinity)
-            / ((rho_infinity - 4.0) * (rho_infinity - 2.0) * rho))
-            .sqrt();
-        Rectification {
-            scale: lr * rectifier / bias_correction1,
-            second_moment_correction: Some(bias_correction2.sqrt()),
-        }
-    }
-
     fn apply_update(
         &mut self,
         param: &mut Tensor,
@@ -168,45 +127,49 @@ impl RAdam {
         weight_decay: f64,
     ) -> Result<()> {
         check_param_grad_match(param, grad)?;
-        let rectification = self.rectification(lr);
         let param_id = param.id();
         let zeros = || Tensor::zeros(param.shape().clone(), param.dtype(), param.device(), false);
         let exp_avg = self.exp_avg.entry(param_id).or_insert_with(zeros);
         let exp_avg_sq = self.exp_avg_sq.entry(param_id).or_insert_with(zeros);
 
-        // Zero says "take the plain step": multiplying the denominator's
-        // square root by it and adding one leaves a divisor of exactly 1, so
-        // the two branches are one line of arithmetic rather than a branch
-        // inside the element loop.
-        let (adaptive, root_correction) = match rectification.second_moment_correction {
-            Some(correction) => (1.0, correction),
-            None => (0.0, 1.0),
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given, `g' = g + wd p`:
+        //
+        //     m' = β1 m + (1 - β1) g'
+        //     v' = β2 v + (1 - β2) g'^2
+        //     p' = p - lr r / (1 - β1^t) m' / (sqrt(v' / (1 - β2^t)) + eps)
+        //
+        // where the second moment has more than five effective samples, the
+        // rectifier `r` (see `exact_sum::Scale::Rectified`), and the plain
+        // `p' = p - lr m' / (1 - β1^t)` before that, decided exactly; see
+        // `utils::moment` and `exact_sum::adaptive`. Written out in the
+        // dtype, a float32 parameter took each coefficient at float32 and
+        // every operation rounded.
+        let (beta1, beta2) = (self.beta1, self.beta2);
+        let (rest1, rest2) = (two_sum(1.0, -beta1), two_sum(1.0, -beta2));
+        let t = self.step_count as f64;
+        let adaptive_step = rectified(beta2, t);
+        let step = if adaptive_step {
+            let scales = (Scale::Rectified(beta1, beta2, t), Scale::Bias(beta2, t));
+            AdaptiveStep::new(lr, self.epsilon, true, scales)
+        } else {
+            AdaptiveStep::new(lr, 0.0, false, (Scale::Bias(beta1, t), Scale::One))
         };
-
-        fixed_state_update!(
-            "RAdam",
-            param,
-            grad,
-            [exp_avg, exp_avg_sq],
-            [
-                lr = rectification.scale,
-                beta1 = self.beta1,
-                beta2 = self.beta2,
-                eps = self.epsilon,
-                wd = weight_decay,
-                adaptive = adaptive,
-                root_correction = root_correction
-            ],
-            |p, g, i, [avg, avg_sq]| {
-                let value = &mut p[i];
-                let gradient = g[i] + wd * *value;
-                avg[i] = beta1 * avg[i] + (1.0 - beta1) * gradient;
-                avg_sq[i] = beta2 * avg_sq[i] + (1.0 - beta2) * gradient * gradient;
-                let denominator =
-                    1.0 - adaptive + adaptive * (avg_sq[i].sqrt() / root_correction + eps);
-                *value -= lr * avg[i] / denominator;
-            }
-        )
+        fixed_state_update!("RAdam", param, grad, [exp_avg, exp_avg_sq], [], |p,
+                                                                              g,
+                                                                              i,
+                                                                              [
+            avg,
+            avg_sq,
+        ]| {
+            let (x, d) = (p[i].wide(), g[i].wide());
+            let gradient = (d, weight_decay, x);
+            avg[i] = moment::<_, false>((beta1, rest1), avg[i].wide(), gradient, false);
+            avg_sq[i] = moment::<_, false>((beta2, rest2), avg_sq[i].wide(), gradient, true);
+            let below = if adaptive_step { avg_sq[i].wide() } else { 1.0 };
+            let state = (avg[i].wide(), 0.0, 0.0);
+            p[i] = adaptive(&[[1.0, x, 1.0]], state, (below, 0.0), &step);
+        })
     }
 }
 

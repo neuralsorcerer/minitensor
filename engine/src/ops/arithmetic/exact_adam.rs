@@ -44,6 +44,115 @@ pub(crate) enum Scale {
     /// Adagrad's decayed rate `1 / (1 + k d)`, for `k` steps and a decay
     /// `d`, each at least zero.
     Decay(f64, f64),
+    /// RAdam's rectified rate `r / (1 - β1^t)` at a step `t` where the
+    /// second moment's `β2` gives it more than five effective samples (see
+    /// [`rectified`]): `r^2 = (ρ - 4)(ρ - 2) ρ∞ / ((ρ∞ - 4)(ρ∞ - 2) ρ)`, for
+    /// `ρ∞ = 2 / (1 - β2) - 1` and `ρ = ρ∞ - 2 t β2^t / (1 - β2^t)`.
+    Rectified(f64, f64, f64),
+}
+
+/// `β^t` to `l` limbs by squaring, within some `2 log2(t) 2^-(64 l - 64)` of
+/// itself, and exactly where they hold all of its digits.
+fn power_of(beta: f64, step: f64, l: usize) -> Wide {
+    let mut power = Wide::of(1.0);
+    let (mut base, mut t) = (Wide::of(beta), step as u64);
+    while t > 0 {
+        if t & 1 == 1 {
+            power = power.times(&base, l);
+        }
+        t >>= 1;
+        if t > 0 {
+            base = base.times(&base, l);
+        }
+    }
+    power
+}
+
+/// The place of the lowest bit of a positive float, negated: the bits of
+/// `1 - x^t` are some `t` times it.
+fn depth(x: f64) -> f64 {
+    let (whole, power) = whole(x);
+    -f64::from(power + whole.trailing_zeros() as i32)
+}
+
+/// The rectifier's square `r^2 = U / V` as `U` and `V` to `l` limbs, exactly
+/// where they hold all of their digits: with `E = c (1 - β^t) - 2t(1 - β)β^t`
+/// -- `ρ - 4`, `ρ - 2` and `ρ` times `(1 - β)(1 - β^t)` for `c` of `5β - 3`,
+/// `3β - 1` and `1 + β` -- `U = E4 E2 (1 + β)` and `V = (5β - 3)(3β - 1) E0
+/// (1 - β^t)`, each positive where `ρ` is above five.
+fn rectifier(beta: f64, step: f64, l: usize) -> (Wide, Wide) {
+    let w = Wide::of;
+    let power = power_of(beta, step, l);
+    let rest = w(1.0).plus(&power, true, l);
+    let shortfall = w(2.0 * step)
+        .times(&w(1.0).plus(&w(beta), true, l), l)
+        .times(&power, l);
+    // `a β + b` for a positive `b`, or less `-b`.
+    let line = |a: f64, b: f64| w(beta).times(&w(a), l).plus(&w(b.abs()), b < 0.0, l);
+    let (count, square, sum) = (line(5.0, -3.0), line(3.0, -1.0), line(1.0, 1.0));
+    let less = |c: &Wide| c.times(&rest, l).plus(&shortfall, true, l);
+    let above = less(&count).times(&less(&square), l).times(&sum, l);
+    let below = count
+        .times(&square, l)
+        .times(&less(&sum), l)
+        .times(&rest, l);
+    (above, below)
+}
+
+/// Whether RAdam's second moment has more than five effective samples at
+/// step `t`: `ρ = ρ∞ - 2 t β^t / (1 - β^t)` above five, for `ρ∞ = 2 / (1 -
+/// β) - 1`, told exactly. `ρ - 5` has the sign of
+///
+/// ```text
+/// (6β - 4)(1 - β^t) - 2t(1 - β)β^t = (6β + 4β^t + 2tβ^(t+1)) - (4 + 6β^(t+1) + 2tβ^t)
+/// ```
+///
+/// each side taken to more limbs until their gap passes what the limbs may
+/// lack -- some 2^-(64 l - 72) of the larger -- and exactly once they would
+/// hold every digit, where a gap of zero is a `ρ` of five, not above it.
+/// Never for a `β` of at most 2/3, whose `ρ∞` is at most five; off the betas
+/// and steps RAdam takes, the plain float64 formula's.
+pub(crate) fn rectified(beta: f64, step: f64) -> bool {
+    if !((0.0..1.0).contains(&beta) && step >= 1.0 && step.is_finite()) {
+        let power = beta.powf(step);
+        return 2.0 / (1.0 - beta) - 1.0 - 2.0 * step * power / (1.0 - power) > 5.0;
+    }
+    if beta <= 0.666 {
+        return false;
+    }
+    let digits = depth(beta) * (step + 1.0) + 192.0;
+    let mut l = 2;
+    loop {
+        let exact = 64.0 * l as f64 >= digits;
+        let at = if exact { ALL } else { l };
+        let w = Wide::of;
+        let power = power_of(beta, step, at);
+        let next = power.times(&w(beta), at);
+        let (six, twice) = (w(beta).times(&w(6.0), at), w(2.0 * step));
+        let above =
+            six.plus(&power.times(&w(4.0), at), false, at)
+                .plus(&next.times(&twice, at), false, at);
+        let below = w(4.0).plus(&next.times(&w(6.0), at), false, at).plus(
+            &power.times(&twice, at),
+            false,
+            at,
+        );
+        if exact {
+            return above.exceeds(&below);
+        }
+        let (larger, smaller) = if above.exceeds(&below) {
+            (&above, &below)
+        } else {
+            (&below, &above)
+        };
+        let gap = larger.plus(smaller, true, at);
+        // Past 2^12 limbs, which no float `β` near its crossing needs, the
+        // sides as they stand.
+        if gap.top() > larger.top() + 10 - 64 * (l as i64 - 1) || l >= 1 << 12 {
+            return above.exceeds(&below);
+        }
+        l *= 2;
+    }
 }
 
 impl Scale {
@@ -54,6 +163,9 @@ impl Scale {
             Scale::One => true,
             Scale::Bias(beta, step) => (0.0..1.0).contains(&beta) && step >= 1.0,
             Scale::Decay(steps, rate) => steps >= 0.0 && rate >= 0.0 && (steps * rate).is_finite(),
+            Scale::Rectified(first, beta, step) => {
+                (0.0..1.0).contains(&first) && step >= 1.0 && rectified(beta, step)
+            }
         }
     }
 
@@ -80,6 +192,7 @@ impl Scale {
             Scale::Decay(steps, rate) => {
                 one.div::<false>(one.add(Pair(steps, 0.0).mul::<false>(Pair(rate, 0.0))))
             }
+            Scale::Rectified(..) => pair_of(&self.wide(2), false),
         }
     }
 
@@ -88,34 +201,25 @@ impl Scale {
     fn below(self, l: usize) -> Wide {
         match self {
             Scale::One | Scale::Bias(0.0, _) => Wide::of(1.0),
-            Scale::Bias(beta, step) => {
-                let mut power = Wide::of(1.0);
-                let (mut base, mut t) = (Wide::of(beta), step as u64);
-                while t > 0 {
-                    if t & 1 == 1 {
-                        power = power.times(&base, l);
-                    }
-                    t >>= 1;
-                    if t > 0 {
-                        base = base.times(&base, l);
-                    }
-                }
-                Wide::of(1.0).plus(&power, true, l)
-            }
+            Scale::Bias(beta, step) => Wide::of(1.0).plus(&power_of(beta, step, l), true, l),
             Scale::Decay(steps, rate) => {
                 Wide::of(1.0).plus(&Wide::of(steps).times(&Wide::of(rate), l), false, l)
             }
+            // The rectified rate's whole part; its root is apart, as
+            // `rectifier` gives it.
+            Scale::Rectified(first, _, step) => Scale::Bias(first, step).below(l),
         }
     }
 
     /// The bits of its exact denominator, to within a few thousand: `t`
     /// times the place of `β`'s lowest bit for a bias correction, whose
-    /// `1 - β^t` has that many.
+    /// `1 - β^t` has that many, and for the rectified rate as many again
+    /// for each of the four factors of `β2^t` its root's square holds.
     fn digits(self) -> f64 {
         match self {
-            Scale::Bias(beta, step) if beta > 0.0 => {
-                let (whole, power) = whole(beta);
-                -f64::from(power + whole.trailing_zeros() as i32) * step
+            Scale::Bias(beta, step) if beta > 0.0 => depth(beta) * step,
+            Scale::Rectified(first, beta, step) => {
+                Scale::Bias(first, step).digits() + 4.0 * depth(beta) * (step + 1.0)
             }
             _ => 0.0,
         }
@@ -124,10 +228,18 @@ impl Scale {
     /// The scale to `l` limbs: `β^t` by squaring, its errors -- some `2
     /// log2(t) 2^-(64 l - 1)`, magnified by under `1 / (1 - β)` in the
     /// difference -- far below the two limbs past each level's that the
-    /// callers keep.
+    /// callers keep. The rectifier's differences (see `rectifier`) magnify
+    /// those errors by up to 2^180, for a `β2` a unit below one; three limbs
+    /// more hold them.
     fn wide(self, l: usize) -> Wide {
         match self {
             Scale::One | Scale::Bias(0.0, _) => Wide::of(1.0),
+            Scale::Rectified(first, beta, step) => {
+                let l = l + 3;
+                let (above, below) = rectifier(beta, step, l);
+                let root = root_wide(&above.times(&reciprocal(&below, l), l), l);
+                root.times(&Scale::Bias(first, step).wide(l), l)
+            }
             _ => reciprocal(&self.below(l), l),
         }
     }
@@ -413,13 +525,16 @@ fn exact_step(
 
 /// A step's parts in exact whole numbers, against which its total is
 /// compared with a point: `P = |s (n + w x)|`, whether the step is below
-/// zero, `D = d - e^2`, `ε`, and the scales' denominators `B1` and `B2`.
+/// zero, `D = d - e^2`, `ε`, the scales' denominators `B1` and `B2` -- for
+/// RAdam's rectified rate, `1 - β1^t` -- and that rate's root `sqrt(U / V)`
+/// as `U` and `V`.
 struct Exactly {
     size: Wide,
     negative: bool,
     inside: Wide,
     eps: Wide,
     below: (Wide, Wide),
+    rate: Option<(Wide, Wide)>,
     root: bool,
 }
 
@@ -434,6 +549,10 @@ impl Exactly {
             inside,
             eps: Wide::of(step.eps),
             below: (first.below(ALL), second.below(ALL)),
+            rate: match first {
+                Scale::Rectified(_, beta, t) => Some(rectifier(beta, t, ALL)),
+                _ => None,
+            },
             root: step.root,
         }
     }
@@ -444,7 +563,12 @@ impl Exactly {
     /// differs from `σ`, and otherwise `σ (|T| - Q)`, whose sign is that of
     /// `C r - X` for `C = |T| B1` and `X = P - ε C` -- for a root, above zero
     /// where `X` is, and otherwise that of `D C^2 - X^2 B2`; without one,
-    /// that of `C (D + ε B2) - P B2`.
+    /// that of `C (D + ε B2) - P B2`. With the rectified rate's root `sqrt(U
+    /// / V)` beside `P` it is the sign of `C (r + ε) - P sqrt(U / V)`, and so
+    /// of the difference of their squares: for a root, `K - J` with `K = 2ε
+    /// C^2 V B2 r` and `J = P^2 U B2 - C^2 V (D + ε^2 B2)`, above zero where
+    /// `J` is below it and otherwise that of `K^2 - J^2`; without one, that
+    /// of `C^2 V (D + ε B2)^2 - P^2 U B2^2`.
     fn against(&self, terms: &[Term], point: &[([f64; 4], i32)]) -> Ordering {
         let parts: Vec<_> = (terms.iter().map(|&[a, b, c]| ([a, b, c, 1.0], 0)))
             .chain(point.iter().map(|&([a, b, c, f], at)| ([-a, b, c, f], at)))
@@ -468,7 +592,30 @@ impl Exactly {
         }
         let (first, second) = &self.below;
         let c = gap.times(first, ALL);
-        let order = if self.root {
+        let order = if let Some((u, v)) = &self.rate {
+            let times = |a: &Wide, b: &Wide| a.times(b, ALL);
+            let (cc, pp) = (times(&c, &c), times(&self.size, &self.size));
+            if self.root {
+                let eps = times(&self.eps, &self.eps);
+                let have = times(&times(&pp, u), second);
+                let scaled = self.inside.plus(&times(&eps, second), false, ALL);
+                let lose = times(&times(&cc, v), &scaled);
+                if lose.exceeds(&have) {
+                    Ordering::Greater
+                } else {
+                    let j = have.plus(&lose, true, ALL);
+                    let k = times(&times(&times(&cc, &cc), &times(v, v)), second);
+                    let k = times(&times(&k, &self.inside), &times(&eps, &Wide::of(4.0)));
+                    compare(&k, &times(&j, &j))
+                }
+            } else {
+                let scaled = self.inside.plus(&times(&self.eps, second), false, ALL);
+                compare(
+                    &times(&times(&cc, v), &times(&scaled, &scaled)),
+                    &times(&times(&pp, u), &times(second, second)),
+                )
+            }
+        } else if self.root {
             let reach = self.eps.times(&c, ALL);
             if reach.exceeds(&self.size) {
                 Ordering::Greater
@@ -560,5 +707,87 @@ fn compare(a: &Wide, b: &Wide) -> Ordering {
         Ordering::Less
     } else {
         Ordering::Equal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exact comparison puts the step's total below a point just above
+    /// it and above one just below it, the total taken to six limbs, for
+    /// every kind of scale: `0.3 - s c1 n / (r + ε)`, its parts far from
+    /// cancelling.
+    #[test]
+    fn exact_comparisons_agree_with_the_digits() {
+        let steps = [
+            (
+                1e-3,
+                1e-8,
+                true,
+                (Scale::Bias(0.9, 7.0), Scale::Bias(0.999, 7.0)),
+            ),
+            (
+                1e-3,
+                1e-8,
+                true,
+                (Scale::Rectified(0.9, 0.999, 9.0), Scale::Bias(0.999, 9.0)),
+            ),
+            (
+                2e-3,
+                0.0,
+                true,
+                (Scale::Rectified(0.0, 0.7, 12.0), Scale::Bias(0.7, 12.0)),
+            ),
+            (0.1, 1e-2, false, (Scale::Bias(0.8, 3.0), Scale::One)),
+            (-1e-2, 1e-8, true, (Scale::One, Scale::One)),
+            (1e-2, 1e-10, true, (Scale::Decay(4.0, 0.1), Scale::One)),
+        ];
+        let (n, d, l) = (0.0123, 4.5e-4, 6);
+        for (factor, eps, root, scales) in steps {
+            let step = AdaptiveStep::new(factor, eps, root, scales);
+            let (first, second) = scales;
+            let scaled = Wide::of(d).times(&second.wide(l), l);
+            let below = if root { root_wide(&scaled, l) } else { scaled };
+            let below = below.plus(&Wide::of(eps), false, l);
+            let size = Wide::of(n)
+                .times(&Wide::of(factor.abs()), l)
+                .times(&first.wide(l), l)
+                .times(&reciprocal(&below, l), l);
+            let Pair(high, low) = pair_of(&size, false);
+            let sign = factor.signum();
+            let exactly = Exactly::of((n, 0.0, 0.0), (d, 0.0), &step);
+            let terms = [[1.0, 0.3, 1.0]];
+            for (side, want) in [(1.0, Ordering::Less), (-1.0, Ordering::Greater)] {
+                let point = [
+                    ([0.3, 1.0, 1.0, 1.0], 0),
+                    ([-sign * high, 1.0, 1.0, 1.0], 0),
+                    ([-sign * low, 1.0, 1.0, 1.0], 0),
+                    ([side, 1.0, 1.0, 1.0], -100),
+                ];
+                assert_eq!(
+                    exactly.against(&terms, &point),
+                    want,
+                    "{factor} {eps} {root} {side} {high} {low}"
+                );
+            }
+        }
+    }
+
+    /// RAdam's second moment passes five effective samples where the exact
+    /// `ρ` does: at the sixth step for `β2 = 0.999`, the tenth for `0.7`, and
+    /// the sixth for a `β2` a unit below one, whose fifth `ρ` lies a few
+    /// units in the last place below five; never at or below `β2 = 2/3`.
+    #[test]
+    fn rectification_starts_where_the_exact_rho_passes_five() {
+        for (beta, first) in [(0.999, 6.0), (0.7, 10.0), (1.0 - 2f64.powi(-52), 6.0)] {
+            assert!(!rectified(beta, first - 1.0), "{beta}");
+            assert!(rectified(beta, first), "{beta}");
+            assert!(rectified(beta, first + 1000.0), "{beta}");
+        }
+        for t in [1.0, 10.0, 1e6] {
+            assert!(!rectified(2.0 / 3.0, t));
+            assert!(!rectified(0.5, t));
+        }
     }
 }
