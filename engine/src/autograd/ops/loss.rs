@@ -884,7 +884,7 @@ pub struct FocalLossBackward {
     pub gamma: f64,
     pub reduction: String,
     /// The logits, from which the backward forms each row's probabilities
-    /// again in float64; see [`crate::ops::loss::focal_pass`].
+    /// again; see [`crate::ops::loss::focal_values`].
     pub logits: Tensor,
     pub targets: Tensor,
 }
@@ -902,7 +902,7 @@ impl GradientFunction for FocalLossBackward {
         // count.
         let classes = self.predictions_shape.last().copied().unwrap_or(1).max(1);
         let samples = self.predictions_shape.iter().product::<usize>() / classes;
-        let mut up: Vec<f64> = match grad_output.dtype() {
+        let up: Vec<f64> = match grad_output.dtype() {
             DataType::Float32 => grad_output
                 .contiguous()?
                 .data()
@@ -921,16 +921,20 @@ impl GradientFunction for FocalLossBackward {
                 ));
             }
         };
-        if self.reduction == "mean" && up.len() == 1 {
-            up[0] /= samples.max(1) as f64;
-        }
+        // The mean's count is the values' divisor, so that each is rounded
+        // once rather than after a quotient rounded already.
+        let divisor = match self.reduction.as_str() {
+            "mean" if up.len() == 1 => samples.max(1) as f64,
+            _ => 1.0,
+        };
         let params = (self.alpha, self.gamma);
+        let (logits, targets) = (&self.logits, &self.targets);
         if self.input_requires_grad[1] {
-            let grad = focal_values(&self.logits, &self.targets, params, &up, Focal::Targets)?;
+            let grad = focal_values(logits, targets, params, &up, divisor, Focal::Targets)?;
             accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
         }
         if self.input_requires_grad[0] {
-            let grad = focal_values(&self.logits, &self.targets, params, &up, Focal::Logits)?;
+            let grad = focal_values(logits, targets, params, &up, divisor, Focal::Logits)?;
             accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
         }
         Ok(gradients)

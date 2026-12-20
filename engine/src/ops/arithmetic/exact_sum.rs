@@ -73,6 +73,10 @@ pub(crate) use self::entropy::{
     Mass, Reduce, Rounding, Smoothing, Wides, entropy_losses, entropy_slopes,
 };
 
+#[path = "exact_focal.rs"]
+mod focal;
+pub(crate) use self::focal::{Focal, focal_values};
+
 #[path = "exact_huber.rs"]
 mod huber;
 pub(crate) use self::huber::{Huber, huber_terms, huber_total};
@@ -1181,21 +1185,6 @@ impl std::ops::Add for BinTotal {
 /// for no values.
 pub(crate) fn mean_to<I: Element, T: Output>(values: &[I]) -> T {
     Reduction::Mean.of_values(values, true)
-}
-
-/// The value nearest the exact sum of `values` over `count`, a mean over a
-/// count of the caller's: the batch a `batchmean` divides by rather than the
-/// values. Over a count of zero, what the sum over zero is.
-pub(crate) fn sum_over_to<I: Element, T: Output>(values: &[I], count: usize) -> T {
-    if count == values.len() {
-        return mean_to(values);
-    }
-    if count == 0 {
-        return T::narrow(sum_to::<I, f64>(values) / 0.0);
-    }
-    carried_with(values, true)
-        .divided(count)
-        .unwrap_or_else(|| sum_over(values, count as u64))
 }
 
 /// [`sum_to`] for float64.

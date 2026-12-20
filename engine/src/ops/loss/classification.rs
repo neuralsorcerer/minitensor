@@ -26,69 +26,6 @@ where
     Ok(())
 }
 
-/// Sum all elements in a tensor to produce a scalar.
-///
-/// Through the whole-tensor `sum`'s own kernels: vectorised, folded pairwise
-/// across 8192-element chunks, and so the same number `sum()` gives. Summed
-/// here one element after another below the parallel threshold, it was a
-/// chain of dependent adds -- 35us of a 50us `mse_loss` over 32K float32
-/// values -- whose error grew with the length rather than its logarithm.
-pub(crate) fn sum_all_elements(tensor: &Tensor) -> Result<Tensor> {
-    let mut output_data = TensorData::zeros_on_device(1, tensor.dtype(), tensor.device());
-    match tensor.dtype() {
-        DataType::Float32 => crate::ops::reduction::sum_all_f32(tensor, &mut output_data)?,
-        DataType::Float64 => crate::ops::reduction::sum_all_f64(tensor, &mut output_data)?,
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "Sum only supported for floating point tensors",
-            ));
-        }
-    }
-
-    // Reduced losses are 0-dim scalars; a shape-[1] result breaks float(loss).
-    Ok(Tensor::new(
-        Arc::new(output_data),
-        Shape::scalar(),
-        tensor.dtype(),
-        tensor.device(),
-        tensor.requires_grad(),
-    ))
-}
-
-/// The sum of a tensor's values over `count`, as a 0-d tensor: the exact
-/// sum over the count rounded once to the tensor's dtype, the count itself
-/// exact however large. A loss's mean and `batchmean`.
-pub(crate) fn mean_over(tensor: &Tensor, count: f64) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::sum_over_to;
-    let values = tensor.contiguous()?;
-    let count = count as usize;
-    let missing = || MinitensorError::internal_error("Failed to get a float slice");
-    let output_data = match values.dtype() {
-        DataType::Float32 => {
-            let data = values.data().as_f32_slice().ok_or_else(missing)?;
-            let mean = sum_over_to::<f32, f32>(data, count);
-            TensorData::from_vec::<f32>(vec![mean], DataType::Float32, values.device())
-        }
-        DataType::Float64 => {
-            let data = values.data().as_f64_slice().ok_or_else(missing)?;
-            let mean = sum_over_to::<f64, f64>(data, count);
-            TensorData::from_vec::<f64>(vec![mean], DataType::Float64, values.device())
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "A mean is only taken of floating point tensors",
-            ));
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(output_data),
-        Shape::scalar(),
-        tensor.dtype(),
-        tensor.device(),
-        tensor.requires_grad(),
-    ))
-}
-
 /// Binary cross entropy from logits, `w` the positive weight (one without
 /// it):
 ///

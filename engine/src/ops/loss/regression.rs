@@ -9,7 +9,6 @@ use crate::autograd::with_grad_fn;
 use std::borrow::Cow;
 
 use crate::ops::arithmetic::exact_sum::Slope;
-use crate::ops::map::par_out_chunks_gated;
 use crate::{
     autograd::{
         BCELossBackward, BCEWithLogitsLossBackward, CrossEntropyLossBackward, FocalLossBackward,
@@ -17,10 +16,7 @@ use crate::{
     },
     error::{MinitensorError, Result},
     ops::{
-        activation::{
-            CarriedSum, ShiftedExp, abs as activation_abs, infinite_slice_parts, less_offset,
-            log1p_of_rest,
-        },
+        activation::abs as activation_abs,
         arithmetic::sub,
         reduction::{mean, sum},
     },
@@ -1281,8 +1277,9 @@ pub fn kl_div_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
 /// Computes the focal loss, which is a modified cross entropy loss:
 /// FL = -α * (1 - p_t)^γ * log(p_t)
 /// where p_t is the predicted probability for the true class, summed over the
-/// classes against a distribution target. Taken from the logits in float64 and
-/// rounded once per sample; see [`focal_pass`].
+/// classes against a distribution target. Each value -- a sample's loss, or
+/// their sum or mean -- is the one of the logits' dtype nearest the exact one;
+/// see [`focal_values`].
 ///
 /// # Arguments
 /// * `predictions` - Model predictions (logits) tensor
@@ -1323,18 +1320,22 @@ pub fn focal_loss(
         let _guard = NoGradGuard::new();
         // One value per sample, the sum over its classes, as for
         // cross_entropy: `"none"` returns them, and `"mean"` averages over
-        // samples. Returning the per-class terms instead made
-        // `focal_loss(.., "none").mean()` a `1 / num_classes` of
-        // `focal_loss(.., "mean")`.
-        let per_sample = focal_values(
-            predictions,
-            &targets_one_hot,
-            (alpha, gamma),
-            &[1.0],
-            Focal::Loss,
-        )?;
-        let n = per_sample.numel() as f64;
-        reduce_detached(per_sample, reduction, n, None)?
+        // samples -- each reduction the value nearest its exact one, not a
+        // sum or a mean of values rounded already. Returning the per-class
+        // terms instead made `focal_loss(.., "none").mean()` a
+        // `1 / num_classes` of `focal_loss(.., "mean")`.
+        let dims = predictions.shape().dims();
+        let samples = dims[..dims.len().saturating_sub(1)]
+            .iter()
+            .product::<usize>();
+        let (what, divisor) = match reduction {
+            "none" => (Focal::Rows, 1.0),
+            "sum" => (Focal::Total, 1.0),
+            "mean" => (Focal::Total, samples as f64),
+            _ => return Err(invalid_reduction(reduction, false)),
+        };
+        let params = (alpha, gamma);
+        focal_values(predictions, &targets_one_hot, params, &[1.0], divisor, what)?
     };
 
     // Set up gradient function if needed
@@ -1826,40 +1827,6 @@ fn integer_parts(tensor: &Tensor) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
     Ok((highs, Some(lows)))
 }
 
-/// Applies a loss's `reduction`, on data the caller has already detached.
-///
-/// Every loss in this file did this itself, nine times over, and mostly
-/// identically: sum, divide, or hand the per-element values back. What differs
-/// is only the denominator `mean` divides by -- the element count for most,
-/// the sample count for `cross_entropy` and `focal`, the batch for `kl_div`'s
-/// `batchmean` -- so that is what the caller supplies. The message when the
-/// mode is none of them was the most-copied line of the nine.
-///
-/// The detached form is deliberate: these losses run their forward with
-/// autograd off and attach one hand-written node afterwards (see
-/// [`manual_backward_needed`]). [`reduce_loss`] is the differentiable
-/// counterpart, for the losses that let autograd record the whole computation.
-pub(crate) fn reduce_detached(
-    values: Tensor,
-    reduction: &str,
-    mean_denominator: f64,
-    batchmean_denominator: Option<f64>,
-) -> Result<Tensor> {
-    match reduction {
-        "mean" => mean_over(&values, mean_denominator),
-        "batchmean" if batchmean_denominator.is_some() => mean_over(
-            &values,
-            batchmean_denominator.expect("checked by the guard"),
-        ),
-        "sum" => sum_all_elements(&values),
-        "none" => Ok(values),
-        _ => Err(invalid_reduction(
-            reduction,
-            batchmean_denominator.is_some(),
-        )),
-    }
-}
-
 /// Refuse a NaN or infinite loss hyperparameter.
 ///
 /// Neither is a setting: a NaN margin or eps made every loss NaN, and an
@@ -1899,33 +1866,30 @@ pub fn check_smooth_l1_beta(beta: f64) -> Result<()> {
     )))
 }
 
-/// What [`focal_pass`] gives.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Focal {
-    /// Each sample's loss.
-    Loss,
-    /// The loss's gradient in each logit.
-    Logits,
-    /// Its gradient in each target.
-    Targets,
-}
+pub(crate) use crate::ops::arithmetic::exact_sum::Focal;
 
-/// [`focal_pass`] over tensors: `logits` and `targets` of one shape and dtype,
-/// the classes along the last axis, and `up` one value for every sample or one
-/// for each.
+/// Focal loss over tensors: `logits` and `targets` of one shape and dtype,
+/// the classes along the last axis, `up` one incoming gradient for every
+/// sample or one for each, and `divisor` what the values are over -- the
+/// samples' count for a mean, and otherwise one. Each value is the one of
+/// the logits' dtype nearest the exact one; see
+/// [`crate::ops::arithmetic::exact_sum::focal_values`].
 pub(crate) fn focal_values(
     logits: &Tensor,
     targets: &Tensor,
     params: (f64, f64),
     up: &[f64],
+    divisor: f64,
     what: Focal,
 ) -> Result<Tensor> {
+    use crate::ops::arithmetic::exact_sum::{Rounding, Wides, focal_values as exact};
     let (logits, targets) = (logits.contiguous()?, targets.contiguous()?);
     let dims = logits.shape().dims();
-    let classes = dims.last().copied().unwrap_or(1);
-    let samples = dims[..dims.len().saturating_sub(1)]
-        .iter()
-        .product::<usize>();
+    let (leading, classes) = dims.split_at(dims.len().saturating_sub(1));
+    let (samples, classes) = (
+        leading.iter().product::<usize>(),
+        classes.first().copied().unwrap_or(1),
+    );
     if up.len() != 1 && up.len() != samples {
         return Err(MinitensorError::internal_error(format!(
             "focal_loss: {} incoming gradients for {samples} samples",
@@ -1933,22 +1897,30 @@ pub(crate) fn focal_values(
         )));
     }
     let shape = match what {
-        Focal::Loss => Shape::new(dims[..dims.len().saturating_sub(1)].to_vec()),
-        _ => logits.shape().clone(),
+        Focal::Rows => Shape::new(leading.to_vec()),
+        Focal::Total => Shape::new(Vec::new()),
+        Focal::Logits | Focal::Targets => logits.shape().clone(),
     };
-    macro_rules! run {
-        ($ty:ty, $slice:ident) => {{
-            let missing =
-                || MinitensorError::internal_error("focal_loss operands are not one dtype");
-            let z = logits.data().$slice().ok_or_else(missing)?;
-            let t = targets.data().$slice().ok_or_else(missing)?;
-            let out = focal_pass(z, t, (samples, classes), params, up, what);
-            TensorData::from_vec::<$ty>(out, logits.dtype(), logits.device())
-        }};
-    }
+    let missing = || MinitensorError::internal_error("focal_loss operands are not one dtype");
+    let shape_of = (samples, classes);
     let data = match logits.dtype() {
-        DataType::Float32 => run!(f32, as_f32_slice),
-        DataType::Float64 => run!(f64, as_f64_slice),
+        DataType::Float32 => {
+            let z = logits.data().as_f32_slice().ok_or_else(missing)?;
+            let t = targets.data().as_f32_slice().ok_or_else(missing)?;
+            let wides = (Wides::Single(z), Wides::Single(t));
+            let rounding = Rounding::of::<f32>();
+            let out = exact(wides, shape_of, params, up, divisor, what, &rounding);
+            let out = out.into_iter().map(|value| value as f32).collect();
+            TensorData::from_vec::<f32>(out, logits.dtype(), logits.device())
+        }
+        DataType::Float64 => {
+            let z = logits.data().as_f64_slice().ok_or_else(missing)?;
+            let t = targets.data().as_f64_slice().ok_or_else(missing)?;
+            let wides = (Wides::Double(z), Wides::Double(t));
+            let rounding = Rounding::of::<f64>();
+            let out = exact(wides, shape_of, params, up, divisor, what, &rounding);
+            TensorData::from_vec::<f64>(out, logits.dtype(), logits.device())
+        }
         _ => {
             return Err(MinitensorError::invalid_operation(
                 "focal_loss requires floating point tensors",
@@ -1962,213 +1934,6 @@ pub(crate) fn focal_values(
         logits.device(),
         false,
     ))
-}
-
-/// Focal loss over rows of `classes` logits `z` against targets `t` of the
-/// same shape, in float64 from the logits and rounded once into their dtype:
-/// each row's loss `alpha sum_c t_c (1 - p_c)^gamma (-ln p_c)`, or its
-/// gradient in each logit or each target, times the row's incoming gradient.
-///
-/// A row's `p`, `1 - p` and `ln p` come from [`FocalRow`], and none of them
-/// is a probability near one taken from one, as `1 - exp(log_softmax(z))` was:
-/// in a confident row it was all rounding -- zero in float32 once `1 - p` was
-/// under `2^-25` -- and the loss and its gradient with it, 1.7e7 ulps out in
-/// float32 and 3e13 in float64. The gradient in the logits is
-/// `alpha (u_c (1 - p_c) - p_c sum_{k != c} u_k)` for
-/// `u_k = t_k p_k f'(p_k) = -t_k (1 - p_k)^gamma (1 + gamma p_k (-ln p_k) / (1 - p_k))`,
-/// whose parts have one sign, with the largest `u`'s rest of the sum the sum
-/// of the rest: for a one-hot target a product at every class, and for a soft
-/// one two terms that cancel only where they meet. As `u - p sum u` the
-/// target's own class took `p u` from `u`, and as tensor ops in the logits'
-/// dtype each step rounded.
-pub(crate) fn focal_pass<T: ShiftedExp + Send + Sync>(
-    z: &[T],
-    t: &[T],
-    (rows, classes): (usize, usize),
-    (alpha, gamma): (f64, f64),
-    up: &[f64],
-    what: Focal,
-) -> Vec<T> {
-    let width = if what == Focal::Loss { 1 } else { classes };
-    let mut out = vec![T::zero(); rows * width];
-    if classes == 0 {
-        // No classes: each row's loss is an empty sum, and there is nothing
-        // to differentiate.
-        return out;
-    }
-    // Enough rows to a task that one is worth handing out, and the split
-    // gated on the exponentials every row takes, whatever it writes.
-    let batch = 512usize.div_ceil(classes);
-    let gate = T::SPLIT_THRESHOLD.div_ceil(classes / width);
-    par_out_chunks_gated(&mut out, batch * width, gate, &|start, o| {
-        let mut terms = vec![0.0f64; classes];
-        let mut mass: Vec<(usize, f64)> = Vec::new();
-        for (i, o) in o.chunks_mut(width).enumerate() {
-            let row = start / width + i;
-            let span = row * classes..(row + 1) * classes;
-            let (z, t) = (&z[span.clone()], &t[span]);
-            let s = FocalRow::new(z, &mut terms);
-            let terms = &terms;
-            let up = up[if up.len() == 1 { 0 } else { row }];
-            let ln_p = |k: usize| s.ln_p(terms, z[k], k);
-            match what {
-                Focal::Loss => {
-                    // A class without target mass adds nothing, though its
-                    // `-ln p` may be infinite, and is not formed.
-                    let mut sum = CarriedSum::default();
-                    for (k, &tk) in t.iter().enumerate() {
-                        let tk = tk.wide();
-                        if tk != 0.0 {
-                            sum.add(tk * s.q(terms, k).powf(gamma) * -ln_p(k));
-                        }
-                    }
-                    // A NaN row is NaN, whatever its targets.
-                    let loss = if s.top_q.is_nan() {
-                        f64::NAN
-                    } else {
-                        sum.value()
-                    };
-                    o[0] = T::narrow(alpha * loss * up);
-                }
-                Focal::Targets => {
-                    for (k, o) in o.iter_mut().enumerate() {
-                        let slope = s.q(terms, k).powf(gamma) * -ln_p(k);
-                        *o = T::narrow(alpha * slope * up);
-                    }
-                }
-                Focal::Logits => {
-                    // The classes with target mass and their `u`; every other
-                    // class's `u` is zero.
-                    mass.clear();
-                    mass.extend((0..classes).filter(|&k| t[k].wide() != 0.0).map(|k| {
-                        let (p, q) = (s.p(terms, k), s.q(terms, k));
-                        // `gamma p (-ln p) / (1 - p)`, zero at the ends, where
-                        // it tends to zero or the direct form is `0 * inf`.
-                        let bent = if gamma == 0.0 || !(p > 0.0 && q > 0.0) {
-                            0.0
-                        } else {
-                            gamma * p * (-ln_p(k) / q)
-                        };
-                        (k, -t[k].wide() * q.powf(gamma) * (1.0 + bent))
-                    }));
-                    let big = (1..mass.len()).fold(0, |m, i| {
-                        if mass[i].1.abs() > mass[m].1.abs() {
-                            i
-                        } else {
-                            m
-                        }
-                    });
-                    let (mut total, mut rest) = (CarriedSum::default(), CarriedSum::default());
-                    for (i, &(_, u)) in mass.iter().enumerate() {
-                        total.add(u);
-                        if i != big {
-                            rest.add(u);
-                        }
-                    }
-                    let (total, rest) = (total.value(), rest.value());
-                    // A class without target mass: `-alpha p sum(u)`, its term
-                    // times one factor for the row.
-                    let scale = -(alpha * total * up) / s.total;
-                    for (o, &term) in o.iter_mut().zip(terms) {
-                        *o = T::narrow(scale * term);
-                    }
-                    for (i, &(k, u)) in mass.iter().enumerate() {
-                        let others = if i == big { rest } else { total - u };
-                        let slope = u * s.q(terms, k) - s.p(terms, k) * others;
-                        o[k] = T::narrow(alpha * slope * up);
-                    }
-                }
-            }
-        }
-    });
-    out
-}
-
-/// One row of focal loss's softmax, in float64 from its logits: its terms
-/// `exp(z - top)` of the exact differences, and what makes each class's
-/// probability `p`, its complement `1 - p` and its logarithm of them, a class
-/// at a time -- the likeliest class's `1 - p` as the sum of the others' terms
-/// over the total, and `ln p = (z - top) - log1p(rest)` as `log_softmax` takes
-/// it.
-struct FocalRow {
-    top: usize,
-    peak: f64,
-    total: f64,
-    /// The likeliest class's `1 - p`, and NaN for a NaN row.
-    top_q: f64,
-    /// `log1p` of the others' terms, which comes off each `z - top`.
-    offset: f64,
-    /// Whether the row's maximum is infinite, where the terms are `softmax`'s
-    /// limits themselves.
-    limit: bool,
-}
-
-impl FocalRow {
-    fn new<T: ShiftedExp>(z: &[T], terms: &mut [f64]) -> Self {
-        let top = (1..z.len()).fold(0, |m, k| if z[k] > z[m] { k } else { m });
-        let peak = z[top];
-        if peak.is_infinite() {
-            // The `+inf`s share all of the mass, a row of `-inf` has none,
-            // and a NaN makes the row NaN.
-            let (infinities, nan) = infinite_slice_parts(z.iter().copied());
-            let share = if nan {
-                f64::NAN
-            } else {
-                (infinities as f64).recip()
-            };
-            for (term, &v) in terms.iter_mut().zip(z) {
-                *term = if nan || v == T::infinity() {
-                    share
-                } else {
-                    0.0
-                };
-            }
-            return Self {
-                top,
-                peak: peak.wide(),
-                total: 1.0,
-                top_q: 1.0 - terms[top],
-                offset: 0.0,
-                limit: true,
-            };
-        }
-        T::exp_shifted_into(z, peak, terms);
-        terms[top] = 0.0;
-        let rest = T::total(terms);
-        terms[top] = 1.0;
-        let total = 1.0 + rest;
-        Self {
-            top,
-            peak: peak.wide(),
-            total,
-            top_q: rest / total,
-            offset: log1p_of_rest(rest),
-            limit: false,
-        }
-    }
-
-    #[inline(always)]
-    fn p(&self, terms: &[f64], k: usize) -> f64 {
-        terms[k] / self.total
-    }
-
-    #[inline(always)]
-    fn q(&self, terms: &[f64], k: usize) -> f64 {
-        if k == self.top {
-            self.top_q
-        } else {
-            1.0 - self.p(terms, k)
-        }
-    }
-
-    #[inline(always)]
-    fn ln_p<T: ShiftedExp>(&self, terms: &[f64], z: T, k: usize) -> f64 {
-        if self.limit {
-            self.p(terms, k).ln()
-        } else {
-            less_offset(z.wide(), self.peak, self.offset)
-        }
-    }
 }
 
 /// Refuse focal loss settings outside their range: `alpha` in `(0, 1]` and
@@ -2222,8 +1987,8 @@ pub fn check_reduction(reduction: &str, batchmean: bool) -> Result<()> {
 
 /// The one message for a reduction mode a loss does not recognise. Shared so
 /// the wording cannot drift between the losses that reduce here and `ctc_loss`,
-/// which validates its mode up front instead (its own reduction is
-/// length-normalised per sample, so it cannot use [`reduce_detached`]).
+/// which validates its mode up front as well (its own reduction is
+/// length-normalised per sample).
 pub(crate) fn invalid_reduction(reduction: &str, batchmean: bool) -> MinitensorError {
     let modes = if batchmean {
         "'mean', 'batchmean', 'sum', or 'none'"

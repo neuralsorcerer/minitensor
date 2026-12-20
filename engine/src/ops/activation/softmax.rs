@@ -197,18 +197,6 @@ pub(crate) fn exp_difference(v: f64, m: f64) -> f64 {
     }
 }
 
-/// `(v - m) - offset`, a log-probability, of the exact values: both
-/// differences as two-sums' pairs and their tails added to the one rounding.
-/// Rounded in turn they put two roundings on a log-probability near zero --
-/// the maximum's, where `v - m` is nothing and the offset is all of it.
-#[inline(always)]
-pub(crate) fn less_offset(v: f64, m: f64, offset: f64) -> f64 {
-    let (d, e) = two_sum(v, -m);
-    let (s, t) = two_sum(d, -offset);
-    let tail = t + e;
-    if tail.is_finite() { s + tail } else { s }
-}
-
 pub(crate) fn logaddexp_f32(
     lhs: &Tensor,
     rhs: &Tensor,
@@ -523,26 +511,6 @@ pub(crate) fn lone_share<T: Float>(v: T, log: bool) -> T {
     } else {
         T::one()
     }
-}
-
-/// How many entries of a slice are `+inf`, and whether it holds a NaN.
-///
-/// A slice whose maximum is `+inf` has no shift that makes its exponentials
-/// finite: `inf - inf` is NaN, and the whole slice came back NaN. Its softmax
-/// is the limit instead -- see [`infinite_slice_value`]. A slice whose maximum
-/// is `-inf` has no total, and is settled the same way.
-#[inline]
-pub(crate) fn infinite_slice_parts<T: Float>(values: impl Iterator<Item = T>) -> (usize, bool) {
-    let mut infinities = 0;
-    let mut nan = false;
-    for v in values {
-        if v == T::infinity() {
-            infinities += 1;
-        } else if v.is_nan() {
-            nan = true;
-        }
-    }
-    (infinities, nan)
 }
 
 /// The total of a slice's `exp(x - max)`, split for its logarithm: how many

@@ -38,11 +38,11 @@ use std::mem::MaybeUninit;
 
 /// Below this difference from a row's largest logit, its exponential is below
 /// 2^-865, and a pair holds it only to its last few bits.
-const FAR: f64 = -600.0;
+pub(super) const FAR: f64 = -600.0;
 
 /// Below this difference, the exponential is below 2^-4299: see
 /// [`exact_row`].
-const BEYOND: f64 = -2980.0;
+pub(super) const BEYOND: f64 = -2980.0;
 
 /// Each logit's slope in cross entropy against class-index targets, times
 /// `g w / count`, `g` one incoming gradient for every row or each row's own
@@ -458,9 +458,9 @@ fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
 /// what forms the values need not be built for each dtype.
 pub(crate) struct Rounding {
     carried: Settle,
-    settled: fn(Carried, Carried, i32) -> Option<f64>,
-    quotient: Quotient,
-    narrow: fn(f64) -> f64,
+    pub(super) settled: fn(Carried, Carried, i32) -> Option<f64>,
+    pub(super) quotient: Quotient,
+    pub(super) narrow: fn(f64) -> f64,
     plain: Option<fn(f64, f64) -> Option<f64>>,
 }
 
@@ -491,7 +491,7 @@ pub(crate) enum Wides<'a> {
 }
 
 impl Wides<'_> {
-    fn at(self, i: usize) -> f64 {
+    pub(super) fn at(self, i: usize) -> f64 {
         match self {
             Self::Single(values) => f64::from(values[i]),
             Self::Double(values) => values[i],
@@ -499,7 +499,7 @@ impl Wides<'_> {
     }
 
     /// Row `r` of rows `classes` long.
-    fn row(self, r: usize, classes: usize) -> Self {
+    pub(super) fn row(self, r: usize, classes: usize) -> Self {
         let span = r * classes..(r + 1) * classes;
         match self {
             Self::Single(values) => Self::Single(&values[span]),
@@ -1038,7 +1038,7 @@ fn dense_term(
 /// `softmax` takes them, only the `+inf`s with a share where the largest is
 /// one, none in a row of `-inf`, and a difference past float64's range below
 /// every other, as `f64::MIN`.
-fn scan<T: Element>(z: &[T], d: &mut Vec<(f64, f64)>) -> (f64, bool, Option<usize>) {
+pub(super) fn scan<T: Element>(z: &[T], d: &mut Vec<(f64, f64)>) -> (f64, bool, Option<usize>) {
     let (mut m, mut nan) = (f64::NEG_INFINITY, false);
     for v in z {
         let x = v.wide();
@@ -1168,7 +1168,7 @@ fn pair_log<const FMA: bool>(
 /// its difference with `shift` added, as pairs; one past `FAR` left out, and
 /// how many were.
 #[inline(always)]
-fn pair_rest<const FMA: bool>(
+pub(super) fn pair_rest<const FMA: bool>(
     d: &[(f64, f64)],
     top: Option<usize>,
     e: &mut Vec<Pair>,
@@ -2202,7 +2202,7 @@ fn exp_pair_any(x: Pair) -> Pair {
 }
 
 /// The limbs of each level of [`exact_row`] past the first.
-const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
+pub(super) const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// The slopes of a row's classes `pending` in whole numbers: at each level,
 /// its exponentials ([`term`]) with what each may lack taken off and put on,
