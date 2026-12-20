@@ -79,7 +79,9 @@ impl Scale {
     /// difference -- far below the two limbs past each level's that the
     /// callers keep.
     fn wide(self, l: usize) -> Wide {
-        let estimate = 1.0 / self.pair().0;
+        // The scale is the reciprocal of `below`, and Newton's iteration for
+        // it starts from the scale's own pair, already within 2^-96 of it.
+        let estimate = self.pair().0;
         let below = match self {
             Scale::One => return Wide::of(1.0),
             Scale::Bias(0.0, _) => return Wide::of(1.0),

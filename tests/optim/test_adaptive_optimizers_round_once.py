@@ -219,3 +219,21 @@ def test_rmsprop_steps_round_once(dtype, settings):
         settings.get("centered", False),
     )
     _agree(got, want)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("optimizer", ["Adagrad", "Adamax"])
+def test_a_step_halfway_between_floats_rounds_to_even(dtype, optimizer):
+    # With `g = 1 - eps` the step is `1 - lr g / (|g| + eps)`, which is
+    # `1 - lr + lr eps`, and `lr eps` is half a unit in the last place below
+    # one: only the exact step can settle the tie, and it settles on the even
+    # `1 - lr`.  Adagrad's rate is halved by its decay on the second step,
+    # after a zero gradient; Adamax's first moment is corrected by `1 / eps`.
+    j, k = (10, 15) if dtype == "float32" else (20, 34)
+    eps, lr = 2.0**-j, 2.0**-k
+    if optimizer == "Adagrad":
+        grads, settings = [[0.0], [1 - eps]], dict(lr=2 * lr, lr_decay=1.0, eps=eps)
+    else:
+        grads, settings = [[1 - eps]], dict(lr=lr, betas=(1 - eps, 0.999), eps=eps)
+    got = _run([1.0], grads, dtype, getattr(mt.optim, optimizer), **settings)
+    assert _same(got[-1][0], 1 - lr), (got, 1 - lr)

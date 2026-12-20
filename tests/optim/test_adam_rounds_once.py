@@ -157,3 +157,22 @@ def test_each_step_rounds_once(dtype, name):
     for step, (a, b) in enumerate(zip(got, want)):
         bad = [i for i, (x, y) in enumerate(zip(a, b)) if not _same(x, y)]
         assert not bad, (step, [(i, a[i], b[i]) for i in bad[:5]])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "optimizer, decayed", [("Adam", 0), ("AdamW", 0), ("AdamW", 1)]
+)
+def test_a_step_halfway_between_floats_rounds_to_even(dtype, optimizer, decayed):
+    # With `g = 1 - eps` the first step is `1 - lr g / (|g| + eps)`, which is
+    # `1 - lr + lr eps`, and `lr eps` is half a unit in the last place below
+    # one: only the exact step can settle the tie, through a second moment's
+    # bias correction of `1 / eps`, and it settles on the even `1 - lr`.
+    # AdamW's decay `lr wd`, a whole unit, keeps the tie and its neighbour.
+    j, k, bits = (10, 15, 24) if dtype == "float32" else (20, 34, 53)
+    eps, lr = 2.0**-j, 2.0**-k
+    settings = dict(lr=lr, betas=(0.5, 1 - eps), eps=eps, weight_decay=0.0)
+    if decayed:
+        settings["weight_decay"] = 2.0 ** (k - bits)
+    got = _run([1.0], [[1 - eps]], dtype, getattr(mt.optim, optimizer), **settings)
+    assert _same(got[0][0], 1 - lr), (got, 1 - lr)
