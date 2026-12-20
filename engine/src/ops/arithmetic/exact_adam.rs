@@ -6,11 +6,12 @@
 
 //! The adaptive optimizers' steps, rounded once.
 //!
-//! Adam, AdamW, Adamax, Adagrad and RMSprop each move a stored value by
-//! `s c1 (n + w x) / (r + ε)` beside a short sum of exact products --
-//! `p - lr λ p` for a parameter, `μ b` for RMSprop's momentum buffer -- with
-//! `r = sqrt(c2 (d - e^2))`, or `c2 d` for Adamax's infinity norm, from the
-//! stored state. Written out in the dtype, every operation rounded, a float32
+//! Adam, AdamW, Adamax, Adagrad, RMSprop, RAdam and Adadelta each move a
+//! stored value by `s c1 (n + w x) / (r + ε)` beside a short sum of exact
+//! products -- `p - lr λ p` for a parameter, `μ b` for RMSprop's momentum
+//! buffer -- with `r = sqrt(c2 (d - e^2))`, or `c2 d` for Adamax's infinity
+//! norm, from the stored state; Adadelta's `c1` is its ratio of
+//! root-mean-squares and its `r` one. Written out in the dtype, every operation rounded, a float32
 //! value taking every coefficient at float32 first, and AdamW's decay and
 //! step rounded the parameter twice. Here the step is a pair of floats, the
 //! scales `c` pairs -- Adam's bias corrections `1 / (1 - β^t)` from
@@ -19,10 +20,11 @@
 //! a bound; where the bound cannot say, it is taken in whole numbers.
 
 use super::activation::{pair_of, reciprocal};
-use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio_or, whole};
+use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio, settled_ratio_or, whole};
 use super::wide::{Wide, inverse_sqrt_wide};
 use super::{Output, Term, Total, two_sum};
 use crate::ops::arithmetic::extended::{Pair, expm1};
+use crate::ops::arithmetic::rounded_once::product_error;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 
@@ -49,6 +51,10 @@ pub(crate) enum Scale {
     /// [`rectified`]): `r^2 = (ρ - 4)(ρ - 2) ρ∞ / ((ρ∞ - 4)(ρ∞ - 2) ρ)`, for
     /// `ρ∞ = 2 / (1 - β2) - 1` and `ρ = ρ∞ - 2 t β2^t / (1 - β2^t)`.
     Rectified(f64, f64, f64),
+    /// Adadelta's ratio of root-mean-squares `sqrt((u + ε) / (v + ε))`, for
+    /// its stored averages `u` of squared steps and `v` of squared
+    /// gradients, with `u + ε` at least zero and `v + ε` above it.
+    Ratio(f64, f64, f64),
 }
 
 /// `β^t` to `l` limbs by squaring, within some `2 log2(t) 2^-(64 l - 64)` of
@@ -166,12 +172,17 @@ impl Scale {
             Scale::Rectified(first, beta, step) => {
                 (0.0..1.0).contains(&first) && step >= 1.0 && rectified(beta, step)
             }
+            Scale::Ratio(u, v, eps) => {
+                let (above, below) = (u + eps, v + eps);
+                above >= 0.0 && below > 0.0 && above.max(below) < f64::INFINITY
+            }
         }
     }
 
     /// The scale as a pair within 2^-96 of it: the bias correction's
     /// `1 - β^t = -expm1(t log β)`, which keeps its digits where `β^t` is near
-    /// one, and one past `t log β = -700`, where `β^t` lies below 2^-1000.
+    /// one, and one past `t log β = -700`, where `β^t` lies below 2^-1000;
+    /// Adadelta's ratio from its two sums, each exact as a two-sum's pair.
     fn pair(self) -> Pair {
         let one = Pair(1.0, 0.0);
         match self {
@@ -193,6 +204,17 @@ impl Scale {
                 one.div::<false>(one.add(Pair(steps, 0.0).mul::<false>(Pair(rate, 0.0))))
             }
             Scale::Rectified(..) => pair_of(&self.wide(2), false),
+            Scale::Ratio(u, v, eps) => {
+                let ((a, b), (c, d)) = (two_sum(u, eps), two_sum(v, eps));
+                let ratio = Pair(a, b).div::<false>(Pair(c, d));
+                if a == 0.0 {
+                    Pair(0.0, 0.0)
+                } else if [a, c, ratio.0].iter().all(|&v| ordinary(v)) {
+                    root(ratio)
+                } else {
+                    pair_of(&self.wide(2), false)
+                }
+            }
         }
     }
 
@@ -200,13 +222,13 @@ impl Scale {
     /// squaring, or `1 + k d` -- exactly where they hold all of its digits.
     fn below(self, l: usize) -> Wide {
         match self {
-            Scale::One | Scale::Bias(0.0, _) => Wide::of(1.0),
+            Scale::One | Scale::Bias(0.0, _) | Scale::Ratio(..) => Wide::of(1.0),
             Scale::Bias(beta, step) => Wide::of(1.0).plus(&power_of(beta, step, l), true, l),
             Scale::Decay(steps, rate) => {
                 Wide::of(1.0).plus(&Wide::of(steps).times(&Wide::of(rate), l), false, l)
             }
             // The rectified rate's whole part; its root is apart, as
-            // `rectifier` gives it.
+            // `rectifier` gives it, as Adadelta's ratio is.
             Scale::Rectified(first, _, step) => Scale::Bias(first, step).below(l),
         }
     }
@@ -240,6 +262,14 @@ impl Scale {
                 let root = root_wide(&above.times(&reciprocal(&below, l), l), l);
                 root.times(&Scale::Bias(first, step).wide(l), l)
             }
+            Scale::Ratio(u, v, eps) => {
+                let (above, below) = (sum_of(u, eps, l), sum_of(v, eps, l));
+                if empty(&above) {
+                    above
+                } else {
+                    root_wide(&above.times(&reciprocal(&below, l), l), l)
+                }
+            }
             _ => reciprocal(&self.below(l), l),
         }
     }
@@ -255,6 +285,11 @@ fn root_wide(w: &Wide, l: usize) -> Wide {
     let mut inverse = inverse_sqrt_wide(&s, 1.0 / pair_of(&s, false).0.sqrt(), l);
     inverse.e -= top / 2;
     w.times(&inverse, l)
+}
+
+/// The sum of two floats, at least zero, to `l` limbs.
+fn sum_of(a: f64, b: f64, l: usize) -> Wide {
+    signed(&[([a, 1.0, 1.0, 1.0], 0), ([b, 1.0, 1.0, 1.0], 0)], l).1
 }
 
 /// What an adaptive step takes beside each element's values: the signed
@@ -458,6 +493,130 @@ fn degenerate<T: Output>(
     T::narrow(exact - if zero { f64::NAN } else { sign * f64::INFINITY })
 }
 
+/// `β u + (1 - β) g'^2 (u + ε) / (v + ε)` rounded once to `T`, for stored
+/// averages `u` and `v`, the gradient with its weight decay `g' = d + w x`
+/// and `1 - β` as a two-sum's pair that holds it exactly: Adadelta's
+/// average of its squared steps `g' sqrt((u + ε) / (v + ε))`. For float32
+/// from plain float64 first, then pairs, and over `v + ε` in whole numbers
+/// where neither settles it; where a value is not finite, `u + ε` is below
+/// zero or `v + ε` not above it, the plain float64 formula's.
+#[inline(always)]
+pub(crate) fn squared_step<T: Output>(
+    (beta, rest): (f64, (f64, f64)),
+    (d, w, x): (f64, f64, f64),
+    (u, v, eps): (f64, f64, f64),
+) -> T {
+    let (above, below) = (u + eps, v + eps);
+    let decayed = w * x;
+    let gradient = d + decayed;
+    let ratio = above / below;
+    let kept = beta * u;
+    let value = kept + rest.0 * (gradient * gradient * ratio);
+    let usual = [beta, rest.0, rest.1, d, w, x, u, v, eps]
+        .iter()
+        .all(|v| v.is_finite())
+        && above >= 0.0
+        && below > 0.0
+        && above.max(below) < f64::INFINITY;
+    if !usual {
+        return T::narrow(value);
+    }
+    if T::PLAIN {
+        // `g'` within a rounding of `w x` and one of itself, so within two
+        // of `|d| + |w x|`; its square within five of that's square, the
+        // ratio within three, the products and the sum within one each;
+        // and what any product that underflows loses, half the least
+        // subnormal, magnified by no more than the ratio.
+        let reach = d.abs() + decayed.abs();
+        let bound = (kept.abs() + rest.0 * reach * reach * ratio) * 2f64.powi(-48)
+            + value.abs() * 2f64.powi(-52)
+            + (1.0 + rest.0 * ratio) * f64::MIN_POSITIVE;
+        if let Some(settled) = T::settle(value, 0.0, bound) {
+            return settled;
+        }
+    }
+    squared_step_paired::<T>((beta, rest), (d, w, x), (u, v, eps))
+}
+
+/// [`squared_step`] where plain float64 does not settle it: pairs, and the
+/// whole numbers where they do not either.
+#[inline(never)]
+fn squared_step_paired<T: Output>(
+    (beta, rest): (f64, (f64, f64)),
+    (d, w, x): (f64, f64, f64),
+    (u, v, eps): (f64, f64, f64),
+) -> T {
+    let decayed = w * x;
+    let ((a, b), (c, e)) = (two_sum(u, eps), two_sum(v, eps));
+    let values = [beta, rest.0, rest.1, d, w, x, decayed, u, v, eps, a, c];
+    if values.iter().all(|&v| ordinary(v)) && (decayed != 0.0 || w == 0.0 || x == 0.0) {
+        let product = |p: f64, q: f64| Pair(p, 0.0).mul::<false>(Pair(q, 0.0));
+        // `g'` exactly where `d + w x` cancels and within some 2^-105 of
+        // itself otherwise; both sums exactly.
+        let gradient = Pair(d, 0.0).add(product(w, x));
+        let ratio = Pair(a, b).div::<false>(Pair(c, e));
+        let moved = (gradient.mul::<false>(gradient))
+            .mul::<false>(ratio)
+            .mul::<false>(Pair(rest.0, rest.1));
+        let kept = product(beta, u);
+        let total = kept.add(moved);
+        let (value, low) = two_sum(total.0, total.1);
+        // Each part within some eight products' and quotients' 2^-104, and
+        // the sum within its own.
+        let bound = (kept.0.abs() + moved.0.abs()) * 2f64.powi(-98) + value.abs() * 2f64.powi(-104);
+        if [moved.0, value, ratio.0].iter().all(|&v| ordinary(v))
+            && let Some(settled) = T::settle(value, low, bound)
+        {
+            return settled;
+        }
+    }
+    squared_step_exact::<T>((beta, rest), (d, w, x), (u, v, eps))
+}
+
+/// [`squared_step`] in whole numbers: over `v + ε`, `β u (v + ε) + (1 - β)
+/// g'^2 (u + ε)`, each product exact, with `w x = (h + l) 2^-k` split
+/// exactly -- `w` scaled up first where `w x` would lie among the subnormals
+/// -- and `1 - β` a pair.
+#[cold]
+#[inline(never)]
+fn squared_step_exact<T: Output>(
+    (beta, rest): (f64, (f64, f64)),
+    (d, w, x): (f64, f64, f64),
+    (u, v, eps): (f64, f64, f64),
+) -> T {
+    let (mut scaled, mut k) = (w, 0);
+    while x != 0.0 && (scaled * x).abs() < 2f64.powi(-900) && scaled != 0.0 {
+        (scaled, k) = (scaled * 2f64.powi(100), k + 100);
+    }
+    let high = scaled * x;
+    let low = product_error(scaled, x, high);
+    let mut over = vec![([beta, u, v, 1.0], 0), ([beta, u, eps, 1.0], 0)];
+    for r in [rest.0, rest.1] {
+        for z in [u, eps] {
+            over.push(([r, d, d, z], 0));
+            for (p, q, at) in [
+                (high, high, -2 * k),
+                (low, low, -2 * k),
+                (high, low, 1 - 2 * k),
+            ] {
+                over.push(([r, p, q, z], at));
+            }
+            for p in [high, low] {
+                over.push(([r, d, p, z], 1 - k));
+            }
+        }
+    }
+    let under = [([v, 1.0, 1.0, 1.0], 0), ([eps, 1.0, 1.0, 1.0], 0)];
+    let round = rounding::<T>();
+    T::narrow(settled_ratio(
+        &over,
+        (&[], &[]),
+        &|_, _, _| {},
+        &under,
+        round,
+    ))
+}
+
 /// A sum of exact products as whether it is below zero and its size to `l`
 /// limbs.
 fn signed(products: &[([f64; 4], i32)], l: usize) -> (bool, Wide) {
@@ -532,8 +691,8 @@ fn exact_step(
 /// A step's parts in exact whole numbers, against which its total is
 /// compared with a point: `P = |s (n + w x)|`, whether the step is below
 /// zero, `D = d - e^2`, `ε`, the scales' denominators `B1` and `B2` -- for
-/// RAdam's rectified rate, `1 - β1^t` -- and that rate's root `sqrt(U / V)`
-/// as `U` and `V`.
+/// RAdam's rectified rate, `1 - β1^t`, and one for Adadelta's ratio -- and
+/// the root `sqrt(U / V)` of that rate or ratio as `U` and `V`.
 struct Exactly {
     size: Wide,
     negative: bool,
@@ -557,6 +716,7 @@ impl Exactly {
             below: (first.below(ALL), second.below(ALL)),
             rate: match first {
                 Scale::Rectified(_, beta, t) => Some(rectifier(beta, t, ALL)),
+                Scale::Ratio(u, v, eps) => Some((sum_of(u, eps, ALL), sum_of(v, eps, ALL))),
                 _ => None,
             },
             root: step.root,
@@ -795,5 +955,76 @@ mod tests {
             assert!(!rectified(2.0 / 3.0, t));
             assert!(!rectified(0.5, t));
         }
+    }
+
+    /// One of the values Adadelta's tests draw: of the float32 grid, or of
+    /// float64's where `wide`.
+    fn drawn(next: &mut impl FnMut() -> u64, wide: bool) -> f64 {
+        let unit = (next() >> 11) as f64 * 2f64.powi(-53);
+        if wide { unit } else { f64::from(unit as f32) }
+    }
+
+    /// Adadelta's two steps as each value's fast tiers give them and as the
+    /// whole numbers do, bit for bit.
+    fn adadelta_agrees<T: Output + PartialEq + std::fmt::Debug>(
+        (rho, lr, eps): (f64, f64, f64),
+        (d, w, x): (f64, f64, f64),
+        (u, v): (f64, f64),
+    ) {
+        let rest = two_sum(1.0, -rho);
+        let fast = squared_step::<T>((rho, rest), (d, w, x), (u, v, eps));
+        let exact = squared_step_exact::<T>((rho, rest), (d, w, x), (u, v, eps));
+        assert_eq!(fast, exact, "average {:?}", (rho, d, w, x, u, v, eps));
+        let step = AdaptiveStep::new(lr, 0.0, true, (Scale::Ratio(u, v, eps), Scale::One));
+        let terms = [[1.0, x, 1.0]];
+        let fast = adaptive::<T>(&terms, (d, w, x), (1.0, 0.0), &step);
+        let round = (rounding::<T>(), T::PLAIN);
+        let exact = T::narrow(exact_step(&terms, (d, w, x), (1.0, 0.0), &step, round));
+        assert_eq!(fast, exact, "step {:?}", (lr, d, w, x, u, v, eps));
+    }
+
+    /// Adadelta's average of squared steps and its step agree with the
+    /// whole numbers from every tier: where the weight decay all but
+    /// cancels the gradient, where its product lies among the subnormals,
+    /// and on ordinary values, for float32 and float64.
+    #[test]
+    fn adadelta_steps_agree_with_the_whole_numbers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..2000 {
+            let wide = case % 2 == 1;
+            let x = (1.0 + drawn(&mut next, wide)) * if case % 3 == 0 { -1.0 } else { 1.0 };
+            let w = 0.1 + drawn(&mut next, true) * 2f64.powi(-20);
+            let d = match case % 4 {
+                // `-w x` rounded to the grid, which `g'` cancels to its error.
+                0 if wide => -(w * x),
+                0 => -f64::from((w * x) as f32),
+                1 => drawn(&mut next, wide) - 0.5,
+                _ => (drawn(&mut next, wide) - 0.5) * 2f64.powi(-30),
+            };
+            // Averages of zero, or of the cancelled gradient's square, leave
+            // its square the bulk of the new average.
+            let u = drawn(&mut next, wide) * [0.0, 1e-12, 1e-18][(case / 2) % 3];
+            let v = drawn(&mut next, wide) * [1e-3, 1e-18, 1.0][(case / 5) % 3];
+            let eps = [1e-6, 1e-10, 1e-30][case % 3];
+            let rho = [0.9, 0.3, 0.999][case % 3];
+            let lr = [1.0, 1e10, 2f64.powi(-14)][(case / 3) % 3];
+            adadelta_agrees::<f32>((rho, lr, eps), (d, w, x), (u, v));
+            adadelta_agrees::<f64>((rho, lr, eps), (d, w, x), (u, v));
+        }
+        // A decay whose product with the parameter lies below 2^-1074.
+        let (d, w, x) = (0.0, 2f64.powi(-600), 2f64.powi(-600));
+        adadelta_agrees::<f64>(
+            (0.9, 2f64.powi(899), 2f64.powi(-100)),
+            (d, w, x),
+            (0.0, 0.0),
+        );
+        let (w, x) = (2f64.powi(-940), 2f64.powi(-140));
+        adadelta_agrees::<f32>((0.9, 2f64.powi(899), 2f64.powi(-42)), (d, w, x), (0.0, 0.0));
     }
 }

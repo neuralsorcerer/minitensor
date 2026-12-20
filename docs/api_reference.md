@@ -4653,8 +4653,26 @@ float nearest its exact value and whether `rho` passes five decided on its
 exact value. Written out in float64, a `beta2 ** t` near one kept none of
 the digits that decide it -- for `beta2 = 1 - 2 ** -52` the fourth step's
 `rho` came out 7 rather than just under 4, and rectified steps began two
-steps early. `NAdam` and `Adadelta` still take each operation in the
-parameter's dtype, a float32 parameter's hyperparameters at float32.
+steps early.
+
+`Adadelta` does the same, `g' = grad + weight_decay * param`:
+
+```text
+v     = rho * v + (1 - rho) * g' ** 2
+param = param - lr * g' * sqrt((u + eps) / (v + eps))
+u     = rho * u + (1 - rho) * g' ** 2 * (u + eps) / (v + eps)
+```
+
+each line the float nearest its exact value in the values stored before it
+-- the new `v` in both later lines, the old `u` -- and a step exactly
+halfway between two floats going to the even one. `NAdam` still takes each
+operation in the parameter's dtype, a float32 parameter's hyperparameters
+at float32.
+
+Each of these steps takes `g' = grad + weight_decay * param` exactly:
+where the decay all but cancels the gradient, rounding `weight_decay *
+param` first would leave `g'` nothing but that rounding's error, and where
+their product lies below the least float64, nothing at all.
 
 `Lion` and `Rprop` store the nearest floats too. Lion's update direction is
 the sign of the exact `beta1 * m + (1 - beta1) * grad`, and its parameter

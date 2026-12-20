@@ -8,10 +8,16 @@ use super::optimizer::{
     GradientClipping, Optimizer, ParamGroups, ParameterGroup, check_param_grad_match,
 };
 use super::utils::{
-    fixed_state_update, load_param_buffers, save_param_buffers, step_each_parameter,
+    fixed_state_update, load_param_buffers, moment, save_param_buffers, step_each_parameter,
 };
 use crate::serialization::OptimizerState;
-use crate::{autograd::TensorId, error::Result, tensor::Tensor};
+use crate::{
+    autograd::TensorId,
+    error::Result,
+    ops::arithmetic::exact_sum::{AdaptiveStep, Element, Scale, adaptive, squared_step},
+    ops::arithmetic::rounded_once::two_sum,
+    tensor::Tensor,
+};
 use rustc_hash::FxHashMap;
 
 /// Adadelta, which needs no learning rate to be tuned.
@@ -129,28 +135,36 @@ impl Adadelta {
         let square_avg = self.square_avg.entry(param_id).or_insert_with(zeros);
         let acc_delta = self.acc_delta.entry(param_id).or_insert_with(zeros);
 
+        // Each new value the float nearest its exact formula in the values
+        // stored before it, the coefficients read as given: the average
+        // `v' = ρ v + (1 - ρ) g'^2` for `g' = g + wd p`, then the parameter
+        // `p - lr g' sqrt((u + ε) / (v' + ε))` and the average of squared
+        // steps `ρ u + (1 - ρ) g'^2 (u + ε) / (v' + ε)`, each rounded once;
+        // see `utils::moment`, `exact_sum::adaptive` and
+        // `exact_sum::squared_step`. Written out in the dtype, a float32
+        // parameter took each coefficient at float32 and every operation
+        // rounded.
+        let (rho, eps) = (self.rho, self.epsilon);
+        let rest = two_sum(1.0, -rho);
         fixed_state_update!(
             "Adadelta",
             param,
             grad,
             [square_avg, acc_delta],
-            [
-                lr = lr,
-                rho = self.rho,
-                eps = self.epsilon,
-                wd = weight_decay
-            ],
+            [],
             |p, g, i, [square, delta]| {
-                let value = &mut p[i];
-                let gradient = g[i] + wd * *value;
-                square[i] = rho * square[i] + (1.0 - rho) * gradient * gradient;
+                let (x, d) = (p[i].wide(), g[i].wide());
+                let gradient = (d, weight_decay, x);
+                square[i] = moment::<_, false>((rho, rest), square[i].wide(), gradient, true);
                 // The ratio of two root-mean-squares: the numerator carries
                 // the units of a parameter and the denominator those of a
                 // gradient, which is what leaves the step in the parameter's
                 // own units.
-                let step = ((delta[i] + eps).sqrt() / (square[i] + eps).sqrt()) * gradient;
-                delta[i] = rho * delta[i] + (1.0 - rho) * step * step;
-                *value -= lr * step;
+                let (u, v) = (delta[i].wide(), square[i].wide());
+                let scales = (Scale::Ratio(u, v, eps), Scale::One);
+                let step = AdaptiveStep::new(lr, 0.0, true, scales);
+                p[i] = adaptive(&[[1.0, x, 1.0]], gradient, (1.0, 0.0), &step);
+                delta[i] = squared_step((rho, rest), gradient, (u, v, eps));
             }
         )
     }
