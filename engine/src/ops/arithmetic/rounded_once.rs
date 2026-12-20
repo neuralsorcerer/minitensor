@@ -155,7 +155,15 @@ pub(crate) const fn power_of_two(n: i32) -> f64 {
 
 /// The exact error of `product`, the float64 nearest `x * y`, from both
 /// operands split into halves whose products float64 holds exactly.
-#[inline(always)]
+///
+/// Called rather than inlined. It is the error of every product made
+/// without a fused multiply-add -- code run where the CPU has none, and code
+/// not compiled for one -- and its sixteen operations copied into some two
+/// thousand places came to 126 KB of the extension. The kernels a CPU with
+/// a fused multiply-add runs hot take that one instruction instead, and are
+/// untouched; one without it pays a call a product, some 3% of an exact
+/// kernel's time and a quarter at most among those measured.
+#[inline(never)]
 pub(crate) fn product_error(x: f64, y: f64, product: f64) -> f64 {
     let split = |value: f64| {
         let scaled = 134_217_729.0 * value;

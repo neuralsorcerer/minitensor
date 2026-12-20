@@ -2693,21 +2693,14 @@ checked_block_kernel2!(
 ///
 /// With a fused multiply the error is one instruction. Without one, each
 /// factor is split into two halves of 26 bits, whose products with each other
-/// are exact, and the error is assembled from those.
+/// are exact, and the error is assembled from those, in the one copy of that
+/// every caller shares.
 #[inline(always)]
 pub(crate) fn product_error<const FMA: bool>(a: f64, b: f64, product: f64) -> f64 {
     if FMA {
         return a.mul_add(b, -product);
     }
-    #[inline(always)]
-    fn split(a: f64) -> (f64, f64) {
-        let scaled = 134_217_729.0 * a;
-        let high = scaled - (scaled - a);
-        (high, a - high)
-    }
-    let (a_high, a_low) = split(a);
-    let (b_high, b_low) = split(b);
-    ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low
+    crate::ops::arithmetic::rounded_once::product_error(a, b, product)
 }
 
 /// `x^3` in float64, as near correctly rounded as no input can tell apart.
