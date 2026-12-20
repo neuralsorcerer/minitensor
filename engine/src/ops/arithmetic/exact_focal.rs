@@ -11,20 +11,26 @@
 //! differences from its largest logit, `e_c = e^d_c`, `R` the sum of the
 //! `e` but the first of the largest and `S = 1 + R`, each class has
 //! `-log p_c = log1p(R) - d_c`, `1 - p_c = R_c / S` for `R_c = S - e_c` the
-//! others' sum, and `(1 - p_c)^γ = e^(-γ L_c)` for `L_c = log1p(e_c / R_c)`:
-//! none of them a difference that cancels, where `1 - exp(log_softmax(z))`
-//! was all rounding in a confident row. The loss's slope in a target is
+//! others' sum, and `(1 - p_c)^γ = e^(-γ L_c)` for `L_c = log1p(e_c / R_c)`,
+//! or for a whole `γ` up to 64 `1 - p_c` times itself: none of them a
+//! difference that cancels, where `1 - exp(log_softmax(z))` was all rounding
+//! in a confident row. The loss's slope in a target is
 //! `α A_c` for `A_c = (1 - p_c)^γ (-log p_c)`, and in a logit
 //! `α (p_j Σ_{c≠j} t_c B_c - t_j B_j (1 - p_j))` for
 //! `B_c = (1 - p_c)^γ (1 + γ p_c (-log p_c) / (1 - p_c))`, whose two parts
 //! have one sign for targets of one sign: the largest `t_c B_c`'s others'
 //! sum taken as itself, and each other class's as the whole less its own.
 //!
-//! Each value is taken first from pairs of floats, each quantity within a
-//! bound relative to itself, and settled where the bound says which value of
-//! the output's dtype lies nearest. Where it does not, or a row lies where
-//! pairs do not hold its quantities, each is held between two numbers of 64
-//! bit limbs that bound it, at more limbs until both ends round alike. There
+//! Each value is taken first from pairs of floats -- for float32 from plain
+//! float64 before them, whose 29 bits past float32's settle nearly all of
+//! its values -- each quantity within a bound relative to itself, and
+//! settled where the bound says which value of the output's dtype lies
+//! nearest. A class without a target has the slope `α g U p_j`, `U` the sum
+//! of the `t_c B_c`, and takes it as its exponential times one factor of the
+//! row's, `α g U / (S n)` for `n` the divisor. Where the bound does not
+//! settle a value, or a row lies where pairs do not hold its quantities,
+//! each is held between two numbers of 64 bit limbs that bound it, at more
+//! limbs until both ends round alike. There
 //! the classes of one difference share their quantities and their targets
 //! are summed exactly first, so that targets that cancel on them cancel
 //! exactly; and in a row whose logits with any share are all equal, `k` of
@@ -33,11 +39,12 @@
 //! but for `B`, so that its exact zeros come out as such.
 
 use super::divergence::{Quotient, fold};
-use super::entropy::{BEYOND, FAR, LIMBS, Rounding, Wides, pair_rest, scan};
+use super::entropy::{BEYOND, FAR, LIMBS, Rounding, Wides, chained, pair_rest, scan};
 use super::regression::in_range;
 use super::softmax::{halves, log1p_wide_any, sign};
 use super::wide::{Wide, exp_neg, exp_wide, scaled_exp};
 use super::{Carried, Total};
+use crate::ops::activation::ShiftedExp;
 use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, ln_1p_pair};
 
 /// What [`focal_values`] gives.
@@ -131,8 +138,11 @@ struct Scratch {
     t: Vec<f64>,
     m: f64,
     d: Vec<(f64, f64)>,
-    /// Each exponential as a pair.
+    /// Each exponential as a pair, and in plain float64 for float32's first
+    /// pass, which `plain` says this is.
     e: Vec<Pair>,
+    exps: Vec<f64>,
+    plain: bool,
     /// Each class with a target: its `t_c B_c` and how far from it the exact
     /// one may lie.
     shares: Vec<(usize, Pair, f64)>,
@@ -200,8 +210,43 @@ fn row_values(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, 
         }
         return;
     }
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
-    let part = if fma {
+    for &plain in tiers(row, rounding) {
+        s.plain = plain;
+        let part = tier(row, want, rounding, s, out);
+        if want != Focal::Rows {
+            if s.pending.is_empty() {
+                return;
+            }
+            continue;
+        }
+        let settled = match part {
+            Part::Outright(value) => {
+                Some((rounding.narrow)(row.alpha * value * row.g / row.divisor))
+            }
+            Part::Carried(total) => settle(total, row, 1.0, rounding),
+            Part::Exact => None,
+        };
+        if let Some(value) = settled {
+            out[0] = value;
+            return;
+        }
+    }
+    exact_row(row, s, want, rounding, out);
+}
+
+/// The passes a row's values are tried in before the whole numbers: plain
+/// float64 first for float32, and pairs.
+fn tiers(row: &Row<'_>, rounding: &Rounding) -> &'static [bool] {
+    match row.z {
+        Wides::Single(_) if rounding.plain.is_some() => &[true, false],
+        _ => &[false],
+    }
+}
+
+/// [`pairs`] in the build the CPU allows, with fused multiply-adds where it
+/// has them.
+fn tier(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, out: &mut [f64]) -> Part {
+    if !cfg!(target_arch = "x86_64") || super::fused() {
         // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
         // multiply-add of its own.
         #[allow(unused_unsafe)]
@@ -210,21 +255,6 @@ fn row_values(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, 
         }
     } else {
         pairs::<false>(row, want, rounding, s, out)
-    };
-    if want == Focal::Rows {
-        let settled = match part {
-            Part::Outright(value) => {
-                Some((rounding.narrow)(row.alpha * value * row.g / row.divisor))
-            }
-            Part::Carried(total) => settle(total, row, 1.0, rounding),
-            Part::Exact => None,
-        };
-        match settled {
-            Some(value) => out[0] = value,
-            None => exact_row(row, s, want, rounding, out),
-        }
-    } else if !s.pending.is_empty() {
-        exact_row(row, s, want, rounding, out);
     }
 }
 
@@ -243,48 +273,47 @@ fn total<'a>(
         outright: Option<f64>,
         exact: Vec<usize>,
     }
-    let mut parts = vec![Gathered::default(); rows.div_ceil(per_task)];
-    crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
-        let mut s = Scratch::default();
-        let gathered = &mut cell[0];
-        for r in chunk * per_task..((chunk + 1) * per_task).min(rows) {
-            let fma = !cfg!(target_arch = "x86_64") || super::fused();
-            let row = row(r);
-            let part = if fma {
-                // SAFETY: as in [`row_values`].
-                #[allow(unused_unsafe)]
-                unsafe {
-                    pairs_fma(&row, Focal::Total, rounding, &mut s, &mut [])
-                }
-            } else {
-                pairs::<false>(&row, Focal::Total, rounding, &mut s, &mut [])
+    let gather = |plain: bool| {
+        let mut parts = vec![Gathered::default(); rows.div_ceil(per_task)];
+        crate::ops::map::par_out_chunks(&mut parts, 1, &|chunk, cell| {
+            let mut s = Scratch {
+                plain,
+                ..Scratch::default()
             };
-            match part {
-                Part::Carried(part) => gathered.total = gathered.total.merge(part),
-                Part::Outright(value) => {
-                    gathered.outright = Some(gathered.outright.unwrap_or(0.0) + value);
+            let gathered = &mut cell[0];
+            for r in chunk * per_task..((chunk + 1) * per_task).min(rows) {
+                match tier(&row(r), Focal::Total, rounding, &mut s, &mut []) {
+                    Part::Carried(part) => gathered.total = gathered.total.merge(part),
+                    Part::Outright(value) => {
+                        gathered.outright = Some(gathered.outright.unwrap_or(0.0) + value);
+                    }
+                    Part::Exact => gathered.exact.push(r),
                 }
-                Part::Exact => gathered.exact.push(r),
             }
+        });
+        let mut gathered = Gathered::default();
+        for part in parts {
+            gathered.total = gathered.total.merge(part.total);
+            if let Some(value) = part.outright {
+                gathered.outright = Some(gathered.outright.unwrap_or(0.0) + value);
+            }
+            gathered.exact.extend(part.exact);
         }
-    });
-    let mut gathered = Gathered::default();
-    for part in parts {
-        gathered.total = gathered.total.merge(part.total);
-        if let Some(value) = part.outright {
-            gathered.outright = Some(gathered.outright.unwrap_or(0.0) + value);
-        }
-        gathered.exact.extend(part.exact);
-    }
+        gathered
+    };
     // One incoming gradient for every row, as the loss's total takes.
     let first = row(0);
-    if let Some(value) = gathered.outright {
-        return (rounding.narrow)(first.alpha * value * first.g / first.divisor);
-    }
-    if gathered.exact.is_empty()
-        && let Some(value) = settle(gathered.total, &first, 1.0, rounding)
-    {
-        return value;
+    let mut gathered = Gathered::default();
+    for &plain in tiers(&first, rounding) {
+        gathered = gather(plain);
+        if let Some(value) = gathered.outright {
+            return (rounding.narrow)(first.alpha * value * first.g / first.divisor);
+        }
+        if gathered.exact.is_empty()
+            && let Some(value) = settle(gathered.total, &first, 1.0, rounding)
+        {
+            return value;
+        }
     }
     let some: Vec<_> = gathered.exact.iter().map(|&r| row(r)).collect();
     exact_total(&first, &some, gathered.total, rounding).unwrap_or_else(|| {
@@ -333,7 +362,10 @@ fn pairs<const FMA: bool>(
 /// exponential within 2^-98, its other operations within 2^-103, the
 /// others' sum within `2^-98 + n 2^-104` of itself, and its terms past
 /// `FAR`, below `2^-865` each, at most `n 2^-365` of a sum of at least
-/// 2^-500.
+/// 2^-500. In plain float64, `plain`, each is a float, `ρ` is 2^-45 and
+/// twice the others' sum's rounding, and the steps are within it in the same
+/// way: each exponential, and `log1p`, `exp` and the reciprocal, within
+/// 2^-46 of theirs, and every other operation's rounding below it.
 #[derive(Clone, Copy)]
 struct Context {
     rest: Pair,
@@ -341,12 +373,46 @@ struct Context {
     log: Pair,
     inverse: Pair,
     rho: f64,
+    plain: bool,
 }
 
 /// A row's [`Context`], each exponential into `s.e`: None where the others'
-/// sum is below 2^-500, where what lies past `FAR` may outweigh it.
+/// sum is below 2^-500, where what lies past `FAR` may outweigh it. In
+/// float32's plain pass, the exponentials from the vectorized one `softmax`
+/// takes, each difference's trailing part put back to first order.
 #[inline(always)]
-fn context<const FMA: bool>(top: usize, s: &mut Scratch) -> Option<Context> {
+fn context<const FMA: bool>(row: &Row<'_>, top: usize, s: &mut Scratch) -> Option<Context> {
+    if let (true, Wides::Single(z)) = (s.plain, row.z) {
+        let Scratch { d, e, exps, m, .. } = s;
+        exps.clear();
+        exps.resize(z.len(), 0.0);
+        <f32 as ShiftedExp>::exp_shifted_into(z, *m as f32, exps);
+        for (c, (value, &(high, low))) in exps.iter_mut().zip(d.iter()).enumerate() {
+            *value = if high < FAR || c == top {
+                0.0
+            } else {
+                *value * (1.0 + low)
+            };
+        }
+        let (rest, relative) = chained(exps);
+        if rest.is_nan() || rest < 2f64.powi(-500) {
+            return None;
+        }
+        e.clear();
+        e.extend(
+            (exps.iter().zip(d.iter()))
+                .map(|(&value, &d)| Pair(if d == (0.0, 0.0) { 1.0 } else { value }, 0.0)),
+        );
+        let total = 1.0 + rest;
+        return Some(Context {
+            rest: Pair(rest, 0.0),
+            total: Pair(total, 0.0),
+            log: Pair(rest.ln_1p(), 0.0),
+            inverse: Pair(1.0 / total, 0.0),
+            rho: 2f64.powi(-45) + 2.0 * relative,
+            plain: true,
+        });
+    }
     let (rest, _) = pair_rest::<FMA>(&s.d, Some(top), &mut s.e, Pair(0.0, 0.0));
     if rest.0.is_nan() || rest.0 < 2f64.powi(-500) {
         return None;
@@ -363,6 +429,7 @@ fn context<const FMA: bool>(top: usize, s: &mut Scratch) -> Option<Context> {
         log: ln_1p_pair::<FMA>(rest),
         inverse: Pair(1.0, 0.0).div::<FMA>(total),
         rho: 2f64.powi(-93) + s.d.len() as f64 * 2f64.powi(-103),
+        plain: false,
     })
 }
 
@@ -381,6 +448,11 @@ type Terms = (Pair, Pair, f64);
 /// `S - e_c` with `e_c` at most a half of `S`, `x = e / R_c` within `7ρ`,
 /// `L` within `8ρ` and `γ L` within `9ρ`, which `e^(-γ L)` takes within
 /// `ρ + 9 γ L ρ`; `A` within `4ρ + 9 γ L ρ` and `B` within `14ρ + 9 γ L ρ`.
+/// A whole `γ` up to 64 takes `(1 - p)^γ` as `1 - p`, `R_c` times `1 / S`
+/// within `8ρ`, times itself by squaring, whose roundings come to at most
+/// `γ` products' and so below `ρ` together: within `(8γ + 1)ρ`, and `A` and
+/// `B` within `(8γ + 14)ρ`. Where `(1 - p)^γ` is below 2^-865 either way,
+/// `γ L` is past 599.
 #[inline(always)]
 fn terms<const FMA: bool>(
     x: &Context,
@@ -396,17 +468,60 @@ fn terms<const FMA: bool>(
     if d.0 < FAR {
         return None;
     }
-    let log = x.log.add(Pair(-d.0, -d.1));
+    let log = if x.plain {
+        Pair(x.log.0 - d.0 - d.1, 0.0)
+    } else {
+        x.log.add(Pair(-d.0, -d.1))
+    };
+    let whole = (gamma.fract() == 0.0 && gamma <= 64.0).then_some(gamma as u32);
     let value = if gamma == 0.0 {
         (log, Pair(1.0, 0.0), 16.0 * x.rho)
+    } else if x.plain {
+        // The same steps in plain float64, each within as many `ρ`.
+        let others = if top { x.rest.0 } else { x.total.0 - e.0 };
+        let ratio = e.0 / others;
+        let (power, spread) = match whole {
+            Some(k) => (
+                power_of(others * x.inverse.0, k, |a, b| a * b, 1.0),
+                8.0 * gamma,
+            ),
+            None => {
+                let v = ratio.ln_1p() * gamma;
+                if v.is_nan() || v > 600.0 {
+                    return None;
+                }
+                ((-v).exp(), 10.0 * v)
+            }
+        };
+        if power.is_nan() || power < 2f64.powi(-865) {
+            return None;
+        }
+        let bent = ratio * log.0 * gamma + 1.0;
+        (
+            Pair(power * log.0, 0.0),
+            Pair(power * bent, 0.0),
+            (16.0 + spread) * x.rho,
+        )
     } else {
         let others = if top { x.rest } else { x.total.add(e.neg()) };
         let ratio = e.div::<FMA>(others);
-        let v = ln_1p_pair::<FMA>(ratio).mul::<FMA>(Pair(gamma, 0.0));
-        if v.0.is_nan() || v.0 > 600.0 {
+        let (power, spread) = match whole {
+            Some(k) => {
+                let q = others.mul::<FMA>(x.inverse);
+                let product = |a: Pair, b: Pair| a.mul::<FMA>(b);
+                (power_of(q, k, product, Pair(1.0, 0.0)), 8.0 * gamma)
+            }
+            None => {
+                let v = ln_1p_pair::<FMA>(ratio).mul::<FMA>(Pair(gamma, 0.0));
+                if v.0.is_nan() || v.0 > 600.0 {
+                    return None;
+                }
+                (exp_pair::<FMA>(v.neg()), 10.0 * v.0)
+            }
+        };
+        if power.0.is_nan() || power.0 < 2f64.powi(-865) {
             return None;
         }
-        let power = exp_pair::<FMA>(v.neg());
         let bent = ratio
             .mul::<FMA>(log)
             .mul::<FMA>(Pair(gamma, 0.0))
@@ -414,13 +529,30 @@ fn terms<const FMA: bool>(
         (
             power.mul::<FMA>(log),
             power.mul::<FMA>(bent),
-            (16.0 + 10.0 * v.0) * x.rho,
+            (16.0 + spread) * x.rho,
         )
     };
     if top {
         *tied = Some(value);
     }
     Some(value)
+}
+
+/// `base^k` for a whole `k` of at least one, by squaring, each product by
+/// `product` and `one` the empty one.
+#[inline(always)]
+fn power_of<V: Copy>(mut base: V, mut k: u32, product: impl Fn(V, V) -> V, one: V) -> V {
+    let mut out = one;
+    loop {
+        if k & 1 == 1 {
+            out = product(out, base);
+        }
+        k >>= 1;
+        if k == 0 {
+            return out;
+        }
+        base = product(base, base);
+    }
 }
 
 /// `total α g / (parts divisor)`, rounded once where its bound settles it:
@@ -478,7 +610,7 @@ fn loss<const FMA: bool>(row: &Row<'_>, kind: Kind, s: &mut Scratch) -> Part {
         Kind::Tied(0 | 1, _) | Kind::Nan => return Part::Carried(Carried::default()),
         Kind::Tied(_, top) | Kind::Apart(top) => top,
     };
-    let Some(x) = context::<FMA>(top, s) else {
+    let Some(x) = context::<FMA>(row, top, s) else {
         return Part::Exact;
     };
     let (mut total, mut tied) = (Carried::default(), None);
@@ -520,7 +652,7 @@ fn targets<const FMA: bool>(
             return;
         }
         Kind::Tied(0 | 1, _) => None,
-        Kind::Tied(_, top) | Kind::Apart(top) => Some(context::<FMA>(top, s)),
+        Kind::Tied(_, top) | Kind::Apart(top) => Some(context::<FMA>(row, top, s)),
     };
     let mut tied = None;
     for c in 0..s.d.len() {
@@ -551,7 +683,12 @@ fn targets<const FMA: bool>(
             error: a.1,
             slack: a.0 * bound,
         };
-        match a.and_then(|a| settle(total(a), row, 1.0, rounding)) {
+        let plain = x.filter(|x| x.plain).and(rounding.plain);
+        let value = a.and_then(|(a, bound)| match plain {
+            Some(round) => scaled_plain(a.0 + a.1, bound, row, round),
+            None => settle(total((a, bound)), row, 1.0, rounding),
+        });
+        match value {
             Some(value) => out[c] = value,
             None => s.pending.push(c),
         }
@@ -673,7 +810,7 @@ fn tied_logits<const FMA: bool>(
     s: &mut Scratch,
     out: &mut [f64],
 ) {
-    let Some(x) = context::<FMA>(top, s) else {
+    let Some(x) = context::<FMA>(row, top, s) else {
         return unsettled(row, rounding, s, out);
     };
     let b = terms::<FMA>(&x, (0.0, 0.0), Pair(1.0, 0.0), row.gamma, &mut None);
@@ -733,7 +870,7 @@ fn apart_logits<const FMA: bool>(
     out: &mut [f64],
 ) {
     let n = s.d.len();
-    let Some(x) = context::<FMA>(top, s) else {
+    let Some(x) = context::<FMA>(row, top, s) else {
         return unsettled(row, rounding, s, out);
     };
     s.shares.clear();
@@ -764,6 +901,8 @@ fn apart_logits<const FMA: bool>(
             others = others.merge(carried(share, bound));
         }
     }
+    let nothing = (whole_u.sum, whole_u.error, whole_u.slack) == (0.0, 0.0, 0.0);
+    let scale = scale_of(whole_u, row, &x);
     let mut at = 0;
     for j in 0..n {
         let d = s.d[j];
@@ -781,7 +920,15 @@ fn apart_logits<const FMA: bool>(
             at += 1;
             (rest, carried(share, bound))
         });
-        let value = if d.0 >= FAR {
+        let value = if d.0 < FAR {
+            far_logit::<FMA>(row, d, whole_u, &x, rounding)
+        } else if let (None, Some(f)) = (own, scale) {
+            // `+0` times `g` throughout where `U` is an exact zero.
+            match nothing {
+                true => Some(0.0 * row.g),
+                false => alone(f, s.e[j], &x, rounding),
+            }
+        } else {
             let (u, own) = own.unwrap_or((whole_u, Carried::default()));
             let e = s.e[j];
             let r = if d == (0.0, 0.0) {
@@ -789,21 +936,104 @@ fn apart_logits<const FMA: bool>(
             } else {
                 x.total.add(e.neg())
             };
-            let p = carried(e.mul::<FMA>(x.inverse), 4.0 * x.rho);
-            let q = carried(r.mul::<FMA>(x.inverse), 8.0 * x.rho);
-            u.product(p)
-                .zip(own.product(q))
-                .and_then(|(first, second)| {
-                    settle(first.merge(negated(second)), row, 1.0, rounding)
-                })
-        } else {
-            far_logit::<FMA>(row, d, whole_u, &x, rounding)
+            match rounding.plain.filter(|_| x.plain) {
+                Some(round) => plain_slope(row, (u, own), (e, r), &x, round),
+                None => {
+                    let p = carried(e.mul::<FMA>(x.inverse), 4.0 * x.rho);
+                    let q = carried(r.mul::<FMA>(x.inverse), 8.0 * x.rho);
+                    u.product(p)
+                        .zip(own.product(q))
+                        .and_then(|(first, second)| {
+                            settle(first.merge(negated(second)), row, 1.0, rounding)
+                        })
+                }
+            }
         };
         match value {
             Some(value) => out[j] = value,
             None => s.pending.push(j),
         }
     }
+}
+
+/// `α g U / (S divisor)` carried, for `U` the total `u`, `1 / S` within
+/// `2ρ`: what a class without a target takes times its exponential. None
+/// where a step leaves the range its bound holds in.
+fn scale_of(u: Carried, row: &Row<'_>, x: &Context) -> Option<Carried> {
+    let mut total = u.times(row.alpha)?.times(row.g)?;
+    if row.divisor != 1.0 {
+        let (sum, error, slack, ordinary) = total.quotient_parts::<false>(row.divisor);
+        if !ordinary {
+            return None;
+        }
+        total = Carried { sum, error, slack };
+    }
+    total.product(carried(x.inverse, 2.0 * x.rho))
+}
+
+/// The slope `f e` of a class without a target, `f` the row's
+/// [`scale_of`] and `e` its exponential, within `ρ` of itself, rounded
+/// once: in float32's plain pass a float64 product, `f` taken as the float
+/// nearest it and its bound and the product's rounding added to the slack,
+/// and otherwise carried.
+fn alone(f: Carried, e: Pair, x: &Context, rounding: &Rounding) -> Option<f64> {
+    if let (true, Some(plain)) = (x.plain, rounding.plain) {
+        let (value, rest) = super::two_sum(f.sum, f.error);
+        let v = value * e.0;
+        let slack = (f.slack + rest.abs()) * e.0;
+        let bound = (v.abs() * (x.rho + 2f64.powi(-51)) + slack) * (1.0 + 16.0 * x.rho);
+        return in_range(v).then(|| plain(v, bound)).flatten();
+    }
+    let one = Carried {
+        sum: 1.0,
+        error: 0.0,
+        slack: 0.0,
+    };
+    (rounding.settled)(f.product(carried(e, x.rho))?, one, 0)
+}
+
+/// A slope `α g (u p - w q) / divisor` in float32's plain pass, for `u` and
+/// `w` carried, `p = e / S` within `4ρ` and `q = r / S` within `8ρ`: float64
+/// products and their difference, with each rounding and what the factors
+/// may lack in the bound. None where a part leaves float64's normals.
+fn plain_slope(
+    row: &Row<'_>,
+    (u, w): (Carried, Carried),
+    (e, r): (Pair, Pair),
+    x: &Context,
+    round: fn(f64, f64) -> Option<f64>,
+) -> Option<f64> {
+    let scale = row.alpha * row.g / row.divisor;
+    let p = e.0 * x.inverse.0;
+    let q = (r.0 + r.1) * x.inverse.0;
+    let (u_value, u_rest) = super::two_sum(u.sum, u.error);
+    let (w_value, w_rest) = super::two_sum(w.sum, w.error);
+    let (first, second) = (u_value * p, w_value * q);
+    let difference = first - second;
+    let v = difference * scale;
+    let lack = (u.slack + u_rest.abs() + 4.0 * x.rho * u_value.abs()) * p
+        + (w.slack + w_rest.abs() + 8.0 * x.rho * w_value.abs()) * q
+        + (first.abs() + second.abs() + difference.abs()) * 2f64.powi(-52);
+    let bound = (v.abs() * 2f64.powi(-50) + lack * scale.abs()) * (1.0 + 16.0 * x.rho);
+    (in_range(scale) && in_range(v))
+        .then(|| round(v, bound))
+        .flatten()
+}
+
+/// `α g value / divisor` in float32's plain pass, `value` within `relative`
+/// of itself: the float64 product, rounded once where its bound settles it.
+fn scaled_plain(
+    value: f64,
+    relative: f64,
+    row: &Row<'_>,
+    round: fn(f64, f64) -> Option<f64>,
+) -> Option<f64> {
+    let scale = row.alpha * row.g / row.divisor;
+    let v = value * scale;
+    let bound = v.abs() * (relative + 2f64.powi(-50)) * (1.0 + 2.0 * relative + 2f64.powi(-40));
+    (in_range(scale) && in_range(v))
+        .then(|| round(v, bound))
+        .flatten()
 }
 
 /// A slope `α g p_j U / divisor` of a class past `FAR` with no target: from

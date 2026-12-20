@@ -461,7 +461,7 @@ pub(crate) struct Rounding {
     pub(super) settled: fn(Carried, Carried, i32) -> Option<f64>,
     pub(super) quotient: Quotient,
     pub(super) narrow: fn(f64) -> f64,
-    plain: Option<fn(f64, f64) -> Option<f64>>,
+    pub(super) plain: Option<fn(f64, f64) -> Option<f64>>,
 }
 
 /// [`carried_by`] for one dtype, the value widened.
@@ -1105,7 +1105,7 @@ fn plain_log(
 /// a bound on its rounding relative to it: `γ_k` for the `k` additions along
 /// the longest of its paths. Without the carried errors that a carried sum
 /// keeps, it does no arithmetic on subnormals for terms of `e^-700` and up.
-fn chained(terms: &[f64]) -> (f64, f64) {
+pub(super) fn chained(terms: &[f64]) -> (f64, f64) {
     let mut chains = [0.0f64; 8];
     let (blocks, rest) = terms.as_chunks::<8>();
     for block in blocks {
