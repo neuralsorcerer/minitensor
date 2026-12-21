@@ -110,7 +110,7 @@ pub(crate) use self::schedule::{annealed, decayed, polynomial, warmed};
 
 #[path = "exact_lp.rs"]
 mod lp;
-pub(crate) use self::lp::{lp_norm, lp_slopes};
+pub(crate) use self::lp::{lp_norm, lp_normalized, lp_normalized_slopes, lp_slopes};
 
 #[path = "exact_norm.rs"]
 mod norm;

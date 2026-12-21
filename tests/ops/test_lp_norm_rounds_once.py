@@ -214,6 +214,22 @@ def test_a_long_slice():
         assert _same(got[j], _nearest(want[j], "float64")), j
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_norms_and_slopes_on_halfway_points_are_rounded_to_even(dtype):
+    # (s, 6s, 8s) has the 3-norm 9s, as 1 + 216 + 512 = 729, and three
+    # entries of s have the 0.5-norm 9s; three of magnitude one have the
+    # 0.5-norm's slopes 3g. For an odd s and an odd g, 9s and 3g each have a
+    # bit more than the dtype holds, and lie halfway between two floats: the
+    # even one.
+    digits = _FORMATS[dtype][0]
+    s, g = 2.0 ** (digits - 3) + 1, 2.0 ** (digits - 1) + 1
+    for row, p in (([s, 6 * s, 8 * s], 3.0), ([s] * 3, 0.5)):
+        assert mt.Tensor(row, dtype=dtype).norm(p).item() == 9 * s - 1
+    xt = mt.Tensor([1.0, -1.0, 1.0], dtype=dtype, requires_grad=True)
+    (xt.norm(0.5) * mt.Tensor(g, dtype=dtype)).sum().backward()
+    assert xt.grad.tolist() == [3 * g + 1, -(3 * g + 1), 3 * g + 1]
+
+
 EDGES = [
     # Zeros beside other entries, and a slice of zeros.
     ([0.0, 3.0, 0.0, -4.0], 3.0),

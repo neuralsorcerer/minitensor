@@ -18,7 +18,8 @@ use std::sync::Arc;
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{
-        Element, Output, cosine, distance, normalized, normalized_slopes,
+        Element, Output, cosine, distance, lp_normalized, lp_normalized_slopes, normalized,
+        normalized_slopes,
     },
     ops::map::{PAR_THRESHOLD, par_out_chunks_gated},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -243,13 +244,14 @@ pub fn cross_distances(a: &Tensor, b: &Tensor, p: f64) -> Result<Tensor> {
 }
 
 /// Each slice of float `tensor` along `dim` over the greater of its
-/// `p`-norm, `p` 1 or 2, and `eps` -- `eps` as the dtype holds it -- each
-/// element the float nearest the exact quotient; or with `capped`, each
-/// slice whose norm exceeds `eps`, which is not negative, times `eps` over
-/// its norm, and any other as it is. See
-/// `arithmetic::exact_sum::normalized`. With it, whether each slice was
-/// taken over its norm, `tensor`'s shape with one place along `dim`. No
-/// gradient: `normalize` and `renorm` give it.
+/// `p`-norm, for a finite `p` above zero, and `eps` -- `eps` as the dtype
+/// holds it -- each element the float nearest the exact quotient; or with
+/// `capped`, each slice whose norm exceeds `eps`, which is not negative,
+/// times `eps` over its norm, and any other as it is. See
+/// `arithmetic::exact_sum::normalized` for the 1- and the 2-norm and
+/// `lp_normalized` for any other. With it, whether each slice was taken over
+/// its norm, `tensor`'s shape with one place along `dim`. No gradient:
+/// `normalize` and `renorm` give it.
 pub fn normalized_slices(
     tensor: &Tensor,
     p: f64,
@@ -257,15 +259,11 @@ pub fn normalized_slices(
     eps: f64,
     capped: bool,
 ) -> Result<(Tensor, Tensor)> {
-    let taxicab = match p {
-        1.0 => true,
-        2.0 => false,
-        _ => {
-            return Err(MinitensorError::invalid_operation(format!(
-                "normalized_slices takes p = 1 or p = 2, got {p}"
-            )));
-        }
-    };
+    if !(p.is_finite() && p > 0.0) {
+        return Err(MinitensorError::invalid_operation(format!(
+            "normalized_slices takes a finite p above zero, got {p}"
+        )));
+    }
     if dim >= tensor.ndim() || (capped && (eps.is_nan() || eps < 0.0)) {
         return Err(MinitensorError::invalid_operation(format!(
             "normalized_slices takes one of the {} axes, and a cap that is a number not below \
@@ -283,7 +281,7 @@ pub fn normalized_slices(
     let mut kept = dims.to_vec();
     kept[dim] = 1;
     let mut over = vec![false; kept.iter().product()];
-    let setting = (len, inner, taxicab, eps, capped);
+    let setting = (len, inner, p, eps, capped);
     match tensor.dtype() {
         DataType::Float32 => {
             let values = tensor.data().as_f32_slice().ok_or_else(missing)?;
@@ -326,7 +324,7 @@ fn over_norms<T: Element + Output>(
     values: &[T],
     out: &mut [T],
     over: &mut [bool],
-    (len, inner, taxicab, eps, capped): (usize, usize, bool, f64, bool),
+    (len, inner, p, eps, capped): (usize, usize, f64, f64, bool),
 ) {
     if values.is_empty() || len == 0 {
         return;
@@ -338,27 +336,33 @@ fn over_norms<T: Element + Output>(
         crate::parallel::Parts::of(out),
         crate::parallel::Parts::of(over),
     );
+    // A slice over its norm: of another order, in float64 where it has a
+    // largest magnitude to scale by and a cap in range; else as the 1- and
+    // 2-norm take it, which is the same for every order there.
+    let one = |values: &[T], out: &mut [T], (scratch, wide): &mut (Vec<f64>, Vec<f64>)| {
+        if p != 1.0 && p != 2.0 {
+            wide.clear();
+            wide.extend(values.iter().map(|v| v.wide()));
+            if let Some(taken) = lp_normalized(wide, out, p, eps, capped) {
+                return taken;
+            }
+        }
+        normalized(values, out, p == 1.0, eps, capped, scratch)
+    };
     let task = |index: usize| {
-        let (mut scratch, mut row, mut normal) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut scratch, mut row, mut normal) = (Default::default(), Vec::new(), Vec::new());
         for slice in index * per_task..((index + 1) * per_task).min(slices) {
             let base = slice / inner * slab + slice % inner;
             let taken = if inner == 1 {
                 // SAFETY: the slice's places are its own, inside `out`.
                 let out = unsafe { std::slice::from_raw_parts_mut(parts.start().add(base), len) };
-                normalized(
-                    &values[base..base + len],
-                    out,
-                    taxicab,
-                    eps,
-                    capped,
-                    &mut scratch,
-                )
+                one(&values[base..base + len], out, &mut scratch)
             } else {
                 row.clear();
                 row.extend((0..len).map(|k| values[base + k * inner]));
                 normal.clear();
                 normal.resize(len, T::narrow(0.0));
-                let taken = normalized(&row, &mut normal, taxicab, eps, capped, &mut scratch);
+                let taken = one(&row, &mut normal, &mut scratch);
                 for (k, &value) in normal.iter().enumerate() {
                     // SAFETY: as above, a place at a time.
                     unsafe { *parts.start().add(base + k * inner) = value };
@@ -558,19 +562,21 @@ pub(crate) fn cosine_gradient_slices(
 /// The gradient of [`normalized_slices`]' quotients in their input `x` at an
 /// incoming `grad` of its shape, each slice along `dim` taken by its flag in
 /// `over`, laid out as the forward returned them: a slice taken over its
-/// `p`-norm moves by `scale (g - d (x . g) / |x|) / |x|`, for `d` its
-/// direction for the 2-norm, `x / |x|`, and its signs for the 1-norm, and any
-/// other by `g / under` -- `scale` one and `under` the floor for `normalize`,
+/// `p`-norm moves by `scale (g - d (x . g) / |x|) / |x|`, for `d` the norm's
+/// own slopes -- its direction `x / |x|` for the 2-norm, its signs for the
+/// 1-norm, and `sign(x) (|x| / |x|_p)^(p - 1)` for another order -- and any
+/// other by `g / under`: `scale` one and `under` the floor for `normalize`,
 /// and the cap and one for `renorm`, each as the dtype holds it. A zero
 /// slice taken over its norm, with no floor, moves by NaN, as its quotients
 /// are NaN.
 ///
 /// Each slope of a slice taken over its norm is the value of the dtype
 /// nearest its exact value, an exact zero `+0`: see
-/// `arithmetic::exact_sum::normalized_slopes`. As `g - d (x . g) / |x|` in
-/// the dtype it was two terms that all but cancel for an incoming gradient
-/// almost along `d`. `g / under` is rounded once, and an infinite incoming
-/// gradient is taken as `unbounded_slope` says.
+/// `arithmetic::exact_sum::normalized_slopes` and `lp_normalized_slopes`.
+/// As `g - d (x . g) / |x|` in the dtype it was two terms that all but
+/// cancel for an incoming gradient almost along `d`. `g / under` is rounded
+/// once, and an infinite incoming gradient is taken as `unbounded_slope`
+/// says.
 pub fn normalized_gradient_slices(
     x: &Tensor,
     grad: &Tensor,
@@ -579,15 +585,11 @@ pub fn normalized_gradient_slices(
     dim: usize,
     (scale, under): (f64, f64),
 ) -> Result<Tensor> {
-    let taxicab = match p {
-        1.0 => true,
-        2.0 => false,
-        _ => {
-            return Err(MinitensorError::invalid_operation(format!(
-                "normalized_gradient_slices takes p = 1 or p = 2, got {p}"
-            )));
-        }
-    };
+    if !(p.is_finite() && p > 0.0) {
+        return Err(MinitensorError::invalid_operation(format!(
+            "normalized_gradient_slices takes a finite p above zero, got {p}"
+        )));
+    }
     let (x, grad, len, inner, kept) = cosine_operands(x, grad, dim, "normalized_gradient_slices")?;
     let over = over.contiguous()?;
     let flags = over.data().as_bool_slice();
@@ -597,7 +599,7 @@ pub fn normalized_gradient_slices(
         .filter(|f| f.len() == kept.iter().product::<usize>())
         .ok_or_else(missing)?;
     let mut data = TensorData::uninitialized_on_device(x.numel(), x.dtype(), x.device());
-    let setting = (len, inner, taxicab, scale, under);
+    let setting = (len, inner, p, scale, under);
     if x.dtype() == DataType::Float32 {
         let (values, g) = (x.data().as_f32_slice(), grad.data().as_f32_slice());
         let out = data.as_f32_slice_mut().ok_or_else(missing)?;
@@ -636,7 +638,7 @@ fn normalized_gradient_pairs<T: Element + Output>(
     grad: &[T],
     over: &[bool],
     out: &mut [T],
-    (len, inner, taxicab, scale, under): (usize, usize, bool, f64, f64),
+    (len, inner, p, scale, under): (usize, usize, f64, f64, f64),
 ) {
     let (scale, under) = (T::narrow(scale).widen(), T::narrow(under).widen());
     let block = len * inner;
@@ -669,8 +671,10 @@ fn normalized_gradient_pairs<T: Element + Output>(
                 } else if slice.0.iter().all(|&v| v == 0.0) {
                     // A zero slice with no floor: its quotients are zero over zero.
                     slope.fill(f64::NAN);
+                } else if p == 1.0 || p == 2.0 {
+                    normalized_slopes::<T>(slice, p == 1.0, scale, &mut scratch, slope);
                 } else {
-                    normalized_slopes::<T>(slice, taxicab, scale, &mut scratch, slope);
+                    lp_normalized_slopes::<T>(slice, p, scale, &mut scratch, slope);
                 }
                 for (k, &value) in slope.iter().enumerate() {
                     o[i + k * inner] = T::narrow(value);

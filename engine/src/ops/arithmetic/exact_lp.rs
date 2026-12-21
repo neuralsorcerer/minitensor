@@ -20,14 +20,24 @@
 //! a product of pairs, `q^k` and `sqrt(q)` for `q = |x| / m`, and each slope
 //! as `q^(p - 1)` times `(m / N)^(p - 1)`, one exponential a slice: some
 //! twenty times faster than a logarithm and an exponential an entry.
+//!
+//! A norm can be a float, or lie with a value it scales exactly on the
+//! halfway point between two: a whole order's `N^p` is the exact `Σ |x|^p`,
+//! and wherever the magnitudes are one factor times powers of rationals --
+//! a level slice, perfect squares for an order of one half -- some whole
+//! power of the norm is exact. There each value close to a halfway point is
+//! set against it exactly, and on it taken to the even neighbour.
 
 use super::activation::{exp_up, log_wide, pair_of, reciprocal};
-use super::divergence::{Put, Quotient, ln_pair, rounding, settled_total};
+use super::cosine_terms::{pieces, power_into};
+use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio, settled_ratio_or};
 use super::softmax::{finish, log1p_wide_any};
 use super::wide::{Wide, exp_neg, scaled_exp};
-use super::{Output, power_of_two, product_error, two_sum};
+use super::{Element, Output, Total, over_floor, power_of_two, product_error, two_sum};
 use crate::ops::arithmetic::extended::{Pair, exp_pair_any_cpu, ln_1p_pair};
 use crate::ops::util::pairwise_fold;
+use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
 
 /// Below this, a term `e^(p d)` lies under `2^-864` and is left out of a sum
 /// of at least one, which it moves by less than that.
@@ -173,6 +183,179 @@ fn powi(mut q: Pair, mut k: u32) -> Pair {
         }
         q = q.mul::<false>(q);
     }
+}
+
+/// A piece of a number: a float at a power of two, as [`pieces`] gives it.
+type Piece = (f64, i32);
+
+/// A number in pieces.
+type Pieces = Vec<Piece>;
+
+/// A list of pieces as an exact total.
+fn total(list: &[(f64, i32)]) -> Total {
+    let terms: Vec<_> = (list.iter())
+        .map(|&(piece, at)| ([piece, 1.0, 1.0, 1.0], at))
+        .collect();
+    Total::of_scaled(&terms)
+}
+
+/// The product of two sums in pieces, exactly in pieces.
+fn product(a: &[(f64, i32)], b: &[(f64, i32)]) -> Pieces {
+    let terms: Vec<_> = (a.iter())
+        .flat_map(|&(x, at)| (b.iter()).map(move |&(y, place)| ([x, y, 1.0, 1.0], at + place)))
+        .collect();
+    pieces(&Total::of_scaled(&terms))
+}
+
+/// A sum in pieces to a whole power `k` at least one, exactly in pieces, by
+/// squaring.
+fn power_of(base: &[(f64, i32)], mut k: u32) -> Pieces {
+    let mut square = base.to_vec();
+    let mut out: Option<Pieces> = None;
+    loop {
+        if k & 1 == 1 {
+            out = Some(out.map_or_else(|| square.clone(), |done| product(&done, &square)));
+        }
+        k >>= 1;
+        if k == 0 {
+            return out.unwrap_or(square);
+        }
+        square = product(&square, &square);
+    }
+}
+
+/// How two sums in pieces stand, exactly.
+fn compare(a: &[(f64, i32)], b: &[(f64, i32)]) -> Ordering {
+    let mut list = a.to_vec();
+    list.extend(b.iter().map(|&(piece, at)| (-piece, at)));
+    match pieces(&total(&list)).first() {
+        None => Ordering::Equal,
+        Some(&(piece, _)) if piece > 0.0 => Ordering::Greater,
+        Some(_) => Ordering::Less,
+    }
+}
+
+/// `Σ |x|^k` over a slice exactly in pieces, for a whole `k` at least one:
+/// each power exact, and the sum gathered a chunk at a time.
+fn powers(x: &[f64], k: u32) -> Pieces {
+    let mut chunks = Vec::new();
+    for chunk in x.chunks(CHUNK) {
+        let mut each = Vec::new();
+        for &v in chunk.iter().filter(|&&v| v != 0.0) {
+            each.extend(power_of(&[(v.abs(), 0)], k));
+        }
+        chunks.extend(pieces(&total(&each)));
+    }
+    pieces(&total(&chunks))
+}
+
+/// A slice whose magnitudes are each `b t^(2^E)` for an order `p = M 2^-E`,
+/// one `b` and each `t` exact, so that `N^p = b^p T` for `T = Σ t^M` and
+/// `N^M = b^M T^(2^E)`: over a level slice, each `t` one and `b = m` for any
+/// order; for a whole order to sixteen, `t = |x|` and `b = 1`; and for an
+/// order whose `M` is at most sixteen and `2^E` at most 64, where each
+/// magnitude over `m` is the `2^E`-th power of a rational.
+struct Form {
+    /// Each entry's `t`, zero at an entry of zero.
+    roots: Vec<f64>,
+    /// `M`, one over a level slice of any other order.
+    order: u32,
+    /// `T` in pieces.
+    sum: Pieces,
+    /// `N^M` in pieces, where `M` and `2^E` are each at most 64.
+    power: Option<Pieces>,
+}
+
+/// A float other than zero as `o 2^e`, `o` an odd whole number.
+fn odd(v: f64) -> (u64, i32) {
+    let (s, power) = split(v.abs());
+    let whole = (s * 2f64.powi(52)) as u64;
+    let zeros = whole.trailing_zeros();
+    (whole >> zeros, power - 52 + zeros as i32)
+}
+
+/// The greatest common divisor of two whole numbers.
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// A slice's [`Form`] beside its largest magnitude `m`, or None.
+fn form(x: &[f64], p: f64, m: f64) -> Option<Form> {
+    let ratio = (0..7)
+        .map(|e| (p * f64::from(1u32 << e), e))
+        .find(|(whole, _)| whole.fract() == 0.0)
+        .filter(|&(whole, _)| whole <= 64.0)
+        .map(|(whole, e)| (whole as u32, e));
+    let level = x.iter().all(|&v| v == 0.0 || v.abs() == m);
+    let (base, roots): (f64, Vec<f64>) = match ratio {
+        _ if level => (
+            m,
+            (x.iter())
+                .map(|&v| if v == 0.0 { 0.0 } else { 1.0 })
+                .collect(),
+        ),
+        Some((order, 0)) if order <= 16 => (1.0, x.iter().map(|v| v.abs()).collect()),
+        Some((order, e)) if order <= 16 => {
+            // `|x| / m = (o / o_m) 2^(power - power_m)`, the odd parts in
+            // lowest terms each a `2^E`-th power and the powers of two apart
+            // by a multiple of `2^E`: `t` the numerator's root times `Δ` over
+            // the denominator's, for `Δ` the least common multiple of those.
+            let root = |n: u64| {
+                let r = (0..e).fold(n as f64, |r, _| r.sqrt()).round() as u64;
+                (r.checked_pow(1 << e) == Some(n)).then_some(r)
+            };
+            let (o_m, power_m) = odd(m);
+            let mut taken = Vec::with_capacity(x.len());
+            let mut delta = 1;
+            for &v in x {
+                if v == 0.0 {
+                    taken.push((0, 1, 0));
+                    continue;
+                }
+                let (o, power) = odd(v);
+                let common = gcd(o, o_m);
+                let (numerator, denominator) = (root(o / common)?, root(o_m / common)?);
+                if (power - power_m) % (1 << e) != 0 {
+                    return None;
+                }
+                delta = delta / gcd(delta, denominator) * denominator;
+                taken.push((numerator, denominator, (power - power_m) >> e));
+            }
+            let roots = (taken.iter())
+                .map(|&(numerator, below, shift)| {
+                    scaled((numerator * (delta / below)) as f64, shift)
+                })
+                .collect();
+            (m / delta.pow(1 << e) as f64, roots)
+        }
+        _ => return None,
+    };
+    let order = ratio.map_or(1, |(order, _)| order);
+    let sum = powers(&roots, order);
+    let power =
+        ratio.map(|(order, e)| product(&power_of(&[(base, 0)], order), &power_of(&sum, 1 << e)));
+    Some(Form {
+        roots,
+        order,
+        sum,
+        power,
+    })
+}
+
+/// A sum in pieces, not zero, as a pair at a power of two within 2^-105 of
+/// it: the float nearest it over its top piece's place, and the float
+/// nearest what that leaves.
+fn leading(pieces: &[(f64, i32)]) -> (Pair, i32) {
+    let shift = pieces.last().map_or(0, |&(_, at)| at);
+    let mut terms: Vec<_> = (pieces.iter())
+        .map(|&(piece, at)| ([piece, 1.0, 1.0, 1.0], at - shift))
+        .collect();
+    let high: f64 = Total::of_scaled(&terms).rounded();
+    terms.push(([-high, 1.0, 1.0, 1.0], 0));
+    (Pair(high, Total::of_scaled(&terms).rounded()), shift)
 }
 
 /// A term `(a / m)^p` as a pair and a bound on its relative error, or None
@@ -331,14 +514,9 @@ pub(crate) fn lp_slopes<T: Output>(x: &[f64], g: f64, p: f64, out: &mut [T], spr
     let less = two_sum(p, -1.0);
     let base = parts.base;
     let size = (2.0 * base.log_m.0.abs() + 2.0) * 2f64.powi(-100);
-    // `(m / N)^(p - 1) = e^-c` for an order of whole and half numbers from
-    // 1.5, `c = (p - 1) u`, as `v 2^-k`; see [`whole_slope`].
-    let shared = base
-        .whole
-        .filter(|&(k, half)| k >= 2 || (k == 1 && half))
-        .map(|_| times(parts.u, Pair(less.0, less.1)))
-        .filter(|c| c.0 <= 2980.0)
-        .map(|c| (scaled_exp((c.0, c.1)), c.0));
+    // `(m / N)^(p - 1)` for an order of whole and half numbers from 1.5; see
+    // [`whole_slope`].
+    let shared = whole_scale(&parts, less);
     let slope = |index: usize| {
         let v = x[index];
         if v == 0.0 {
@@ -399,22 +577,25 @@ pub(crate) fn lp_slopes<T: Output>(x: &[f64], g: f64, p: f64, out: &mut [T], spr
     }
 }
 
-/// The slope `g sign(x) q^(p - 1) (m / N)^(p - 1)` at an entry of magnitude
-/// `a`, `q = a / m`, for an order of whole and half numbers from 1.5, as a
-/// pair from `signed`, `g sign(x)` without its power of two, and `e` with
-/// `(m / N)^(p - 1) = e 2^-k` for `c = (p - 1) u`; and a bound on its error
-/// but for what `u` may lack: `q`'s error times `p - 1`, some forty products'
-/// and `c`'s rounding. None where `q^(p - 1)` lies too low for a pair to
-/// hold all its bits, which [`lp_slopes`] then takes through logarithms.
+/// `(m / N)^(p - 1) = e^-c` as `e 2^-k`, and `c = (p - 1) u` in float64, for
+/// an order of whole and half numbers from 1.5 whose `c` the exponential
+/// reaches: None for any other.
+fn whole_scale(parts: &Parts, less: (f64, f64)) -> Option<((Pair, i32), f64)> {
+    (parts.base.whole)
+        .filter(|&(k, half)| k >= 2 || (k == 1 && half))
+        .map(|_| times(parts.u, Pair(less.0, less.1)))
+        .filter(|c| c.0 <= 2980.0)
+        .map(|c| (scaled_exp((c.0, c.1)), c.0))
+}
+
+/// `q^(p - 1)` at an entry of magnitude `a`, `q = a / m`, for an order of
+/// whole and half numbers from one, as a pair within `p 2^-102 + 2^-98` of
+/// itself: `q`'s error times `p - 1` and some forty products'. None where it
+/// lies too low for a pair to hold all its bits, which the callers then
+/// take through logarithms.
 #[inline(always)]
-fn whole_slope(
-    a: f64,
-    signed: f64,
-    base: &Base,
-    (e, c): (Pair, f64),
-    p: f64,
-) -> Option<(Pair, f64)> {
-    let (k, half) = base.whole?;
+fn whole_share(a: f64, base: &Base) -> Option<Pair> {
+    let (k, half) = base.whole.filter(|&(k, _)| k >= 1)?;
     let q = Pair(a, 0.0).mul::<false>(base.inverse);
     if q.0 < 2f64.powi(-600) {
         return None;
@@ -427,9 +608,24 @@ fn whole_slope(
     if half {
         share = share.mul::<false>(root(a).mul::<false>(base.inverse_root));
     }
-    if share.0 < 2f64.powi(-900) {
-        return None;
-    }
+    (share.0 >= 2f64.powi(-900)).then_some(share)
+}
+
+/// The slope `g sign(x) q^(p - 1) (m / N)^(p - 1)` at an entry of magnitude
+/// `a`, `q = a / m`, for an order of whole and half numbers from 1.5, as a
+/// pair from `signed`, `g sign(x)` without its power of two, and `e` with
+/// `(m / N)^(p - 1) = e 2^-k` for `c = (p - 1) u`; and a bound on its error
+/// but for what `u` may lack: [`whole_share`]'s, two products' and `c`'s
+/// rounding. None where [`whole_share`] is.
+#[inline(always)]
+fn whole_slope(
+    a: f64,
+    signed: f64,
+    base: &Base,
+    (e, c): (Pair, f64),
+    p: f64,
+) -> Option<(Pair, f64)> {
+    let share = whole_share(a, base)?;
     let w = Pair(signed, 0.0).mul::<false>(e).mul::<false>(share);
     let relative = p * 2f64.powi(-102) + c * 2f64.powi(-103) + 2f64.powi(-97);
     Some((w, w.0.abs() * relative))
@@ -497,7 +693,8 @@ fn wide_share(x: &[f64], p: f64, (m, top): (f64, usize), l: usize) -> (Wide, f64
 }
 
 /// [`lp_norm`] in whole numbers, rounded by `round`: `m e^u` from
-/// [`wide_share`] to two limbs or more past each level's.
+/// [`wide_share`] to two limbs or more past each level's, and on a halfway
+/// point the even neighbour ([`halfway`]).
 #[cold]
 #[inline(never)]
 fn exact_norm(x: &[f64], p: f64, (m, top): (f64, usize), round: Quotient) -> f64 {
@@ -506,12 +703,18 @@ fn exact_norm(x: &[f64], p: f64, (m, top): (f64, usize), round: Quotient) -> f64
         let (u, approx) = wide_share(x, p, (m, top), l);
         put(&exp_up(&u, approx, l), &[(m, 0)], &[(m, 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+    let taken = OnceCell::new();
+    let decide = |low, high| {
+        let form = taken.get_or_init(|| form(x, p, m)).as_ref()?;
+        halfway(form, (&[(1.0, 0)], &[(1.0, 0)]), true, round, (low, high))
+    };
+    settled_ratio_or(&[], (&[], &[]), &wides, &[([1.0; 4], 0)], round, &decide)
 }
 
 /// [`lp_slopes`]' slope at an entry, other than zero, and the incoming `g`,
 /// in whole numbers, rounded by `round`: `g sign(x) e^(-(p - 1)(log m - log
-/// |x| + u))` from [`wide_share`] to two limbs or more past each level's.
+/// |x| + u))` from [`wide_share`] to two limbs or more past each level's,
+/// and on a halfway point the even neighbour ([`halfway`]).
 #[cold]
 #[inline(never)]
 fn exact_slope(
@@ -546,5 +749,573 @@ fn exact_slope(
         };
         put(&factor, &[(signed, 0)], &[(g.abs(), 0)]);
     };
-    settled_total(&[], (&[], &[]), &wides, 1.0, round)
+    // Over a slice with a [`Form`], `(|x_k| / N)^(p - 1) = t_k^M N / (|x_k|
+    // T)`.
+    let taken = OnceCell::new();
+    let decide = |low, high| {
+        let form = taken.get_or_init(|| form(x, p, m)).as_ref()?;
+        let rise = product(
+            &[(signed, 0)],
+            &power_of(&[(form.roots[index], 0)], form.order),
+        );
+        let below = product(&form.sum, &[(a, 0)]);
+        halfway(form, (&rise, &below), true, round, (low, high))
+    };
+    settled_ratio_or(&[], (&[], &[]), &wides, &[([1.0; 4], 0)], round, &decide)
+}
+
+/// A value `a / (b N)` -- `a N / b` where `times` -- rounded by `round`, for
+/// a slice whose [`Form`] gives `N^M`, and `a` and `b` in pieces, where the
+/// ends of a level past the first round to `low` and `high`: for ends that
+/// are neighbours, the value set against the halfway point `h` between them
+/// as `|a|^M` against `N^M |h b|^M`, or `N^M |a|^M` against `|h b|^M`, each
+/// exact, and the even one where it lies on it. Nothing for any other,
+/// which a later level brings closer.
+fn halfway(
+    form: &Form,
+    (a, b): (&[Piece], &[Piece]),
+    times: bool,
+    round: Quotient,
+    (low, high): (f64, f64),
+) -> Option<f64> {
+    let power = form.power.as_ref()?;
+    // Half of each end; an infinite one as the power of two past the
+    // other, which is the largest float where they are neighbours.
+    let half = |end: f64, other: f64| {
+        if end.is_finite() {
+            (end, -1)
+        } else {
+            (1f64.copysign(end), split(other.abs()).1)
+        }
+    };
+    let ends = [half(low, high), half(high, low)];
+    let middle = round(total(&ends), total(&[(1.0, 0)]));
+    let h = pieces(&total(&ends));
+    if h.is_empty()
+        || [low, high]
+            .iter()
+            .all(|end| end.to_bits() != middle.to_bits())
+    {
+        return None;
+    }
+    let size =
+        |s: &[(f64, i32)]| -> Pieces { s.iter().map(|&(piece, at)| (piece.abs(), at)).collect() };
+    let mut left = power_of(&size(a), form.order);
+    let mut right = power_of(&product(&size(&h), &size(b)), form.order);
+    if times {
+        left = product(power, &left);
+    } else {
+        right = product(power, &right);
+    }
+    Some(match compare(&left, &right) {
+        Ordering::Equal => middle,
+        order if (order == Ordering::Greater) == (h[0].0 > 0.0) => high,
+        _ => low,
+    })
+}
+
+/// What a slice's sums in whole numbers share at each level: `u` from
+/// [`wide_share`] to the level's limbs and [`margin`]'s more, its float64
+/// value, `c e^-u` for a scale `c` and `log m`, each taken once a level
+/// however many entries ask for it; and its [`Form`], taken once where one
+/// asks for it.
+struct Shares<'a> {
+    x: &'a [f64],
+    p: f64,
+    largest: (f64, usize),
+    c: f64,
+    taken: RefCell<Vec<Level>>,
+    form: OnceCell<Option<Form>>,
+}
+
+/// What [`Shares`] holds at a level: the limbs it is taken to, `u`, `u` in
+/// float64, `c e^-u` and `log m` as [`signed_log`] gives it.
+type Level = (usize, Wide, f64, Wide, (Wide, bool));
+
+impl<'a> Shares<'a> {
+    fn new(x: &'a [f64], p: f64, largest: (f64, usize), c: f64) -> Self {
+        let taken = RefCell::new(Vec::new());
+        Self {
+            x,
+            p,
+            largest,
+            c,
+            taken,
+            form: OnceCell::new(),
+        }
+    }
+
+    /// The slice's [`Form`], where it has one.
+    fn form(&self) -> Option<&Form> {
+        (self.form)
+            .get_or_init(|| form(self.x, self.p, self.largest.0))
+            .as_ref()
+    }
+
+    /// The slice's [`Level`] at a level of `l` limbs.
+    fn at(&self, l: usize) -> Level {
+        let l = l + margin(self.p);
+        let known = (self.taken.borrow().iter())
+            .find(|taken| taken.0 == l)
+            .cloned();
+        known.unwrap_or_else(|| {
+            let (u, approx) = wide_share(self.x, self.p, self.largest, l);
+            let scaled = exp_neg(&u, approx, l).times(&Wide::of(self.c), l);
+            let taken = (l, u, approx, scaled, signed_log(self.largest.0, l));
+            self.taken.borrow_mut().push(taken.clone());
+            taken
+        })
+    }
+
+    /// `c e^((p - 1)(log a - log m) - (p + 1) u)` at a [`Level`], for an
+    /// entry of magnitude `a` other than zero: the exponent the difference
+    /// of `(p + 1) u` and `|p - 1| (log m - log a)`, or for an order above
+    /// one their sum, taken as a size.
+    fn along(&self, (l, u, .., log_m): &Level, a: f64) -> Wide {
+        let (l, m, p) = (*l, self.largest.0, self.p);
+        let (high, low) = two_sum(p, 1.0);
+        let rise = u.times(&Wide::pair(Pair(high, low), 0, l), l);
+        let (high, low) = two_sum(p, -1.0);
+        let less = if high < 0.0 {
+            Pair(-high, -low)
+        } else {
+            Pair(high, low)
+        };
+        let fall = if a == m {
+            Wide::of(0.0)
+        } else {
+            gap(log_m, a, l).times(&Wide::pair(less, 0, l), l)
+        };
+        let power = if p > 1.0 || !fall.exceeds(&rise) {
+            let y = rise.plus(&fall, p < 1.0, l);
+            exp_neg(&y, pair_of(&y, false).0, l)
+        } else {
+            let y = fall.plus(&rise, true, l);
+            exp_up(&y, pair_of(&y, false).0, l)
+        };
+        power.times(&Wide::of(self.c), l)
+    }
+}
+
+/// Each of `x` over the greater of its p-norm `N` and `floor`, into `out`,
+/// or with `capped` each times `floor` over `N` where `N` exceeds `floor`
+/// and as it is where it does not, for a finite order `p` above zero and
+/// the floor as `T` holds it: the value of `T` nearest each. `x / N = (x /
+/// m) e^-u` is a pair settled by a bound, and where that cannot say, taken
+/// in whole numbers ([`exact_over`]); `N` is set against the floor alike
+/// ([`above`]). Whether the values were taken over `N`; None for a slice
+/// with no largest magnitude to scale by -- one holding a NaN or an
+/// infinity, or only zeros -- or a cap of zero or an infinity, whose values
+/// do not depend on `p`.
+pub(crate) fn lp_normalized<T: Output>(
+    x: &[f64],
+    out: &mut [T],
+    p: f64,
+    floor: f64,
+    capped: bool,
+) -> Option<bool> {
+    let floor = T::narrow(floor).widen();
+    let (m, top) = largest(x).ok()?;
+    if capped && !(floor > 0.0 && floor < f64::INFINITY) {
+        return None;
+    }
+    let parts = parts(x, (m, top), p, false);
+    let c = if capped { floor } else { 1.0 };
+    let shares = Shares::new(x, p, (m, top), c);
+    // Over the norm but where it lies below the floor -- for a cap, at or
+    // below it. A norm no level parts from the floor gives the same values
+    // either way.
+    let over = floor.is_nan() || floor <= 0.0 || above(&shares, &parts, floor).unwrap_or(!capped);
+    if !over {
+        for (slot, &v) in out.iter_mut().zip(x) {
+            *slot = if capped {
+                T::narrow(v)
+            } else {
+                over_floor(v, floor)
+            };
+        }
+        return Some(false);
+    }
+    let u = parts.u;
+    if u.0 > 2900.0 {
+        // `x c / N` below `2^1024 e^-2900`, far below the least float: a
+        // zero of each value's sign.
+        for (slot, &v) in out.iter_mut().zip(x) {
+            *slot = T::narrow(0.0 * v);
+        }
+        return Some(true);
+    }
+    // `(c / m) e^-u` as a pair at `2^(power_c - power_m - k)`, within its
+    // bound, and each value its significand times that.
+    let (e, k) = scaled_exp((u.0, u.1));
+    let ((sm, em), (sc, ec)) = (split(m), split(c));
+    let factor = Pair(sc, 0.0).div::<false>(Pair(sm, 0.0)).mul::<false>(e);
+    let relative = parts.reach + 2f64.powi(-97);
+    for (slot, &v) in out.iter_mut().zip(x) {
+        *slot = if v == 0.0 {
+            T::narrow(v)
+        } else {
+            let (s, power) = split(v.abs());
+            let w = Pair(s.copysign(v), 0.0).mul::<false>(factor);
+            finish::<T>(w, w.0.abs() * relative, power + ec - em - k)
+                .unwrap_or_else(|| T::narrow(exact_over(&shares, v, rounding::<T>())))
+        };
+    }
+    Some(true)
+}
+
+/// [`lp_normalized`]'s value at an entry `v` other than zero, in whole
+/// numbers, rounded by `round`: `v c e^-u / m` from the slice's [`Shares`],
+/// and on a halfway point the even neighbour ([`halfway`]).
+#[cold]
+#[inline(never)]
+fn exact_over(shares: &Shares<'_>, v: f64, round: Quotient) -> f64 {
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        put(&shares.at(l).3, &[(v, 0)], &[(v.abs(), 0)]);
+    };
+    let decide = |low, high| {
+        let a = product(&[(shares.c, 0)], &[(v, 0)]);
+        halfway(shares.form()?, (&a, &[(1.0, 0)]), false, round, (low, high))
+    };
+    let divisor = [([shares.largest.0, 1.0, 1.0, 1.0], 0)];
+    settled_ratio_or(&[], (&[], &[]), &wides, &divisor, round, &decide)
+}
+
+/// Whether a slice's p-norm `N = m e^u` lies above `floor`, a positive
+/// number: from `m` where `N` is `m`, by the pairs' bound on `m - floor
+/// e^-u`, and where that cannot say, by `N^M` against `floor^M` where the
+/// slice's [`Form`] gives it, both exact, and for any other in whole numbers,
+/// that difference over `m 2^-1000` rounded to float64. None for a norm
+/// equal to the floor, or one no level parts from it.
+fn above(shares: &Shares<'_>, parts: &Parts, floor: f64) -> Option<bool> {
+    let (m, u) = (shares.largest.0, parts.u);
+    if floor == f64::INFINITY {
+        return Some(false);
+    }
+    if u.0 == 0.0 && parts.reach <= power_of_two(-1074) {
+        // The largest entry alone: `N` is `m`.
+        return (m != floor).then_some(m > floor);
+    }
+    if floor <= m || u.0 > 2900.0 {
+        // `N` past `m`, or past `2^-1074 e^2900`.
+        return Some(true);
+    }
+    // `m > floor e^-u` where `s_m > s_f e 2^shift`, for `m = s_m 2^power_m`
+    // and `floor = s_f 2^power_f`, each significand from one to two, and
+    // `e^-u = e 2^-k` with `e` from `2^-1/2` to `2^1/2`.
+    let (e, k) = scaled_exp((u.0, u.1));
+    let ((sm, em), (sf, ef)) = (split(m), split(floor));
+    let shift = ef - k - em;
+    if !(-3..=2).contains(&shift) {
+        return Some(shift < 0);
+    }
+    let t = Pair(sf, 0.0).mul::<false>(e);
+    let at = power_of_two(shift);
+    let (high, low) = two_sum(sm, -t.0 * at);
+    let gap = high + (low - t.1 * at);
+    if gap.abs() > t.0 * at * (parts.reach + 2f64.powi(-98)) {
+        return Some(gap > 0.0);
+    }
+    if let Some((form, power)) = shares
+        .form()
+        .and_then(|form| Some((form, form.power.as_ref()?)))
+    {
+        return match compare(power, &power_of(&[(floor, 0)], form.order)) {
+            Ordering::Equal => None,
+            order => Some(order == Ordering::Greater),
+        };
+    }
+    let c = shares.c;
+    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+        put(&shares.at(l).3, &[(-floor / c, 0)], &[(floor / c, 0)]);
+    };
+    let exact = [([m, 1.0, 1.0, 1.0], 0)];
+    let divisor = [([m, 1.0, 1.0, 1.0], -1000)];
+    let gap = settled_ratio(&exact, (&[], &[]), &wides, &divisor, rounding::<f64>());
+    (gap != 0.0).then_some(gap > 0.0)
+}
+
+/// Each slope of a slice `x` taken over its p-norm `N`, times `scale`, at
+/// an incoming gradient `g`, into `out`, for a finite order `p` above zero:
+/// `c (g_k - d_k S / N) / N`, for `d_k = sign(x_k) (|x_k| / N)^(p - 1)` the
+/// norm's own slope -- zero at an entry of zero -- and `S = Σ g x`; the
+/// value of `T` nearest it, `+0` for an exact zero, and for an infinite
+/// scale the slope's sign's infinity, NaN for a zero. `x` and `g` are
+/// finite and `x` not all zeros; `scratch` is room for the two scaled.
+///
+/// `S` is carried over the slices scaled by powers of two, `d_k S / N`
+/// taken as `sign(x_k) e^((p - 1)(d - u)) (S / m) e^-u` from pairs -- for an
+/// order of whole and half numbers from 1.5, `e^((p - 1)(d - u))` as a
+/// product of pairs and one exponential a slice -- and its difference from
+/// `g_k` formed beside it, and each slope settled by a bound
+/// ([`bounded_slopes`]); where that cannot say, it is formed from whole
+/// numbers ([`exact_slopes`]).
+pub(crate) fn lp_normalized_slopes<T: Output>(
+    (x, g): (&[f64], &[f64]),
+    p: f64,
+    scale: f64,
+    scratch: &mut (Vec<f64>, Vec<f64>),
+    out: &mut [f64],
+) {
+    if scale == 0.0 || x.len() == 1 || g.iter().all(|&v| v == 0.0) {
+        // Every slope exactly zero: a slice of one entry is its sign
+        // whatever it moves by.
+        return out.fill(if scale.is_infinite() { f64::NAN } else { 0.0 });
+    }
+    if scale.is_infinite() {
+        lp_normalized_slopes::<T>((x, g), p, 1.0, scratch, out);
+        for slot in out.iter_mut() {
+            *slot *= scale;
+        }
+        return;
+    }
+    let Ok((m, top)) = largest(x) else {
+        return out.fill(f64::NAN);
+    };
+    let parts = parts(x, (m, top), p, false);
+    let u = parts.u;
+    // `e^-u / m` at `2^place` and `c e^-u / m` at `2^(place + ec)`, each
+    // within `parts.reach + 2^-99` of itself, where `u` is in the
+    // exponential's reach.
+    let factors = (u.0 <= 2900.0).then(|| {
+        let (e, k) = scaled_exp((u.0, u.1));
+        let ((sm, em), (sc, ec)) = (split(m), split(scale));
+        let f = e.div::<false>(Pair(sm, 0.0));
+        (f, f.mul::<false>(Pair(sc, 0.0)), -k - em, ec)
+    });
+    let settle = |w: Pair, bound: f64, power: i32| finish::<T>(w, bound, power).map(|v| v.widen());
+    let open = match factors {
+        Some(factors) => bounded_slopes((x, g), (m, p, &parts), factors, &settle, scratch, out),
+        None => (0..x.len()).collect(),
+    };
+    if !open.is_empty() {
+        let shares = Shares::new(x, p, (m, top), scale);
+        let relative = parts.reach + 2f64.powi(-99);
+        let quick = factors.map(|(_, h, place, ec)| (h, place + ec, relative));
+        exact_slopes(&shares, g, (quick, &settle), rounding::<T>(), out, &open);
+    }
+}
+
+/// The slopes of [`lp_normalized_slopes`] whose bounds settle them, into
+/// `out`, and the slots they leave open: `S` as a pair, carried over `x`
+/// and `g` scaled into `[1, 2)`, beside `e^-u / m` at `2^place` and `c e^-u
+/// / m` at `2^(place + ec)` as pairs, and at each entry `d_k S / N`, its
+/// difference from `g_k` at the larger of their powers of two, and that
+/// times `c e^-u / m`, each within its bound, rounded by `settle`.
+#[inline(never)]
+fn bounded_slopes(
+    (x, g): (&[f64], &[f64]),
+    (m, p, parts): (f64, f64, &Parts),
+    (f, h, place, ec): (Pair, Pair, i32, i32),
+    settle: &dyn Fn(Pair, f64, i32) -> Option<f64>,
+    (a, b): &mut (Vec<f64>, Vec<f64>),
+    out: &mut [f64],
+) -> Vec<usize> {
+    let fma = fused();
+    let (px, (x1, x2)) = power_into(x);
+    let (pg, (g1, g2)) = power_into(g);
+    a.clear();
+    a.extend(x.iter().map(|v| v * x1 * x2));
+    b.clear();
+    b.extend(g.iter().map(|v| v * g1 * g2));
+    // `S 2^(px + pg)` as a pair, within `slack` of it with what entries the
+    // scaling took below the normal range may leave out.
+    let dot = f64::carried_dot(a, b);
+    let (s1, s2) = two_sum(dot.sum, dot.error);
+    let slack = dot.slack + x.len() as f64 * f64::from_bits(4);
+    let u = parts.u;
+    // `S / N` at `2^(place - px - pg)`, within `relative` of itself, as `e^-u
+    // / m` and `c e^-u / m` are, but for what `S` may lack.
+    let q = Pair(s1, s2).mul::<false>(f);
+    let relative = parts.reach + 2f64.powi(-99);
+    let outer = place + ec;
+    let less = two_sum(p, -1.0);
+    let base = parts.base;
+    let size = (2.0 * base.log_m.0.abs() + 2.0) * 2f64.powi(-100);
+    // `(m / N)^(p - 1)` for an order of whole and half numbers from 1.5.
+    let shared = whole_scale(parts, less);
+    let mut open = Vec::new();
+    for (index, (&v, &w)) in x.iter().zip(g).enumerate() {
+        let slope = if v == 0.0 {
+            // `c g_k / N`, or an exact zero.
+            if w == 0.0 {
+                Some(0.0)
+            } else {
+                let (s, power) = split(w.abs());
+                let r = Pair(s.copysign(w), 0.0).mul::<false>(h);
+                settle(r, r.0.abs() * (relative + 2f64.powi(-102)), power + outer)
+            }
+        } else {
+            // `e^t = (|x_k| / N)^(p - 1)` as `y 2^-j`, and its error relative
+            // to itself but for what `u` may lack: [`whole_share`] over its
+            // power of two times `(m / N)^(p - 1)`, within its bound, two
+            // products' and `c`'s rounding; or the exponential of `t = (p -
+            // 1)(d - u)`, `d` within its bound and `t` within its rounding.
+            let whole = shared.and_then(|((e, k), c)| {
+                let share = whole_share(v.abs(), &base)?;
+                let (s, at) = split(share.0);
+                let y = e.mul::<false>(Pair(s, scaled(share.1, -at)));
+                let error = p * 2f64.powi(-102) + c * 2f64.powi(-103) + 2f64.powi(-97);
+                Some((y, k - at, error))
+            });
+            let found = whole.or_else(|| {
+                let d = if v.abs() == m {
+                    Pair(0.0, 0.0)
+                } else {
+                    difference(v.abs(), base.log_m, fma)
+                };
+                let t = times(d.add(u.neg()), Pair(less.0, less.1));
+                (t.0.abs() <= 2980.0).then(|| {
+                    let (y, j) = scaled_exp((-t.0, -t.1));
+                    let error = less.0.abs() * (d.0.abs() * 2f64.powi(-100) + size)
+                        + t.0.abs() * 2f64.powi(-103);
+                    (y, j, error)
+                })
+            });
+            found.and_then(|(y, j, error)| {
+                // `d_k S / N = sign(x_k) e^t S / N` at `2^power`: `e^t`
+                // within its error and `u`'s times `p - 1`, and the
+                // exponential and products within 2^-97 more.
+                let product = y.mul::<false>(q);
+                let along = if v < 0.0 { product.neg() } else { product };
+                let power = -j - px - pg + place;
+                let off = y.0 * f.0 * slack * (1.0 + 2f64.powi(-50))
+                    + product.0.abs()
+                        * (error + less.0.abs() * parts.reach + relative + 2f64.powi(-97));
+                // `g_k - d_k S / N` at the larger of the two powers.
+                let (lead, at) = if w == 0.0 {
+                    (0.0, power)
+                } else {
+                    let (s, place) = split(w.abs());
+                    let at = place.max(power);
+                    (scaled(s.copysign(w), place - at), at)
+                };
+                let tail = Pair(scaled(along.0, power - at), scaled(along.1, power - at));
+                let r = Pair(lead, 0.0).add(tail.neg());
+                let bound = scaled(off, power - at)
+                    + (lead.abs() + tail.0.abs()) * 2f64.powi(-104)
+                    + 2f64.powi(-1060);
+                let slope = r.mul::<false>(h);
+                let far = bound * h.0 * (1.0 + 2f64.powi(-50))
+                    + slope.0.abs() * (relative + 2f64.powi(-102));
+                settle(slope, far, at + outer)
+            })
+        };
+        match slope {
+            Some(value) => out[index] = value,
+            None => open.push(index),
+        }
+    }
+    open
+}
+
+/// What [`exact_slopes`] settles a slope from a pair with: `c e^-u / m` as
+/// a pair at a power of two and its error relative to itself, where `u` is
+/// in the exponential's reach, and the rounding of a pair within a bound at
+/// a power of two, where the bound settles it.
+type Quick<'a> = (
+    Option<(Pair, i32, f64)>,
+    &'a dyn Fn(Pair, f64, i32) -> Option<f64>,
+);
+
+/// The slopes of [`lp_normalized_slopes`] at `open` from whole numbers,
+/// rounded by `round`. Over a slice with a [`Form`], `|x| = b t^(2^E)` and
+/// `N^p = b^p T`, so that each slope is `c Z / (Q N) = c e^-u Z / (m Q)` for
+/// the exact `Z = g_k |x_k| T - sign(x_k) t_k^M S` and `Q = |x_k| T`, `S =
+/// Σ g x` -- `Z = g_k` and `Q = 1` at an entry of zero: `+0` where `Z` is
+/// zero, as it is wherever `g` runs along the norm's slopes, and otherwise
+/// `Z / Q` as a pair times `quick`'s `c e^-u / m` and its error, settled by
+/// `settle` where that bound can, and in whole numbers where it cannot, a
+/// halfway point taken by [`halfway`]. Any other slope is, over
+/// `m²`, `c g_k m e^-u - c sign(x_k) S e^((p - 1)(log |x_k| - log m) - (p +
+/// 1) u)` in whole numbers, from the slice's [`Shares`].
+#[cold]
+#[inline(never)]
+fn exact_slopes(
+    shares: &Shares<'_>,
+    g: &[f64],
+    (quick, settle): Quick<'_>,
+    round: Quotient,
+    out: &mut [f64],
+    open: &[usize],
+) {
+    let (x, m) = (shares.x, shares.largest.0);
+    let sign = |v: f64| if v == 0.0 { 0.0 } else { 1f64.copysign(v) };
+    let total = Total::of_products(x.iter().copied().zip(g.iter().copied()));
+    let s = pieces(&total.expect("finite values"));
+    let sizes: Vec<_> = s.iter().map(|&(piece, at)| (piece.abs(), at)).collect();
+    let form = shares.form();
+    for &k in open {
+        let (v, w) = (x[k], g[k]);
+        let signed: Vec<_> = s
+            .iter()
+            .map(|&(piece, at)| (-sign(v) * piece, at))
+            .collect();
+        out[k] = if let Some(form) = form {
+            let (z, q) = if v == 0.0 {
+                (
+                    pieces(&Total::of_scaled(&[([w, 1.0, 1.0, 1.0], 0)])),
+                    vec![(1.0, 0)],
+                )
+            } else {
+                let mut terms: Vec<_> = (form.sum.iter())
+                    .map(|&(piece, at)| ([piece, w, v.abs(), 1.0], at))
+                    .collect();
+                for (factor, from) in power_of(&[(form.roots[k], 0)], form.order) {
+                    terms.extend(
+                        (signed.iter()).map(|&(piece, at)| ([factor, piece, 1.0, 1.0], from + at)),
+                    );
+                }
+                let q = product(&form.sum, &[(v.abs(), 0)]);
+                (pieces(&Total::of_scaled(&terms)), q)
+            };
+            // `Z` and `Q` each within 2^-105 of itself, their quotient within
+            // 2^-100 more and the product 2^-104.
+            let paired = || {
+                let (h, outer, relative) = quick?;
+                let ((top, at), (lead, place)) = (leading(&z), leading(&q));
+                let slope = top.div::<false>(lead).mul::<false>(h);
+                let bound = slope.0.abs() * (relative + 2f64.powi(-98));
+                settle(slope, bound, at - place + outer)
+            };
+            if z.is_empty() {
+                0.0
+            } else {
+                paired().unwrap_or_else(|| {
+                    let reach: Vec<_> = z.iter().map(|&(piece, at)| (piece.abs(), at)).collect();
+                    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+                        put(&shares.at(l).3, &z, &reach);
+                    };
+                    let divisor: Vec<_> = (q.iter())
+                        .map(|&(piece, at)| ([piece, m, 1.0, 1.0], at))
+                        .collect();
+                    let decide = |low, high| {
+                        let a = product(&[(shares.c, 0)], &z);
+                        halfway(form, (&a, &q), false, round, (low, high))
+                    };
+                    settled_ratio_or(&[], (&[], &[]), &wides, &divisor, round, &decide)
+                })
+            }
+        } else {
+            // `g_k m` as two floats at a power of two.
+            let first = if w == 0.0 {
+                Vec::new()
+            } else {
+                let ((s_g, e_g), (s_m, e_m)) = (split(w.abs()), split(m));
+                let high = s_g * s_m;
+                let low = product_error(s_g, s_m, high);
+                let sign = sign(w);
+                vec![(sign * high, e_g + e_m), (sign * low, e_g + e_m)]
+            };
+            let first_sizes: Vec<_> = first.iter().map(|&(f, at)| (f.abs(), at)).collect();
+            let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+                let taken = shares.at(l);
+                put(&taken.3, &first, &first_sizes);
+                if v != 0.0 {
+                    put(&shares.along(&taken, v.abs()), &signed, &sizes);
+                }
+            };
+            settled_ratio(&[], (&[], &[]), &wides, &[([m, m, 1.0, 1.0], 0)], round)
+        };
+    }
 }

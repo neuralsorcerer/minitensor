@@ -117,6 +117,13 @@ def _rounded_once(p: object) -> bool:
     return isinstance(p, (int, float)) and not isinstance(p, bool) and p in (1, 2)
 
 
+def _finite_order(p: object) -> bool:
+    """Whether `p` is a finite order above zero: one `normalize` and `renorm`
+    take each slice over, each value rounded once."""
+
+    return isinstance(p, (int, float)) and not isinstance(p, bool) and 0 < p < _math.inf
+
+
 class _Distances(_Function):
     """Distances rounded once -- between corresponding rows, each difference
     shifted by `shift`, or with `cross` between every row of one batch and
@@ -235,8 +242,9 @@ def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
 
 
 class _Normalized(_Function):
-    """Each slice along `axis` over the greater of its 1- or 2-norm and
-    `eps`, each element rounded once, with the gradient of that quotient."""
+    """Each slice along `axis` over the greater of its `p`-norm, for a finite
+    `p` above zero, and `eps`, each element rounded once, with the gradient of
+    that quotient."""
 
     @staticmethod
     def forward(ctx, tensor, p, axis, eps):
@@ -249,12 +257,12 @@ class _Normalized(_Function):
     def backward(ctx, grad_output):
         (tensor,) = ctx.saved_tensors
         # Over its norm, which the forward decided exactly, the length moves
-        # with the slice: along its own direction for the 2-norm, and along
-        # the signs for the 1-norm. Over the floor it does not. Each entry of
-        # the incoming gradient less its part along that direction, over the
-        # norm, is the float nearest its exact value, where as tensor
-        # operations it was two terms that all but cancel for a gradient
-        # almost along it.
+        # with the slice: along the norm's own slopes, the slice's direction
+        # for the 2-norm and its signs for the 1-norm. Over the floor it does
+        # not. Each entry of the incoming gradient less its part along those
+        # slopes, over the norm, is the float nearest its exact value, where
+        # as tensor operations it was two terms that all but cancel for a
+        # gradient almost along them.
         grad = _F._normalized_backward(
             tensor,
             grad_output.astype(str(tensor.dtype)),
@@ -277,18 +285,24 @@ def normalize(
     vector is divided by its own norm exactly. Adding `eps` instead would
     shrink every vector slightly, which is a bias no caller asked for.
 
-    For `p` 1 and 2 each element is the float nearest the exact quotient of
-    the element by the exact norm, or by `eps` as the dtype holds it where
-    the norm is smaller; any other `p` divides by the norm as computed. The
-    gradient there is the incoming one less its part along the slice's
-    direction -- its signs for the 1-norm -- over the norm, each entry the
-    float nearest its exact value and an exact zero `+0`, and the incoming
-    one over `eps`, rounded once, where the floor holds.
+    For a finite `p` above zero each element is the float nearest the exact
+    quotient of the element by the exact norm, or by `eps` as the dtype holds
+    it where the norm is smaller. `inf` and `-inf` divide by the largest and
+    the smallest magnitude, which are exact, so that each quotient is rounded
+    once there too; `0` divides by the count of entries that are not zero, as
+    the dtype holds it -- exactly below 2^24 entries in float32.
+
+    For a finite `p` the gradient is the incoming one less its part along the
+    norm's own slopes -- the slice's direction for the 2-norm, its signs for
+    the 1-norm, and `sign(x) (|x| / |x|_p) ** (p - 1)` for another order --
+    over the norm, each entry the float nearest its exact value and an exact
+    zero `+0`, and the incoming one over `eps`, rounded once, where the floor
+    holds.
     """
 
     tensor = _require_float(_atleast_tensor(input), "normalize")
     axis = _normalize_axis(dim, tensor.ndim(), "normalize")
-    if _rounded_once(p):
+    if _finite_order(p):
         return _Normalized.apply(tensor, float(p), axis, float(eps))
     lengths = _F.clamp(_F.norm(tensor, p, [axis], True), float(eps), None)
     return tensor / lengths

@@ -925,9 +925,9 @@ pub fn cross_distance_slopes_rounded(
 /// Each slice along `dim` over the greater of its `p`-norm and `eps`, or
 /// with `capped` each slice whose norm exceeds `eps` scaled back to it.
 ///
-/// `p` is 1 or 2, and each element is the float nearest the exact value.
-/// With it, whether each slice was taken over its norm. Behind `normalize`
-/// and `renorm`, which differentiate.
+/// `p` is finite and above zero, and each element is the float nearest the
+/// exact value. With it, whether each slice was taken over its norm. Behind
+/// `normalize` and `renorm`, which differentiate.
 #[pyfunction]
 #[pyo3(name = "_normalized", signature = (input, p, dim, eps, capped))]
 pub fn normalized_rounded(
@@ -1004,7 +1004,7 @@ pub fn instance_running_rounded(
 
 /// The gradient of `_normalized`'s quotients in their input at `grad`, each
 /// slice along `dim` taken by its flag in `over` as the forward returned it:
-/// `scale` times `g` less its part along the slice's direction, over its
+/// `scale` times `g` less its part along the norm's own slopes, over the
 /// norm, where the flag is set, and `g / under` where it is not -- each entry
 /// the value of the dtype nearest its exact value, an exact zero `+0`.
 #[pyfunction]
