@@ -118,7 +118,9 @@ pub(crate) use self::norm::{Nearest, cross_norm_slopes, hypot_slope, row_norm_sl
 
 #[path = "exact_normalize.rs"]
 mod normalize_slopes;
-pub(crate) use self::normalize_slopes::normalized_slopes;
+pub(crate) use self::normalize_slopes::{
+    Norm, extreme_normalized, extreme_slopes, normalized_slopes,
+};
 
 #[path = "exact_pool.rs"]
 mod pool;
@@ -5951,10 +5953,15 @@ fn below_floor<I: Element>(values: &[I], taxicab: bool, floor: f64, at: bool) ->
 }
 
 /// The value nearest `value / floor`: the quotient rounded once, and the
-/// sign of its exact remainder for a narrower float's tie.
+/// sign of its exact remainder for a narrower float's tie. A remainder that
+/// is NaN -- of an infinite or NaN value, or an infinite floor -- leaves a
+/// quotient that is exact.
 fn over_floor<T: Output>(value: f64, floor: f64) -> T {
     let quotient = value / floor;
     let remainder = (-quotient).mul_add(floor, value);
+    if remainder.is_nan() {
+        return T::narrow(quotient);
+    }
     T::settle(quotient, remainder, 0.0).unwrap_or_else(|| T::narrow(quotient))
 }
 

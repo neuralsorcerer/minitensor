@@ -117,11 +117,13 @@ def _rounded_once(p: object) -> bool:
     return isinstance(p, (int, float)) and not isinstance(p, bool) and p in (1, 2)
 
 
-def _finite_order(p: object) -> bool:
-    """Whether `p` is a finite order above zero: one `normalize` and `renorm`
-    take each slice over, each value rounded once."""
+def _rounded_order(p: object) -> bool:
+    """Whether `p` is an order `normalize` and `renorm` take each slice over
+    with each value rounded once: any above zero, zero, or an infinity of
+    either sign."""
 
-    return isinstance(p, (int, float)) and not isinstance(p, bool) and 0 < p < _math.inf
+    number = isinstance(p, (int, float)) and not isinstance(p, bool)
+    return number and (p >= 0 or p == -_math.inf)
 
 
 class _Distances(_Function):
@@ -242,9 +244,9 @@ def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
 
 
 class _Normalized(_Function):
-    """Each slice along `axis` over the greater of its `p`-norm, for a finite
-    `p` above zero, and `eps`, each element rounded once, with the gradient of
-    that quotient."""
+    """Each slice along `axis` over the greater of its `p`-norm, for any order
+    `p` above zero, zero or an infinity, and `eps`, each element rounded once,
+    with the gradient of that quotient."""
 
     @staticmethod
     def forward(ctx, tensor, p, axis, eps):
@@ -258,11 +260,13 @@ class _Normalized(_Function):
         (tensor,) = ctx.saved_tensors
         # Over its norm, which the forward decided exactly, the length moves
         # with the slice: along the norm's own slopes, the slice's direction
-        # for the 2-norm and its signs for the 1-norm. Over the floor it does
-        # not. Each entry of the incoming gradient less its part along those
-        # slopes, over the norm, is the float nearest its exact value, where
-        # as tensor operations it was two terms that all but cancel for a
-        # gradient almost along them.
+        # for the 2-norm, its signs for the 1-norm, and for an infinity the
+        # signs of the entries at the extreme magnitude over their count. The
+        # count of entries that are not zero does not move, nor does the
+        # length over the floor. Each entry of the incoming gradient less its
+        # part along those slopes, over the norm, is the float nearest its
+        # exact value, where as tensor operations it was two terms that all
+        # but cancel for a gradient almost along them.
         grad = _F._normalized_backward(
             tensor,
             grad_output.astype(str(tensor.dtype)),
@@ -285,24 +289,25 @@ def normalize(
     vector is divided by its own norm exactly. Adding `eps` instead would
     shrink every vector slightly, which is a bias no caller asked for.
 
-    For a finite `p` above zero each element is the float nearest the exact
-    quotient of the element by the exact norm, or by `eps` as the dtype holds
-    it where the norm is smaller. `inf` and `-inf` divide by the largest and
-    the smallest magnitude, which are exact, so that each quotient is rounded
-    once there too; `0` divides by the count of entries that are not zero, as
-    the dtype holds it -- exactly below 2^24 entries in float32.
+    Each element is the float nearest the exact quotient of the element by
+    the exact norm, or by `eps` as the dtype holds it where the norm is
+    smaller: for any `p` above zero, for `inf` and `-inf`, the largest and
+    the smallest magnitude, and for `0`, the count of entries that are not
+    zero -- a NaN among them -- however many there are.
 
-    For a finite `p` the gradient is the incoming one less its part along the
-    norm's own slopes -- the slice's direction for the 2-norm, its signs for
-    the 1-norm, and `sign(x) (|x| / |x|_p) ** (p - 1)` for another order --
-    over the norm, each entry the float nearest its exact value and an exact
-    zero `+0`, and the incoming one over `eps`, rounded once, where the floor
-    holds.
+    The gradient is the incoming one less its part along the norm's own
+    slopes -- the slice's direction for the 2-norm, its signs for the 1-norm,
+    `sign(x) (|x| / |x|_p) ** (p - 1)` for another order above zero, and for
+    `inf` and `-inf` the signs of the entries at the largest or smallest
+    magnitude over how many share it, zero at any other -- over the norm, and
+    the incoming one alone over the count for `0`: each entry the float
+    nearest its exact value and an exact zero `+0`. Where the floor holds it
+    is the incoming one over `eps`, rounded once.
     """
 
     tensor = _require_float(_atleast_tensor(input), "normalize")
     axis = _normalize_axis(dim, tensor.ndim(), "normalize")
-    if _finite_order(p):
+    if _rounded_order(p):
         return _Normalized.apply(tensor, float(p), axis, float(eps))
     lengths = _F.clamp(_F.norm(tensor, p, [axis], True), float(eps), None)
     return tensor / lengths

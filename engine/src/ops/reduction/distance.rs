@@ -18,8 +18,8 @@ use std::sync::Arc;
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{
-        Element, Output, cosine, distance, lp_normalized, lp_normalized_slopes, normalized,
-        normalized_slopes,
+        Element, Norm, Output, cosine, distance, extreme_normalized, extreme_slopes, lp_normalized,
+        lp_normalized_slopes, normalized, normalized_slopes,
     },
     ops::map::{PAR_THRESHOLD, par_out_chunks_gated},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -244,11 +244,13 @@ pub fn cross_distances(a: &Tensor, b: &Tensor, p: f64) -> Result<Tensor> {
 }
 
 /// Each slice of float `tensor` along `dim` over the greater of its
-/// `p`-norm, for a finite `p` above zero, and `eps` -- `eps` as the dtype
-/// holds it -- each element the float nearest the exact quotient; or with
-/// `capped`, each slice whose norm exceeds `eps`, which is not negative,
-/// times `eps` over its norm, and any other as it is. See
-/// `arithmetic::exact_sum::normalized` for the 1- and the 2-norm and
+/// `p`-norm, for an order `p` above zero, zero, or an infinity of either
+/// sign, and `eps` -- `eps` as the dtype holds it -- each element the float
+/// nearest the exact quotient; or with `capped`, each slice whose norm
+/// exceeds `eps`, which is not negative, times `eps` over its norm, and any
+/// other as it is. See `arithmetic::exact_sum::normalized` for the 1- and
+/// the 2-norm, `extreme_normalized` for zero and the infinities -- the count
+/// of entries that are not zero, the largest and the least magnitude -- and
 /// `lp_normalized` for any other. With it, whether each slice was taken over
 /// its norm, `tensor`'s shape with one place along `dim`. No gradient:
 /// `normalize` and `renorm` give it.
@@ -259,9 +261,9 @@ pub fn normalized_slices(
     eps: f64,
     capped: bool,
 ) -> Result<(Tensor, Tensor)> {
-    if !(p.is_finite() && p > 0.0) {
+    if !(p >= 0.0 || p == f64::NEG_INFINITY) {
         return Err(MinitensorError::invalid_operation(format!(
-            "normalized_slices takes a finite p above zero, got {p}"
+            "normalized_slices takes an order above zero, zero or an infinity, got {p}"
         )));
     }
     if dim >= tensor.ndim() || (capped && (eps.is_nan() || eps < 0.0)) {
@@ -336,13 +338,17 @@ fn over_norms<T: Element + Output>(
         crate::parallel::Parts::of(out),
         crate::parallel::Parts::of(over),
     );
-    // A slice over its norm: of another order, in float64 where it has a
-    // largest magnitude to scale by and a cap in range; else as the 1- and
-    // 2-norm take it, which is the same for every order there.
+    // A slice over its norm: of zero or an infinity, in float64; of another
+    // order, in float64 where it has a largest magnitude to scale by and a
+    // cap in range; else as the 1- and 2-norm take it, which is the same for
+    // every finite order there.
     let one = |values: &[T], out: &mut [T], (scratch, wide): &mut (Vec<f64>, Vec<f64>)| {
         if p != 1.0 && p != 2.0 {
             wide.clear();
             wide.extend(values.iter().map(|v| v.wide()));
+            if p == 0.0 || p.is_infinite() {
+                return extreme_normalized(wide, out, p, eps, capped);
+            }
             if let Some(taken) = lp_normalized(wide, out, p, eps, capped) {
                 return taken;
             }
@@ -564,19 +570,22 @@ pub(crate) fn cosine_gradient_slices(
 /// `over`, laid out as the forward returned them: a slice taken over its
 /// `p`-norm moves by `scale (g - d (x . g) / |x|) / |x|`, for `d` the norm's
 /// own slopes -- its direction `x / |x|` for the 2-norm, its signs for the
-/// 1-norm, and `sign(x) (|x| / |x|_p)^(p - 1)` for another order -- and any
-/// other by `g / under`: `scale` one and `under` the floor for `normalize`,
-/// and the cap and one for `renorm`, each as the dtype holds it. A zero
-/// slice taken over its norm, with no floor, moves by NaN, as its quotients
-/// are NaN.
+/// 1-norm, `sign(x) (|x| / |x|_p)^(p - 1)` for another finite order above
+/// zero, the signs of the entries of the largest or least magnitude over
+/// their count, zero at any other, for an infinity, and none for zero --
+/// and any other by `g / under`: `scale` one and `under` the floor for
+/// `normalize`, and the cap and one for `renorm`, each as the dtype holds
+/// it. A zero slice taken over its norm, with no floor, moves by NaN, as its
+/// quotients are NaN.
 ///
 /// Each slope of a slice taken over its norm is the value of the dtype
 /// nearest its exact value, an exact zero `+0`: see
-/// `arithmetic::exact_sum::normalized_slopes` and `lp_normalized_slopes`.
-/// As `g - d (x . g) / |x|` in the dtype it was two terms that all but
-/// cancel for an incoming gradient almost along `d`. `g / under` is rounded
-/// once, and an infinite incoming gradient is taken as `unbounded_slope`
-/// says.
+/// `arithmetic::exact_sum::normalized_slopes`, `extreme_slopes` and
+/// `lp_normalized_slopes`. As `g - d (x . g) / |x|` in the dtype it was two
+/// terms that all but cancel for an incoming gradient almost along `d`. `g /
+/// under` is rounded once, and an infinite incoming gradient is taken as
+/// `unbounded_slope` says, or for zero and the infinities as
+/// `extreme_slopes` says.
 pub fn normalized_gradient_slices(
     x: &Tensor,
     grad: &Tensor,
@@ -585,9 +594,9 @@ pub fn normalized_gradient_slices(
     dim: usize,
     (scale, under): (f64, f64),
 ) -> Result<Tensor> {
-    if !(p.is_finite() && p > 0.0) {
+    if !(p >= 0.0 || p == f64::NEG_INFINITY) {
         return Err(MinitensorError::invalid_operation(format!(
-            "normalized_gradient_slices takes a finite p above zero, got {p}"
+            "normalized_gradient_slices takes an order above zero, zero or an infinity, got {p}"
         )));
     }
     let (x, grad, len, inner, kept) = cosine_operands(x, grad, dim, "normalized_gradient_slices")?;
@@ -666,13 +675,20 @@ fn normalized_gradient_pairs<T: Element + Output>(
                     for (slot, &value) in slope.iter_mut().zip(slice.1) {
                         *slot = value / under;
                     }
+                } else if p == 0.0 || p.is_infinite() {
+                    extreme_slopes::<T>(slice, p, scale, &mut scratch, slope);
                 } else if scale.is_nan() || slice.0.iter().chain(slice.1).any(|v| !v.is_finite()) {
                     unbounded_slope(slice.0, slice.1, scale, slope);
                 } else if slice.0.iter().all(|&v| v == 0.0) {
                     // A zero slice with no floor: its quotients are zero over zero.
                     slope.fill(f64::NAN);
                 } else if p == 1.0 || p == 2.0 {
-                    normalized_slopes::<T>(slice, p == 1.0, scale, &mut scratch, slope);
+                    let norm = if p == 1.0 {
+                        Norm::Taxicab
+                    } else {
+                        Norm::Euclidean
+                    };
+                    normalized_slopes::<T>(slice, norm, scale, &mut scratch, slope);
                 } else {
                     lp_normalized_slopes::<T>(slice, p, scale, &mut scratch, slope);
                 }

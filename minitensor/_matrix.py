@@ -29,7 +29,7 @@ import operator as _operator
 import struct as _struct
 
 from . import _core as _C
-from ._derived import _finite_order, _require_float
+from ._derived import _require_float, _rounded_order
 from ._elementwise import signbit as _signbit
 from ._shape import _atleast_tensor, _element_count, _normalize_axis, _operand_pair
 from .autograd import Function as _Function
@@ -377,9 +377,10 @@ def logdet(input: object) -> Tensor:
 
 
 class _Renormed(_Function):
-    """Each sub-tensor along `axis` whose `p`-norm, for a finite `p` above
-    zero, exceeds `maxnorm` scaled back to it, each element rounded once, and
-    every other as it is; with the gradient of that."""
+    """Each sub-tensor along `axis` whose `p`-norm, for any order `p` above
+    zero, zero or an infinity, exceeds `maxnorm` scaled back to it, each
+    element rounded once, and every other as it is; with the gradient of
+    that."""
 
     @staticmethod
     def forward(ctx, tensor, p, axis, maxnorm):
@@ -408,10 +409,12 @@ class _Renormed(_Function):
         grad_output = grad_output.astype(str(tensor.dtype))
         shape, length, axis = list(tensor.shape), int(tensor.shape[ctx.axis]), ctx.axis
         # A scaled sub-tensor is `x · maxnorm / |x|`, and its length moves
-        # with it: along the norm's own slopes, its direction for the 2-norm
-        # and its signs for the 1-norm. One left as it is passes the gradient
-        # on. The incoming gradient less its part along those slopes is formed
-        # whole, over the same slices the forward took.
+        # with it: along the norm's own slopes, its direction for the 2-norm,
+        # its signs for the 1-norm, and for an infinity the signs of the
+        # entries at the extreme magnitude over their count; a count of
+        # entries that are not zero does not move. One left as it is passes
+        # the gradient on. The incoming gradient less its part along those
+        # slopes is formed whole, over the same slices the forward took.
         if axis == len(shape) - 1 and axis > 0:
             grad = _F._normalized_backward(
                 tensor.reshape([-1, length]),
@@ -446,12 +449,12 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     bit-for-bit, which is what makes this usable as an embedding constraint
     applied every step.
 
-    For a finite `p` above zero the comparison is with the exact norm, and
-    each scaled element is the float nearest its exact value, `maxnorm` as
-    the dtype holds it; an integer input widens as `normalize`'s does, and
-    the gradient of a scaled sub-tensor is formed as `normalize`'s is. `inf`,
-    `-inf` and `0` compare and divide by the norm as computed. A NaN in a
-    sub-tensor makes NaN of all of it.
+    For any `p` above zero, `inf`, `-inf` and `0` the comparison is with the
+    exact norm, and each scaled element is the float nearest its exact value,
+    `maxnorm` as the dtype holds it; an integer input widens as `normalize`'s
+    does, and the gradient of a scaled sub-tensor is formed as `normalize`'s
+    is. A NaN in a sub-tensor makes NaN of all of it, but for `0`, whose
+    count takes a NaN as an entry that is not zero.
     """
 
     tensor = _atleast_tensor(input)
@@ -459,7 +462,7 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     if not maxnorm >= 0:
         raise ValueError(f"renorm requires a non-negative maxnorm, got {maxnorm}")
     axis = _normalize_axis(dim, tensor.ndim(), "renorm")
-    if _finite_order(p):
+    if _rounded_order(p):
         tensor = _require_float(tensor, "renorm")
         if tensor.numel() == 0:
             return tensor * 1

@@ -210,7 +210,7 @@ def test_settings_it_refuses():
         mt.renorm(mt.Tensor([[True, False]], dtype="bool"), 2.0, 0, 1.0)
 
 
-def test_other_norms_compare_the_norm_as_computed():
+def test_the_largest_magnitude_is_compared_exactly():
     rows = mt.Tensor([[3.0, 4.0], [0.1, 0.2], [math.inf, 1.0]], dtype="float64")
     got = mt.renorm(rows, math.inf, 0, 1.0).tolist()
     assert got[0] == [0.75, 1.0] and got[1] == [0.1, 0.2]
