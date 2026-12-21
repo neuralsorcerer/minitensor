@@ -454,7 +454,7 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         let dims: Vec<isize> = out_shape.dims().iter().map(|&d| d as isize).collect();
         let spread = |t: &Tensor| t.detach().expand(dims.clone())?.contiguous();
         let values = powers(&spread(base)?, &spread(exponent)?, rounding)?;
-        return with_pow_grad(values, base, exponent);
+        return with_pow_grad(values, (base, exponent), rounding);
     };
 
     let output_shape = match broadcast {
@@ -632,12 +632,17 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         base.device(),
         false,
     );
-    with_pow_grad(output, base, exponent)
+    with_pow_grad(output, (base, exponent), rounding)
 }
 
 /// `values`, the powers of `base` and `exponent`, with their gradient where
-/// either operand asks for one.
-fn with_pow_grad(values: Tensor, base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
+/// either operand asks for one: each rounded to float32 where `rounding`
+/// says the operands are an integer widened beside a float32.
+fn with_pow_grad(
+    values: Tensor,
+    (base, exponent): (&Tensor, &Tensor),
+    rounding: Rounding,
+) -> Result<Tensor> {
     if !(base.requires_grad() || exponent.requires_grad()) {
         return Ok(values);
     }
@@ -654,6 +659,7 @@ fn with_pow_grad(values: Tensor, base: &Tensor, exponent: &Tensor) -> Result<Ten
         input_ids: [base.id(), exponent.id()],
         base_requires_grad: base.requires_grad(),
         exp_requires_grad: exponent.requires_grad(),
+        narrowed: rounding == Rounding::Float32,
     });
     with_grad_fn(output, grad_fn)
 }

@@ -16,7 +16,7 @@
 //! slope a pair settled by its bound, and where that cannot say, formed in
 //! whole numbers.
 
-use super::divergence::{Root, root_rounding};
+use super::divergence::{Quotient, Root, root_rounding, rounding};
 use super::wide::Wide;
 use super::{
     Carried, Element, Output, Total, binary_exponent, distance_part, product_error, root_parts,
@@ -383,6 +383,8 @@ pub(crate) struct Nearest {
     pub(super) exact: fn(Total, u64) -> f64,
     /// The value nearest a float64.
     pub(super) narrow: fn(f64) -> f64,
+    /// The value nearest a quotient of two exact totals.
+    pub(super) quotient: Quotient,
 }
 
 impl Nearest {
@@ -395,6 +397,7 @@ impl Nearest {
                 _ => total.divided::<T>(count).widen(),
             },
             narrow: |value| T::narrow(value).widen(),
+            quotient: rounding::<T>(),
         }
     }
 }

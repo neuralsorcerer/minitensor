@@ -23,7 +23,7 @@
 //! product of the divisors.
 
 use super::divergence::{Quotient, rounding};
-use super::{Carried, Element, LEAST, Output, Total, ratio_settled, two_sum};
+use super::{Carried, Element, Exact, Output, Total, add_shifted, ratio_settled, two_sum};
 
 /// How many places are taken at a time where they are not taken a row at a
 /// time: a stretch the stack holds.
@@ -433,7 +433,7 @@ fn add_limbs(sum: &mut Vec<u64>, limbs: &[u64]) {
 /// The value nearest the exact sum of each of `terms`' values over its own
 /// divisor, none of them zero; what the quotients make added one by one
 /// where a value is not finite.
-pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
+pub(crate) fn sum_of_quotients<T: Output>(terms: &[(f64, u64)]) -> T {
     T::narrow(quotients_summed(terms, rounding::<T>()))
 }
 
@@ -443,23 +443,69 @@ pub(crate) fn sum_of_quotients<T: Output>(terms: &mut [(f64, u64)]) -> T {
 /// over the product of the divisors: one whole fraction, divided in limbs.
 #[cold]
 #[inline(never)]
-fn quotients_summed(terms: &mut [(f64, u64)], round: Quotient) -> f64 {
+fn quotients_summed(terms: &[(f64, u64)], round: Quotient) -> f64 {
     if terms.iter().any(|&(value, _)| !value.is_finite()) {
         let quotients = terms.iter().map(|&(value, divisor)| value / divisor as f64);
         return quotients.sum::<f64>();
     }
-    terms.sort_unstable_by_key(|&(_, divisor)| divisor);
-    let groups: Vec<(u64, Total)> = terms
-        .chunk_by(|a, b| a.1 == b.1)
-        .map(|group| {
-            let values = group.iter().map(|&(value, _)| value);
-            (group[0].1, Total::of_wide(values).expect("finite values"))
+    let placed: Vec<Placed> = (terms.iter())
+        .filter_map(|&(value, divisor)| {
+            let value = Exact::float(value).filter(|value| value.magnitude != 0)?;
+            Some((divisor, value.negative, value.magnitude, value.exponent))
         })
         .collect();
-    if let [(divisor, total)] = &groups[..] {
+    placed_quotients(&placed, round)
+}
+
+/// A term of [`placed_quotients`]: its whole divisor, and the sign, the
+/// digits and the power of two of its value.
+pub(super) type Placed = (u64, bool, u64, i32);
+
+/// `Σ ±m 2^e / d` over `terms` of a divisor `d`, none of them zero, and a
+/// value of digits `m` below `2^64` at the place `e`, rounded by `round`:
+/// the values sharing a divisor summed exactly, and then
+/// [`over_divisors`]. The terms are put in the divisors' order as `u128`s
+/// of the divisor above the term's index, a sort the build already has.
+pub(super) fn placed_quotients(terms: &[Placed], round: Quotient) -> f64 {
+    let places = terms.iter().map(|&(.., place)| place);
+    let (Some(least), Some(top)) = (places.clone().min(), places.max()) else {
+        return 0.0;
+    };
+    // Every value below 2^64 at its place, and the carries some limbs more.
+    let limbs = (top - least) as usize / 64 + 4;
+    let mut keys: Vec<u128> = (terms.iter().enumerate())
+        .map(|(index, &(divisor, ..))| u128::from(divisor) << 64 | index as u128)
+        .collect();
+    keys.sort_unstable();
+    let groups: Vec<(u64, Total)> = (keys.chunk_by(|a, b| a >> 64 == b >> 64))
+        .map(|group| {
+            let mut total = Total::empty(least, limbs);
+            for &key in group {
+                let (_, negative, digits, place) = terms[key as u64 as usize];
+                let side = if negative {
+                    &mut total.negative
+                } else {
+                    &mut total.positive
+                };
+                add_shifted(side, u128::from(digits), (place - least) as usize);
+            }
+            ((group[0] >> 64) as u64, total)
+        })
+        .collect();
+    over_divisors(&groups, round)
+}
+
+/// `Σ N / d` over `groups` of a whole divisor `d` and an exact total `N`,
+/// every total from the same `2^least` up and no divisor zero, rounded by
+/// `round`: each total times every other group's divisor, over the product
+/// of them all, one whole fraction. `+0` for none.
+fn over_divisors(groups: &[(u64, Total)], round: Quotient) -> f64 {
+    if let [(divisor, total)] = groups {
         return round(total.clone(), Total::of_magnitude(vec![*divisor], 0));
     }
-    // Each group's sum times every other group's divisor, over them all.
+    let Some((_, first)) = groups.first() else {
+        return 0.0;
+    };
     let (mut positive, mut negative) = (Vec::new(), Vec::new());
     for (nth, (_, total)) in groups.iter().enumerate() {
         let (mut plus, mut minus) = (total.positive.clone(), total.negative.clone());
@@ -476,13 +522,13 @@ fn quotients_summed(terms: &mut [(f64, u64)], round: Quotient) -> f64 {
     positive.resize(limbs, 0);
     negative.resize(limbs, 0);
     let mut denominator = vec![1u64];
-    for &(divisor, _) in &groups {
+    for &(divisor, _) in groups {
         times(&mut denominator, divisor);
     }
     let numerator = Total {
         positive,
         negative,
-        least: LEAST,
+        least: first.least,
     };
     round(numerator, Total::of_magnitude(denominator, 0))
 }
@@ -590,18 +636,15 @@ mod tests {
     #[test]
     fn quotients_sum_as_one_fraction() {
         // 1/3 + 1/6 is a half exactly, where each quotient rounded first.
-        assert_eq!(sum_of_quotients::<f64>(&mut [(1.0, 3), (1.0, 6)]), 0.5);
-        assert_eq!(sum_of_quotients::<f32>(&mut [(1.0, 3), (1.0, 6)]), 0.5);
+        assert_eq!(sum_of_quotients::<f64>(&[(1.0, 3), (1.0, 6)]), 0.5);
+        assert_eq!(sum_of_quotients::<f32>(&[(1.0, 3), (1.0, 6)]), 0.5);
         // 1/3 - 2/6 cancels to a positive zero.
-        let zero = sum_of_quotients::<f64>(&mut [(1.0, 3), (-2.0, 6)]);
+        let zero = sum_of_quotients::<f64>(&[(1.0, 3), (-2.0, 6)]);
         assert_eq!(zero.to_bits(), 0.0f64.to_bits());
         // One divisor is a sum over a count.
         let kept = values(73, 7);
-        let mut terms: Vec<(f64, u64)> = kept.iter().map(|&value| (value, 7)).collect();
-        assert_eq!(
-            sum_of_quotients::<f64>(&mut terms),
-            mean_to::<f64, f64>(&kept)
-        );
+        let terms: Vec<(f64, u64)> = kept.iter().map(|&value| (value, 7)).collect();
+        assert_eq!(sum_of_quotients::<f64>(&terms), mean_to::<f64, f64>(&kept));
         // Divisors whose product is far past 2^64, against the same sum
         // taken in two halves that are each exact.
         let divisors = [
@@ -610,18 +653,16 @@ mod tests {
             (1u64 << 42) + 5,
             (1u64 << 43) + 7,
         ];
-        let mut terms: Vec<(f64, u64)> = divisors
+        let terms: Vec<(f64, u64)> = divisors
             .iter()
             .flat_map(|&d| [(d as f64, d), (-(d as f64), d), (3.0 * d as f64, d)])
             .collect();
-        assert_eq!(sum_of_quotients::<f64>(&mut terms), 12.0);
+        assert_eq!(sum_of_quotients::<f64>(&terms), 12.0);
         // Special values make what the quotients would added one by one.
         assert_eq!(
-            sum_of_quotients::<f32>(&mut [(f64::INFINITY, 2), (1.0, 3)]),
+            sum_of_quotients::<f32>(&[(f64::INFINITY, 2), (1.0, 3)]),
             f32::INFINITY
         );
-        assert!(
-            sum_of_quotients::<f32>(&mut [(f64::INFINITY, 2), (f64::NEG_INFINITY, 3)]).is_nan()
-        );
+        assert!(sum_of_quotients::<f32>(&[(f64::INFINITY, 2), (f64::NEG_INFINITY, 3)]).is_nan());
     }
 }

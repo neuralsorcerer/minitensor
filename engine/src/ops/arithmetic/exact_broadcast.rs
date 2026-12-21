@@ -21,17 +21,25 @@
 //! quotient its convention takes: each quotient exact, from the exact
 //! remainder, and the sum rounded once. And an operand of `logaddexp`,
 //! `logaddexp2`, `hypot`, `xlogy`, `atan2` or `pow` gathers the sum of its
-//! slope's terms: each a pair within a bound, carried and settled once, and
-//! where that cannot say, every term to more limbs in whole numbers -- those
-//! that are rational exactly.
+//! slope's terms, and a numerator that of the incoming gradient over the
+//! divisor: each a pair within a bound, carried and settled once, and where
+//! that cannot say, every term to more limbs in whole numbers -- those that
+//! are rational exactly, and a sum of quotients, which may be a halfway
+//! point itself, as one whole fraction.
+//!
+//! These read their operands as the float64s that hold them, an integer or
+//! a float32 beside a float64 as well as either alone, and round as asked:
+//! one build for every dtype, and a sum rounded to float32 may be held in
+//! float64.
 
 use super::activation::{
-    inverse_wide, log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power,
+    inverse_wide, log_wide, pow_rational, pow_term, pow_wide, reciprocal, share_pair, share_power,
 };
-use super::divergence::{Put, ln_pair, rounding, settled_total};
-use super::norm::{hypot_pair, hypot_slope, inverse_root};
+use super::divergence::{Put, Quotient, ln_pair, settled_ratio_or};
+use super::norm::{Nearest, hypot_pair, hypot_slope, inverse_root};
+use super::pool::{Placed, placed_quotients};
 use super::wide::Wide;
-use super::{Carried, Element, Output, Total, ratio_settled, two_sum};
+use super::{Carried, Element, Exact, Output, Total, ratio_settled, two_sum};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of};
 use std::mem::MaybeUninit;
 
@@ -167,19 +175,22 @@ fn ratios<T: Element + Output, const FMA: bool>(
 /// For each of the runs of `run` positions, `g` and `x` laid out a run at a
 /// time, the gradient of `fmod` in its divisor `y[k]` -- or with `floored`
 /// of `remainder` -- `-(Σ g q)` over the run, `q` the whole quotient the
-/// convention takes, the value of `T` nearest it: each `q` exact, and each
-/// product with it split exactly and carried; where the bound cannot say,
-/// or a quotient reaches `2^50`, in whole numbers. A value that is not
+/// convention takes, the value `nearest` rounds it to: each `q` exact, and
+/// each product with it split exactly and carried; where the bound cannot
+/// say, or a quotient reaches `2^50`, in whole numbers. A value that is not
 /// finite, or a zero divisor, makes the formula's: NaN where the dividend is
-/// infinite or the divisor zero, whose remainder is NaN.
-pub(crate) fn modulus_slopes<T: Element + Output>(
-    (g, x): (&[T], &[T]),
-    y: &[T],
+/// infinite or the divisor zero, whose remainder is NaN. The operands come
+/// as the float64s that hold them, and each value as the float64 that holds
+/// it, so that one build serves every dtype.
+pub(crate) fn modulus_slopes(
+    (g, x): (&[f64], &[f64]),
+    y: &[f64],
     (run, floored): (usize, bool),
-) -> Vec<T> {
+    nearest: Nearest,
+) -> Vec<f64> {
     grouped(y.len(), run, |k| {
         let span = k * run..(k + 1) * run;
-        modulus_slope(&g[span.clone()], &x[span], (y[k].wide(), floored))
+        modulus_slope(&g[span.clone()], &x[span], (y[k], floored), nearest)
     })
 }
 
@@ -208,17 +219,18 @@ type Scan = (Carried, bool, bool, bool);
 
 /// One run of [`modulus_slopes`], a long one in parts side by side, their
 /// totals merged in order; a run of none sums to `+0`.
-fn modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
+#[inline(never)]
+fn modulus_slope(g: &[f64], x: &[f64], how: (f64, bool), nearest: Nearest) -> f64 {
     if g.is_empty() {
-        return T::narrow(0.0);
+        return 0.0;
     }
-    let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
+    let pairs = || g.iter().copied().zip(x.iter().copied());
     let ordinary = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
-    let scan = |start: usize, part: &[T]| -> Scan {
+    let scan = |start: usize, part: &[f64]| -> Scan {
         let mut total = Carried::default();
         let (mut special, mut zeros, mut clear) = (false, true, true);
         for (&a, &b) in part.iter().zip(&x[start..]) {
-            let (a, q) = (a.wide(), whole_quotient(b.wide(), how));
+            let q = whole_quotient(b, how);
             special |= !a.is_finite() || q.is_nan();
             // A zero factor makes an exact zero; any other product is exact
             // only where its error splits off exactly.
@@ -245,12 +257,12 @@ fn modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
         // too large for a float, zero signed as the two are.
         let term = |a: f64, q: f64| -(a * if a == 0.0 { q.clamp(-1.0, 1.0) } else { q });
         let terms = pairs().map(|(a, b)| term(a, whole_quotient(b, how)));
-        return T::narrow(terms.sum::<f64>());
+        return (nearest.narrow)(terms.sum::<f64>());
     }
     let (value, rest) = two_sum(total.sum, total.error);
-    match (clear && ordinary(value)).then(|| T::settle(-value, -rest, total.slack)) {
+    match (clear && ordinary(value)).then(|| (nearest.settle)(-value, -rest, total.slack)) {
         Some(Some(settled)) => settled,
-        _ => exact_modulus_slope(g, x, how),
+        _ => exact_modulus_slope(g, x, how, nearest),
     }
 }
 
@@ -260,11 +272,12 @@ fn modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
 /// one took `y` in.
 #[cold]
 #[inline(never)]
-fn exact_modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) -> T {
-    let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
+fn exact_modulus_slope(g: &[f64], x: &[f64], how: (f64, bool), nearest: Nearest) -> f64 {
+    let pairs = || g.iter().copied().zip(x.iter().copied());
     let total = |products: Vec<(f64, f64)>| Total::of_products(products).expect("finite values");
     if pairs().all(|(_, b)| whole_quotient(b, how).abs() < 2f64.powi(50)) {
-        return total(pairs().map(|(a, b)| (-a, whole_quotient(b, how))).collect()).rounded();
+        let products = pairs().map(|(a, b)| (-a, whole_quotient(b, how))).collect();
+        return (nearest.exact)(total(products), 1);
     }
     let (y, floored) = how;
     let mut products = Vec::new();
@@ -275,7 +288,7 @@ fn exact_modulus_slope<T: Element + Output>(g: &[T], x: &[T], how: (f64, bool)) 
             products.push((a, y));
         }
     }
-    total(products).quotient(total(vec![(y, 1.0)]))
+    (nearest.quotient)(total(products), total(vec![(y, 1.0)]))
 }
 
 /// A term of a slope's sum at one position, `g` times the slope, as a pair
@@ -319,6 +332,10 @@ pub enum Summed {
     /// `pow`'s, `g e b^(e - 1)` in the base `b` and `g b^e log b` in the
     /// exponent `e`.
     Pow,
+    /// `x / y`'s in `x`, `g / y`: `y` the second operand, or where the flag
+    /// is set an int64 past what a float64 holds, the second its float64
+    /// and the first what that lacks of it.
+    Quotient(bool),
 }
 
 impl Summed {
@@ -333,6 +350,7 @@ impl Summed {
             Self::Xlogy => xlogy_term(a, b, g, second),
             Self::Atan2 => atan2_term(a, b, g, second),
             Self::Pow => pow_term(a, b, g, second),
+            Self::Quotient(split) => quotient_term(g, (b, if split { a } else { 0.0 })),
         }
     }
 
@@ -368,6 +386,12 @@ impl Summed {
                 (w, num < 0.0)
             }
             Self::Pow => pow_wide(a, b, second, l + 1),
+            Self::Quotient(split) => {
+                let low = if split { a } else { 0.0 };
+                let size = Wide::of(b.abs());
+                let size = size.plus(&Wide::of(low.abs()), (low < 0.0) != (b < 0.0), l + 1);
+                (reciprocal(&size, l + 1), b < 0.0)
+            }
         }
     }
 }
@@ -540,22 +564,81 @@ fn atan2_term(y: f64, x: f64, g: f64, in_x: bool) -> Term {
     }
 }
 
+/// `x / y`'s slope in `x` times `g` as a term, `g / y` for `y = high +
+/// low`: where a value is not finite, or `g` or `y` is zero, the quotient
+/// itself -- NaN, an infinity, or a zero signed as it is; where `low` is
+/// not zero, a whole number past what a float64 holds, in whole numbers
+/// only; and otherwise, the operands and the quotient within 2^±900, `g`
+/// exactly over `y` as a pair, within some 2^-100, 2^-96 allowed.
+fn quotient_term(g: f64, (high, low): (f64, f64)) -> Term {
+    if g == 0.0 || high == 0.0 || !g.is_finite() || !high.is_finite() {
+        return exact_term(g / high, 1.0);
+    }
+    let inside = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
+    if low != 0.0 || !(inside(g) && inside(high) && inside(g / high)) {
+        return Term::Open;
+    }
+    let q = Pair(g, 0.0).div::<false>(Pair(high, 0.0));
+    let (value, rest) = two_sum(q.0, q.1);
+    Term::Pair(value, rest, value.abs() * 2f64.powi(-96))
+}
+
+/// `Σ g / y` over the terms `(a, b, g)` of a run, every value finite, rounded
+/// by `round`: `y` the float `b`, or where `split` the whole number `b + a`.
+/// Each divisor is taken apart into its odd part and a power of two, the
+/// values over each odd part summed exactly, and the sums brought over the
+/// product of those parts: one whole fraction, which says even where the
+/// sum is a halfway point exactly, as a sum of quotients may be.
+#[cold]
+#[inline(never)]
+fn exact_quotients(terms: &[(f64, f64, f64)], split: bool, round: Quotient) -> f64 {
+    // Each term's divisor's odd part, its sign, and its value's digits and
+    // their place, the divisor's power of two taken out.
+    let mut placed: Vec<Placed> = Vec::new();
+    for &(a, b, g) in terms {
+        let (Some(value), Some(high)) = (Exact::float(g), Exact::float(b)) else {
+            continue;
+        };
+        if value.magnitude == 0 || high.magnitude == 0 {
+            continue;
+        }
+        let (negative, digits, power) = if split && a != 0.0 {
+            let whole = b as i128 + a as i128;
+            (whole < 0, whole.unsigned_abs() as u64, 0)
+        } else {
+            (high.negative, high.magnitude, high.exponent)
+        };
+        let zeros = digits.trailing_zeros();
+        let place = value.exponent - power - zeros as i32;
+        placed.push((
+            digits >> zeros,
+            value.negative != negative,
+            value.magnitude,
+            place,
+        ));
+    }
+    placed_quotients(&placed, round)
+}
+
 /// For each of `groups` runs of `run` positions, `g`, `a` and `b` laid out
 /// a run at a time, the sum over the run of `summed`'s slope in the
-/// `second` operand or the first times `g`, the value of `T` nearest it:
-/// the terms carried as pairs and settled once by the bound, a long run in
-/// parts side by side; where that cannot say, or a term lies past a pair,
-/// every term of the run in whole numbers. A term that is not finite makes
-/// the sum the float64 sum of those that are not.
-pub(crate) fn summed_slopes<T: Element + Output>(
-    (g, a, b): (&[T], &[T], &[T]),
+/// `second` operand or the first times `g`, the value `nearest` rounds it
+/// to: the terms carried as pairs and settled once by the bound, a long run
+/// in parts side by side; where that cannot say, or a term lies past a
+/// pair, every term of the run in whole numbers. A term that is not finite
+/// makes the sum the float64 sum of those that are not. The operands come
+/// as the float64s that hold them, and each sum as the float64 that holds
+/// it, so that one build serves every dtype.
+pub(crate) fn summed_slopes(
+    (g, a, b): (&[f64], &[f64], &[f64]),
     (run, groups): (usize, usize),
-    (summed, second): (Summed, bool),
-) -> Vec<T> {
+    how: (Summed, bool),
+    nearest: Nearest,
+) -> Vec<f64> {
     grouped(groups, run, |k| {
         let span = k * run..(k + 1) * run;
         let operands = (&a[span.clone()], &b[span.clone()]);
-        summed_slope(&g[span], operands, (summed, second))
+        summed_slope(&g[span], operands, how, nearest)
     })
 }
 
@@ -565,15 +648,16 @@ pub(crate) fn summed_slopes<T: Element + Output>(
 type Run = (Carried, f64, bool, bool, bool);
 
 /// One run of [`summed_slopes`]; a run of none sums to `+0`.
-fn summed_slope<T: Element + Output>(g: &[T], (a, b): (&[T], &[T]), how: (Summed, bool)) -> T {
+#[inline(never)]
+fn summed_slope(g: &[f64], (a, b): (&[f64], &[f64]), how: (Summed, bool), nearest: Nearest) -> f64 {
     if g.is_empty() {
-        return T::narrow(0.0);
+        return 0.0;
     }
     let ordinary = |v: f64| (2f64.powi(-960)..=2f64.powi(960)).contains(&v.abs());
-    let scan = |start: usize, part: &[T]| -> Run {
+    let scan = |start: usize, part: &[f64]| -> Run {
         let mut run: Run = (Carried::default(), 0.0, false, false, true);
         for (k, &gk) in part.iter().enumerate() {
-            let operands = (a[start + k].wide(), b[start + k].wide(), gk.wide());
+            let operands = (a[start + k], b[start + k], gk);
             match how.0.term(operands, how.1) {
                 Term::Exact(p, q) => {
                     // A zero factor makes an exact zero; any other product is
@@ -609,41 +693,44 @@ fn summed_slope<T: Element + Output>(g: &[T], (a, b): (&[T], &[T]), how: (Summed
     let (total, special, any_special, open, negative) =
         crate::ops::map::par_fold_chunks(g, 1 << 13, start, &scan, &combine);
     if any_special {
-        return T::narrow(special);
+        return (nearest.narrow)(special);
     }
     if !open {
         if total.sum == 0.0 && total.error == 0.0 && total.slack == 0.0 {
             // Every term exact, and their total zero: signed as their
             // float64 sum would be.
-            return T::narrow(if negative { -0.0 } else { 0.0 });
+            return if negative { -0.0 } else { 0.0 };
         }
         let (value, rest) = two_sum(total.sum, total.error);
         if ordinary(value)
-            && let Some(settled) = T::settle(value, rest, total.slack)
+            && let Some(settled) = (nearest.settle)(value, rest, total.slack)
         {
             return settled;
         }
     }
-    exact_summed_slope(g, (a, b), how)
+    exact_summed_slope(g, (a, b), how, nearest)
 }
 
 /// [`summed_slope`] in whole numbers: each exact term as its product, each
 /// rational one as [`Summed::rational`] gives it, and every other to more
 /// limbs until both ends of what the run may lack round alike; `xlogy`'s
 /// in `y` over the one `y` of the run, as the exact sum of `g x` over it.
+/// A sum of quotients, where the ends do not settle it, is one whole
+/// fraction.
 #[cold]
 #[inline(never)]
-fn exact_summed_slope<T: Element + Output>(
-    g: &[T],
-    (a, b): (&[T], &[T]),
+fn exact_summed_slope(
+    g: &[f64],
+    (a, b): (&[f64], &[f64]),
     (summed, second): (Summed, bool),
-) -> T {
+    nearest: Nearest,
+) -> f64 {
     let over = matches!(summed, Summed::Xlogy) && second;
-    let divisor = if over { b[0].wide() } else { 1.0 };
+    let divisor = if over { b[0] } else { 1.0 };
     let mut exact = Vec::new();
     let mut wide = Vec::new();
     for ((&g, &a), &b) in g.iter().zip(a).zip(b) {
-        let operands = (a.wide(), b.wide(), g.wide());
+        let operands = (a, b, g);
         match summed.term(operands, second) {
             Term::Exact(p, q) => exact.push(([p, q, divisor, 1.0], 0)),
             _ => match summed.rational(operands, second) {
@@ -658,13 +745,19 @@ fn exact_summed_slope<T: Element + Output>(
             put(&w, &[(if below { -g } else { g }, 0)], &[(g.abs(), 0)]);
         }
     };
-    T::narrow(settled_total(
+    let fraction = |_: f64, _: f64| match summed {
+        Summed::Quotient(split) => Some(exact_quotients(&wide, split, nearest.quotient)),
+        _ => None,
+    };
+    let divisor = [([divisor, 1.0, 1.0, 1.0], 0)];
+    settled_ratio_or(
         &exact,
         (&[], &[]),
         &wides,
-        divisor,
-        rounding::<T>(),
-    ))
+        &divisor,
+        nearest.quotient,
+        &fraction,
+    )
 }
 
 /// An exact value carried as itself.
@@ -749,4 +842,107 @@ fn exact_negated_ratio<T: Element + Output>(g: &[T], x: &[T], (y, z): (f64, f64)
         .map(|(&a, &b)| (-a.wide(), b.wide(), 1.0))
         .collect();
     Total::of_terms(&terms).quotient::<T>(Total::of_terms(&[(y, z, 1.0)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Σ g / y` over one run, as the gradient of a broadcast numerator
+    /// gathers it, rounded as `nearest` rounds.
+    fn quotients(g: &[f64], y: &[f64], nearest: Nearest) -> f64 {
+        let how = (Summed::Quotient(false), false);
+        summed_slopes((g, y, y), (g.len(), 1), how, nearest)[0]
+    }
+
+    #[test]
+    fn sums_of_quotients_round_once_and_halfway_ones_to_even() {
+        let (wide, single) = (Nearest::of::<f64>(), Nearest::of::<f32>());
+        let tiny = 2f64.powi(-53);
+        // `1 + 2^-53`, halfway between 1 and the float64 above it, from one
+        // divisor and from three: 1, the even one.
+        assert_eq!(quotients(&[3.0, 3.0 * tiny], &[3.0, 3.0], wide), 1.0);
+        let thirds = [7.0 * tiny, 3.0 - 4.0 * tiny];
+        assert_eq!(quotients(&thirds, &[3.0, 3.0], wide), 1.0);
+        let fifteenths = [1.0, 1.0, 7.0, tiny];
+        assert_eq!(quotients(&fifteenths, &[3.0, 5.0, 15.0, 1.0], wide), 1.0);
+        // `1 + 3 2^-53`, halfway above an odd float64: up to the even one.
+        let odd = [1.0, 1.0, 7.0, 3.0 * tiny];
+        let up = 1.0 + 4.0 * tiny;
+        assert_eq!(quotients(&odd, &[3.0, 5.0, 15.0, 1.0], wide), up);
+        // A power of two in the divisor changes nothing: 2/6 + 4/20 + 7/15.
+        let scaled = [2.0, 4.0, 7.0, 3.0 * tiny];
+        assert_eq!(quotients(&scaled, &[6.0, 20.0, 15.0, 1.0], wide), up);
+        // Just past the halfway point, the nearer one.
+        let past = [3.0, 3.0 * tiny * (1.0 + 2f64.powi(-50))];
+        assert_eq!(quotients(&past, &[3.0, 3.0], wide), 1.0 + 2.0 * tiny);
+        // Float32's halfway points, `1 + 2^-24` and `1 + 3 2^-24`.
+        let half = 2f64.powi(-24);
+        assert_eq!(quotients(&[3.0, 3.0 * half], &[3.0, 3.0], single), 1.0);
+        let above = quotients(&[3.0, 9.0 * half], &[3.0, 3.0], single);
+        assert_eq!(above, 1.0 + 4.0 * half);
+        // An ordinary sum, settled by its bound: 1/3 + 1/3 in float64.
+        assert_eq!(quotients(&[1.0, 1.0], &[3.0, 3.0], wide), 2.0 / 3.0);
+    }
+
+    #[test]
+    fn sums_of_quotients_keep_their_zeros_and_specials() {
+        let wide = Nearest::of::<f64>();
+        // Quotients that cancel exactly make `+0`; negative zeros alone `-0`.
+        let zero = quotients(&[1.0, -1.0, 2.0, -2.0], &[3.0, 3.0, 7.0, 7.0], wide);
+        assert!(zero == 0.0 && zero.is_sign_positive());
+        let zero = quotients(&[-0.0, 0.0], &[3.0, -2.0], wide);
+        assert!(zero == 0.0 && zero.is_sign_negative());
+        // An infinite divisor's quotient is a zero, a zero divisor's an
+        // infinity or NaN, and any of those the float sum takes.
+        assert_eq!(quotients(&[1.0, 3.0], &[f64::INFINITY, 3.0], wide), 1.0);
+        assert_eq!(quotients(&[1.0, 1.0], &[0.0, 3.0], wide), f64::INFINITY);
+        assert!(quotients(&[0.0, 1.0], &[0.0, 3.0], wide).is_nan());
+        assert!(quotients(&[f64::NAN, 1.0], &[2.0, 3.0], wide).is_nan());
+        // A run of none is `+0`.
+        let empty = summed_slopes(
+            (&[], &[], &[]),
+            (0, 2),
+            (Summed::Quotient(false), false),
+            wide,
+        );
+        assert_eq!(empty, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn quotients_past_the_pairs_are_taken_whole() {
+        let wide = Nearest::of::<f64>();
+        // Subnormal values and divisors, and a divisor past 2^900: each
+        // quotient exact here, and their sum.
+        let least = f64::from_bits(1);
+        assert_eq!(
+            quotients(&[least, least], &[least, 0.5], wide),
+            1.0 + 2.0 * least
+        );
+        let large = 2f64.powi(1000);
+        assert_eq!(
+            quotients(&[large, 3.0 * large], &[large, 3.0 * large], wide),
+            2.0
+        );
+        // `3 / (2^53 + 1)`, the divisor an int64 a float64 cannot hold, as
+        // its float64 `2^53` and the rest: `3 2^-53` less three quarters of
+        // an ulp, so the float64 below.
+        let how = (Summed::Quotient(true), false);
+        let split = |g: f64, (high, low): (f64, f64)| {
+            summed_slopes((&[g], &[low], &[high]), (1, 1), how, wide)[0]
+        };
+        let below = 3.0 * 2f64.powi(-53) - 2f64.powi(-104);
+        assert_eq!(split(3.0, (2f64.powi(53), 1.0)), below);
+        // And taken whole beside an ordinary quotient: `3 / (2^53 + 1)` and
+        // `-3 / 2^53` leave minus that quarter ulp's worth, `-3 / (2^53
+        // (2^53 + 1))`.
+        let pair = summed_slopes(
+            (&[3.0, -3.0], &[1.0, 0.0], &[2f64.powi(53), 2f64.powi(53)]),
+            (2, 1),
+            how,
+            wide,
+        )[0];
+        let exact = -3.0 * 2f64.powi(-106) * (1.0 - 2f64.powi(-53));
+        assert_eq!(pair, exact);
+    }
 }

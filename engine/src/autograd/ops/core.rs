@@ -705,39 +705,51 @@ enum Gathered<'a> {
     /// quotient, the floored one where the flag is set.
     Modulus(&'a Tensor, bool),
     /// A binary op's operand's, the other `other` beside this second one:
-    /// the sum of the op's slope in the second operand, where the flag is
-    /// set, or in the first, times the incoming gradient.
-    Summed(&'a Tensor, Summed, bool),
+    /// the sum of the op's slope in the second operand, where the first
+    /// flag is set, or in the first, times the incoming gradient -- rounded
+    /// to float32 where the second is, the op's float64 being that of an
+    /// integer widened beside a float32.
+    Summed(&'a Tensor, Summed, bool, bool),
 }
 
 /// The gradient of a binary op in the operand of `shape` -- the second
 /// where `second`, and otherwise the first -- that it broadcast: each
 /// element the sum of the op's slope times `grad_output` over the positions
-/// it was read at, rounded once. None where the three do not share one
-/// float dtype, or the operand is not broadcast.
+/// it was read at, rounded once, to float32 where `narrow` though held in
+/// the float64 of an integer widened beside a float32, and there for every
+/// element, broadcast or not. None where the gradient is not a float, and
+/// for an operand not broadcast otherwise.
 pub(crate) fn summed_gradient(
     grad_output: &Tensor,
     (lhs, rhs): (&Tensor, &Tensor),
-    (summed, second): (Summed, bool),
+    (summed, second, narrow): (Summed, bool, bool),
     shape: &Shape,
 ) -> Result<Option<Tensor>> {
     gathered_gradient(
         grad_output,
         lhs,
-        Gathered::Summed(rhs, summed, second),
+        Gathered::Summed(rhs, summed, second, narrow),
         shape,
     )
 }
 
-/// The gradient of a product, a quotient or a modulus in an operand of
-/// `shape` that they broadcast, each element of it gathered from the
-/// positions it was read at and rounded once: for a factor, the dot of
+/// The gradient of a product, a quotient, a modulus or a binary op in an
+/// operand of `shape` that they broadcast, each element of it gathered from
+/// the positions it was read at and rounded once: for a factor, the dot of
 /// `grad_output` with the `other` factor; for a divisor, which is one value
 /// at all of them, minus that dot with the numerator `other` over its
 /// square, or for a modulus minus the incoming gradient times the exact
-/// whole quotient of `other` by it. None where the three do not share one
-/// float dtype, and for a factor not broadcast, whose gradient is a product
-/// rounded once already.
+/// whole quotient of `other` by it; and for a binary op, the sum of its
+/// slope's terms.
+///
+/// The operands may be of any dtype the gradient's float holds: an integer,
+/// or a float32 beside a float64 gradient, is read exactly, and an integer
+/// too long for one float as the floats that sum to it -- a factor and a
+/// numerator as parts that each position gathers over too, a divisor in
+/// whole numbers. None where the gradient is not a float, an operand is a
+/// float64 beside a float32 gradient, a modulus' dividend or a binary op's
+/// operand is an int64 past 2^53, and for a factor or a binary op's operand
+/// not broadcast, whose terms are each rounded once already.
 #[inline(never)]
 fn gathered_gradient(
     grad_output: &Tensor,
@@ -746,26 +758,41 @@ fn gathered_gradient(
     shape: &Shape,
 ) -> Result<Option<Tensor>> {
     use crate::ops::arithmetic::exact_sum::{
-        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
+        Nearest, divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
     };
-    let divisor = match kind {
+    let third = match kind {
         Gathered::Factor => None,
         Gathered::Divisor(third) | Gathered::Modulus(third, _) | Gathered::Summed(third, ..) => {
             Some(third)
         }
     };
-    let gathers = matches!(kind, Gathered::Divisor(_) | Gathered::Modulus(..));
+    // A divisor of either kind is one value at all the positions it gathers.
+    let divides = matches!(kind, Gathered::Divisor(_) | Gathered::Modulus(..));
     let (dtype, device) = (grad_output.dtype(), grad_output.device());
-    let same = |tensor: &Tensor| tensor.dtype() == dtype;
-    let float = matches!(dtype, DataType::Float32 | DataType::Float64);
+    let single = dtype == DataType::Float32;
+    let held = |tensor: &Tensor| !(single && tensor.dtype() == DataType::Float64);
+    let narrow = matches!(kind, Gathered::Summed(.., true));
     let broadcast = grad_output.shape() != shape;
-    let fits = shape.dims().len() <= grad_output.shape().dims().len();
-    if !(float && fits && same(other) && divisor.is_none_or(same) && (broadcast || gathers)) {
+    let mut dims = grad_output.shape().dims().to_vec();
+    if !(dtype.is_float() && shape.dims().len() <= dims.len() && held(other))
+        || !(third.is_none_or(held) && (broadcast || divides || narrow))
+    {
         return Ok(None);
+    }
+    // A factor or a numerator of another dtype as floats of the gradient's
+    // that sum to each value: more than one, on an axis before the others
+    // that each element of `shape` gathers over as well.
+    let (other, parts) = match kind {
+        Gathered::Factor | Gathered::Divisor(_) if other.dtype() != dtype => {
+            exact_parts(other, dtype, dims.len())?
+        }
+        _ => (other.clone(), 1),
+    };
+    if parts > 1 {
+        dims.insert(0, parts);
     }
     // The axes `shape` keeps first, in their order, and those it broadcasts
     // over last, so that each of its elements gathers from one run.
-    let dims = grad_output.shape().dims();
     let extra = dims.len() - shape.dims().len();
     let summed = |axis: usize| axis < extra || (shape.dims()[axis - extra] == 1 && dims[axis] != 1);
     let axes = 0..dims.len();
@@ -790,54 +817,155 @@ fn gathered_gradient(
             tensor.contiguous()
         }
     };
-    // A divisor is its own shape; a second operand is laid out as the first.
-    let third = |tensor: &Tensor| {
-        if gathers {
-            tensor.contiguous()
-        } else {
-            lay(tensor)
+    let groups = shape.numel();
+    let bad = || MinitensorError::internal_error("broadcast gradient: a float slice");
+    // A laid-out operand's float64s and how many parts they take.
+    let float64s = |tensor: &Tensor| exact_parts(&lay(tensor)?, DataType::Float64, 0);
+    let values = match kind {
+        Gathered::Factor | Gathered::Divisor(_) => {
+            let (g, b) = (lay(grad_output)?, lay(&other)?);
+            let y = match third {
+                Some(y) => Some(y.astype(dtype)?.contiguous()?),
+                None => None,
+            };
+            macro_rules! arm {
+                ($slice:ident, $dot:ident) => {{
+                    let (g, b) = (
+                        g.data().$slice().ok_or_else(bad)?,
+                        b.data().$slice().ok_or_else(bad)?,
+                    );
+                    let values = match &y {
+                        Some(y) => {
+                            divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run)
+                        }
+                        None => group_dots((g, b), (run, groups), $dot),
+                    };
+                    TensorData::from_vec(values, dtype, device)
+                }};
+            }
+            let data = if single {
+                arm!(as_f32_slice, dot_f32)
+            } else {
+                arm!(as_f64_slice, dot_f64)
+            };
+            let gradient = Tensor::new(Arc::new(data), shape.clone(), dtype, device, false);
+            return Ok(Some(gradient));
+        }
+        Gathered::Modulus(divisor, floored) => {
+            let ((g, _), (x, whole)) = (float64s(grad_output)?, float64s(&other)?);
+            // A dividend past what a float64 holds is not taken here.
+            if whole > 1 {
+                return Ok(None);
+            }
+            let (y, _) = exact_parts(&divisor.contiguous()?, DataType::Float64, 0)?;
+            let (g, x, y) = (g.data(), x.data(), y.data());
+            let (Some(g), Some(x), Some(y)) =
+                (g.as_f64_slice(), x.as_f64_slice(), y.as_f64_slice())
+            else {
+                return Err(bad());
+            };
+            let nearest = if single {
+                Nearest::of::<f32>()
+            } else {
+                Nearest::of::<f64>()
+            };
+            modulus_slopes((g, x), y, (run, floored), nearest)
+        }
+        Gathered::Summed(second_operand, summed, second, narrow) => {
+            let quotient = matches!(summed, Summed::Quotient(_));
+            let ((g, _), (b, split)) = (float64s(grad_output)?, float64s(second_operand)?);
+            // A quotient's slope reads its divisor alone: an int64 past 2^53
+            // as its float64 and the rest, the first operand's place.
+            let (a, whole) = if quotient {
+                (b.clone(), 1)
+            } else {
+                float64s(&other)?
+            };
+            let (g, a, b) = (g.data(), a.data(), b.data());
+            let (Some(g), Some(a), Some(b)) =
+                (g.as_f64_slice(), a.as_f64_slice(), b.as_f64_slice())
+            else {
+                return Err(bad());
+            };
+            let (a, b, summed) = match (whole, split) {
+                (1, 1) if quotient => (b, b, Summed::Quotient(false)),
+                (1, 1) => (a, b, summed),
+                (1, 2) if quotient => (&b[g.len()..], &b[..g.len()], Summed::Quotient(true)),
+                _ => return Ok(None),
+            };
+            let nearest = if single || narrow {
+                Nearest::of::<f32>()
+            } else {
+                Nearest::of::<f64>()
+            };
+            summed_slopes((g, a, b), (run, groups), (summed, second), nearest)
         }
     };
-    let (g, b, y) = (
-        lay(grad_output)?,
-        lay(other)?,
-        divisor.map(third).transpose()?,
-    );
-    let bad = || MinitensorError::internal_error("broadcast gradient: a float slice");
-    macro_rules! arm {
-        ($slice:ident, $dot:ident) => {{
-            let (g, b) = (
-                g.data().$slice().ok_or_else(bad)?,
-                b.data().$slice().ok_or_else(bad)?,
-            );
-            let values = match (&y, kind) {
-                (Some(y), Gathered::Modulus(_, floored)) => {
-                    modulus_slopes((g, b), y.data().$slice().ok_or_else(bad)?, (run, floored))
-                }
-                (Some(y), Gathered::Summed(_, summed, second)) => {
-                    let y = y.data().$slice().ok_or_else(bad)?;
-                    summed_slopes((g, b, y), (run, shape.numel()), (summed, second))
-                }
-                (Some(y), _) => {
-                    divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run)
-                }
-                (None, _) => group_dots((g, b), (run, shape.numel()), $dot),
-            };
-            TensorData::from_vec(values, dtype, device)
-        }};
-    }
-    let data = if dtype == DataType::Float32 {
-        arm!(as_f32_slice, dot_f32)
-    } else {
-        arm!(as_f64_slice, dot_f64)
-    };
-    Ok(Some(Tensor::new(
+    // Each value the float of the gradient's width nearest it, or for one
+    // narrowed float32's, held in float64.
+    let data = TensorData::from_vec(values, DataType::Float64, device);
+    let gradient = Tensor::new(
         Arc::new(data),
         shape.clone(),
-        dtype,
+        DataType::Float64,
         device,
         false,
-    )))
+    );
+    gradient.astype(dtype).map(Some)
+}
+
+/// `tensor`'s values as floats of `dtype` that sum to each exactly, and how
+/// many parts that takes: a float as itself, which `dtype` holds, and an
+/// integer as the nearest float, then the nearest to what that lacks, and
+/// so on to nothing, at most three. Two or more parts are stacked on a new
+/// first axis, with axes of length one after it where the tensor's own are
+/// fewer than `rank`.
+fn exact_parts(tensor: &Tensor, dtype: DataType, rank: usize) -> Result<(Tensor, usize)> {
+    if tensor.dtype().is_float() {
+        return Ok((tensor.astype(dtype)?, 1));
+    }
+    let whole = tensor.astype(DataType::Int64)?.contiguous()?;
+    let values = (whole.data().as_i64_slice())
+        .ok_or_else(|| MinitensorError::internal_error("broadcast gradient: an integer slice"))?;
+    let mut rest: Vec<i128> = values.iter().map(|&value| i128::from(value)).collect();
+    let (mut parts, mut count) = (Vec::with_capacity(rest.len()), 0);
+    loop {
+        // Each the float nearest what is left, which it then takes out
+        // exactly: whole floats this size are whole numbers.
+        for left in &mut rest {
+            let part = if dtype == DataType::Float32 {
+                *left as f32 as f64
+            } else {
+                *left as f64
+            };
+            *left -= part as i128;
+            parts.push(part);
+        }
+        count += 1;
+        if rest.iter().all(|&left| left == 0) {
+            break;
+        }
+    }
+    let own = tensor.shape().dims();
+    let dims = if count == 1 {
+        own.to_vec()
+    } else {
+        let ones = std::iter::repeat_n(1, rank.saturating_sub(own.len()));
+        std::iter::once(count)
+            .chain(ones)
+            .chain(own.iter().copied())
+            .collect()
+    };
+    let device = tensor.device();
+    let data = TensorData::from_vec(parts, DataType::Float64, device);
+    let parts = Tensor::new(
+        Arc::new(data),
+        Shape::new(dims),
+        DataType::Float64,
+        device,
+        false,
+    );
+    Ok((parts.astype(dtype)?, count))
 }
 
 /// Gradient function for division operation
@@ -856,10 +984,19 @@ impl GradientFunction for DivBackward {
 
         let rhs = self.rhs.detach();
 
-        // d/dx(x/y) = 1/y  =>  grad_x = grad / y
+        // d/dx(x/y) = 1/y  =>  grad_x = grad / y, and where x broadcast the
+        // sum of those quotients over the positions it was read at, rounded
+        // once.
         if self.input_requires_grad[0] {
-            let grad_over_rhs = arithmetic::div(grad_output, &rhs)?;
-            let lhs_grad = reduce_gradient_for_broadcasting(&grad_over_rhs, self.lhs.shape())?;
+            let quotients = (Summed::Quotient(false), false, false);
+            let shape = self.lhs.shape();
+            let lhs_grad = match summed_gradient(grad_output, (&rhs, &rhs), quotients, shape)? {
+                Some(grad) => grad,
+                None => {
+                    let grad_over_rhs = arithmetic::div(grad_output, &rhs)?;
+                    reduce_gradient_for_broadcasting(&grad_over_rhs, shape)?
+                }
+            };
             accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
         }
 

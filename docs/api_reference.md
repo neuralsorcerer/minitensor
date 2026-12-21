@@ -1009,15 +1009,21 @@ Cast instead, a value rounded onto a halfway point from one side went to the
 even neighbour: of the seven int32s whose sine or cosine lands on one, three
 came out a float32 ulp out.
 
-The gradients of `*` and `/` round once as well, where the incoming gradient and
-both operands share a float dtype. A factor broadcast against the other gathers,
-at each of its elements, the dot of the incoming gradient with the other factor
-over the positions it was read at; a divisor -- one value at all of them --
-minus that dot with the numerator over its square, `-Σ g x / y^2`, and
-elementwise `-g x / y^2`. Each is the float nearest its exact value. Each term
-had been rounded and the terms then added: a broadcast weight's gradient over 64
-rows was up to 8.4 ulps out in float32 and 3.7 in float64, and a divisor's own
-up to 1.5.
+The gradients of `*` and `/` round once as well. A factor broadcast against the
+other gathers, at each of its elements, the dot of the incoming gradient with the
+other factor over the positions it was read at; a divisor -- one value at all of
+them -- minus that dot with the numerator over its square, `-Σ g x / y^2`, and
+elementwise `-g x / y^2`; and a numerator broadcast against the divisor, the sum
+of the incoming gradient over it, `Σ g / y`. Each is the float nearest its exact
+value -- a sum of quotients, which can lie exactly halfway between two floats,
+taken as one fraction over the product of its divisors' odd parts where a bound
+cannot say, and so going to the even one. Each term had been rounded and the
+terms then added: a broadcast weight's gradient over 64 rows was up to 8.4 ulps
+out in float32 and 3.7 in float64, and a divisor's own up to 1.5. The other
+operand may be an integer, or a float32 beside a float64 gradient, and is read
+exactly: an integer too long for one float of the gradient's width -- an int32
+past 2^24 beside float32, an int64 past 2^53 -- as the floats that sum to it,
+where it had been rounded and the products then summed rounded.
 
 So do the gradients of `logaddexp`, `logaddexp2`, `hypot`, `xlogy`, `atan2` and
 `**` in an operand they broadcast. Each of its elements gathers the incoming
@@ -1028,7 +1034,9 @@ every term taken to more digits until it can, a rational one exactly. `xlogy`'s
 in `other`, one value over those positions, is the exact `Σ g input` over it. A
 NaN or an infinity among the terms makes the sum the float sum of those. Each
 term had been rounded and the terms then added, and a third to a half of the
-sums came out an ulp or more off.
+sums came out an ulp or more off. A float32 operand beside an integer, which the
+op reads in float64, has each gradient -- broadcast or not -- rounded once to
+float32 from its exact value, where the float64 sum had been narrowed.
 
 Comparisons do not promote. They answer in booleans, so there is no result
 width to keep narrow, and an integer against a float is compared exactly: an
@@ -3234,8 +3242,9 @@ assert row_std.shape == (2, 3)
   `10` in float64, where `fmod(1, 0.1)` takes nine tenths) -- so that each
   entry of a divisor's gradient, over all the positions a broadcast divisor
   reaches, is the float nearest minus the sum of the incoming gradient times
-  those quotients. A zero divisor or an infinite dividend, whose remainder
-  is NaN, gives a NaN slope.
+  those quotients. A dividend may be an integer, read exactly up to 2^53 in
+  magnitude. A zero divisor or an infinite dividend, whose remainder is NaN,
+  gives a NaN slope.
 - `bitwise_and` / `&`, `bitwise_or` / `|`, `bitwise_xor` / `^`,
   `bitwise_not` / `~` — bit operations on integers, the matching truth table on
   bools; rejected for floats. A bool paired with an integer promotes to that

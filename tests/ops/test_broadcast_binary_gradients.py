@@ -195,6 +195,44 @@ def test_a_broadcast_operand_takes_its_sum_rounded_once(dtype, name, shape, seco
         _check(gb, want_b, dtype, f"{name} d/db")
 
 
+def _ints(rng, shape, name, second):
+    """Whole numbers that an operand of ``name`` takes, in the first place
+    or the second: none where the other's slope is zero, whose sign the
+    product's own conventions settle."""
+    if name == "pow" and not second:
+        return rng.integers(2, 9, shape)
+    if name == "xlogy" and second:
+        return rng.integers(2, 40, shape)
+    values = (
+        rng.integers(-3, 4, shape) if name == "pow" else rng.integers(-20, 21, shape)
+    )
+    values[values == 0] = 2
+    return values
+
+
+@pytest.mark.parametrize("name", list(OPS))
+@pytest.mark.parametrize("shape", [(1, 7), (5, 1), (), SHAPE])
+@pytest.mark.parametrize("second", [False, True])
+def test_a_float32_beside_an_integer_is_rounded_once_to_float32(name, shape, second):
+    # Both read exactly in float64, and each gradient, broadcast or not, the
+    # float32 nearest its exact value -- where the float64 one narrowed was
+    # rounded twice.
+    rng = np.random.default_rng(len(name) * 17 + len(shape) + 5 * second)
+    for _ in range(3):
+        f = np.asarray(_operands(rng, shape, name, second)).astype("float32")
+        w = _ints(rng, SHAPE, name, not second).astype("int32")
+        g = rng.standard_normal(SHAPE).astype("float32")
+        x = mt.tensor(f.tolist(), dtype="float32", requires_grad=True)
+        y = mt.tensor(w.tolist(), dtype="int32")
+        out = OPS[name](y, x) if second else OPS[name](x, y)
+        out.backward(mt.tensor(g.tolist(), dtype="float32"))
+        got = np.asarray(x.grad.tolist())
+        mt.clear_autograd_graph()
+        a, b = (w, f) if second else (f, w)
+        want = _reference(name, a, b, g)[1 if second else 0]
+        _check(got, want, "float32", f"{name} beside int32")
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("name", list(OPS))
 def test_both_operands_broadcast(dtype, name):

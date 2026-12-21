@@ -134,3 +134,27 @@ def test_an_integer_dividend_beside_a_float_divisor(op, floored):
         for x, y in zip([10, -10, 7, 1], [0.1, 0.1, -0.7, 3.0])
     ]
     assert b.grad.tolist() == [float(w) for w in want]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dividend", ["int32", "int64", "bool"])
+@pytest.mark.parametrize("op, floored", OPS)
+def test_integer_dividends_beside_a_broadcast_divisor(dtype, dividend, op, floored):
+    # Dividends across int32's range and int64's to 2^53, read exactly,
+    # their quotients past 2^50 formed from the exact remainder.
+    rng = np.random.default_rng(67)
+    top = {"int32": 2**31, "int64": 2**53, "bool": 2}[dividend]
+    low = 0 if dividend == "bool" else -top
+    x = rng.integers(low, top, (5, 7), dtype=np.int64).astype(dividend)
+    y = (rng.uniform(0.05, 3.0, (1, 7)) * rng.choice([-1, 1], (1, 7))).astype(dtype)
+    g = rng.standard_normal((5, 7)).astype(dtype)
+    a = mt.tensor(x.tolist(), dtype=dividend)
+    b = mt.tensor(y.tolist(), dtype=dtype, requires_grad=True)
+    op(a, b).backward(mt.tensor(g.tolist(), dtype=dtype))
+    got = b.grad.tolist()[0]
+    for j in range(7):
+        terms = (
+            Fraction(float(g[i, j])) * _quotient(int(x[i, j]), y[0, j], floored)
+            for i in range(5)
+        )
+        assert got[j] == _nearest(-sum(terms), dtype), j

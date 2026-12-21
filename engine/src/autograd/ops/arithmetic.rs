@@ -856,8 +856,9 @@ impl GradientFunction for FloatBinaryBackward {
 /// Each operand's gradient that `slopes` forms from `grad_output`, for the
 /// inputs' ids and shapes and which of them need one: for an operand
 /// broadcast, with summed slopes, the sum of its terms over the positions
-/// it was read at rounded once; and otherwise each slope at its position,
-/// summed where the operand was broadcast.
+/// it was read at rounded once -- and with narrowed ones each element, so,
+/// to float32; and otherwise each slope at its position, summed where the
+/// operand was broadcast.
 fn binary_gradients(
     grad_output: &Tensor,
     (lhs, rhs): (&Tensor, &Tensor),
@@ -872,15 +873,22 @@ fn binary_gradients(
             continue;
         }
         let shape = Shape::new(shapes[side].clone());
-        if let Slopes::Summed(_, summed) = slopes
+        let summed = match slopes {
+            Slopes::Summed(_, summed) => Some((summed, false)),
+            Slopes::Narrowed(_, summed) => Some((summed, true)),
+            _ => None,
+        };
+        if let Some((summed, narrow)) = summed
             && let Some(grad) =
-                summed_gradient(grad_output, (lhs, rhs), (summed, side == 1), &shape)?
+                summed_gradient(grad_output, (lhs, rhs), (summed, side == 1, narrow), &shape)?
         {
             accumulate_grad(&mut gradients, ids[side], grad)?;
             continue;
         }
         let contribution = match slopes {
-            Slopes::Chained(chained) | Slopes::Summed(chained, _) => {
+            Slopes::Chained(chained)
+            | Slopes::Summed(chained, _)
+            | Slopes::Narrowed(chained, _) => {
                 chained_contribution(lhs, rhs, grad_output, chained[side])?
             }
             Slopes::Partials(partials, selecting) => {
@@ -1218,6 +1226,9 @@ pub struct PowBackward {
     pub input_ids: [TensorId; 2],
     pub base_requires_grad: bool,
     pub exp_requires_grad: bool,
+    /// Whether the operands are an integer widened to float64 beside a
+    /// float32, each gradient then rounded to float32.
+    pub narrowed: bool,
 }
 
 impl GradientFunction for PowBackward {
@@ -1227,7 +1238,11 @@ impl GradientFunction for PowBackward {
         let operands = (&self.base, &self.exponent);
         let shapes = [self.base.shape(), self.exponent.shape()].map(|s| s.dims().to_vec());
         let wanted = [self.base_requires_grad, self.exp_requires_grad];
-        let slopes = Slopes::Summed(POW_SLOPES, Summed::Pow);
+        let slopes = if self.narrowed {
+            Slopes::Narrowed(POW_SLOPES, Summed::Pow)
+        } else {
+            Slopes::Summed(POW_SLOPES, Summed::Pow)
+        };
         binary_gradients(
             grad_output,
             operands,
