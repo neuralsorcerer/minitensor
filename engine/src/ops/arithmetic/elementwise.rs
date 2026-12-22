@@ -620,16 +620,6 @@ impl ModulusConvention {
         }
     }
 
-    /// How the backward pass reaches the same quotient. `d/dy` is its
-    /// negation, so this is where the two conventions differ in the gradient
-    /// as well as in the value.
-    fn quotient(self) -> fn(&Tensor, &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Floored => floor_div,
-            Self::Truncated => trunc_div,
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::Floored => "remainder",
@@ -664,18 +654,6 @@ impl ModulusConvention {
 /// stored.
 type BinaryKernel = fn(&Tensor, &Tensor, &Shape) -> Result<TensorData>;
 
-/// The quotient rounded towards zero, which is what `fmod` subtracts a
-/// multiple of: the floored quotient of the magnitudes, which is exact,
-/// signed as the two are. The rounded division's quotient could round onto
-/// the next whole number -- `1 / 0.1` is `10` in float64, where `fmod`
-/// takes nine tenths. Only ever reached for float operands, since an
-/// integer modulus is exact and carries no gradient.
-fn trunc_div(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    use crate::ops::activation::{abs, sign};
-    let magnitude = floor_div(&abs(lhs)?, &abs(rhs)?)?;
-    mul(&magnitude, &mul(&sign(lhs)?, &sign(rhs)?)?)
-}
-
 /// Element-wise modulus with broadcasting, in either convention.
 ///
 /// Differentiable for float dtypes: `d/dx = 1`, and `d/dy = -q` where `q` is
@@ -702,7 +680,6 @@ fn modulus(lhs: &Tensor, rhs: &Tensor, convention: ModulusConvention) -> Result<
             rhs: rhs.clone(),
             input_ids: [lhs.id(), rhs.id()],
             input_requires_grad: [lhs.requires_grad(), rhs.requires_grad()],
-            quotient: convention.quotient(),
             floored: matches!(convention, ModulusConvention::Floored),
         })
     };

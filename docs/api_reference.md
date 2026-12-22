@@ -3242,9 +3242,9 @@ assert row_std.shape == (2, 3)
   `10` in float64, where `fmod(1, 0.1)` takes nine tenths) -- so that each
   entry of a divisor's gradient, over all the positions a broadcast divisor
   reaches, is the float nearest minus the sum of the incoming gradient times
-  those quotients. A dividend may be an integer, read exactly up to 2^53 in
-  magnitude. A zero divisor or an infinite dividend, whose remainder is NaN,
-  gives a NaN slope.
+  those quotients. A dividend may be an integer, read exactly however large.
+  A zero divisor or an infinite dividend, whose remainder is NaN, gives a NaN
+  slope.
 - `bitwise_and` / `&`, `bitwise_or` / `|`, `bitwise_xor` / `^`,
   `bitwise_not` / `~` — bit operations on integers, the matching truth table on
   bools; rejected for floats. A bool paired with an integer promotes to that

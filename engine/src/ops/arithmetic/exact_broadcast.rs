@@ -180,34 +180,62 @@ fn ratios<T: Element + Output, const FMA: bool>(
 /// say, or a quotient reaches `2^50`, in whole numbers. A value that is not
 /// finite, or a zero divisor, makes the formula's: NaN where the dividend is
 /// infinite or the divisor zero, whose remainder is NaN. The operands come
-/// as the float64s that hold them, and each value as the float64 that holds
-/// it, so that one build serves every dtype.
+/// as the float64s that hold them -- a dividend past what one holds, an
+/// int64, as the nearest in `x` and what that lacks in `low`, which is empty
+/// where none does -- and each value as the float64 that holds it, so that
+/// one build serves every dtype.
 pub(crate) fn modulus_slopes(
-    (g, x): (&[f64], &[f64]),
+    (g, (x, low)): (&[f64], (&[f64], &[f64])),
     y: &[f64],
     (run, floored): (usize, bool),
     nearest: Nearest,
 ) -> Vec<f64> {
     grouped(y.len(), run, |k| {
         let span = k * run..(k + 1) * run;
-        modulus_slope(&g[span.clone()], &x[span], (y[k], floored), nearest)
+        let dividends = (&x[span.clone()], low.get(span.clone()).unwrap_or(&[]));
+        modulus_slope(&g[span], dividends, (y[k], floored), nearest)
     })
 }
 
-/// The whole quotient of `x` by `y` that `fmod` takes, or with `floored`
-/// `remainder`: from the exact remainder `r`, `(x - r) / y` to the nearest
-/// whole number -- exact while the quotient lies below `2^51`, where the
-/// two roundings on the way cannot carry it a half from that number -- and
-/// one less where the floored remainder takes `y` in. NaN where the
-/// remainder is.
-fn whole_quotient(x: f64, (y, floored): (f64, bool)) -> f64 {
+/// What the dividend `x + low` leaves over the divisor `y`, exactly, as the
+/// two floats and the multiple of `y` that sum to it: the remainder of each
+/// part, exact and of its sign, and `y` as often as takes their sum to the
+/// side of zero the convention keeps -- the divisor's where `floored`, and
+/// otherwise the dividend's -- short of a whole `y` from it.
+fn whole_remainder((x, low): (f64, f64), (y, floored): (f64, bool)) -> (f64, f64, f64) {
+    let (first, second) = (x % y, if low == 0.0 { 0.0 } else { low % y });
+    let side = if floored { y } else { x }.signum();
+    let (high, error) = two_sum(first, second);
+    // The sum on that side, and one divisor there: a pair as a two-sum
+    // leaves it compares as its value does.
+    let (sum, one) = ((high * side, error * side), y.abs());
+    let turns = if sum >= (one, 0.0) {
+        -1.0
+    } else if high * side >= 0.0 {
+        return (first, second, 0.0);
+    } else if sum >= (-one, 0.0) {
+        1.0
+    } else {
+        2.0
+    };
+    (first, second, turns * side * y.signum())
+}
+
+/// The whole quotient of the dividend `x + low` by `y` that `fmod` takes, or
+/// with `floored` `remainder`: from the exact remainder, each part's
+/// `(part - r) / y` to the nearest whole number -- exact while the quotient
+/// lies below `2^51`, where the two roundings on the way cannot carry it a
+/// half from that number -- less the divisors the remainder took in. Past
+/// that, about the quotient; NaN where the remainder is.
+fn whole_quotient((x, low): (f64, f64), how: (f64, bool)) -> f64 {
+    let y = how.0;
     if !x.is_finite() || y == 0.0 || y.is_nan() {
         return f64::NAN;
     }
-    let rest = x % y;
-    let q = ((x - rest) / y).round();
-    if floored && rest != 0.0 && (rest < 0.0) != (y < 0.0) {
-        q - 1.0
+    let (first, second, turns) = whole_remainder((x, low), how);
+    let q = ((x - first) / y).round();
+    if q.abs() < 2f64.powi(51) {
+        q + ((low - second) / y).round() - turns
     } else {
         q
     }
@@ -220,17 +248,17 @@ type Scan = (Carried, bool, bool, bool);
 /// One run of [`modulus_slopes`], a long one in parts side by side, their
 /// totals merged in order; a run of none sums to `+0`.
 #[inline(never)]
-fn modulus_slope(g: &[f64], x: &[f64], how: (f64, bool), nearest: Nearest) -> f64 {
+fn modulus_slope(g: &[f64], (x, low): (&[f64], &[f64]), how: (f64, bool), nearest: Nearest) -> f64 {
     if g.is_empty() {
         return 0.0;
     }
-    let pairs = || g.iter().copied().zip(x.iter().copied());
+    let dividend = |i: usize| (x[i], low.get(i).copied().unwrap_or(0.0));
     let ordinary = |v: f64| (2f64.powi(-900)..=2f64.powi(900)).contains(&v.abs());
     let scan = |start: usize, part: &[f64]| -> Scan {
         let mut total = Carried::default();
         let (mut special, mut zeros, mut clear) = (false, true, true);
-        for (&a, &b) in part.iter().zip(&x[start..]) {
-            let q = whole_quotient(b, how);
+        for (i, &a) in part.iter().enumerate() {
+            let q = whole_quotient(dividend(start + i), how);
             special |= !a.is_finite() || q.is_nan();
             // A zero factor makes an exact zero; any other product is exact
             // only where its error splits off exactly.
@@ -251,44 +279,46 @@ fn modulus_slope(g: &[f64], x: &[f64], how: (f64, bool), nearest: Nearest) -> f6
     let start = (Carried::default(), false, true, true);
     let (total, special, zeros, clear) =
         crate::ops::map::par_fold_chunks(g, 1 << 15, start, &scan, &combine);
+    let terms = || g.iter().enumerate().map(|(i, &a)| (a, dividend(i)));
     if special || zeros {
         // The formula's: NaN or an infinity, or a zero signed as the sum of
-        // its terms' zeros -- `-g q`, but for a zero `g` beside a quotient
-        // too large for a float, zero signed as the two are.
-        let term = |a: f64, q: f64| -(a * if a == 0.0 { q.clamp(-1.0, 1.0) } else { q });
-        let terms = pairs().map(|(a, b)| term(a, whole_quotient(b, how)));
-        return (nearest.narrow)(terms.sum::<f64>());
+        // its terms' zeros, `-g q`. Beside an infinity the finite terms
+        // change nothing, though one be past the floats: so each finite
+        // factor is brought within one, which keeps a zero and every sign.
+        let within = |v: f64| v.clamp(-1.0, 1.0);
+        let term = |(a, x): (f64, (f64, f64))| {
+            let a = if a.is_infinite() { a } else { within(a) };
+            -(a * within(whole_quotient(x, how)))
+        };
+        return (nearest.narrow)(terms().map(term).sum::<f64>());
     }
     let (value, rest) = two_sum(total.sum, total.error);
     match (clear && ordinary(value)).then(|| (nearest.settle)(-value, -rest, total.slack)) {
         Some(Some(settled)) => settled,
-        _ => exact_modulus_slope(g, x, how, nearest),
+        _ => exact_modulus_slope(terms().collect(), how, nearest),
     }
 }
 
-/// [`modulus_slope`] in whole numbers: `-(Σ g q)` from the exact quotients,
-/// and past `2^50`, where a quotient may not be a float, as `Σ (g r - g x)
-/// / y` for the exact remainder `r`, with `g y` beside it where the floored
-/// one took `y` in.
+/// [`modulus_slope`] in whole numbers, of the terms' incoming gradients and
+/// dividends: `-(Σ g q)` from the exact quotients, and past `2^50`, where a
+/// quotient may not be a float, as `Σ (g r - g x) / y` for the exact
+/// remainder `r`.
 #[cold]
 #[inline(never)]
-fn exact_modulus_slope(g: &[f64], x: &[f64], how: (f64, bool), nearest: Nearest) -> f64 {
-    let pairs = || g.iter().copied().zip(x.iter().copied());
+fn exact_modulus_slope(terms: Vec<(f64, (f64, f64))>, how: (f64, bool), nearest: Nearest) -> f64 {
     let total = |products: Vec<(f64, f64)>| Total::of_products(products).expect("finite values");
-    if pairs().all(|(_, b)| whole_quotient(b, how).abs() < 2f64.powi(50)) {
-        let products = pairs().map(|(a, b)| (-a, whole_quotient(b, how))).collect();
-        return (nearest.exact)(total(products), 1);
+    let whole: Vec<_> = (terms.iter())
+        .map(|&(a, x)| (-a, whole_quotient(x, how)))
+        .collect();
+    if whole.iter().all(|(_, q)| q.abs() < 2f64.powi(50)) {
+        return (nearest.exact)(total(whole), 1);
     }
-    let (y, floored) = how;
-    let mut products = Vec::new();
-    for (a, b) in pairs() {
-        let rest = b % y;
-        products.extend([(-a, b), (a, rest)]);
-        if floored && rest != 0.0 && (rest < 0.0) != (y < 0.0) {
-            products.push((a, y));
-        }
-    }
-    (nearest.quotient)(total(products), total(vec![(y, 1.0)]))
+    let y = how.0;
+    let left = terms.iter().flat_map(|&(a, (x, low))| {
+        let (first, second, turns) = whole_remainder((x, low), how);
+        [(-a, x), (-a, low), (a, first), (a, second), (a, turns * y)]
+    });
+    (nearest.quotient)(total(left.collect()), total(vec![(y, 1.0)]))
 }
 
 /// A term of a slope's sum at one position, `g` times the slope, as a pair
@@ -944,5 +974,63 @@ mod tests {
         )[0];
         let exact = -3.0 * 2f64.powi(-106) * (1.0 - 2f64.powi(-53));
         assert_eq!(pair, exact);
+    }
+
+    /// `-(Σ g q)` for int64 dividends, each the float64 nearest it and the
+    /// rest, over one divisor.
+    fn whole_slope(g: &[f64], dividends: &[i64], how: (f64, bool)) -> f64 {
+        let x: Vec<f64> = dividends.iter().map(|&v| v as f64).collect();
+        let rests = dividends.iter().zip(&x);
+        let low: Vec<f64> = rests
+            .map(|(&v, &x)| (v as i128 - x as i128) as f64)
+            .collect();
+        let run = (g.len(), how.1);
+        modulus_slopes((g, (&x, &low)), &[how.0], run, Nearest::of::<f64>())[0]
+    }
+
+    #[test]
+    fn a_dividend_of_two_floats_takes_its_own_whole_quotient() {
+        // A sum of whole quotients in integers, which no float rounds: the
+        // two parts' remainders sum to less than nothing, to a divisor and
+        // more, and to less than minus one, on either side of zero.
+        let top = 1i64 << 62;
+        for step in [-511i64, -3, -1, 0, 1, 3, 511] {
+            for x in [
+                top + step,
+                -top + step,
+                (1 << 53) + step,
+                i64::MAX,
+                i64::MIN,
+            ] {
+                for y in [3i64, -3, 5, -5, 7, 640, -(1 << 40), top, -top, i64::MIN] {
+                    let (x, y) = (i128::from(x), i128::from(y));
+                    let floored = x.div_euclid(y) - i128::from(y < 0 && x.rem_euclid(y) != 0);
+                    for (how, q) in [(true, floored), (false, x / y)] {
+                        let got = whole_slope(&[1.0], &[x as i64], (y as f64, how));
+                        assert_eq!(got, -q as f64, "{x} by {y}, floored {how}");
+                        // Beside a term that takes the rounded quotient away,
+                        // what is left is what the float lacked, exactly.
+                        let near = q as f64;
+                        let rest =
+                            whole_slope(&[1.0, -near], &[x as i64, y as i64], (y as f64, how));
+                        assert_eq!(rest, (near as i128 - q) as f64, "{x} by {y}, floored {how}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_past_the_floats_leaves_an_infinity_beside_it() {
+        // `1e300 / 1e-20` is past the floats and finite: beside an infinite
+        // gradient the sum is that infinity, and a zero gradient's is zero.
+        let nearest = Nearest::of::<f64>();
+        let slope =
+            |g: &[f64]| modulus_slopes((g, (&[7.0, 1e300], &[])), &[1e-20], (2, false), nearest)[0];
+        assert_eq!(slope(&[f64::INFINITY, -1.0]), f64::NEG_INFINITY);
+        assert_eq!(slope(&[f64::NEG_INFINITY, 1.0]), f64::INFINITY);
+        assert!(slope(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
+        assert!(slope(&[f64::NAN, 1.0]).is_nan());
+        assert_eq!(slope(&[0.0, 0.0]), 0.0);
     }
 }

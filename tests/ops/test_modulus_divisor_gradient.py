@@ -12,7 +12,8 @@ the sum of those, each the float nearest its exact value.
 The truncated quotient was the rounded division's: ``1 / 0.1`` is ``10`` in
 float64, where ``fmod(1, 0.1)`` takes nine tenths and leaves the tenth, so
 the slope came back as ``-10`` in place of ``-9``. And over a broadcast
-divisor the terms were rounded and then added.
+divisor the terms were rounded and then added. Beside an int64 dividend past
+what a float64 holds they still were, each quotient rounded to a float first.
 """
 
 import math
@@ -40,7 +41,8 @@ def _nearest(value, dtype):
 
 
 def _quotient(x, y, floored):
-    exact = Fraction(float(x)) / Fraction(float(y))
+    # An integer as itself: past 2^53 its float is another number.
+    exact = Fraction(x if isinstance(x, int) else float(x)) / Fraction(float(y))
     return math.floor(exact) if floored else int(exact)
 
 
@@ -158,3 +160,55 @@ def test_integer_dividends_beside_a_broadcast_divisor(dtype, dividend, op, floor
             for i in range(5)
         )
         assert got[j] == _nearest(-sum(terms), dtype), j
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("bits", [53, 55, 61, 63])
+@pytest.mark.parametrize("shape", [(1, 6), (5, 1), (5, 6), (1, 1)])
+@pytest.mark.parametrize("op, floored", OPS)
+def test_int64_dividends_past_the_floats_are_read_exactly(
+    dtype, bits, shape, op, floored
+):
+    rng = np.random.default_rng([71, bits, *shape])
+    x = rng.integers(2 ** (bits - 1), 2**bits, (5, 6), dtype=np.uint64).astype(np.int64)
+    # Some small ones among them, whose floats lack nothing.
+    x[rng.random(x.shape) < 0.2] = 7
+    x = np.where(rng.random(x.shape) < 0.5, x, -x)
+    # Divisors that leave quotients on either side of 2^50.
+    y = rng.uniform(1.0, 2.0, shape) * 2.0 ** rng.integers(-6, 14, shape)
+    y = (y * rng.choice([-1, 1], shape)).astype(dtype)
+    g = rng.standard_normal(x.shape).astype(dtype)
+    a = mt.tensor(x, dtype="int64")
+    b = mt.tensor(y, dtype=dtype, requires_grad=True)
+    op(a, b).backward(mt.tensor(g, dtype=dtype))
+    got = np.asarray(b.grad.tolist(), dtype=np.float64)
+    sums = {}
+    for i, j in np.ndindex(*x.shape):
+        key = (i % shape[0], j % shape[1])
+        term = Fraction(float(g[i, j])) * _quotient(int(x[i, j]), y[key], floored)
+        sums[key] = sums.get(key, 0) - term
+    for key, total in sums.items():
+        assert got[key] == _nearest(total, dtype), key
+
+
+@pytest.mark.parametrize("op, floored", OPS)
+def test_an_int64_dividends_quotient_is_its_own(op, floored):
+    # The float nearest each dividend is a multiple of the divisor the
+    # dividend itself falls short of, so that its quotient, which a float
+    # holds, is not the float's.
+    for x in (2**62 - 1, -(2**62) + 1, 2**62 + 513, -(2**62) - 513):
+        for y in (1024.0, -1024.0):
+            a = mt.tensor(np.array([x], dtype=np.int64), dtype="int64")
+            b = mt.tensor([y], dtype="float64", requires_grad=True)
+            op(a, b).backward(mt.tensor([1.0], dtype="float64"))
+            assert b.grad.tolist() == [-float(_quotient(x, y, floored))], (x, y)
+
+
+@pytest.mark.parametrize("op, floored", OPS)
+def test_a_finite_term_past_the_floats_beside_an_infinity(op, floored):
+    # 1e300 / 1e-20 is past the floats, and finite: it does not turn the
+    # infinity beside it into NaN.
+    a = mt.tensor([7.0, 1e300], dtype="float64")
+    b = mt.tensor([1e-20], dtype="float64", requires_grad=True)
+    op(a, b).backward(mt.tensor([float("inf"), -1.0], dtype="float64"))
+    assert b.grad.tolist() == [-math.inf]

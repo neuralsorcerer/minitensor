@@ -745,11 +745,12 @@ pub(crate) fn summed_gradient(
 /// The operands may be of any dtype the gradient's float holds: an integer,
 /// or a float32 beside a float64 gradient, is read exactly, and an integer
 /// too long for one float as the floats that sum to it -- a factor and a
-/// numerator as parts that each position gathers over too, a divisor in
-/// whole numbers. None where the gradient is not a float, an operand is a
-/// float64 beside a float32 gradient, a modulus' dividend or a binary op's
-/// operand is an int64 past 2^53, and for a factor or a binary op's operand
-/// not broadcast, whose terms are each rounded once already.
+/// numerator as parts that each position gathers over too, a modulus'
+/// dividend as both at once, a divisor in whole numbers. None where the
+/// gradient is not a float, an operand is a float64 beside a float32
+/// gradient, a binary op's operand is an int64 past 2^53, and for a factor
+/// or a binary op's operand not broadcast, whose terms are each rounded once
+/// already.
 #[inline(never)]
 fn gathered_gradient(
     grad_output: &Tensor,
@@ -852,11 +853,7 @@ fn gathered_gradient(
             return Ok(Some(gradient));
         }
         Gathered::Modulus(divisor, floored) => {
-            let ((g, _), (x, whole)) = (float64s(grad_output)?, float64s(&other)?);
-            // A dividend past what a float64 holds is not taken here.
-            if whole > 1 {
-                return Ok(None);
-            }
+            let ((g, _), (x, _)) = (float64s(grad_output)?, float64s(&other)?);
             let (y, _) = exact_parts(&divisor.contiguous()?, DataType::Float64, 0)?;
             let (g, x, y) = (g.data(), x.data(), y.data());
             let (Some(g), Some(x), Some(y)) =
@@ -869,7 +866,9 @@ fn gathered_gradient(
             } else {
                 Nearest::of::<f64>()
             };
-            modulus_slopes((g, x), y, (run, floored), nearest)
+            // A dividend past what a float64 holds is its float64 and, after
+            // those, the rest.
+            modulus_slopes((g, x.split_at(g.len())), y, (run, floored), nearest)
         }
         Gathered::Summed(second_operand, summed, second, narrow) => {
             let quotient = matches!(summed, Summed::Quotient(_));
@@ -1035,10 +1034,9 @@ pub struct RemainderBackward {
     pub input_ids: [TensorId; 2],
     /// Which inputs actually need a gradient (see [`AddBackward`]).
     pub input_requires_grad: [bool; 2],
-    /// How the forward rounded its quotient: floored for `remainder`,
-    /// truncated for `fmod`. The two ops agree on `d/dx` and differ only here.
-    pub quotient: fn(&Tensor, &Tensor) -> Result<Tensor>,
-    /// Whether that quotient is the floored one.
+    /// Whether the forward floored its quotient, as `remainder` does, or
+    /// truncated it, as `fmod`. The two ops agree on `d/dx` and differ only
+    /// here.
     pub floored: bool,
 }
 
@@ -1053,21 +1051,17 @@ impl GradientFunction for RemainderBackward {
             let lhs_grad = reduce_gradient_for_broadcasting(grad_output, self.lhs.shape())?;
             accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
         }
-        // Over a shared float dtype, each element of the divisor's gradient
-        // is minus the sum of the incoming gradient times the exact whole
-        // quotient, rounded once however the divisor broadcasts.
+        // Each element of the divisor's gradient is minus the sum of the
+        // incoming gradient times the exact whole quotient, rounded once
+        // however the divisor broadcasts: the gradient has the output's
+        // dtype, a float that holds either operand's.
         if self.input_requires_grad[1] {
             let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
             let kind = Gathered::Modulus(&rhs, self.floored);
-            let rhs_grad = match gathered_gradient(grad_output, &lhs, kind, self.rhs.shape())? {
-                Some(grad) => grad,
-                None => {
-                    let quotient = (self.quotient)(&lhs, &rhs)?;
-                    let rhs_term = arithmetic::mul(grad_output, &quotient)?;
-                    let rhs_term = arithmetic::neg(&rhs_term)?;
-                    reduce_gradient_for_broadcasting(&rhs_term, self.rhs.shape())?
-                }
-            };
+            let rhs_grad = gathered_gradient(grad_output, &lhs, kind, self.rhs.shape())?
+                .ok_or_else(|| {
+                    MinitensorError::internal_error("modulus gradient: not the output's dtype")
+                })?;
             accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
         }
 
