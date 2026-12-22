@@ -19,7 +19,7 @@
 //! fused multiply-add for a product's exact error; see [`fused`], which runs a
 //! caller's body on the faster form where the CPU has it.
 
-use super::rounded_once::{product_error, two_sum};
+use super::rounded_once::{product_error, split_error, two_sum};
 use std::f64::consts::FRAC_1_SQRT_2;
 
 /// A value as an unevaluated sum of two floats, the second at most half an
@@ -224,19 +224,56 @@ impl Pair {
         Pair(-self.0, -self.1)
     }
 
+    /// `self * other` to about 2^-104 of it. Without a fused multiply-add it
+    /// is called rather than inlined, as [`product_error`] is: a kernel's
+    /// fallback made one call for the product's exact error already, and the
+    /// rest of the product around each came to far more code than the call.
     #[inline(always)]
     pub(crate) fn mul<const FMA: bool>(self, other: Pair) -> Pair {
-        let p = self.0 * other.0;
-        let e = error_of::<FMA>(self.0, other.0, p) + (self.0 * other.1 + self.1 * other.0);
-        Pair::normal(p, e)
+        #[inline(never)]
+        fn plain(x: Pair, y: Pair) -> Pair {
+            x.product::<false>(y)
+        }
+        if FMA {
+            self.product::<true>(other)
+        } else {
+            plain(self, other)
+        }
     }
 
     /// `self / other` to about 2^-100 of it: the float64 quotient, and then
-    /// the quotient of what is left of `self`, formed as pairs.
+    /// the quotient of what is left of `self`, formed as pairs. Called
+    /// without a fused multiply-add, as [`Self::mul`] is.
     #[inline(always)]
     pub(crate) fn div<const FMA: bool>(self, other: Pair) -> Pair {
+        #[inline(never)]
+        fn plain(x: Pair, y: Pair) -> Pair {
+            x.quotient::<false>(y)
+        }
+        if FMA {
+            self.quotient::<true>(other)
+        } else {
+            plain(self, other)
+        }
+    }
+
+    /// [`Self::mul`], in place.
+    #[inline(always)]
+    fn product<const FMA: bool>(self, other: Pair) -> Pair {
+        let p = self.0 * other.0;
+        let error = if FMA {
+            error_of::<true>(self.0, other.0, p)
+        } else {
+            split_error(self.0, other.0, p)
+        };
+        Pair::normal(p, error + (self.0 * other.1 + self.1 * other.0))
+    }
+
+    /// [`Self::div`], in place.
+    #[inline(always)]
+    fn quotient<const FMA: bool>(self, other: Pair) -> Pair {
         let q = self.0 / other.0;
-        let rest = self.add(other.mul::<FMA>(Pair(-q, 0.0)));
+        let rest = self.add(other.product::<FMA>(Pair(-q, 0.0)));
         Pair::normal(q, rest.0 / other.0)
     }
 

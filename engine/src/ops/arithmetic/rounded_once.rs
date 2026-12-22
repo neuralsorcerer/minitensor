@@ -165,6 +165,13 @@ pub(crate) const fn power_of_two(n: i32) -> f64 {
 /// kernel's time and a quarter at most among those measured.
 #[inline(never)]
 pub(crate) fn product_error(x: f64, y: f64, product: f64) -> f64 {
+    split_error(x, y, product)
+}
+
+/// [`product_error`] in place, for the few functions that are themselves
+/// called for it.
+#[inline(always)]
+pub(crate) fn split_error(x: f64, y: f64, product: f64) -> f64 {
     let split = |value: f64| {
         let scaled = 134_217_729.0 * value;
         let high = scaled - (scaled - value);
