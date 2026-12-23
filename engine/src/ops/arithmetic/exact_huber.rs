@@ -29,7 +29,7 @@
 
 use super::{
     Carried, Output, Total, dot_blocks, is_negative, pairwise_fold, product_error, ratio_settled,
-    two_sum,
+    splits_fused, two_sum,
 };
 use crate::ops::map::par_out_chunks;
 
@@ -232,14 +232,6 @@ fn exact_total<T: Output>(
     }
 }
 
-/// Whether the products are split by a fused multiply-add here: always
-/// where it is one instruction of the target, and on x86_64 where the CPU
-/// has it. Without one the terms are taken in whole numbers, as a dot's
-/// third parts are.
-fn fused() -> bool {
-    !cfg!(target_arch = "x86_64") || super::fused()
-}
-
 /// The term of `a - b - low` in whole numbers.
 #[cold]
 #[inline(never)]
@@ -250,7 +242,7 @@ fn exact_term<T: Output>(a: f64, b: f64, low: f64, huber: Huber) -> T {
 /// Terms of `x - y`, less `lows` where an integer target lies past 2^53,
 /// into `out`: each settled from its carried parts where its operands are
 /// in range, and otherwise in whole numbers. Compiled for fused
-/// multiply-adds, and reached only where [`fused`]; `δ` is in range.
+/// multiply-adds, and reached only where [`splits_fused`]; `δ` is in range.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 fn terms_run<T: Output>(
     (x, y, lows): (&[f64], &[f64], Option<&[f64]>),
@@ -277,7 +269,7 @@ pub(crate) fn huber_terms<T: Output>(
     lows: Option<&[f64]>,
     huber: Huber,
 ) -> Vec<T> {
-    let fast = in_range(huber.delta) && fused();
+    let fast = in_range(huber.delta) && splits_fused();
     let mut out = vec![T::narrow(0.0); x.len()];
     par_out_chunks(&mut out, 1 << 14, &|start, part| {
         let end = start + part.len();
@@ -356,7 +348,7 @@ pub(crate) fn huber_total<T: Output>(
     if count == 0 {
         return T::narrow(f64::NAN);
     }
-    let settled = (lows.is_none() && in_range(huber.delta) && fused())
+    let settled = (lows.is_none() && in_range(huber.delta) && splits_fused())
         .then(|| carried_numerators(x, y, huber.delta))
         .flatten()
         .and_then(|total| {

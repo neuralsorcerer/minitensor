@@ -12,7 +12,6 @@
 
 use super::entries::{CrossedRow, Entries, sign, sign_of};
 use super::nearest::Nearest;
-use super::norm::settled;
 use super::{Carried, Total, product_error};
 
 /// Each slope of the 1-norm of `x` at an incoming `g`, into `out`: `g sign(x)`,
@@ -68,7 +67,7 @@ pub(super) fn taxicab_slope_sums(
             });
             terms.push(term);
         }
-        *slot = settled(total, count, nearest).unwrap_or_else(|| {
+        *slot = nearest.divided(total, count).unwrap_or_else(|| {
             Total::of_products(terms.iter().copied())
                 .map_or_else(nearest.narrow, |total| (nearest.exact)(total, count))
         });

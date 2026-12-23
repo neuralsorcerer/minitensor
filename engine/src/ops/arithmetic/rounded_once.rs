@@ -153,6 +153,22 @@ pub(crate) const fn power_of_two(n: i32) -> f64 {
     }
 }
 
+/// `2^n` as two powers of two that make it, one way both, each in the normal
+/// range for any `n` that a float is brought to one by: a product with the two
+/// is exact wherever it stays normal.
+#[inline(always)]
+pub(crate) const fn halves_of_power(n: i32) -> (f64, f64) {
+    (power_of_two(n / 2), power_of_two(n - n / 2))
+}
+
+/// The greatest common divisor of two whole numbers.
+pub(crate) fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// The exact error of `product`, the float64 nearest `x * y`, from both
 /// operands split into halves whose products float64 holds exactly.
 ///
@@ -1216,6 +1232,19 @@ mod tests {
             f32_of(Arith::Add, 16_777_217_i32, 16_777_218.0f32),
             33_554_436.0
         );
+    }
+
+    /// The two make the power, and neither leaves the normal range, for
+    /// whatever brings any float to one.
+    #[test]
+    fn a_power_of_two_in_halves() {
+        for n in -1023..=1074 {
+            let (first, second) = halves_of_power(n);
+            assert!(first.is_normal() && second.is_normal(), "{n}");
+            assert_eq!(first * second, power_of_two(n), "{n}");
+        }
+        assert_eq!(gcd(1 << 63, 3 << 40), 1 << 40);
+        assert_eq!((gcd(35, 64), gcd(0, 7), gcd(7, 0)), (1, 7, 7));
     }
 
     #[test]

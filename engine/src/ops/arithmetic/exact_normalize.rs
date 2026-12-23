@@ -37,12 +37,11 @@
 //! exact, so each value `c x_k / N` and each such slope is one quotient
 //! rounded once ([`scaled_quotient`]).
 
-use super::cosine_terms::power_into;
 use super::entries::sign;
 use super::nearest::Nearest;
 use super::{
-    Carried, Element, Total, binary_exponent, power_of_two, product_of, root_parts, trimmed,
-    two_sum,
+    Carried, Element, Total, binary_exponent, power_into, power_of_two, product_of, root_parts,
+    trimmed, two_sum,
 };
 use crate::ops::arithmetic::extended::{Pair, error_of};
 

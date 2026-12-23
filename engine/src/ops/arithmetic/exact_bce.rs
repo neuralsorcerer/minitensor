@@ -25,14 +25,13 @@
 //! carried with a bound, and taken in whole numbers, the logarithms to as many
 //! limbs as they take, where the bound does not settle it.
 
-use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses, settled_total, times,
-    whole,
-};
-use super::regression::{divided, in_range, rounded};
-use super::wide::{Wide, log1p_wide};
-use super::{Carried, Element, Output, Total, product_error, ratio_settled, two_sum};
-use crate::ops::arithmetic::extended::{Pair, ln_1p_pair};
+use super::carried::{divided, in_range, rounded, times};
+use super::levels::{Put, settled_total};
+use super::losses::{Term, one_by_one, settled_losses};
+use super::nearest::{Quotient, rounding};
+use super::wide::{Wide, log1p_wide, whole};
+use super::{Carried, Element, Output, Total, fold, product_error, ratio_settled, two_sum};
+use crate::ops::arithmetic::extended::{Pair, ln_1p_pair, ln_pair};
 use std::mem::MaybeUninit;
 
 /// Each term's slope in its prediction, or with `of_target` in its target,
@@ -50,7 +49,7 @@ pub(crate) fn bce_slopes<T: Element + Output>(
     count: f64,
     of_target: bool,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let inverse = 1.0 / count;
     let flow = |i: usize| upstream[if upstream.len() == 1 { 0 } else { i }];
     let fill = |out: &mut [MaybeUninit<T>]| {
@@ -369,7 +368,7 @@ pub(crate) fn bce_losses<T: Element + Output>(
     scale: Option<(&[f64], f64)>,
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let (weights, per) = scale.unwrap_or((&[1.0], 1.0));
     let weight = |i: usize| weights[if weights.len() == 1 { 0 } else { i }];
     let term = |i: usize, plain: bool| {

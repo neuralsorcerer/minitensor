@@ -15,11 +15,9 @@
 //! as its limbs allow, whatever the order multiplies it by.
 
 use super::Total;
-use super::activation::{pair_of, reciprocal};
 use super::entries::Entries;
 use super::form::{Form, compare, product};
-use super::softmax::log1p_wide_any;
-use super::wide::{LIMBS, Wide, exp_neg};
+use super::wide::{LIMBS, Wide, exp_neg, log1p_wide_any, pair_of, reciprocal};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair};
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;

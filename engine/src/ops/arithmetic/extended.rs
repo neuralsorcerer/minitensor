@@ -277,6 +277,22 @@ impl Pair {
         Pair::normal(q, rest.0 / other.0)
     }
 
+    /// `sqrt(self)` of a positive pair, within 2^-104 of that pair's own root:
+    /// the float64 root and the residual's step, a tiny pair moved up by 2^128
+    /// first.
+    pub(crate) fn root(self) -> Pair {
+        let (a, back) = if self.0 < 2f64.powi(-900) {
+            (self.scaled(2f64.powi(128)), 2f64.powi(-64))
+        } else {
+            (self, 1.0)
+        };
+        let s = a.0.sqrt();
+        let square = s * s;
+        let residual = (a.0 - square) - product_error(s, s, square) + a.1;
+        let (high, low) = two_sum(s, residual / (2.0 * s));
+        Pair(high, low).scaled(back)
+    }
+
     /// Times a power of two, exactly while both parts stay normal.
     fn scaled(self, power: f64) -> Pair {
         Pair(self.0 * power, self.1 * power)
@@ -484,6 +500,37 @@ pub(crate) fn ln_1p_pair<const FMA: bool>(w: Pair) -> Pair {
         }
         any::<FMA>(w)
     }
+}
+
+/// `log(x)` as a pair for a positive finite `x = hi + lo`, a two-sum's pair:
+/// `k log 2 + log1p(m - 1)` for `x = 2^k m`, `m` within a factor of `sqrt 2`
+/// of one, so that `m - 1` is exact and its `log1p` small. A subnormal head
+/// is moved up by `2^64` first.
+#[inline(always)]
+pub(crate) fn ln_pair(x: Pair, fma: bool) -> Pair {
+    let (x, shift) = if x.0 < f64::MIN_POSITIVE {
+        (Pair(x.0 * 2f64.powi(64), x.1 * 2f64.powi(64)), -64)
+    } else {
+        (x, 0)
+    };
+    let bits = x.0.to_bits();
+    let mut k = (bits >> 52) as i32 - 1023;
+    let mut m = f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52));
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        k += 1;
+    }
+    let low = x.1 * 2f64.powi(-k);
+    let w = Pair(m, low).add(Pair(-1.0, 0.0));
+    let log = if fma {
+        ln_1p_pair::<true>(w)
+    } else {
+        ln_1p_pair::<false>(w)
+    };
+    let k = f64::from(k + shift);
+    let lead = k * LN_2.0;
+    let power = Pair(lead, product_error(k, LN_2.0, lead) + k * LN_2.1);
+    log.add(power)
 }
 
 /// [`exp_pair`] for a caller built for neither CPU in particular: the fused
@@ -697,6 +744,20 @@ mod tests {
             let want = 2f64.powi(n);
             assert!((value(got) - want).abs() <= want * 1e-30, "{n}: {got:?}");
         }
+    }
+
+    /// To 2^-103 of the pair squared, from the greatest the square stays in
+    /// range for down to where it is moved up first.
+    #[test]
+    fn a_pairs_root_is_what_was_squared() {
+        for &x in &[1.0, 3.0, 0.7, 1.9999, 1e-140, 3e-144, 1e150] {
+            for low in [0.0, 0.4, -0.3] {
+                let x = Pair(x, x * low * f64::EPSILON);
+                let gap = x.mul::<false>(x).root().add(x.neg());
+                assert!(value(gap).abs() <= x.0 * 2f64.powi(-103), "{x:?}: {gap:?}");
+            }
+        }
+        assert_eq!(Pair(9.0, 0.0).root(), Pair(3.0, 0.0));
     }
 
     #[test]

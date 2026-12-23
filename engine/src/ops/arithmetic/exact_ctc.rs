@@ -49,14 +49,13 @@
 //! rounding at the size of its log probabilities `x`, so that over `T` steps
 //! a slope may be off by some `T |x| 2^-53` of itself.
 
-use super::divergence::{fold, ln_pair};
 use super::entropy::Rounding;
-use super::softmax::log1p_wide_any;
 use super::wide::{
-    Bracket, LIMBS, Span, Wide, bracketed, exp_wide, log_2_wide, quotient, scaled_exp_any, zero,
+    Bracket, LIMBS, Span, Wide, bracketed, exp_wide, log_2_wide, log1p_wide_any, quotient,
+    scaled_exp_any, zero,
 };
-use super::{Carried, Total, carried_with, power_of_two, two_sum};
-use crate::ops::arithmetic::extended::{LN_2, Pair};
+use super::{Carried, Total, carried_with, fold, power_of_two, two_sum};
+use crate::ops::arithmetic::extended::{LN_2, Pair, ln_pair};
 use crate::ops::map::par_map_indexed;
 use std::ops::Range;
 

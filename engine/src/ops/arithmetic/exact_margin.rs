@@ -19,12 +19,12 @@
 //! sign, what counts is carried exactly but for its error additions, and
 //! where the bound does not settle a value it is taken in whole numbers.
 
-use super::divergence::{
-    FARTHEST, Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
-};
-use super::regression::{divided, in_range, rounded};
+use super::carried::{divided, in_range, rounded};
+use super::levels::{FARTHEST, Put, settled_total};
+use super::losses::{Term, one_by_one, settled_losses};
+use super::nearest::{Quotient, rounding};
 use super::wide::{Wide, exp_neg, exp_wide, log1p_wide, quotient, settled};
-use super::{Carried, Output, Total, product_error, two_sum};
+use super::{Carried, Output, Total, fold, product_error, two_sum};
 use crate::ops::arithmetic::extended::{Pair, exp_pair, ln_1p_pair};
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -111,7 +111,7 @@ pub(crate) fn ranking_losses<T: Output>(
                 continue;
             }
             let terms = ranking_products(a, b, c, margin);
-            if super::softmax::sign(&Total::of_scaled(&terms)) == Some(false) {
+            if Total::of_scaled(&terms).below_zero() == Some(false) {
                 parts.extend(terms);
             }
             fold(&mut parts);
@@ -197,7 +197,7 @@ pub(crate) fn ranking_active(x1: f64, x2: f64, y: f64, margin: f64) -> bool {
         .and_then(above_zero)
         .unwrap_or_else(|| {
             let total = Total::of_scaled(&ranking_products(x1, x2, y, margin));
-            super::softmax::sign(&total) == Some(false)
+            total.below_zero() == Some(false)
         })
 }
 
@@ -240,7 +240,7 @@ pub(crate) fn soft_margin_losses<T: Output>(
     (x, y): (&[f64], &[f64]),
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let term = |i: usize, plain: bool| soft_term(x[i], y[i], plain, fma);
     let exact = |run: Range<usize>, divisor: f64, quotient: Quotient| {
         let pairs: Vec<_> = run.map(|i| (x[i], y[i])).collect();
@@ -362,7 +362,7 @@ pub(crate) fn soft_margin_slopes<T: Output>(
     count: f64,
     of_target: bool,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let how = (count, 1.0 / count);
     let flow = |i: usize| upstream[if upstream.len() == 1 { 0 } else { i }];
     let fill = |out: &mut [MaybeUninit<T>]| {

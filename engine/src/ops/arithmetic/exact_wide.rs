@@ -8,9 +8,10 @@
 //! the slopes whose pairs of floats may not say which value is nearest, and
 //! the exponentials and logarithms they take.
 
-use super::divergence::{Quotient, fold};
-use super::softmax::sign;
-use super::{Exact, Total, at_least, product_error, product_of, shifted, subtract};
+use super::nearest::Quotient;
+use super::{
+    Exact, Total, at_least, fold, power_of_two, product_error, product_of, shifted, subtract,
+};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 
 /// The limbs the last resorts take a value to, level by level.
@@ -490,7 +491,7 @@ impl Bracket {
     pub(super) fn rounded(&self, divisor: &Total, round: Quotient) -> [Option<f64>; 2] {
         self.0.each_ref().map(|terms| {
             let total = Total::of_scaled(terms);
-            sign(&total).map(|_| round(total, divisor.clone()))
+            total.below_zero().map(|_| round(total, divisor.clone()))
         })
     }
 }
@@ -507,6 +508,109 @@ pub(super) fn bracketed(ends: [Option<f64>; 2], g: f64, last: bool) -> Option<f6
         [low, _] if last => Some(low.unwrap_or(0.0 * g)),
         _ => None,
     }
+}
+
+/// `1 / d` to `l` limbs for a positive `d` near `estimate`: Newton's
+/// iteration from that, which squares its error at each step, as
+/// [`log1p_wide`] takes its reciprocal.
+pub(super) fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
+    inverse_from(d, Wide::of(estimate), l)
+}
+
+/// `1 / d` to `l` limbs for a positive `d` of any size, by Newton's
+/// iteration from the float64 reciprocal of its leading digits, scaled to
+/// `[1/2, 1)` and back: within 2^-52 of it, and exact, as the iteration then
+/// keeps it, for a power of two.
+pub(super) fn reciprocal(d: &Wide, l: usize) -> Wide {
+    let mut scaled = d.clone();
+    scaled.e -= d.top();
+    let mut start = Wide::of(1.0 / pair_of(&scaled, false).0);
+    start.e -= d.top();
+    inverse_from(d, start, l)
+}
+
+/// [`inverse_wide`] from `start`, within a half of `1 / d`.
+pub(super) fn inverse_from(d: &Wide, mut inverse: Wide, l: usize) -> Wide {
+    let two = Wide::of(2.0);
+    for _ in 0..(64 * l).ilog2() + 2 {
+        let product = d.times(&inverse, l);
+        inverse = inverse.times(&two.plus(&product, true, l), l);
+    }
+    inverse
+}
+
+/// A positive number as a pair of floats of its sign, within some 2^-105 of
+/// itself: its five leading halves of limbs that are not zero, within
+/// 2^-128 of it, added from the smallest up.
+pub(super) fn pair_of(wide: &Wide, negative: bool) -> Pair {
+    let leading: Vec<_> = (wide.parts(1.0, 0).rev())
+        .filter(|&(part, _)| part != 0.0)
+        .take(5)
+        .collect();
+    let mut sum = Pair(0.0, 0.0);
+    for &(part, place) in leading.iter().rev() {
+        sum = sum.add(Pair(part * power_of_two(place), 0.0));
+    }
+    if negative { sum.neg() } else { sum }
+}
+
+/// `e^t` to `l` limbs for `t` at least zero, `approx` near it: `2^j e^(t -
+/// j log 2)` by [`exp_series`], `j` one short of `t / log 2`, so that the
+/// series' argument lies from `log 2` to `log 4`.
+pub(super) fn exp_up(t: &Wide, approx: f64, l: usize) -> Wide {
+    let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
+    let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
+    let mut power = exp_series(&r, l);
+    power.e += j as i64;
+    power
+}
+
+/// `log(1 + rest)` to `l` limbs for a `rest` that is not negative: `log1p`
+/// of it up to one, and past that of `(1 + rest) 2^-k - 1` with `k log 2`
+/// added, `k` the power of two below `1 + rest`.
+pub(super) fn log1p_wide_any(rest: &Wide, l: usize) -> Wide {
+    if rest.top() <= 0 {
+        return log1p_wide(rest, l);
+    }
+    let mut whole = rest.plus(&Wide::of(1.0), false, l + 1);
+    let k = whole.top() - 1;
+    whole.e -= k;
+    let u = whole.plus(&Wide::of(1.0), true, l + 1);
+    log1p_wide(&u, l).plus(&log_2_wide(l).times(&Wide::of(k as f64), l), false, l)
+}
+
+/// A positive finite float as a whole number of 53 bits, its leading bit
+/// set, and its power of two.
+pub(super) fn whole(x: f64) -> (u64, i32) {
+    let exact = Exact::float(x).expect("finite");
+    let shift = exact.magnitude.leading_zeros() - 11;
+    (exact.magnitude << shift, exact.exponent - shift as i32)
+}
+
+/// `1 / sqrt(square)` for a positive exact `square`, to `l` limbs within a
+/// relative `2^-(64 l - 3)` of itself: Newton's steps `y (3 - s y²) / 2`
+/// from float64's root, each doubling the bits it holds, every product cut
+/// to `l + 1` limbs.
+pub(super) fn inverse_root(square: &Total, l: usize) -> Wide {
+    let (_, limbs, least) = square.clone().difference();
+    let s = Wide::cut(limbs, i64::from(least), l + 1);
+    // `s` over an even power of two lies in `[1, 4)`.
+    let top = s.top() - 1;
+    let shift = top - top.rem_euclid(2);
+    let lead: f64 = (s.parts(1.0, -shift))
+        .filter(|&(_, place)| place > -80)
+        .map(|(part, place)| part * 2f64.powi(place))
+        .sum();
+    let mut y = Wide::of(1.0 / lead.sqrt());
+    y.e -= shift / 2;
+    let steps = (64.0 * l as f64 / 50.0).log2().ceil() as usize + 1;
+    for _ in 0..steps {
+        let t = s.times(&y.times(&y, l + 1), l + 1);
+        let u = Wide::of(3.0).plus(&t, true, l + 1);
+        y = y.times(&u, l + 1);
+        y.e -= 1;
+    }
+    y
 }
 
 #[cfg(test)]

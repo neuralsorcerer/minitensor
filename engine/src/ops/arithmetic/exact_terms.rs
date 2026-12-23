@@ -212,7 +212,7 @@ pub(crate) fn terms_sign<const FMA: bool>(terms: &[Term]) -> f64 {
         return sign(sum.value);
     }
     let products: Vec<(f64, f64, f64)> = terms.iter().map(|&[a, b, c]| (a, b, c)).collect();
-    match super::softmax::sign(&Total::of_terms(&products)) {
+    match Total::of_terms(&products).below_zero() {
         Some(true) => -1.0,
         Some(false) => 1.0,
         None => 0.0,

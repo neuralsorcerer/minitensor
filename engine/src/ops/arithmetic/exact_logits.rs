@@ -33,13 +33,13 @@
 //! until both ends round alike.
 
 use super::bce::scaled;
-use super::divergence::{
-    FARTHEST, Put, Quotient, Term, fold, rounding, settled_losses, settled_total, times,
-};
-use super::regression::{divided, in_range, rounded};
+use super::carried::{divided, in_range, rounded, times};
+use super::levels::{FARTHEST, Put, settled_total};
+use super::losses::{Term, settled_losses};
+use super::nearest::{Quotient, rounding};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
 use super::{
-    Carried, Element, Output, Total, binary_exponent, power_of_two, product_error, two_sum,
+    Carried, Element, Output, Total, binary_exponent, fold, power_of_two, product_error, two_sum,
 };
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
@@ -88,7 +88,7 @@ pub(crate) fn logit_slopes<T: Element + Output>(
     count: f64,
     of_target: bool,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let fill = |out: &mut [MaybeUninit<T>]| {
         crate::ops::map::par_out_chunks(out, 1 << 12, &|start, part| {
             let end = start + part.len();
@@ -669,7 +669,7 @@ pub(crate) fn logit_losses<T: Element + Output>(
     scale: Option<(&[f64], f64)>,
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let at = |i: usize| (x[i].wide(), t[i].wide(), w.map_or(1.0, |w| w[i].wide()));
     let (weights, per) = scale.unwrap_or((&[1.0], 1.0));
     let weight = |i: usize| weights[if weights.len() == 1 { 0 } else { i }];

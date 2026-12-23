@@ -34,7 +34,9 @@
 //! exact dot sums each product's 106 bits in limbs.
 
 use super::close::add_shifted;
-use super::rounded_once::{Exact, Target, power_of_two, product_error, rounded, two_sum};
+use super::rounded_once::{
+    Exact, Target, halves_of_power, power_of_two, product_error, rounded, two_sum,
+};
 use crate::ops::util::{pairwise_fold, pairwise_fold_vectors};
 
 #[path = "exact_activation.rs"]
@@ -52,6 +54,9 @@ pub(crate) use self::activation::{
 #[path = "exact_bce.rs"]
 mod bce;
 pub(crate) use self::bce::{bce_losses, bce_slopes};
+
+#[path = "exact_carried.rs"]
+mod carried;
 
 #[path = "exact_broadcast.rs"]
 mod broadcast;
@@ -124,6 +129,12 @@ pub(crate) use self::clip::{Gradients, NormClip};
 #[path = "exact_schedule.rs"]
 mod schedule;
 pub(crate) use self::schedule::{annealed, decayed, polynomial, warmed};
+
+#[path = "exact_levels.rs"]
+mod levels;
+
+#[path = "exact_losses.rs"]
+mod losses;
 
 #[path = "exact_lp.rs"]
 mod lp;
@@ -2122,6 +2133,13 @@ pub(super) fn fused() -> bool {
     }
 }
 
+/// Whether a pair's products are split by a fused multiply-add here: always
+/// where it is one instruction of the target, and on x86_64 where the CPU has
+/// it.
+fn splits_fused() -> bool {
+    !cfg!(target_arch = "x86_64") || fused()
+}
+
 /// The float64 nearest `Σ a[i] · b[i]`.
 ///
 /// Each product is split into the float64 nearest it and the exact error of
@@ -2811,7 +2829,7 @@ pub(crate) fn weighted_deviations<T: Element + Output>(
                 );
                 Total::of_scaled(&terms)
             };
-            match softmax::sign(&deviation(1.0)) {
+            match deviation(1.0).below_zero() {
                 None => T::narrow(0.0 * g),
                 Some(below) if g == 0.0 => T::narrow(if below { -0.0 } else { 0.0 } * g),
                 Some(_) => deviation(g).quotient(square.clone()),
@@ -4511,33 +4529,21 @@ pub(crate) fn distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool,
     {
         return value;
     }
-    let DistancePart {
-        carried,
-        loose,
-        finite,
-        unsure,
-    } = distance_part(x, y, euclidean, shift);
-    if !finite {
+    let part = distance_part(x, y, euclidean, shift);
+    if !part.finite {
         return distance_formula(x, y, euclidean, shift);
     }
-    if unsure {
+    if part.unsure {
         return exact_distance(x, y, euclidean, shift);
     }
     if !euclidean {
-        return carried
+        return part
+            .carried
             .rounded()
             .unwrap_or_else(|| exact_distance(x, y, euclidean, shift));
     }
-    // The third parts' share of the squares, and an allowance for a square's
-    // error or a cross term rounded to the subnormal range, by under the
-    // least subnormal each; the root needs a total clear of that range.
-    let allowing = Carried {
-        slack: carried.slack
-            + loose * (1.0 + 2f64.powi(-50))
-            + 4.0 * x.len() as f64 * f64::from_bits(1),
-        ..carried
-    };
-    root_settled(allowing).unwrap_or_else(|| exact_distance(x, y, euclidean, shift))
+    // The root needs a total clear of the subnormal range.
+    root_settled(part.squares(x.len())).unwrap_or_else(|| exact_distance(x, y, euclidean, shift))
 }
 
 /// [`distance`]'s exact differences of a row, carried: block by block, the
@@ -4644,26 +4650,7 @@ pub(crate) fn difference_total<I: Element, T: Output>(
     {
         return value;
     }
-    let part = if x.len() <= BLOCK {
-        distance_block(x, y, euclidean, 0.0)
-    } else {
-        let block = |xs: &[I], ys: &[I]| distance_block(xs, ys, euclidean, 0.0);
-        let parts = dot_blocks(x, y, block);
-        DistancePart {
-            finite: parts.iter().all(|part| part.finite),
-            unsure: parts.iter().any(|part| part.unsure),
-            loose: parts.iter().map(|part| part.loose).sum(),
-            carried: pairwise_fold(
-                parts.into_iter().map(|part| part.carried).collect(),
-                Carried::default(),
-                if euclidean {
-                    Carried::merge
-                } else {
-                    Carried::merge_tracked
-                },
-            ),
-        }
-    };
+    let part = distance_part(x, y, euclidean, 0.0);
     if !part.finite {
         let finite = |values: &[I]| values.iter().all(|value| value.wide().is_finite());
         if finite(x) && finite(y) {
@@ -4680,15 +4667,8 @@ pub(crate) fn difference_total<I: Element, T: Output>(
         return T::narrow(total / count as f64);
     }
     let settled = (!part.unsure).then(|| {
-        // As for the 2-distance: the squares' third parts, and an allowance
-        // for errors rounded to the subnormal range.
         let carried = if euclidean {
-            Carried {
-                slack: part.carried.slack
-                    + part.loose * (1.0 + 2f64.powi(-50))
-                    + 4.0 * x.len() as f64 * f64::from_bits(1),
-                ..part.carried
-            }
+            part.squares(x.len())
         } else {
             part.carried
         };
@@ -5163,6 +5143,39 @@ struct DistancePart {
     finite: bool,
     /// For the 1-distance, whether a difference's sign was left undecided.
     unsure: bool,
+}
+
+impl DistancePart {
+    /// The squares of a row of `len` differences, their slack with room for
+    /// the third parts' share of them and for [`squares_lack`].
+    fn squares(self, len: usize) -> Carried {
+        Carried {
+            slack: self.carried.slack + self.loose * (1.0 + 2f64.powi(-50)) + squares_lack(len),
+            ..self.carried
+        }
+    }
+}
+
+/// What the squares of `len` numbers may lack of their exact sum besides what
+/// a [`Carried`] bounds: a square's error or a cross term rounded to the
+/// subnormal range, by under the least subnormal each.
+fn squares_lack(len: usize) -> f64 {
+    4.0 * len as f64 * f64::from_bits(1)
+}
+
+/// `a / (norm + rest)` as a pair, within `12u²` of itself where its remainder
+/// is no subnormal: that remainder is exact, and what the pair leaves out is
+/// the square of terms each under `u`, and three roundings.
+#[inline(always)]
+fn over_norm<const FMA: bool>(a: f64, (norm, rest): (f64, f64)) -> (f64, f64) {
+    let quotient = a / norm;
+    let remainder = if FMA {
+        (-norm).mul_add(quotient, a)
+    } else {
+        let product = norm * quotient;
+        -((product - a) + product_error(norm, quotient, product))
+    };
+    (quotient, (remainder - rest * quotient) / norm)
 }
 
 /// [`distance_lanes`] for one block, with fused multiply-adds where the CPU
@@ -5752,9 +5765,7 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
                 return special || !floored;
             }
             // `2^-shift` as two powers of two, each in the normal range.
-            let shift = binary_exponent(largest);
-            let power = |shift: i32| f64::from_bits(((shift + 1023) as u64) << 52);
-            let (first, second) = (power(-shift / 2), power(-shift - (-shift / 2)));
+            let (first, second) = halves_of_power(-binary_exponent(largest));
             scratch.clear();
             scratch.extend(
                 values
@@ -5800,20 +5811,10 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
             return floored_values(values, out, floor, capped);
         }
     }
-    // `scale / (norm + rest)` as a pair, within `12u²` of itself: the
-    // quotient's remainder is exact, and what the pair leaves out is the
-    // square of terms each under `u`, and three roundings. A quotient too
-    // small for its remainder to be exact leaves the values to whole
-    // numbers.
+    // A quotient too small for its remainder to be exact leaves the values to
+    // whole numbers.
     let scale = if capped { floor } else { 1.0 };
-    let inverse = scale / norm;
-    let remainder = if FMA {
-        (-norm).mul_add(inverse, scale)
-    } else {
-        let product = norm * inverse;
-        -((product - scale) + product_error(norm, inverse, product))
-    };
-    let tail = (remainder - rest * inverse) / norm;
+    let (inverse, tail) = over_norm::<FMA>(scale, (norm, rest));
     if inverse.is_nan() || inverse < SMALL {
         return exact_normalized(values, out, taxicab, floor, capped);
     }
@@ -5950,6 +5951,19 @@ fn binary_exponent(value: f64) -> i32 {
     } else {
         biased - 1023
     }
+}
+
+/// The power of two that brings the largest magnitude of `row` into `[1,
+/// 2)`, and the two it is applied as; none for a row of zeros.
+fn power_into(row: &[f64]) -> (i32, (f64, f64)) {
+    let largest = row
+        .iter()
+        .fold(0f64, |largest, value| largest.max(value.abs()));
+    if largest == 0.0 {
+        return (0, (1.0, 1.0));
+    }
+    let power = -binary_exponent(largest);
+    (power, halves_of_power(power))
 }
 
 /// The exact sum of the squares of `values`, or with `taxicab` of their
@@ -6382,9 +6396,7 @@ fn largest<I: Element>(values: &[I]) -> (f64, bool) {
 /// `[1, 2)`, into `out`; that power, which may itself lie past the range,
 /// as the two in the normal range it is applied as.
 fn scaled_into<I: Element>(values: &[I], largest: f64, out: &mut Vec<f64>) -> (f64, f64) {
-    let shift = binary_exponent(largest);
-    let power = |shift: i32| f64::from_bits(((shift + 1023) as u64) << 52);
-    let (first, second) = (power(-shift / 2), power(-shift - (-shift / 2)));
+    let (first, second) = halves_of_power(-binary_exponent(largest));
     out.clear();
     out.extend(values.iter().map(|value| value.wide() * first * second));
     (first, second)
@@ -8104,6 +8116,12 @@ impl Total {
         self.positive.iter().rev().cmp(self.negative.iter().rev())
     }
 
+    /// Whether the sum is below zero, or None where it is an exact zero.
+    fn below_zero(&self) -> Option<bool> {
+        let order = self.order();
+        order.is_ne().then(|| order.is_lt())
+    }
+
     /// The sum as the halves of its limbs that are not zero: floats of at most
     /// 32 bits, signed as the sum is, each with the power of two it stands at,
     /// the lowest first.
@@ -8161,6 +8179,23 @@ impl Total {
             *limb = quotient as u64;
         }
         rounded_at(negative, &limbs, remainder != 0, least - 64)
+    }
+}
+
+/// Products of four floats, each times a power of two, as
+/// [`Total::of_scaled`] adds them.
+type Products = [([f64; 4], i32)];
+
+/// `terms` folded, once they pass 2^16, into the pieces of their total.
+fn fold(terms: &mut Vec<([f64; 4], i32)>) {
+    if terms.len() > 1 << 16 {
+        let pieces = Total::of_scaled(terms).pieces();
+        terms.clear();
+        terms.extend(
+            pieces
+                .into_iter()
+                .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)),
+        );
     }
 }
 

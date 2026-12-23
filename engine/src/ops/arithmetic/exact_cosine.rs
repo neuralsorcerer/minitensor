@@ -34,12 +34,11 @@
 //! times the pieces of the exact sums, a dissimilar term's low end below
 //! zero adding nothing.
 
+use super::carried::in_range;
 use super::nearest::Nearest;
-use super::norm::{inverse_root, settled};
-use super::regression::in_range;
-use super::wide::{LIMBS, Wide};
+use super::wide::{LIMBS, Wide, inverse_root};
 use super::{
-    Carried, Cosine, Exact, Measured, Scaled, Total, add_shifted, binary_exponent, edges, measured,
+    Carried, Cosine, Exact, Measured, Scaled, Total, add_shifted, edges, measured, power_into,
     rounded_at, two_sum,
 };
 use crate::ops::arithmetic::extended::{Pair, error_of};
@@ -185,7 +184,7 @@ impl Embedding {
         match self.part(rows, similar, &mut scratch) {
             Part::Nothing => 0.0,
             Part::Special => (nearest.narrow)(f64::NAN),
-            Part::Carried(carried) => settled(carried, 1, nearest).unwrap_or_else(|| {
+            Part::Carried(carried) => nearest.divided(carried, 1).unwrap_or_else(|| {
                 self.exact_total(&[(rows.0, rows.1, similar, Part::Exact)], 1, nearest)
             }),
             Part::Exact => self.exact_total(&[(rows.0, rows.1, similar, Part::Exact)], 1, nearest),
@@ -382,21 +381,6 @@ struct Rescaled {
     cosine: Cosine,
     powers: [i32; 2],
     scales: [(f64, f64); 2],
-}
-
-/// The power of two that brings the largest magnitude of `row` into `[1,
-/// 2)`, and the two floats in the normal range it is applied as; none for
-/// a row of zeros.
-pub(super) fn power_into(row: &[f64]) -> (i32, (f64, f64)) {
-    let largest = row
-        .iter()
-        .fold(0f64, |largest, value| largest.max(value.abs()));
-    if largest == 0.0 {
-        return (0, (1.0, 1.0));
-    }
-    let power = -binary_exponent(largest);
-    let factor = |power: i32| f64::from_bits(((power + 1023) as u64) << 52);
-    (power, (factor(power / 2), factor(power - power / 2)))
 }
 
 /// `total` times two to `power` as three floats -- the float nearest it,
@@ -618,7 +602,8 @@ pub(crate) fn embedding_losses(
                     *slot = match parts[r] {
                         Part::Nothing => 0.0,
                         Part::Special => (nearest.narrow)(f64::NAN),
-                        Part::Carried(carried) => settled(carried, 1, nearest)
+                        Part::Carried(carried) => nearest
+                            .divided(carried, 1)
                             .unwrap_or_else(|| embedding.term(row(r), targets[r] == 1.0, nearest)),
                         Part::Exact => embedding.term(row(r), targets[r] == 1.0, nearest),
                     };
@@ -645,7 +630,7 @@ pub(crate) fn embedding_losses(
     let value = if exact {
         None
     } else {
-        settled(total, count, nearest)
+        nearest.divided(total, count)
     };
     let value = value.unwrap_or_else(|| {
         let active: Vec<Row> = (parts.iter().enumerate())

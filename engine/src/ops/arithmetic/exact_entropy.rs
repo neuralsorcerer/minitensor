@@ -26,9 +26,8 @@
 //! with a bound, where it was `log_softmax`'s values, each rounded, weighed
 //! and summed.
 
-use super::divergence::{Quotient, rounding};
-use super::regression::{divided, in_range, rounded};
-use super::softmax::SCALE;
+use super::carried::{SCALE, divided, in_range, rounded};
+use super::nearest::{Quotient, rounding};
 use super::wide::{LIMBS, Wide, exp_wide, scaled_exp};
 use super::{Carried, Element, Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
@@ -65,7 +64,7 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
     if classes == 0 {
         return Vec::new();
     }
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let rows = (4096 / classes).max(1);
     let fill = |out: &mut [MaybeUninit<T>]| {
         crate::ops::map::par_out_chunks(out, rows * classes, &|start, part| {
@@ -663,7 +662,7 @@ impl Mass<'_> {
                     (*epsilon, 1.0),
                 ];
                 let terms = products.map(|(a, b)| ([a, b, 1.0, 1.0], 0));
-                match super::softmax::sign(&Total::of_scaled(&terms)) {
+                match Total::of_scaled(&terms).below_zero() {
                     None => 0.0,
                     Some(true) => -f64::MIN_POSITIVE,
                     Some(false) => f64::MIN_POSITIVE,
@@ -921,7 +920,7 @@ fn row_term(
     if far {
         return Term::Exact;
     }
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let (log, bound, power) = match row {
         Wides::Single(z) if plain && m.is_finite() => {
             let (log, bound) = plain_log(z, m, d, top, terms, shifted);
@@ -1352,7 +1351,7 @@ fn exact_losses(
         let whole: Vec<_> = (mass.whole(r).into_iter())
             .map(|(a, b, place)| ([a, b, 1.0, 1.0], place))
             .collect();
-        let sign = match super::softmax::sign(&Total::of_scaled(&whole)) {
+        let sign = match Total::of_scaled(&whole).below_zero() {
             None => 0.0,
             Some(true) => -1.0,
             Some(false) => 1.0,
@@ -1420,7 +1419,7 @@ fn logs_at(d: &[(f64, f64)], top: Option<usize>, level: usize, l: usize, last: b
     }
     let log = |terms: &[([f64; 4], i32)]| {
         let (_, limbs, least) = Total::of_scaled(terms).difference();
-        super::softmax::log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
+        super::wide::log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
     };
     let [low, high, middle] = &sides;
     [
@@ -1549,7 +1548,7 @@ impl<'a> Scored<'a> {
         for (part, place) in Total::of_scaled(&terms).pieces() {
             // A whole number of at most 32 bits at a place no lower than the
             // scores' least, which a float holds.
-            let part = super::softmax::scaled(part, place);
+            let part = super::carried::scaled(part, place);
             whole.extend([(classes, part), (-spread.0, part), (-spread.1, part)]);
         }
         whole.push((epsilon, classes));
@@ -2022,7 +2021,7 @@ fn far_slope<T: Output>(
     let quotient = share.mul::<false>(reciprocal);
     let bound = quotient.0.abs() * 3.0 * relative;
     let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
-    super::softmax::beneath_total::<T>(total, -power)
+    super::carried::beneath_total::<T>(total, -power)
 }
 
 /// The target's slope, `-R g w / (S count)`, where the target is the largest
@@ -2048,7 +2047,7 @@ pub(super) fn scaled_target<T: Output>(
     let quotient = rest.neg().mul::<false>(reciprocal);
     let bound = quotient.0.abs() * relative + slack * reciprocal.0.abs() * 1.01;
     let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
-    super::softmax::beneath_total::<T>(total, -SCALE)
+    super::carried::beneath_total::<T>(total, -SCALE)
 }
 
 /// [`carried`] for a slope kept at `2^-power` times itself: the value of `T`
@@ -2064,7 +2063,7 @@ pub(super) fn carried_at<T: Output>(
     power: i32,
 ) -> Option<T> {
     let total = carried_total::<false>(slope, bound, (g, 0.0), (count, 0.0), inverse)?;
-    super::softmax::beneath_total::<T>(total, power)
+    super::carried::beneath_total::<T>(total, power)
 }
 
 /// The value of `T` nearest `(x + λ) g / count` for an exact pair `x` and a
@@ -2093,11 +2092,11 @@ pub(super) fn beside_point<T: Output>(
             ([-high, count, 1.0, 1.0], 0),
             ([-low, count, 1.0, 1.0], 0),
         ];
-        let below = match super::softmax::sign(&Total::of_scaled(&terms)) {
+        let below = match Total::of_scaled(&terms).below_zero() {
             None => g < 0.0,
             Some(below) => {
                 terms.push(([most, g, 1.0, 1.0], 0));
-                (super::softmax::sign(&Total::of_scaled(&terms)) == Some(below)).then_some(below)?
+                (Total::of_scaled(&terms).below_zero() == Some(below)).then_some(below)?
             }
         };
         Some(if below {

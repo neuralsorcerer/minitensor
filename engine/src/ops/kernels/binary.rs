@@ -658,26 +658,10 @@ struct BroadcastRuns {
 impl BroadcastRuns {
     fn new(lhs_shape: &Shape, rhs_shape: &Shape, output_shape: &Shape) -> Self {
         let output_dims = output_shape.dims();
-        let lhs_dims = lhs_shape.dims();
-        let rhs_dims = rhs_shape.dims();
         let rank = output_dims.len();
-        let lhs_contiguous = Strides::from_shape(lhs_shape);
-        let rhs_contiguous = Strides::from_shape(rhs_shape);
-        let lhs_strides = lhs_contiguous.as_slice();
-        let rhs_strides = rhs_contiguous.as_slice();
-
-        let mut lhs_aligned: SmallVec<[usize; 8]> = smallvec![0; rank];
-        let mut rhs_aligned: SmallVec<[usize; 8]> = smallvec![0; rank];
-
-        let lhs_offset = rank.saturating_sub(lhs_dims.len());
-        for (i, &dim) in lhs_dims.iter().enumerate() {
-            lhs_aligned[lhs_offset + i] = if dim == 1 { 0 } else { lhs_strides[i] };
-        }
-
-        let rhs_offset = rank.saturating_sub(rhs_dims.len());
-        for (i, &dim) in rhs_dims.iter().enumerate() {
-            rhs_aligned[rhs_offset + i] = if dim == 1 { 0 } else { rhs_strides[i] };
-        }
+        let lhs_aligned = Strides::broadcast(lhs_shape, rank);
+        let rhs_aligned = Strides::broadcast(rhs_shape, rank);
+        let (lhs_aligned, rhs_aligned) = (lhs_aligned.as_slice(), rhs_aligned.as_slice());
 
         // Coalesce the output's axes, innermost first: an axis joins the one
         // inside it when both operands step through it as a continuation of that

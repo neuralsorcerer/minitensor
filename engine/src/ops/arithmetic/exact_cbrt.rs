@@ -82,13 +82,14 @@ pub(super) fn cbrt_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
 /// Whether `m` lies below `(y + h)³`, or None where it is that cube: the
 /// cube's four terms, each a product of floats, against `m`, exactly.
 fn below_cube(m: f64, y: f64, h: f64) -> Option<bool> {
-    super::super::softmax::sign(&Total::of_scaled(&[
+    Total::of_scaled(&[
         ([m, 1.0, 1.0, 1.0], 0),
         ([-y, y, y, 1.0], 0),
         ([-3.0, y, y, h], 0),
         ([-3.0, y, h, h], 0),
         ([-h, h, h, 1.0], 0),
-    ]))
+    ])
+    .below_zero()
 }
 
 /// The float nearest `∛m` for a positive finite `m`, and whether the root

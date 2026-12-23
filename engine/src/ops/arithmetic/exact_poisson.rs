@@ -22,14 +22,13 @@
 //! incoming gradient over a rounded divisor and rounded again; each is now
 //! the float nearest its exact value too -- see [`poisson_slopes`].
 
-use super::divergence::{
-    FARTHEST, Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses,
-    settled_ratio, settled_total, times, whole,
-};
-use super::regression::{divided, in_range, rounded};
-use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide, quotient};
-use super::{Carried, Element, Output, Total, product_error, two_sum};
-use crate::ops::arithmetic::extended::{LOG2_E, Pair, exp_pair};
+use super::carried::{divided, in_range, rounded, times};
+use super::levels::{FARTHEST, Put, settled_ratio, settled_total};
+use super::losses::{Term, one_by_one, settled_losses};
+use super::nearest::{Quotient, rounding};
+use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide, quotient, whole};
+use super::{Carried, Element, Output, Total, fold, product_error, two_sum};
+use crate::ops::arithmetic::extended::{LOG2_E, Pair, exp_pair, ln_pair};
 use std::mem::MaybeUninit;
 
 /// `log(2 π) / 2` as a pair, within 2^-109 of it.
@@ -56,7 +55,7 @@ pub(crate) fn poisson_losses<T: Element + Output>(
     poisson: Poisson,
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let term = |i: usize, plain: bool| poisson_term(x[i].wide(), t[i].wide(), poisson, plain, fma);
     let exact = |run: std::ops::Range<usize>, divisor: f64, quotient: Quotient| {
         let pairs: Vec<_> = run.map(|i| (x[i].wide(), t[i].wide())).collect();
@@ -369,7 +368,7 @@ pub(crate) fn poisson_slopes<T: Element + Output>(
     count: f64,
     of_target: bool,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let how = (count, 1.0 / count);
     let flow = |i: usize| upstream[if upstream.len() == 1 { 0 } else { i }];
     let fill = |out: &mut [MaybeUninit<T>]| {

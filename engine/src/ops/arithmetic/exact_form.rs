@@ -15,10 +15,11 @@
 //! is exact. There each value close to a halfway point is set against it
 //! exactly ([`halfway`]), and on it taken to the even neighbour.
 
-use super::divergence::{Quotient, midpoint};
 use super::entries::Entries;
+use super::nearest::{Quotient, midpoint};
 use super::{Exact, Total};
 use crate::ops::arithmetic::extended::Pair;
+use crate::ops::arithmetic::rounded_once::gcd;
 use std::cmp::Ordering;
 
 /// Entries whose powers are added at a time.
@@ -124,14 +125,6 @@ fn odd(v: f64) -> (u64, i32) {
     let exact = Exact::float(v).expect("a finite value");
     let zeros = exact.magnitude.trailing_zeros();
     (exact.magnitude >> zeros, exact.exponent + zeros as i32)
-}
-
-/// The greatest common divisor of two whole numbers.
-pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 /// `b` and each `t` of a [`Form`] whose magnitudes over the one at `top` are
@@ -251,7 +244,7 @@ pub(super) fn halfway(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::arithmetic::exact_sum::divergence::rounding;
+    use crate::ops::arithmetic::exact_sum::nearest::rounding;
 
     /// `N^M` for the form of a slice whose first entry is the largest, as the
     /// float it is.

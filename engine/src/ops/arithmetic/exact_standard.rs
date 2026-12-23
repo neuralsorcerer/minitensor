@@ -27,7 +27,7 @@
 
 use std::cmp::Ordering;
 
-use super::divergence::{Quotient, rounding};
+use super::nearest::{Quotient, rounding};
 use super::{Carried, Element, Output, Total, at_least, shifted, subtract, two_sum};
 
 #[path = "exact_standard_slope.rs"]

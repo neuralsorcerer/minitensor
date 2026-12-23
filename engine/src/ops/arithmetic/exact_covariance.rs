@@ -25,11 +25,12 @@
 //! too far apart for the pairs, or an entry on a halfway point -- the entry
 //! is formed in whole numbers.
 
-use super::divergence::{Quotient, Root, root_rounding, rounding};
+use super::nearest::{Quotient, Root, root_rounding, rounding};
 use super::{
     Carried, Element, Output, Scaled, Total, at_least, binary_exponent, carried_with,
     product_error, product_of, shifted, subtract, trimmed, two_sum,
 };
+use crate::ops::arithmetic::rounded_once::halves_of_power;
 
 /// Work a task takes at least, in products.
 const TASK: usize = 1 << 14;
@@ -230,8 +231,7 @@ impl Weights {
 
 /// `2^-shift` as two powers of two, each in the normal range.
 fn powers(shift: i32) -> (f64, f64) {
-    let power = |shift: i32| f64::from_bits(((shift + 1023) as u64) << 52);
-    (power(-shift / 2), power(-shift - (-shift / 2)))
+    halves_of_power(-shift)
 }
 
 /// The divisor `D`, scaled as the weights are: `N (N - c)` unweighted;

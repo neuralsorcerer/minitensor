@@ -14,6 +14,8 @@
 //! where that bound does not settle the value, it is the quotient of two whole
 //! numbers.
 
+use super::carried::{divided, in_range, rounded};
+use super::losses::Operands;
 use super::{Carried, Element, Output, Total, product_error, two_sum};
 use std::mem::MaybeUninit;
 
@@ -94,7 +96,7 @@ pub(crate) fn regression_slopes<I: Element, T: Output>(
     slope: Slope,
     count: f64,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let fill = |out: &mut [MaybeUninit<T>]| {
         crate::ops::map::par_out_chunks(out, 1 << 13, &|start, chunk| {
             let end = start + chunk.len();
@@ -122,10 +124,6 @@ pub(crate) fn regression_slopes<I: Element, T: Output>(
     // SAFETY: the chunks cover the output, and a run writes each element.
     unsafe { crate::ops::map::build_vec(predictions.len(), fill) }
 }
-
-/// The operands of a run of terms: predictions, targets and the upstream
-/// gradients, one for all or one a term.
-pub(super) type Operands<'a, I> = (&'a [I], (&'a [I], Option<&'a [f64]>), &'a [I]);
 
 /// [`slopes`] compiled for fused multiply-adds.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
@@ -267,79 +265,6 @@ fn term<T: Output, const FMA: bool>(
         Some(value) => value,
         None => exact((p, high, low), g, lead, count),
     }
-}
-
-/// [`Carried::rounded`] without a branch that data of both kinds
-/// mispredicts, where a zero bound settles: for float64, whose pair is
-/// rounded by the two-sum, and not for float32, whose ties it is not.
-#[inline(always)]
-pub(super) fn rounded<T: Output>(total: Carried) -> Option<T> {
-    if T::PLAIN {
-        return total.rounded::<T>();
-    }
-    let (value, rest) = two_sum(total.sum, total.error);
-    let (value, settled) = T::settle_lanes(value, rest, total.slack);
-    settled.then_some(value)
-}
-
-/// Whether `value` lies far enough inside the range that its product's
-/// split, and what is carried beside it, stay clear of underflow.
-#[inline(always)]
-pub(super) fn in_range(value: f64) -> bool {
-    (value.abs() >= 2f64.powi(-900)) & (value.abs() <= 2f64.powi(900))
-}
-
-/// `total` over `divisor`, whose reciprocal rounded is `inverse`, carried
-/// with its bound, or None where a part of it might underflow: exactly for a
-/// power of two, and otherwise as [`Carried::quotient_parts`] divides.
-#[inline(always)]
-pub(super) fn divided<const FMA: bool>(
-    total: Carried,
-    (divisor, inverse): (f64, f64),
-) -> Option<Carried> {
-    if divisor == 1.0 {
-        return Some(total);
-    }
-    // Whether a part that was `before` is zero, or `after` a normal float,
-    // whose rounding is relative.
-    let clear = |before: f64, after: f64| before == 0.0 || after.abs() >= f64::MIN_POSITIVE;
-    let spread = total.slack * inverse.abs();
-    if divisor.to_bits() & ((1 << 52) - 1) == 0 {
-        // A power of two: each part scales exactly where it stays normal.
-        let error = total.error * inverse;
-        let sum = total.sum * inverse;
-        let fine = in_range(sum)
-            & clear(total.error, error)
-            & clear(total.slack, spread)
-            & (divisor.abs() < 2f64.powi(990));
-        return fine.then_some(Carried {
-            sum,
-            error,
-            slack: spread,
-        });
-    }
-    let quotient = total.sum / divisor;
-    let product = quotient * divisor;
-    // `product` is within a rounding of the sum, so the first difference is
-    // exact, and the remainder is exact as well.
-    let rounding = if FMA {
-        quotient.mul_add(divisor, -product)
-    } else {
-        product_error(quotient, divisor, product)
-    };
-    let remainder = (total.sum - product) - rounding;
-    // The tail over the divisor as times its reciprocal, three roundings
-    // where the bound allows eight, and the slack's two short of its factor.
-    let numerator = remainder + total.error;
-    let tail = numerator * inverse;
-    let (sum, error) = two_sum(quotient, tail);
-    let slack = spread * (1.0 + 2f64.powi(-50)) + tail.abs() * 2f64.powi(-50);
-    let fine = in_range(total.sum)
-        & in_range(sum)
-        & (divisor.abs() < 2f64.powi(990))
-        & clear(numerator, tail)
-        & clear(total.slack, spread);
-    fine.then_some(Carried { sum, error, slack })
 }
 
 /// [`Slope::lead`] for a target of two floats: the exact difference, of

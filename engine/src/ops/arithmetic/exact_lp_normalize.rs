@@ -16,16 +16,14 @@
 //! both are taken in whole numbers.
 
 use super::addend::{scaled, split};
-use super::cosine_terms::power_into;
-use super::divergence::Quotient;
 use super::entries::Entries;
 use super::form::{NormAs, Pieces, compare, halfway, leading, power_of, product};
 use super::lp::{Parts, Scaled, UnitSlopes};
 use super::lp_total::{NONE, ONCE, Power, Powers, UNIT};
 use super::lp_whole::Whole;
-use super::nearest::Nearest;
+use super::nearest::{Nearest, Quotient};
 use super::wide::scaled_exp;
-use super::{Element, Total, power_of_two, two_sum};
+use super::{Element, Total, power_into, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::Pair;
 use std::cmp::Ordering;
 

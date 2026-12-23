@@ -21,15 +21,12 @@
 //! point exactly, or at the last level taken to lie on it, and the sign of
 //! all it lacks tells the side ([`Powers::side`]).
 
-use super::Total;
-use super::activation::{exp_up, reciprocal};
-use super::divergence::{Products, Put, Quotient, midpoint, settled_ratio_or};
 use super::form::{NormAs, Piece, Pieces, halfway, power_of, product, size, total};
+use super::levels::{Put, settled_ratio_or};
 use super::lp_whole::{BASE, LOST, MARGIN, Whole, near};
-use super::nearest::Nearest;
-use super::softmax::log1p_wide_any;
-use super::two_sum;
-use super::wide::{LIMBS, Wide, exp_neg, expm1_series};
+use super::nearest::{Nearest, Quotient, midpoint};
+use super::wide::{LIMBS, Wide, exp_neg, exp_up, expm1_series, log1p_wide_any, reciprocal};
+use super::{Products, Total, two_sum};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair};
 use std::cmp::Ordering;
 

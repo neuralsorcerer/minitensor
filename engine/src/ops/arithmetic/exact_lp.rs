@@ -29,14 +29,15 @@
 //! those, a term at a time.
 
 use super::addend::{Addend, Near, added, beside, scaled, split};
-use super::divergence::ln_pair;
 use super::entries::Entries;
 use super::lp_total::{Power, exact_norm, exact_slope};
 use super::lp_whole::Whole;
 use super::nearest::Nearest;
 use super::wide::{scaled_exp, scaled_exp_any};
-use super::{power_of_two, product_error, two_sum};
-use crate::ops::arithmetic::extended::{LOG2_E, Pair, exp_pair_any_cpu, expm1, ln_1p_pair};
+use super::{power_of_two, splits_fused, two_sum};
+use crate::ops::arithmetic::extended::{
+    LOG2_E, Pair, exp_pair_any_cpu, expm1, ln_1p_pair, ln_pair,
+};
 use crate::ops::util::pairwise_fold;
 use std::cell::OnceCell;
 
@@ -83,11 +84,6 @@ pub(super) struct Scaled<'a> {
     pub(super) top: usize,
     pub(super) alone: bool,
     pub(super) parts: Option<Parts>,
-}
-
-/// Whether the pair arithmetic runs with fused multiply-adds.
-pub(super) fn fused() -> bool {
-    !cfg!(target_arch = "x86_64") || super::fused()
 }
 
 /// A pair of a positive number as `s 2^k`, `s` a pair from one to two.
@@ -138,35 +134,18 @@ fn base(m: Pair, p: f64) -> Base {
     let half_integer = half_integer(p, m.0);
     let (inverse, inverse_root) = if half_integer.is_some() {
         let one = Pair(1.0, 0.0);
-        (one.div::<false>(m), one.div::<false>(root(m)))
+        (one.div::<false>(m), one.div::<false>(m.root()))
     } else {
         (Pair(0.0, 0.0), Pair(0.0, 0.0))
     };
     Base {
         m,
         split: split_pair(m),
-        log_m: ln_pair(m, fused()),
+        log_m: ln_pair(m, splits_fused()),
         inverse,
         inverse_root,
         half_integer,
     }
-}
-
-/// `sqrt(a)` for a positive pair `a`, within 2^-104 of that pair's own root:
-/// the float64 root and the residual's step, a tiny `a` moved up by 2^128
-/// first.
-fn root(a: Pair) -> Pair {
-    let (a, shift) = if a.0 < 2f64.powi(-900) {
-        let up = 2f64.powi(128);
-        (Pair(a.0 * up, a.1 * up), 2f64.powi(-64))
-    } else {
-        (a, 1.0)
-    };
-    let s = a.0.sqrt();
-    let square = s * s;
-    let residual = (a.0 - square) - product_error(s, s, square) + a.1;
-    let (high, low) = two_sum(s, residual / (2.0 * s));
-    Pair(high * shift, low * shift)
 }
 
 /// `q^k` for a pair `q` and a whole `k` at least one, by squaring: each
@@ -205,7 +184,7 @@ fn term(a: Pair, base: &Base, p: f64, fma: bool) -> Option<(Pair, f64)> {
             powi(q, k)
         };
         if half {
-            value = value.mul::<false>(root(a).mul::<false>(base.inverse_root));
+            value = value.mul::<false>(a.root().mul::<false>(base.inverse_root));
         }
         let relative = p * 2f64.powi(-100) + 2f64.powi(-98);
         return (value.0 >= least).then_some((value, relative));
@@ -228,7 +207,7 @@ fn terms(
     base: &Base,
     p: f64,
 ) -> (Pair, f64) {
-    let fma = fused();
+    let fma = splits_fused();
     let count = span.len() as f64;
     let (mut sum, mut slack) = (Pair(0.0, 0.0), 0.0);
     for k in span {
@@ -280,7 +259,7 @@ impl<'a> Scaled<'a> {
         // `log1p(R)` within 2^-95 of itself and of what `R` may lack, which
         // moves it by less; `u` within 2^-104 more of itself, and a least
         // subnormal where a tiny `p` scales it there.
-        let log = if fused() {
+        let log = if splits_fused() {
             ln_1p_pair::<true>(rest)
         } else {
             ln_1p_pair::<false>(rest)
@@ -313,7 +292,7 @@ impl<'a> Scaled<'a> {
                 power: 0,
             });
         }
-        let fma = fused();
+        let fma = splits_fused();
         let term = |k: usize| {
             let (d, bound) = log_over(x.size(k), base, fma);
             let t = times(d, Pair(p, 0.0));
@@ -423,7 +402,7 @@ fn half_integer_power(a: Pair, base: &Base) -> Option<Pair> {
         Pair(1.0, 0.0)
     };
     if half {
-        power = power.mul::<false>(root(a).mul::<false>(base.inverse_root));
+        power = power.mul::<false>(a.root().mul::<false>(base.inverse_root));
     }
     (power.0 >= 2f64.powi(-900)).then_some(power)
 }
@@ -483,7 +462,7 @@ impl UnitSlopes {
                 power: -i64::from(k),
             });
         }
-        let (d, near) = log_over(a, base, fused());
+        let (d, near) = log_over(a, base, splits_fused());
         let t = times(d.add(u.neg()), self.less);
         if t.0.abs() > REACH {
             return None;
@@ -706,7 +685,7 @@ mod tests {
     /// that nothing singles out, at most one in a hundred.
     #[test]
     fn few_answers_are_left_to_whole_numbers() {
-        use super::super::divergence::LEVELLED;
+        use super::super::levels::LEVELLED;
         use super::super::lp_normalize::{lp_normalized, lp_normalized_slopes};
         use super::super::{Against, Crossing, Spread, order_slope_sums};
         use crate::ops::norm_order::Order;

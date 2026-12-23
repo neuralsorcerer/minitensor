@@ -32,16 +32,14 @@
 //! one build for every dtype, and a sum rounded to float32 may be held in
 //! float64.
 
-use super::activation::{
-    inverse_wide, log_wide, pow_rational, pow_term, pow_wide, reciprocal, share_pair, share_power,
-};
-use super::divergence::{Put, Quotient, ln_pair, settled_ratio_or};
-use super::nearest::Nearest;
-use super::norm::{hypot_pair, hypot_slope, inverse_root};
+use super::activation::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
+use super::levels::{Put, settled_ratio_or};
+use super::nearest::{Nearest, Quotient};
+use super::norm::{hypot_pair, hypot_slope};
 use super::pool::{Placed, placed_quotients};
-use super::wide::Wide;
+use super::wide::{Wide, inverse_root, inverse_wide, reciprocal};
 use super::{Carried, Element, Exact, Output, Total, ratio_settled, two_sum};
-use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of};
+use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of, ln_pair};
 use std::mem::MaybeUninit;
 
 /// For each of `groups` runs of `run` positions, `a` and `b` laid out a run
@@ -68,7 +66,7 @@ pub(crate) fn divisor_slopes<T: Element + Output>(
     (y, scale): (&[T], Option<f64>),
     run: usize,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let chunk = (8192 / run.max(1)).max(1);
     let fill = |out: &mut [MaybeUninit<T>]| {
         crate::ops::map::par_out_chunks(out, chunk, &|start, part| {

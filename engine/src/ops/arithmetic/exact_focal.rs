@@ -38,14 +38,13 @@
 //! `T` the targets' sum on those logits and `T_0` on the rest, whole numbers
 //! but for `B`, so that its exact zeros come out as such.
 
-use super::divergence::fold;
+use super::carried::in_range;
 use super::entropy::{BEYOND, FAR, Rounding, Wides, chained, pair_rest, scan};
-use super::regression::in_range;
-use super::softmax::{log1p_wide_any, sign};
 use super::wide::{
-    Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, scaled_exp, widen, zero,
+    Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, log1p_wide_any, reciprocal,
+    scaled_exp, widen, zero,
 };
-use super::{Carried, Total};
+use super::{Carried, Total, fold};
 use crate::ops::activation::ShiftedExp;
 use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, ln_1p_pair};
 use crate::ops::order::ranked;
@@ -249,7 +248,7 @@ fn tiers(row: &Row<'_>, rounding: &Rounding) -> &'static [bool] {
 /// [`pairs`] in the build the CPU allows, with fused multiply-adds where it
 /// has them.
 fn tier(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, out: &mut [f64]) -> Part {
-    if !cfg!(target_arch = "x86_64") || super::fused() {
+    if super::splits_fused() {
         // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
         // multiply-add of its own.
         #[allow(unused_unsafe)]
@@ -1076,21 +1075,6 @@ fn approx(w: &Wide) -> f64 {
     parts.map(|(part, place)| part * 2f64.powi(place)).sum()
 }
 
-/// `1 / b` for a positive `b` to `l` limbs, by Newton's iteration on `b`
-/// scaled into `[1, 2)`: each step `y (2 - b y)` squares the error, from
-/// `3 / 4`, within a half of the reciprocal.
-fn reciprocal(b: &Wide, l: usize) -> Wide {
-    let shift = b.top() - 1;
-    let mut scaled = b.clone();
-    scaled.e -= shift;
-    let (two, mut y) = (Wide::of(2.0), Wide::of(0.75));
-    for _ in 0..(64 * l + 64).ilog2() + 2 {
-        y = y.times(&two.plus(&scaled.times(&y, l + 1), true, l + 1), l + 1);
-    }
-    y.e -= shift;
-    y
-}
-
 /// 2^-4299, above every exponential past `BEYOND`.
 fn beyond() -> Wide {
     let mut w = Wide::of(1.0);
@@ -1170,7 +1154,7 @@ fn grouped(row: &Row<'_>, s: &Scratch) -> Grouped {
         groups.push(Group {
             key: key(members[0]),
             count: members.len(),
-            sign: sign(&total),
+            sign: total.below_zero(),
             total: total.pieces(),
         });
     }
@@ -1194,7 +1178,7 @@ fn difference(sum: &[(f64, i32)], k: f64, t: f64) -> Option<Vec<(f64, i32)>> {
         .collect();
     terms.push(([-k, t, 1.0, 1.0], 0));
     let total = Total::of_scaled(&terms);
-    sign(&total).map(|_| total.pieces())
+    total.below_zero().map(|_| total.pieces())
 }
 
 /// A group's quantities at a level: `A`, `B`, `p` and `1 - p`.

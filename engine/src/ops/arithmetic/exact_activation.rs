@@ -26,11 +26,12 @@
 
 use std::mem::MaybeUninit;
 
-use super::divergence::{Put, Quotient, rounding, settled_total};
-use super::norm::inverse_root;
+use super::levels::{Put, settled_total};
+use super::nearest::{Quotient, rounding};
+use super::wide::inverse_root;
 use super::wide::{
-    Ends, LIMBS, Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide,
-    log_2_wide, log1p_wide, pi_wide, settled,
+    Ends, LIMBS, Wide, atanh_twice, exp_neg, exp_up, exp_wide, gauss_sum_wide, inverse_from,
+    inverse_sqrt_wide, inverse_wide, log_2_wide, log1p_wide, pair_of, pi_wide, reciprocal, settled,
 };
 use super::{Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
@@ -1478,8 +1479,8 @@ macro_rules! one_copy {
 
 #[path = "exact_trig.rs"]
 mod trig;
+pub(super) use trig::alternating;
 pub(crate) use trig::rotary;
-pub(super) use trig::{alternating, pair_of};
 use trig::{
     angle_wide, arc_slope, arc_value, arc_wide, atan2_settled, atan2_slope_settled, exact_sinc,
     exact_sinc_slope, sinc_slope, sinc_value, trig_slope, trig_value, trig_wide,
@@ -1551,9 +1552,7 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
-pub(super) use power::{
-    exp_up, log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power,
-};
+pub(super) use power::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
 pub(crate) use power::{logaddexp_of, share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
@@ -1888,35 +1887,6 @@ fn split_log(w: &Wide, l: usize) -> (i64, Wide) {
     let mut m = w.clone();
     m.e -= k;
     (k, m.plus(&Wide::of(1.0), true, l + 1))
-}
-
-/// `1 / d` to `l` limbs for a positive `d` near `estimate`: Newton's
-/// iteration from that, which squares its error at each step, as
-/// [`log1p_wide`] takes its reciprocal.
-pub(super) fn inverse_wide(d: &Wide, estimate: f64, l: usize) -> Wide {
-    inverse_from(d, Wide::of(estimate), l)
-}
-
-/// `1 / d` to `l` limbs for a positive `d` of any size, by Newton's
-/// iteration from the float64 reciprocal of its leading digits, scaled to
-/// `[1/2, 1)` and back: within 2^-52 of it, and exact, as the iteration then
-/// keeps it, for a power of two.
-pub(super) fn reciprocal(d: &Wide, l: usize) -> Wide {
-    let mut scaled = d.clone();
-    scaled.e -= d.top();
-    let mut start = Wide::of(1.0 / pair_of(&scaled, false).0);
-    start.e -= d.top();
-    inverse_from(d, start, l)
-}
-
-/// [`inverse_wide`] from `start`, within a half of `1 / d`.
-fn inverse_from(d: &Wide, mut inverse: Wide, l: usize) -> Wide {
-    let two = Wide::of(2.0);
-    for _ in 0..(64 * l).ilog2() + 2 {
-        let product = d.times(&inverse, l);
-        inverse = inverse.times(&two.plus(&product, true, l), l);
-    }
-    inverse
 }
 
 /// `([part, factor, 1, 1], power)` for each part of a number's ends.
@@ -3599,7 +3569,7 @@ fn enclosed(
                     .map(|&[a, b, c]| ([a, b, c, 1.0], 0))
                     .collect();
                 // `sign` says whether a total is below zero.
-                super::softmax::sign(&Total::of_scaled(&terms)).map(|below| !below)
+                Total::of_scaled(&terms).below_zero().map(|below| !below)
             })
             .collect()
     };
@@ -3648,7 +3618,7 @@ fn enclosed(
             at(divisor, &divisor_signs, ends, false),
             at(divisor, &divisor_signs, ends, true),
         );
-        let positive = |total: &Total| super::softmax::sign(total) != Some(true);
+        let positive = |total: &Total| total.below_zero() != Some(true);
         let least = if positive(&n_low) {
             quotient(n_low, d_high.clone())
         } else {

@@ -19,13 +19,13 @@
 //! are carried with a bound. Where the bound does not settle the value it is
 //! taken in whole numbers, `tanh` to as many limbs as it takes.
 
-use super::activation::{alternating, reciprocal};
-use super::divergence::{
-    FARTHEST, Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
-};
-use super::regression::{Operands, divided, in_range, rounded};
-use super::wide::{Wide, exp_neg, log1p_wide};
-use super::{Carried, Element, Output, Total, two_sum};
+use super::activation::alternating;
+use super::carried::{divided, in_range, rounded};
+use super::levels::{FARTHEST, Put, settled_total};
+use super::losses::{Operands, Term, one_by_one, settled_losses};
+use super::nearest::{Quotient, rounding};
+use super::wide::{Wide, exp_neg, log1p_wide, reciprocal};
+use super::{Carried, Element, Output, Total, fold, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, error_of, exp_pair, expm1, expm1_lanes, ln_1p_pair,
 };
@@ -321,7 +321,7 @@ pub(crate) fn log_cosh_losses<T: Output>(
     (highs, lows): (&[f64], Option<&[f64]>),
     divisor: Option<f64>,
 ) -> Vec<T> {
-    let fma = !cfg!(target_arch = "x86_64") || super::fused();
+    let fma = super::splits_fused();
     let target = |i: usize| (highs[i], lows.map_or(0.0, |lows| lows[i]));
     let term = |i: usize, plain: bool| log_cosh_term(p[i], target(i), plain, fma);
     let exact = |run: std::ops::Range<usize>, divisor: f64, quotient: Quotient| {

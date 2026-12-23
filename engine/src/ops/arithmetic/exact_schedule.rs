@@ -17,12 +17,13 @@
 //! rounded several times: once for each multiplication of a power, and
 //! `π t / T` before its cosine.
 
-use super::activation::{alternating, reciprocal};
+use super::activation::alternating;
 use super::adam::{ALL, DIGITS, raised};
-use super::divergence::{Put, rounding, settled_ratio, settled_ratio_or};
-use super::form::gcd;
-use super::wide::{Wide, atanh_twice, exp_neg, log_2_wide, pi_wide};
+use super::levels::{Put, settled_ratio, settled_ratio_or};
+use super::nearest::rounding;
+use super::wide::{Wide, atanh_twice, exp_neg, log_2_wide, pi_wide, reciprocal};
 use super::{Total, exact_ratio};
+use crate::ops::arithmetic::rounded_once::gcd;
 
 /// The divisor of a rate that is not a ratio.
 const ONE: [([f64; 4], i32); 1] = [([1.0; 4], 0)];
@@ -238,7 +239,7 @@ pub(crate) fn polynomial(base: f64, end: f64, t: u64, steps: u64, power: f64) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::activation::pair_of;
+    use super::super::wide::pair_of;
     use super::*;
 
     const TINY: f64 = f64::from_bits(1);

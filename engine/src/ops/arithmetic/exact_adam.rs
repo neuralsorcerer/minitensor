@@ -19,11 +19,12 @@
 //! Adagrad's decayed rate `1 / (1 + k decay)` -- and the new value settled by
 //! a bound; where the bound cannot say, it is taken in whole numbers.
 
-use super::activation::{log_wide, pair_of, reciprocal};
-use super::divergence::{Put, Quotient, ln_pair, rounding, settled_ratio, settled_ratio_or, whole};
-use super::wide::{Wide, exp_neg, inverse_sqrt_wide};
-use super::{Output, Term, Total, two_sum};
-use crate::ops::arithmetic::extended::{Pair, expm1};
+use super::activation::log_wide;
+use super::levels::{Put, settled_ratio, settled_ratio_or};
+use super::nearest::{Quotient, rounding};
+use super::wide::{Wide, exp_neg, inverse_sqrt_wide, pair_of, reciprocal, whole};
+use super::{Output, Term, Total, splits_fused, two_sum};
+use crate::ops::arithmetic::extended::{Pair, expm1, ln_pair};
 use crate::ops::arithmetic::rounded_once::{product_error, significand};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -193,7 +194,7 @@ impl Scale {
             Scale::One => one,
             Scale::Bias(0.0, _) => one,
             Scale::Bias(beta, step) => {
-                let fma = fused();
+                let fma = splits_fused();
                 let t = ln_pair(Pair(beta, 0.0), fma).mul::<false>(Pair(step, 0.0));
                 let less = if t.0 < -700.0 {
                     one
@@ -214,7 +215,7 @@ impl Scale {
                 if a == 0.0 {
                     Pair(0.0, 0.0)
                 } else if [a, c, ratio.0].iter().all(|&v| ordinary(v)) {
-                    root(ratio)
+                    ratio.root()
                 } else {
                     pair_of(&self.wide(2), false)
                 }
@@ -336,22 +337,6 @@ impl AdaptiveStep {
     }
 }
 
-/// Whether the pair arithmetic runs with fused multiply-adds.
-fn fused() -> bool {
-    !cfg!(target_arch = "x86_64") || super::fused()
-}
-
-/// `sqrt(x)` as a pair within 2^-104 of it, for a pair `x` above zero whose
-/// parts are normal: the float64 root of its leading part and one step on
-/// the residual.
-fn root(x: Pair) -> Pair {
-    let s = x.0.sqrt();
-    let square = Pair(s, 0.0).mul::<false>(Pair(s, 0.0));
-    let residual = x.add(square.neg());
-    let (high, low) = two_sum(s, residual.0 / (2.0 * s));
-    Pair(high, low)
-}
-
 /// Whether a value lies where pairs of floats hold all of its bits and those
 /// of the products it meets here: zero, or between 2^-900 and 2^900.
 fn ordinary(x: f64) -> bool {
@@ -435,7 +420,7 @@ fn paired<T: Output>(
         let below = if inside.0 == 0.0 {
             Pair(step.eps, 0.0)
         } else if step.root {
-            root(scaled).add(Pair(step.eps, 0.0))
+            scaled.root().add(Pair(step.eps, 0.0))
         } else {
             scaled.add(Pair(step.eps, 0.0))
         };
@@ -1191,7 +1176,7 @@ fn nesterov_paired<T: Output>(
         let below = if v == 0.0 {
             Pair(step.eps, 0.0)
         } else {
-            root(scaled).add(Pair(step.eps, 0.0))
+            scaled.root().add(Pair(step.eps, 0.0))
         };
         if below.0 > 0.0 {
             let quick = (gradient.add(moment))

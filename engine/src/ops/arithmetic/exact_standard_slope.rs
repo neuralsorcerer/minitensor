@@ -41,7 +41,7 @@
 //! roots has no whole number to round from, so it is the sum of the pairs
 //! `g y`, rounded once.
 
-use super::super::divergence::{Root, root_rounding};
+use super::super::nearest::{Root, root_rounding};
 use super::super::{Carried, Element, Output, Total, two_sum};
 use super::{Exactly, Given, Standard, Whole, comfortable, deviation, generous, split};
 use crate::ops::arithmetic::extended::Pair;

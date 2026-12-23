@@ -22,7 +22,7 @@
 //! each over a divisor of its own, which is one exact fraction over the
 //! product of the divisors.
 
-use super::divergence::{Quotient, rounding};
+use super::nearest::{Quotient, rounding};
 use super::{Carried, Element, Exact, Output, Total, add_shifted, ratio_settled, two_sum};
 
 /// How many places are taken at a time where they are not taken a row at a

@@ -16,14 +16,14 @@
 //! slope a pair settled by its bound, and where that cannot say, formed in
 //! whole numbers.
 
-use super::divergence::{Root, root_rounding};
 use super::entries::{CrossedRow, Other, difference};
-use super::nearest::Nearest;
-use super::wide::{LIMBS, Wide};
+use super::nearest::{Nearest, Root, root_rounding};
+use super::wide::{LIMBS, Wide, inverse_root};
 use super::{
-    Carried, Element, Output, Total, binary_exponent, distance_part, product_error, root_parts,
-    two_sum,
+    Carried, Element, Output, Total, binary_exponent, distance_part, over_norm, product_error,
+    root_parts, squares_lack, two_sum,
 };
+use crate::ops::arithmetic::rounded_once::halves_of_power;
 use crate::ops::map::{PAR_THRESHOLD, par_out_chunks};
 use std::sync::OnceLock;
 
@@ -66,12 +66,8 @@ pub(super) fn hypot_pair(x: f64, y: f64, g: f64) -> Option<(f64, f64, f64)> {
         Pair(p, error_of::<false>(v, v, p))
     };
     let sum = square(x).add(square(y));
-    let root = sum.0.sqrt();
-    let back = root * root;
-    let residual = (sum.0 - back) - error_of::<false>(root, root, back) + sum.1;
-    let (high, low) = two_sum(root, residual / (2.0 * root));
     let gx = g * x;
-    let slope = Pair(gx, error_of::<false>(g, x, gx)).div::<false>(Pair(high, low));
+    let slope = Pair(gx, error_of::<false>(g, x, gx)).div::<false>(sum.root());
     let (value, rest) = two_sum(slope.0, slope.1);
     let ordinary = value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960);
     ordinary.then_some((value, rest, value.abs() * 2f64.powi(-92)))
@@ -134,19 +130,13 @@ fn norm_slopes<I: Element, T: Output>(
     let parts = |k: usize| [a[k].wide(), -b.map_or(0.0, |b| b[k].wide()), shift];
     let len = a.len();
     let carried = match b {
-        Some(b) => {
-            let part = distance_part(a, b, true, shift);
-            let loose = part.loose * (1.0 + 2f64.powi(-50));
-            Carried {
-                slack: part.carried.slack + loose,
-                ..part.carried
-            }
+        Some(b) => distance_part(a, b, true, shift).squares(len),
+        None => {
+            let squares = I::carried_dot(a, a);
+            let slack = squares.slack + squares_lack(len);
+            Carried { slack, ..squares }
         }
-        None => I::carried_dot(a, a),
     };
-    // What a square's error, or a cross term, rounded among the subnormals
-    // may leave out.
-    let allowance = 4.0 * len as f64 * f64::from_bits(1);
     let range = f64::from_bits((1023 - 800) << 52)..=f64::from_bits((1023 + 800) << 52);
     // Where the squares' sum is not far inside the range, the differences
     // themselves say what it is: NaN or infinite, zero, or far out.
@@ -180,14 +170,11 @@ fn norm_slopes<I: Element, T: Output>(
     // one where the squares' sum is far inside the range, and otherwise
     // what brings the largest into `[1, 2)`.
     let (carried, first, second) = if direct {
-        let slack = carried.slack + allowance;
-        (Carried { slack, ..carried }, 1.0, 1.0)
+        (carried, 1.0, 1.0)
     } else {
-        let exponent = binary_exponent(largest);
-        let power = |exponent: i32| f64::from_bits(((exponent + 1023) as u64) << 52);
-        let (first, second) = (power(-exponent / 2), power(-exponent - (-exponent / 2)));
+        let (first, second) = halves_of_power(-binary_exponent(largest));
         let mut carried = Carried {
-            slack: allowance,
+            slack: squares_lack(len),
             ..Carried::default()
         };
         for k in 0..len {
@@ -205,14 +192,8 @@ fn norm_slopes<I: Element, T: Output>(
         (carried, first, second)
     };
     let (norm, rest, bound, ordinary) = root_parts::<false>(carried);
-    // `|g| / (norm + rest)` as a pair, within `12u²` of itself: the
-    // quotient's remainder is exact, and what the pair leaves out is the
-    // square of terms each under `u`, and three roundings.
     let magnitude = g.abs();
-    let inverse = magnitude / norm;
-    let product = norm * inverse;
-    let remainder = -((product - magnitude) + product_error(norm, inverse, product));
-    let tail = (remainder - rest * inverse) / norm;
+    let (inverse, tail) = over_norm::<false>(magnitude, (norm, rest));
     if !(ordinary && (SMALL..=1.0 / SMALL).contains(&inverse)) {
         return exact_slopes(out, &parts, g);
     }
@@ -367,22 +348,6 @@ fn exact_slopes<T: Output>(out: &mut [T], parts: &dyn Fn(usize) -> [f64; 3], g: 
     }
 }
 
-/// The value nearest a carried total over a whole number `count`, when its
-/// bound says which it is.
-pub(super) fn settled(total: Carried, count: u64, nearest: Nearest) -> Option<f64> {
-    let nothing = total.sum == 0.0 && total.error == 0.0 && total.slack == 0.0;
-    if count == 1 || nothing {
-        let (value, rest) = two_sum(total.sum, total.error);
-        return (nearest.settle)(value, rest, total.slack);
-    }
-    let (value, rest, bound, ordinary) = total.quotient_parts::<false>(count as f64);
-    if ordinary {
-        (nearest.settle)(value, rest, bound)
-    } else {
-        None
-    }
-}
-
 /// `g / (count N)` for the 2-distance `N` between two rows, or what keeps it
 /// from being a pair.
 #[derive(Clone, Copy)]
@@ -405,13 +370,10 @@ enum Factor {
 fn factor(x: &[f64], other: &Other, count: u64) -> Factor {
     let Other { row: y, shift, g } = *other;
     let part = distance_part(x, y, true, shift);
-    let loose = part.loose * (1.0 + 2f64.powi(-50));
-    let carried = Carried {
-        slack: part.carried.slack + loose + 4.0 * x.len() as f64 * f64::from_bits(1),
-        ..part.carried
-    };
+    let finite = part.finite;
+    let carried = part.squares(x.len());
     let range = f64::from_bits((1023 - 800) << 52)..=f64::from_bits((1023 + 800) << 52);
-    let direct = part.finite && range.contains(&(carried.sum + carried.error));
+    let direct = finite && range.contains(&(carried.sum + carried.error));
     if !(direct && g.is_finite() && g != 0.0) {
         if !(shift.is_finite() && x.iter().chain(y).all(|p| p.is_finite())) {
             // A NaN makes the norm NaN, and otherwise an infinity infinite.
@@ -432,11 +394,7 @@ fn factor(x: &[f64], other: &Other, count: u64) -> Factor {
     let count = count as f64;
     let scaled = norm * count;
     let scaled_rest = product_error(norm, count, scaled) + rest * count;
-    let magnitude = g.abs();
-    let inverse = magnitude / scaled;
-    let product = scaled * inverse;
-    let remainder = -((product - magnitude) + product_error(scaled, inverse, product));
-    let tail = (remainder - scaled_rest * inverse) / scaled;
+    let (inverse, tail) = over_norm::<false>(g.abs(), (scaled, scaled_rest));
     if !(ordinary && (SMALL..=1.0 / SMALL).contains(&inverse)) {
         return Factor::Far;
     }
@@ -653,30 +611,4 @@ impl Roots {
         // The two values either side of a halfway point: the even one.
         nearest.even(low, high)
     }
-}
-
-/// `1 / sqrt(square)` for a positive exact `square`, to `l` limbs within a
-/// relative `2^-(64 l - 3)` of itself: Newton's steps `y (3 - s y²) / 2`
-/// from float64's root, each doubling the bits it holds, every product cut
-/// to `l + 1` limbs.
-pub(super) fn inverse_root(square: &Total, l: usize) -> Wide {
-    let (_, limbs, least) = square.clone().difference();
-    let s = Wide::cut(limbs, i64::from(least), l + 1);
-    // `s` over an even power of two lies in `[1, 4)`.
-    let top = s.top() - 1;
-    let shift = top - top.rem_euclid(2);
-    let lead: f64 = (s.parts(1.0, -shift))
-        .filter(|&(_, place)| place > -80)
-        .map(|(part, place)| part * 2f64.powi(place))
-        .sum();
-    let mut y = Wide::of(1.0 / lead.sqrt());
-    y.e -= shift / 2;
-    let steps = (64.0 * l as f64 / 50.0).log2().ceil() as usize + 1;
-    for _ in 0..steps {
-        let t = s.times(&y.times(&y, l + 1), l + 1);
-        let u = Wide::of(3.0).plus(&t, true, l + 1);
-        y = y.times(&u, l + 1);
-        y.e -= 1;
-    }
-    y
 }

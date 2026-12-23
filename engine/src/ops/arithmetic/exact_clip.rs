@@ -18,7 +18,6 @@
 //! a float32 gradient, each value rounded twice.
 
 use super::adam::{ALL, clipped_exact};
-use super::softmax::sign;
 use super::wide::Wide;
 use super::{Carried, Element, Output, Total, root_of, root_parts, two_sum};
 use crate::ops::arithmetic::rounded_once::product_error;
@@ -128,7 +127,7 @@ impl NormClip {
         let exceeds = if norm == cap {
             gradients
                 .total(cap)
-                .is_ok_and(|total| sign(&total) == Some(false))
+                .is_ok_and(|total| total.below_zero() == Some(false))
         } else {
             norm > cap
         };

@@ -25,7 +25,6 @@
 //! taken in whole numbers to as many limbs as its rounding needs, `log m` as
 //! `2 atanh((m - 1) / (m + 1))`.
 
-use super::super::wide::exp_series;
 use super::*;
 use crate::ops::arithmetic::exact_product::{integer_power_of, whole_exponent};
 use crate::ops::arithmetic::exact_sum::broadcast::{Term, exact_term};
@@ -243,17 +242,6 @@ fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
     (exp_up(&t, approx, l), log, below)
 }
 
-/// `e^t` to `l` limbs for `t` at least zero, `approx` near it: `2^j e^(t -
-/// j log 2)` by [`exp_series`], `j` one short of `t / log 2`, so that the
-/// series' argument lies from `log 2` to `log 4`.
-pub(in crate::ops::arithmetic::exact_sum) fn exp_up(t: &Wide, approx: f64, l: usize) -> Wide {
-    let j = ((approx * std::f64::consts::LOG2_E).floor() - 1.0).max(0.0);
-    let r = t.plus(&log_2_wide(l).times(&Wide::of(j), l), true, l);
-    let mut power = exp_series(&r, l);
-    power.e += j as i64;
-    power
-}
-
 /// `x ** (-n / d)` to `l` limbs for a positive, finite `x` other than one
 /// and whole numbers `n` and `d`, `n` at most `d`: `e^t` for `t = -(n / d)
 /// log x`, the logarithm from [`log_wide`] times `n` and over `d` in whole
@@ -285,7 +273,7 @@ pub(super) fn rational_power_wide(x: f64, (n, d): (u64, u64), l: usize) -> Wide 
 /// 2^-960 and 2^960 the product's parts are exact, its splits clear of
 /// both overflow and the subnormals.
 pub(crate) fn xlogy_of<T: Output>(x: f64, y: f64) -> T {
-    let log = super::super::divergence::ln_pair(Pair(y, 0.0), false);
+    let log = crate::ops::arithmetic::extended::ln_pair(Pair(y, 0.0), false);
     let product = Pair(x, 0.0).mul::<false>(log);
     let (value, rest) = two_sum(product.0, product.1);
     let ordinary = value.abs() > 2f64.powi(-960) && value.abs() < 2f64.powi(960);

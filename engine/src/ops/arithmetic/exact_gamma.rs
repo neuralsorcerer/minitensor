@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use super::trig::{alternating, pair_of};
+use super::trig::alternating;
 use super::*;
 use crate::ops::arithmetic::extended::{PI, sin_cos_pi};
 use crate::ops::arithmetic::rounded_once::significand;

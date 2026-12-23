@@ -24,13 +24,12 @@
 //! incoming gradient over the count times each distance's slope, where the
 //! term is above zero exactly.
 
-use super::divergence::midpoint;
 use super::entries::{CrossedRow, Entries, Other, Spread, difference, sign_of};
 use super::extreme::extreme_slope_sums;
-use super::nearest::Nearest;
-use super::norm::{euclidean_slope_sums, inverse_root, settled, squares_total};
+use super::nearest::{Nearest, midpoint};
+use super::norm::{euclidean_slope_sums, squares_total};
 use super::taxicab::taxicab_slope_sums;
-use super::wide::{LIMBS, Wide};
+use super::wide::{LIMBS, Wide, inverse_root};
 use super::{Carried, Total, distance_part, product_of, root_parts, shifted, subtract, two_sum};
 use crate::ops::map::par_out_chunks;
 use crate::ops::norm_order::Extreme;
@@ -155,12 +154,7 @@ impl Triplet {
         // none where a difference is past float64's range.
         let squared = |x: &[f64], y: &[f64]| {
             let part = distance_part(x, y, true, shift);
-            part.finite.then(|| Carried {
-                slack: part.carried.slack
-                    + part.loose * (1.0 + 2f64.powi(-50))
-                    + 4.0 * x.len() as f64 * f64::from_bits(1),
-                ..part.carried
-            })
+            part.finite.then(|| part.squares(x.len()))
         };
         let mut negative = (a, n, squared(a, n));
         let mut swapped = false;
@@ -300,7 +294,7 @@ impl Triplet {
         match (gap.special, gap.sign) {
             (Some(special), _) if special > 0.0 || special.is_nan() => (nearest.narrow)(special),
             (None, Some(Greater)) => (gap.carried)
-                .and_then(|total| settled(total, 1, nearest))
+                .and_then(|total| nearest.divided(total, 1))
                 .unwrap_or_else(|| {
                     let [a, p, n] = rows;
                     let negative = if gap.swapped { (p, n) } else { (a, n) };
@@ -363,7 +357,7 @@ impl Triplet {
         let settled = if exact {
             None
         } else {
-            settled(total, count, nearest)
+            nearest.divided(total, count)
         };
         settled.unwrap_or_else(|| {
             let active: Vec<_> = (parts.iter().enumerate())

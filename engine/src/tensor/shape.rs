@@ -248,6 +248,20 @@ impl Strides {
         Self { strides }
     }
 
+    /// How far a contiguous operand of `shape` moves on along each of the
+    /// `rank` axes it is broadcast to: its strides, and nothing along an axis
+    /// it lacks or has one place on.
+    pub(crate) fn broadcast(shape: &Shape, rank: usize) -> Self {
+        let mut strides = Self::from_shape(shape).strides;
+        for (stride, &extent) in strides.iter_mut().zip(shape.dims()) {
+            if extent == 1 {
+                *stride = 0;
+            }
+        }
+        strides.splice(0..0, std::iter::repeat_n(0, rank - shape.ndim()));
+        Self { strides }
+    }
+
     /// Get the strides as a slice
     #[inline(always)]
     pub fn as_slice(&self) -> &[usize] {
@@ -293,6 +307,18 @@ impl Strides {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broadcast_operand_stays_where_it_has_one_place() {
+        let steps = |dims: &[usize], rank| {
+            let strides = Strides::broadcast(&Shape::new(dims.to_vec()), rank);
+            strides.as_slice().to_vec()
+        };
+        assert_eq!(steps(&[2, 3, 4], 3), [12, 4, 1]);
+        assert_eq!(steps(&[1, 3, 1], 5), [0, 0, 0, 1, 0]);
+        assert_eq!(steps(&[], 2), [0, 0]);
+        assert_eq!(steps(&[5], 1), [1]);
+    }
 
     #[test]
     fn test_shape_creation() {

@@ -126,21 +126,6 @@ fn reduced_wide(m: f64, l: usize) -> ((Wide, bool), u64) {
     ((fraction.times(&half_pi, l + 1), negative), k)
 }
 
-/// A positive number as a pair of floats of its sign, within some 2^-105 of
-/// itself: its five leading halves of limbs that are not zero, within
-/// 2^-128 of it, added from the smallest up.
-pub(crate) fn pair_of(wide: &Wide, negative: bool) -> Pair {
-    let leading: Vec<_> = (wide.parts(1.0, 0).rev())
-        .filter(|&(part, _)| part != 0.0)
-        .take(5)
-        .collect();
-    let mut sum = Pair(0.0, 0.0);
-    for &(part, place) in leading.iter().rev() {
-        sum = sum.add(Pair(part * power_of_two(place), 0.0));
-    }
-    if negative { sum.neg() } else { sum }
-}
-
 /// `sin(r)`, or with `cosine` `cos(r)`, for `|r|` at most 0.8 as a pair:
 /// [`SINE`] or [`COSINE`] in `r²`, within some 2^-100 of itself.
 #[inline(always)]
@@ -280,7 +265,7 @@ fn tiny_sine_times<const FMA: bool>(x: f64, h: f64) -> Option<f64> {
         ([3.0, gap, 1.0, 1.0], 0),
         ([-h, m, m, m], 0),
     ];
-    if super::super::softmax::sign(&Total::of_scaled(&terms)) != Some(true) {
+    if Total::of_scaled(&terms).below_zero() != Some(true) {
         return Some(p);
     }
     terms.extend([
@@ -288,7 +273,7 @@ fn tiny_sine_times<const FMA: bool>(x: f64, h: f64) -> Option<f64> {
         ([-6.0, q, 1.0, 1.0], -57),
         ([3.0, gap, 1.0, 1.0], -57),
     ]);
-    (super::super::softmax::sign(&Total::of_scaled(&terms)) != Some(false)).then_some(toward)
+    (Total::of_scaled(&terms).below_zero() != Some(false)).then_some(toward)
 }
 
 /// `sin(x)` and `cos(x)` in whole numbers to `l` limbs, each `(size,
@@ -763,11 +748,12 @@ pub(super) fn atan2_settled<const FMA: bool>(y: f64, x: f64) -> Option<f64> {
     let q = m / n;
     if q < f64::MIN_POSITIVE {
         let below = q != 0.0
-            && super::super::softmax::sign(&Total::of_scaled(&[
+            && Total::of_scaled(&[
                 ([m, 1.0, 1.0, 1.0], 0),
                 ([-q, n, 1.0, 1.0], 0),
                 ([n, 1.0, 1.0, 1.0], -1075),
-            ]))
+            ])
+            .below_zero()
             .is_none();
         let angle = if x < 0.0 {
             std::f64::consts::PI
