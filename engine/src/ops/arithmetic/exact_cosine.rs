@@ -34,16 +34,17 @@
 //! times the pieces of the exact sums, a dissimilar term's low end below
 //! zero adding nothing.
 
-use super::norm::{LIMBS, Nearest, even, inverse_root, settled};
+use super::nearest::Nearest;
+use super::norm::{inverse_root, settled};
 use super::regression::in_range;
-use super::wide::Wide;
+use super::wide::{LIMBS, Wide};
 use super::{
     Carried, Cosine, Exact, Measured, Scaled, Total, add_shifted, binary_exponent, edges, measured,
     rounded_at, two_sum,
 };
 use crate::ops::arithmetic::extended::{Pair, error_of};
 use crate::ops::map::par_out_chunks;
-use std::cmp::Ordering::{self, Equal, Greater, Less};
+use std::cmp::Ordering::{Equal, Greater, Less};
 
 /// A cosine embedding loss: its margin, and the floor each norm is held up
 /// by, as the dtype holds it -- zero for none.
@@ -204,7 +205,7 @@ impl Embedding {
         };
         let mut common = vec![([lead, 1.0, 1.0, 1.0], 0)];
         let mut errors = Vec::new();
-        let dot = pieces(&sums.dot);
+        let dot = sums.dot.pieces();
         if let Some(&(first, _)) = dot.first() {
             let inverse =
                 inverse_root(&sums.length(0), l).times(&inverse_root(&sums.length(1), l), l + 1);
@@ -230,7 +231,7 @@ impl Embedding {
                     .iter()
                     .map(|&([p, x, y, s], place)| ([p, x, y, s * side], place)),
             );
-            if order_of(Total::of_scaled(&end)) == Greater {
+            if Total::of_scaled(&end).order() == Greater {
                 end
             } else {
                 Vec::new()
@@ -282,7 +283,7 @@ impl Embedding {
                 return low;
             }
         }
-        even(low, high, nearest.plain)
+        nearest.even(low, high)
     }
 
     /// Whether a dissimilar pair's term is above zero, exactly: its ends
@@ -454,34 +455,6 @@ fn take(total: &mut Total, x: f64, y: f64) {
     add_shifted(limbs, magnitude, (place - total.least) as usize);
 }
 
-/// A sum's value as the halves of its limbs: floats of at most 32 bits,
-/// signed as the sum is, each with the power of two it stands at.
-pub(super) fn pieces(total: &Total) -> Vec<(f64, i32)> {
-    let (negative, limbs, least) = total.clone().difference();
-    let sign = if negative { -1.0 } else { 1.0 };
-    let mut out = Vec::new();
-    for (index, &limb) in limbs.iter().enumerate() {
-        for (half, bits) in [(0, limb & 0xFFFF_FFFF), (32, limb >> 32)] {
-            if bits != 0 {
-                out.push((sign * bits as f64, least + 64 * index as i32 + half));
-            }
-        }
-    }
-    out
-}
-
-/// The exact sign of a sum in whole numbers.
-fn order_of(total: Total) -> Ordering {
-    let (negative, limbs, _) = total.difference();
-    if negative {
-        Less
-    } else if limbs.iter().any(|&limb| limb != 0) {
-        Greater
-    } else {
-        Equal
-    }
-}
-
 /// Whether `a` and `b` lie exactly along one line, neither of them zero:
 /// the sign of the multiple that takes one to the other, where every pair
 /// of products compared, `a_k b_j` against `a_j b_k`, is exact -- zero for
@@ -584,8 +557,8 @@ fn exact_complement(sums: &Sums, rescaled: &Rescaled) -> Option<Carried> {
     if cosine.floored[0] || cosine.floored[1] || cosine.value.0 < 0.5 {
         return None;
     }
-    let [left, right] = [&sums.squares[0], &sums.squares[1]].map(pieces);
-    let dot = pieces(&sums.dot);
+    let [left, right] = [&sums.squares[0], &sums.squares[1]].map(Total::pieces);
+    let dot = sums.dot.pieces();
     let mut terms = Vec::with_capacity(left.len() * right.len() + dot.len() * dot.len());
     for &(x, i) in &left {
         terms.extend(right.iter().map(|&(y, j)| ([x, y, 1.0, 1.0], i + j)));
@@ -963,12 +936,12 @@ fn exact_slot_slopes(
     slots: &[usize],
 ) {
     let (this, other) = if which == 0 { (a, b) } else { (b, a) };
-    let dot = pieces(&sums.dot);
+    let dot = sums.dot.pieces();
     let whole = sums.floored[which] || dot.is_empty();
     let squares = if whole {
         Vec::new()
     } else {
-        pieces(&sums.squares[which])
+        sums.squares[which].pieces()
     };
     let sign = g.signum();
     let mut inverses: Vec<(usize, Wide)> = Vec::new();
@@ -1000,7 +973,7 @@ fn exact_slot_slopes(
         let exact: Vec<([f64; 4], i32)> = (numerator.iter())
             .map(|&([p, q, r], at)| ([p, q, r, 1.0], at))
             .collect();
-        let direction = match order_of(Total::of_scaled(&exact)) {
+        let direction = match Total::of_scaled(&exact).order() {
             Equal => {
                 out[k] = 0.0;
                 continue;
@@ -1041,7 +1014,7 @@ fn exact_slot_slopes(
             }
         }
         if !done {
-            out[k] = even(low.min(high), low.max(high), nearest.plain);
+            out[k] = nearest.even(low.min(high), low.max(high));
         }
     }
 }

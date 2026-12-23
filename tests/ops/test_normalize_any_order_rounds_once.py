@@ -426,3 +426,76 @@ def test_gradients_under_the_floor_and_beside_zeros(dtype):
     mt.normalize(x, p=0.5, dim=1).backward(mt.Tensor([g], dtype=dtype))
     want = _slopes(row, g, 0.5, 1.0, dtype)
     assert all(_same(a, b) for a, b in zip(x.grad.tolist()[0], want))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    ("given", "p"),
+    [
+        (3, 3.0),
+        (np.int64(3), 3.0),
+        (np.float32(1.5), 1.5),
+        (np.int32(1), 1.0),
+        (np.int64(0), 0.0),
+        (np.float64(-math.inf), -math.inf),
+        (None, 2.0),
+        ("fro", 2.0),
+    ],
+)
+def test_an_order_is_read_as_the_norm_reads_one(given, p, dtype):
+    # However it is given, the answers are those of the float it stands for,
+    # and rounded no more often than they are.
+    rng = np.random.default_rng(1657)
+    rows, g = (_rows(rng, 30, 5, dtype).astype(dtype) for _ in range(2))
+    for scaled in (
+        lambda x, p: mt.normalize(x, p=p, dim=1),
+        lambda x, p: mt.renorm(x, p, 0, 0.75),
+    ):
+        found = []
+        for order in (given, p):
+            x = mt.Tensor(rows, dtype=dtype, requires_grad=True)
+            out = scaled(x, order)
+            out.backward(mt.Tensor(g, dtype=dtype))
+            found.append((out.tolist(), x.grad.tolist()))
+        assert found[0] == found[1]
+
+
+@pytest.mark.parametrize("p", [-1.0, math.nan, "nuc", "3"])
+def test_what_is_no_order_is_refused(p):
+    x = mt.Tensor(np.ones((2, 3)), dtype="float64")
+    for scaled in (
+        lambda: mt.normalize(x, p=p, dim=1),
+        lambda: mt.renorm(x, p, 0, 1.0),
+        lambda: mt.dist(x, x, p),
+        lambda: mt.cdist(x, x, p),
+        lambda: mt.pairwise_distance(x, x, p=p),
+        lambda: mt.pdist(x, p),
+    ):
+        with pytest.raises(ValueError):
+            scaled()
+
+
+@pytest.mark.parametrize("p", [3.0, 5.5, 20.0, 1000.0])
+def test_a_value_halfway_but_for_an_entry_far_below(p):
+    # The small entry over the large one lies halfway between the least
+    # subnormal and twice it, and over the norm just below: what the entry
+    # itself adds to the norm, less than any number of digits written out
+    # shows.
+    least = 2.0**-1074
+    rows = mt.Tensor([[2.0**975, 3 * 2.0**-100]], dtype="float64")
+    assert mt.normalize(rows, p=p).tolist() == [[1.0, least]]
+    rows = mt.Tensor([[8.0, 4 * least], [8.0, -12 * least]], dtype="float64")
+    want = [[3.0, least], [3.0, -4 * least]]
+    assert mt.renorm(rows, p, 0, 3.0).tolist() == want
+
+
+@pytest.mark.parametrize("p", [3.0, 5.5, 20.0, 1000.0])
+def test_a_norm_past_its_cap_by_less_than_any_digits_show(p):
+    # Over the cap, however little, the largest entry no longer moves the
+    # row; at the cap, its gradient passes.
+    for small, slope in ((2.0**-1000, 0.0), (0.0, 1.0)):
+        x = mt.Tensor([[3.0, small]], dtype="float64", requires_grad=True)
+        out = mt.renorm(x, p, 0, 3.0)
+        assert out.tolist() == [[3.0, small]]
+        out.backward(mt.Tensor([[1.0, 0.0]], dtype="float64"))
+        assert x.grad.tolist()[0][0] == slope

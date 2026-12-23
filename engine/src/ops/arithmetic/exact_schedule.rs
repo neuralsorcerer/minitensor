@@ -20,7 +20,7 @@
 use super::activation::{alternating, reciprocal};
 use super::adam::{ALL, DIGITS, raised};
 use super::divergence::{Put, rounding, settled_ratio, settled_ratio_or};
-use super::triplet::gcd;
+use super::form::gcd;
 use super::wide::{Wide, atanh_twice, exp_neg, log_2_wide, pi_wide};
 use super::{Total, exact_ratio};
 
@@ -57,7 +57,7 @@ pub(crate) fn decayed(base: f64, gamma: f64, n: u64) -> Option<f64> {
     if approx.abs() > 1200.0 {
         return Some(if approx < 0.0 { 0.0 } else { f64::INFINITY });
     }
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let power = raised(&Wide::of(gamma), n, l + 2);
         put(&power, &[(base, 0)], &[(base, 0)]);
     };
@@ -120,7 +120,7 @@ pub(crate) fn annealed(base: f64, eta: f64, t: u64, period: u64) -> Option<f64> 
     let exact = [([base, 1.0, 1.0, 1.0], -1), ([eta, 1.0, 1.0, 1.0], -1)];
     let factors = [(sign * base, -1), (-sign * eta, -1)];
     let sizes = [(base.abs(), -1), (eta.abs(), -1)];
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         put(&cos_pi(near, period, l + 2), &factors, &sizes);
     };
     Some(settled_ratio(
@@ -197,13 +197,13 @@ pub(crate) fn polynomial(base: f64, end: f64, t: u64, steps: u64, power: f64) ->
     let exact = [([end, 1.0, 1.0, 1.0], 0)];
     let factors = [(base, 0), (-end, 0)];
     let sizes = [(base.abs(), 0), (end.abs(), 0)];
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 3;
         let y = log_ratio(a, b, l).times(&Wide::of(power), l);
         put(&exp_neg(&y, approx, l), &factors, &sizes);
     };
     // `η + (b - η) c^e / d^e` over `d^e`, in whole numbers.
-    let decide = |_: f64, _: f64| {
+    let decide = |_: (f64, f64), _: bool| {
         let (c, d, e) = rational_power(a, b, power)?;
         if f64::from(64 - d.leading_zeros()) * e > DIGITS {
             return None;

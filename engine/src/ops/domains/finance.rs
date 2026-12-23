@@ -302,8 +302,7 @@ pub fn black_scholes(
         }
     };
 
-    let requires_grad =
-        crate::autograd::is_grad_enabled() && inputs.iter().any(|t| t.requires_grad());
+    let requires_grad = crate::autograd::manual_backward_needed(&inputs);
     let output = Tensor::new(
         Arc::new(data),
         Shape::new(spot.shape().dims().to_vec()),

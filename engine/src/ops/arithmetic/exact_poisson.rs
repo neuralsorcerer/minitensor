@@ -23,8 +23,8 @@
 //! the float nearest its exact value too -- see [`poisson_slopes`].
 
 use super::divergence::{
-    Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses, settled_ratio,
-    settled_total, times, whole,
+    FARTHEST, Put, Quotient, Term, fold, ln_pair, one_by_one, rounding, settled_losses,
+    settled_ratio, settled_total, times, whole,
 };
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide, quotient};
@@ -210,6 +210,16 @@ fn exp_above(x: f64, l: usize) -> Wide {
     e
 }
 
+/// `e^x` for `x` other than zero and below 800, to `l` limbs, that of
+/// `-FARTHEST` for one below it.
+fn exp_of(x: f64, l: usize) -> Wide {
+    if x > 0.0 {
+        exp_above(x, l)
+    } else {
+        exp_wide(((-x).min(FARTHEST), 0.0), l)
+    }
+}
+
 /// `π / 2 - 1` to `l` limbs: `8 atan(1/5) - 2 atan(1/239) - 1`, from Machin's
 /// formula, each arctangent its series' terms of one sign less those of the
 /// other.
@@ -240,15 +250,15 @@ fn half_pi_less_one(l: usize) -> Wide {
 /// The value of `T` `quotient` rounds to nearest the total of `pairs`' terms
 /// over `divisor`, in whole numbers (see [`settled_total`]): each logarithm
 /// as a whole multiple of `log 2` and the `log1p` of what is left, and the
-/// exponential `2^k e^r` or `e^-y` to as many limbs as it takes. Below
-/// `e^-2980` the exponential is a positive amount below `2^-4298`, which
-/// lifts a total on a halfway point to the value above it.
+/// exponential `2^k e^r` or `e^-y` to as many limbs as it takes, one past
+/// [`FARTHEST`] at it, which lifts a total on a halfway point to the value
+/// above it.
 #[cold]
 #[inline(never)]
 fn exact_losses(pairs: &[(f64, f64)], poisson: Poisson, divisor: f64, quotient: Quotient) -> f64 {
     /// A part taken to `l` limbs at each level.
     enum Piece {
-        /// `e^x`.
+        /// `e^x`, for `x` other than zero.
         Exp(f64),
         /// `log1p(u)` for `u` a whole number times a power of two, below
         /// one, times factors.
@@ -265,7 +275,11 @@ fn exact_losses(pairs: &[(f64, f64)], poisson: Poisson, divisor: f64, quotient: 
     for &(x, t) in pairs {
         if log_input {
             exact.push(([-t, x, 1.0, 1.0], 0));
-            pieces.push(Piece::Exp(x));
+            if x == 0.0 {
+                exact.push(([1.0; 4], 0));
+            } else {
+                pieces.push(Piece::Exp(x));
+            }
         } else {
             exact.push(([x, 1.0, 1.0, 1.0], 0));
             let (k, limbs, least) = shifted(x, eps);
@@ -295,25 +309,10 @@ fn exact_losses(pairs: &[(f64, f64)], poisson: Poisson, divisor: f64, quotient: 
             fold(terms);
         }
     }
-    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         for piece in &pieces {
             match *piece {
-                Piece::Exp(x) if x < -2980.0 => {
-                    // Between zero and 2^-4298: its middle, and all of it
-                    // as what it may lack.
-                    let tiny = Wide::cut(vec![1], -4299, 1);
-                    put(&tiny, &[(1.0, 0)], &[(1.0, -reach)]);
-                }
-                Piece::Exp(x) => {
-                    let e = if x > 0.0 {
-                        exp_above(x, l)
-                    } else if x == 0.0 {
-                        Wide::of(1.0)
-                    } else {
-                        exp_wide((-x, 0.0), l)
-                    };
-                    put(&e, &[(1.0, 0)], &[(1.0, 0)]);
-                }
+                Piece::Exp(x) => put(&exp_of(x, l), &[(1.0, 0)], &[(1.0, 0)]),
                 Piece::Log(ref limbs, least, factors) => {
                     let u = Wide::cut(limbs.clone(), least, l + 1);
                     let log = log1p_wide(&u, l);
@@ -547,8 +546,7 @@ fn slope_pair(x: f64, t: f64, poisson: Poisson, of_target: bool, fma: bool) -> O
 /// quotient of exact sums, and otherwise its exponential, or its logarithms
 /// as whole multiples of `log 2` and the `log1p` of what is left, to as many
 /// limbs as it takes (see [`settled_ratio`]); over `2 t count` where
-/// Stirling's `1 / (2 t)` is in it, the rest times `2 t`. Below `e^-2980`
-/// the exponential is a positive amount below 2^-4298.
+/// Stirling's `1 / (2 t)` is in it, the rest times `2 t`.
 #[cold]
 #[inline(never)]
 fn exact_slope(
@@ -586,7 +584,11 @@ fn exact_slope(
             return 0.0 * g;
         }
         exact.push(one(-t, g));
-        exponential = Some(x);
+        if x == 0.0 {
+            exact.push(one(g, 1.0));
+        } else {
+            exponential = Some(x);
+        }
     } else if log_input {
         exact.push(([-x, g, scale.0, scale.1], 0));
     } else {
@@ -599,7 +601,7 @@ fn exact_slope(
         multiple.push(([-k, g, scale.0, scale.1], 0));
         size.push(([k.abs(), g.abs(), scale.0, scale.1], 0));
         let factors = Total::of_scaled(&[([-g, scale.0, scale.1, 1.0], 0)]);
-        logs.push((limbs, least, super::softmax::halves(factors)));
+        logs.push((limbs, least, factors.pieces()));
     }
     if stirling {
         // `2 t g log t + g`, `log t` as `k log 2 + log1p(u)` for `t = 2^k
@@ -610,25 +612,11 @@ fn exact_slope(
         multiple.push(([k, g, 2.0, t], 0));
         size.push(([k, g.abs(), 2.0, t], 0));
         let factors = Total::of_scaled(&[([g, 2.0, t, 1.0], 0)]);
-        logs.push((vec![b - (1 << 52)], -52, super::softmax::halves(factors)));
+        logs.push((vec![b - (1 << 52)], -52, factors.pieces()));
     }
-    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         if let Some(x) = exponential {
-            if x < -2980.0 {
-                // Between zero and 2^-4298: its middle, and all of it as
-                // what it may lack.
-                let tiny = Wide::cut(vec![1], -4299, 1);
-                put(&tiny, &[(g, 0)], &[(g.abs(), -reach)]);
-            } else {
-                let e = if x > 0.0 {
-                    exp_above(x, l)
-                } else if x == 0.0 {
-                    Wide::of(1.0)
-                } else {
-                    exp_wide((-x, 0.0), l)
-                };
-                put(&e, &[(g, 0)], &[(g.abs(), 0)]);
-            }
+            put(&exp_of(x, l), &[(g, 0)], &[(g.abs(), 0)]);
         }
         for (limbs, least, factors) in &logs {
             let u = Wide::cut(limbs.clone(), *least, l + 1);

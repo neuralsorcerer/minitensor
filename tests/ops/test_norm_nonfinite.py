@@ -141,6 +141,41 @@ def test_a_mix_of_nan_and_inf_slices_resolves_each_on_its_own(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "p, others",
+    [
+        (1.0, [2.0, -2.0, 0.0]),
+        (np.inf, [0.0] * 3),
+        (-np.inf, [0.0] * 3),
+        (0.5, [np.nan] * 3),
+        (2.0, [np.nan] * 3),
+        (3.0, [np.nan] * 3),
+    ],
+)
+def test_a_nan_entry_has_a_nan_slope(p, others, dtype):
+    """The sign of a NaN is NaN, and so is what the norm moves by with one: a
+    zero there would hide the entry that made the norm NaN. The other entries
+    move the 1-norm by their signs still, an infinite order's not at all, as
+    the NaN is what it was read from, and any other's by NaN, over the norm."""
+    values = np.array([1.5, -2.0, 0.0, np.nan], dtype=dtype)
+    want = np.array([*others, np.nan])
+    beside = np.array([3.0, 0.0, 0.0, 0.0], dtype=dtype)
+    flat = mt.Tensor(values, dtype=dtype, requires_grad=True)
+    flat.norm(p).backward(mt.Tensor(2.0, dtype=dtype))
+    np.testing.assert_array_equal(flat.grad.numpy(), want)
+    # Along either axis, a slice without a NaN keeps its own slopes.
+    alone = mt.Tensor(beside, dtype=dtype, requires_grad=True)
+    alone.norm(p).backward(mt.Tensor(2.0, dtype=dtype))
+    for axis in (0, 1):
+        pair = np.stack([values, beside], 1 - axis)
+        x = mt.Tensor(pair, dtype=dtype, requires_grad=True)
+        x.norm(p, axis).backward(mt.Tensor([2.0, 2.0], dtype=dtype))
+        got = np.moveaxis(x.grad.numpy(), 1 - axis, 0)
+        np.testing.assert_array_equal(got[0], want)
+        np.testing.assert_array_equal(got[1], alone.grad.numpy())
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_keepdim_keeps_the_infinity_in_place(dtype):
     array = np.array([[1.0, np.inf], [3.0, 4.0]], dtype=dtype)
 

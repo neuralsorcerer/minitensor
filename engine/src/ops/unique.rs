@@ -42,7 +42,6 @@ use crate::{
     ops::util::normalize_dim,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
-use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -380,7 +379,7 @@ fn runs<K: Key>(mut keys: Vec<K>, wanted: UniqueWanted, sorted: bool) -> (Firsts
     }
     if sorted {
         if sorts_in_parallel(std::mem::size_of_val(keys.as_slice())) {
-            crate::parallel::install(|| keys.par_sort_unstable());
+            crate::parallel::sort_unstable(&mut keys);
         } else {
             keys.sort_unstable();
         }
@@ -434,7 +433,7 @@ fn runs<K: Key>(mut keys: Vec<K>, wanted: UniqueWanted, sorted: bool) -> (Firsts
 /// the answer is the same however the sort happens to split.
 fn positioned_runs<E: Entry>(mut entries: Vec<E>, wanted: UniqueWanted) -> (Vec<usize>, Extras) {
     if sorts_in_parallel(std::mem::size_of_val(entries.as_slice())) {
-        crate::parallel::sort_unstable_by(&mut entries, E::cmp);
+        crate::parallel::sort_unstable(&mut entries);
     } else {
         entries.sort_unstable();
     }
@@ -556,7 +555,7 @@ pub fn mode(tensor: &Tensor, dim: isize, keepdim: bool) -> Result<(Tensor, Tenso
                         lane.clear();
                         lane.extend(row.iter().copied().map(key));
                         if spread && sorts_in_parallel(std::mem::size_of_val(lane.as_slice())) {
-                            crate::parallel::install(|| lane.par_sort_unstable());
+                            crate::parallel::sort_unstable(&mut lane);
                         } else {
                             lane.sort_unstable();
                         }

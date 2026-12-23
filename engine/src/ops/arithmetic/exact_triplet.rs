@@ -20,20 +20,20 @@
 //! difference, and for the 2-distance as roots to more limbs until both ends
 //! round alike, a gap against a value decided by squaring twice. Whether the
 //! term counts, and which distance is the negative one, are decided exactly.
-//! The gradients are the sums [`cross_slopes`] rounds once: the incoming
-//! gradient over the count times each distance's slope, where the term is
-//! above zero exactly.
+//! The gradients are the sums the distances' own take, each rounded once: the
+//! incoming gradient over the count times each distance's slope, where the
+//! term is above zero exactly.
 
-use super::norm::{
-    LIMBS, Nearest, Other, cross_slopes, difference, even, inverse_root, settled, sign_of,
-    squares_total,
-};
-use super::wide::Wide;
-use super::{
-    Carried, Total, distance_part, expansion_sign, product_of, root_parts, shifted, subtract,
-    two_sum,
-};
+use super::divergence::midpoint;
+use super::entries::{CrossedRow, Entries, Other, Spread, difference, sign_of};
+use super::extreme::extreme_slope_sums;
+use super::nearest::Nearest;
+use super::norm::{euclidean_slope_sums, inverse_root, settled, squares_total};
+use super::taxicab::taxicab_slope_sums;
+use super::wide::{LIMBS, Wide};
+use super::{Carried, Total, distance_part, product_of, root_parts, shifted, subtract, two_sum};
 use crate::ops::map::par_out_chunks;
+use crate::ops::norm_order::Extreme;
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 /// The distance between rows a triplet measures with.
@@ -203,7 +203,8 @@ impl Triplet {
         let sign = carried.and_then(carried_sign).unwrap_or_else(|| {
             let first = squares(a, p, shift);
             let second = squares(negative.0, negative.1, shift);
-            gap_sign(&first, &second, &[self.margin], 0)
+            let margin = Total::of_wide([self.margin]).expect("a finite margin");
+            gap_sign(&first, &second, margin)
         });
         Gap {
             swapped,
@@ -276,8 +277,8 @@ impl Triplet {
             for k in 0..x.len() {
                 push(k, sign_of(x[k], y[k], shift));
             }
-        } else if let Some(&(k, along)) = largest_places(x, y, shift).unwrap_or_default().first() {
-            push(k, along);
+        } else if let Ok(k) = Entries::between(x, y, shift).extreme(Extreme::Largest) {
+            push(k, sign_of(x[k], y[k], shift));
         }
     }
 
@@ -289,7 +290,8 @@ impl Triplet {
         for &(x, y, sign) in pairs {
             self.linear_parts(x, y, sign, &mut parts);
         }
-        order_of(Total::of_wide(parts.iter().copied()).expect("finite parts"))
+        let total = Total::of_wide(parts.iter().copied());
+        total.expect("finite parts").order()
     }
 
     /// The row's term `max(0, gap)`, rounded as `nearest` says.
@@ -422,7 +424,7 @@ impl Triplet {
                         .chain([([self.margin, 1.0, 1.0, 1.0], 0)])
                         .collect::<Vec<_>>()
                 });
-                if order_of(Total::of_scaled(&from)) == Greater {
+                if Total::of_scaled(&from).order() == Greater {
                     lows.extend(from);
                 }
                 highs.extend(to);
@@ -433,42 +435,30 @@ impl Triplet {
                 return low;
             }
             if let [(first, second)] = &squares[..]
-                && neighbours(low, high, nearest.plain)
+                && let Some((halfway, even)) = midpoint((low, high), nearest.quotient)
             {
-                // `count` times twice the halfway point, `low + high`, as
-                // exact products of floats.
-                let tops = if high.is_finite() {
-                    [low, high, 0.0]
-                } else {
-                    [low, low, low - below(low, nearest.plain)]
+                // The margin less `count` times the point halfway between.
+                let mut rest = vec![([self.margin, 1.0, 1.0, 1.0], 0)];
+                rest.extend(halfway.map(|(end, at)| ([-(count as f64), end, 1.0, 1.0], at)));
+                return match gap_sign(first, second, Total::of_scaled(&rest)) {
+                    Greater => high,
+                    Less => low,
+                    Equal => even,
                 };
-                let mut parts = vec![self.margin, self.margin];
-                for top in tops {
-                    let product = count as f64 * top;
-                    parts.extend([-product, -(count as f64).mul_add(top, -product)]);
-                }
-                if parts.iter().all(|part| part.is_finite()) {
-                    return match gap_sign(first, second, &parts, 1) {
-                        Greater => high,
-                        Less => low,
-                        Equal => even(low, high, nearest.plain),
-                    };
-                }
             }
         }
-        even(low, high, nearest.plain)
+        nearest.even(low, high)
     }
 
     /// The row's slopes in each operand `wanted` at `g`, over `count`, into
-    /// `slots`, the three rows one after another: NaN where the gap is,
-    /// nothing where the term is not above zero, and otherwise each the sum
-    /// [`cross_slopes`] -- or for the largest difference [`largest_slopes`]
-    /// -- rounds once.
+    /// `slots`, the three rows one after another, `whole` the coordinates of a
+    /// row: NaN where the gap is, nothing where the term is not above zero,
+    /// and otherwise each a sum of the distances' slopes rounded once.
     fn row_slopes(
         &self,
         rows: Rows,
         (g, count): (f64, u64),
-        wanted: [bool; 3],
+        (wanted, whole): ([bool; 3], &Spread),
         nearest: Nearest,
         slots: &mut [f64],
     ) {
@@ -498,17 +488,17 @@ impl Triplet {
                 (_, false) => vec![other(a, -shift, -g)],
                 (_, true) => vec![other(p, -shift, -g)],
             };
-            let x = rows[index];
+            let crossed = CrossedRow {
+                x: rows[index],
+                others: &others,
+                spread: whole,
+            };
             match self.measure {
-                Measure::Largest => largest_slopes(x, &others, count, nearest, slot),
-                measure => cross_slopes(
-                    x,
-                    &others,
-                    count,
-                    measure == Measure::Taxicab,
-                    nearest,
-                    slot,
-                ),
+                Measure::Taxicab => taxicab_slope_sums(crossed, count, nearest, slot),
+                Measure::Euclidean => euclidean_slope_sums(crossed, count, nearest, slot),
+                Measure::Largest => {
+                    extreme_slope_sums(crossed, Extreme::Largest, count, nearest, slot);
+                }
             }
         }
     }
@@ -551,7 +541,7 @@ pub(crate) fn triplet_slopes(
     if width == 0 {
         return [Vec::new(), Vec::new(), Vec::new()];
     }
-    let span = 3 * width;
+    let (span, whole) = (3 * width, Spread::whole(width));
     let mut joint = vec![0.0; rows * span];
     par_out_chunks(
         &mut joint,
@@ -561,7 +551,7 @@ pub(crate) fn triplet_slopes(
                 let i = start / span + j;
                 let g = grad[if grad.len() == 1 { 0 } else { i }];
                 let rows = Triplet::rows(operands, width, i);
-                triplet.row_slopes(rows, (g, count), wanted, nearest, slots);
+                triplet.row_slopes(rows, (g, count), (wanted, &whole), nearest, slots);
             }
         },
     );
@@ -573,112 +563,6 @@ pub(crate) fn triplet_slopes(
         }
     }
     out
-}
-
-/// Each `Σ_j g_j sign(d_jk) / t_j` over `count` for a row `x` and the rows
-/// `y_j` of `others`, `d_j = x - y_j + shift_j`, the sum over the `t_j`
-/// places where `|d_j|` is largest -- a largest difference's slope shared
-/// among the places it is taken at -- into `out`, each the value nearest
-/// it; NaN where a difference is.
-fn largest_slopes(x: &[f64], others: &[Other], count: u64, nearest: Nearest, out: &mut [f64]) {
-    let mut sets = Vec::with_capacity(others.len());
-    for other in others {
-        match largest_places(x, other.row, other.shift) {
-            Some(places) => sets.push((other.g, places)),
-            None => return out.fill(f64::NAN),
-        }
-    }
-    // Each set's share over one whole number all their sizes divide.
-    let mut whole = 1u64;
-    for (_, places) in &sets {
-        let size = places.len().max(1) as u64;
-        whole = whole / gcd(whole, size) * size;
-    }
-    let mut terms = Vec::with_capacity(sets.len());
-    for (k, slot) in out.iter_mut().enumerate() {
-        terms.clear();
-        for (g, places) in &sets {
-            if let Ok(at) = places.binary_search_by(|&(place, _)| place.cmp(&k)) {
-                let share = (whole / places.len() as u64) as f64;
-                terms.push((*g, places[at].1 * share));
-            }
-        }
-        if terms.is_empty() {
-            continue;
-        }
-        *slot = match (
-            Total::of_products(terms.iter().copied()),
-            count.checked_mul(whole),
-        ) {
-            (Err(special), _) => (nearest.narrow)(special),
-            (Ok(total), Some(divisor)) => (nearest.exact)(total, divisor),
-            // More ties than any whole number of 64 bits divides: in float64.
-            (Ok(_), None) => (nearest.narrow)(
-                terms.iter().map(|&(g, s)| g * s).sum::<f64>() / whole as f64 / count as f64,
-            ),
-        };
-    }
-}
-
-/// The greatest common divisor of two whole numbers.
-pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-/// The places, in order, where `|x_k - y_k + shift|` is largest, each with
-/// the difference's sign -- exactly for finite operands, and as float64 has
-/// them otherwise; none where every difference is zero, and nothing at all
-/// where one is NaN.
-fn largest_places(x: &[f64], y: &[f64], shift: f64) -> Option<Vec<(usize, f64)>> {
-    let finite = x.iter().chain(y).all(|v| v.is_finite());
-    // Each difference's high part, of its sign and within `2^-52` of its
-    // magnitude -- and where an operand is not finite, as float64 has it.
-    let highs: Vec<f64> = (0..x.len())
-        .map(|k| {
-            if finite {
-                difference(x[k], y[k], shift).0
-            } else {
-                x[k] - y[k] + shift
-            }
-        })
-        .collect();
-    if highs.iter().any(|high| high.is_nan()) {
-        return None;
-    }
-    let top = highs.iter().fold(0f64, |top, high| top.max(high.abs()));
-    // The largest exactly are among those within `2^-50` of the top: all
-    // infinite where an operand is.
-    let near: Vec<usize> = (0..x.len())
-        .filter(|&k| top != 0.0 && highs[k].abs() >= top * (1.0 - 2f64.powi(-50)))
-        .collect();
-    let order = |k: usize, j: usize| {
-        if !finite {
-            return Equal;
-        }
-        let (a, b) = (highs[k].signum(), highs[j].signum());
-        sign_of_parts(&[
-            a * x[k],
-            -a * y[k],
-            a * shift,
-            -b * x[j],
-            b * y[j],
-            -b * shift,
-        ])
-    };
-    let Some(&first) = near.first() else {
-        return Some(Vec::new());
-    };
-    let best = near.iter().fold(
-        first,
-        |best, &k| {
-            if order(k, best) == Greater { k } else { best }
-        },
-    );
-    let ties = near.into_iter().filter(|&k| order(k, best) == Equal);
-    Some(ties.map(|k| (k, highs[k].signum())).collect())
 }
 
 /// A carried total's negative.
@@ -701,24 +585,6 @@ fn carried_sign(total: Carried) -> Option<Ordering> {
     (value.abs() * (1.0 - 2f64.powi(-50)) > total.slack).then(|| value.total_cmp(&0.0))
 }
 
-/// The exact sign of a sum in whole numbers.
-fn order_of(total: Total) -> Ordering {
-    let (negative, limbs, _) = total.difference();
-    if negative {
-        Less
-    } else if limbs.iter().any(|&limb| limb != 0) {
-        Greater
-    } else {
-        Equal
-    }
-}
-
-/// The exact sign of the sum of a few finite floats.
-fn sign_of_parts(parts: &[f64]) -> Ordering {
-    expansion_sign(parts)
-        .unwrap_or_else(|| order_of(Total::of_wide(parts.iter().copied()).expect("finite parts")))
-}
-
 /// The exact sum of the squares of `x - y + shift`, every operand finite.
 fn squares(x: &[f64], y: &[f64], shift: f64) -> Total {
     squares_total(x.len(), &|k| [x[k], -y[k], shift])
@@ -735,39 +601,18 @@ fn root_wide(square: &Total, l: usize) -> Wide {
     Wide::cut(limbs, i64::from(least), l + 1).times(&inverse_root(square, l), l + 1)
 }
 
-/// Whether `high` is the value of the dtype just above `low`, both not
-/// negative.
-fn neighbours(low: f64, high: f64, plain: bool) -> bool {
-    if plain {
-        (high as f32).to_bits() == (low as f32).to_bits() + 1
-    } else {
-        high.to_bits() == low.to_bits() + 1
-    }
-}
-
-/// The value of the dtype just below `value`, which is above zero.
-fn below(value: f64, plain: bool) -> f64 {
-    if plain {
-        f64::from(f32::from_bits((value as f32).to_bits() - 1))
-    } else {
-        f64::from_bits(value.to_bits() - 1)
-    }
-}
-
-/// The sign of `sqrt(A) - sqrt(B) + c` -- `A` and `B` the exact sums `first`
-/// and `second` times `4^scale`, neither negative, and `c` the exact sum of
-/// the finite `parts` -- in whole numbers, by squaring twice: for `c` above
-/// zero the sign of `2c sqrt(A) - X`, `X = B - A - c²`, and for `c` below
-/// zero that of `Y - 2|c| sqrt(B)`, `Y = A - B - c²`, each that of the
+/// The sign of `sqrt(A) - sqrt(B) + c`, `A` and `B` the exact `first` and
+/// `second`, neither negative, in whole numbers, by squaring twice: for `c`
+/// above zero the sign of `2c sqrt(A) - X`, `X = B - A - c²`, and for `c`
+/// below zero that of `Y - 2|c| sqrt(B)`, `Y = A - B - c²`, each that of the
 /// difference of their squares where both sides are positive; for `c` zero
 /// that of `A - B`.
-fn gap_sign(first: &Total, second: &Total, parts: &[f64], scale: i32) -> Ordering {
+fn gap_sign(first: &Total, second: &Total, c: Total) -> Ordering {
     let magnitude = |total: &Total| {
         let (_, limbs, least) = total.clone().difference();
-        (limbs, least + 2 * scale)
+        (limbs, least)
     };
     let ((a, a_least), (b, b_least)) = (magnitude(first), magnitude(second));
-    let c = Total::of_wide(parts.iter().copied()).expect("finite parts");
     let (c_negative, c, c_least) = c.difference();
     let zero = |limbs: &[u64]| limbs.iter().all(|&limb| limb == 0);
     // Magnitudes from `2^least` moved onto a common `2^to`.
@@ -840,19 +685,19 @@ fn sum_of(a: &[u64], b: &[u64]) -> Vec<u64> {
 mod tests {
     use super::*;
 
-    /// `sign(r sqrt(a) - r sqrt(b) + c)` for whole numbers, `r` one or two:
-    /// exactly where it may be zero -- both roots whole, or `c` zero -- and
-    /// otherwise from float64, which holds an irrational gap of numbers this
-    /// size well clear of zero.
-    fn expected(a: u64, b: u64, c: i64, r: f64) -> Ordering {
+    /// `sign(sqrt(a) - sqrt(b) + c)` for whole numbers: exactly where it may
+    /// be zero -- both roots whole, or `c` zero -- and otherwise from
+    /// float64, which holds an irrational gap of numbers this size well clear
+    /// of zero.
+    fn expected(a: u64, b: u64, c: i64) -> Ordering {
         let (root_a, root_b) = (a.isqrt(), b.isqrt());
         if root_a * root_a == a && root_b * root_b == b {
-            return ((root_a as i64 - root_b as i64) * r as i64 + c).cmp(&0);
+            return (root_a as i64 - root_b as i64 + c).cmp(&0);
         }
         if c == 0 {
             return a.cmp(&b);
         }
-        let gap = r * (a as f64).sqrt() - r * (b as f64).sqrt() + c as f64;
+        let gap = (a as f64).sqrt() - (b as f64).sqrt() + c as f64;
         assert!(gap.abs() > 1e-9, "too close to call: {a} {b} {c}");
         gap.total_cmp(&0.0)
     }
@@ -879,13 +724,10 @@ mod tests {
             } else {
                 (next(5000), next(5000), next(121) as i64 - 60)
             };
-            for scale in [0, 1] {
-                let r = if scale == 0 { 1.0 } else { 2.0 };
-                // `c` split in two floats, as a halfway point is.
-                let parts = [c as f64 + 0.5, -0.5];
-                let got = gap_sign(&total(a), &total(b), &parts, scale);
-                assert_eq!(got, expected(a, b, c, r), "{a} {b} {c} {scale}");
-            }
+            // `c` split in two floats, as a halfway point is.
+            let parts = Total::of_wide([c as f64 + 0.5, -0.5]);
+            let got = gap_sign(&total(a), &total(b), parts.expect("finite"));
+            assert_eq!(got, expected(a, b, c), "{a} {b} {c}");
         }
     }
 }

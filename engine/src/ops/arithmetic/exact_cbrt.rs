@@ -138,7 +138,7 @@ pub(super) fn exact_cbrt_slope(x: f64, g: f64, round: Quotient) -> f64 {
             Total::of_scaled(&[([3.0, y, y, 1.0], 0)]),
         );
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let z = inverse_cbrt_wide(m, l + 1);
         put(&z.times(&z, l), &[(g, 0)], &[(g.abs(), 0)]);
     };

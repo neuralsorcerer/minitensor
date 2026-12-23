@@ -7,7 +7,7 @@
 """Products, distances and statistics defined in terms of other operations.
 
 Every function here is a short arrangement of existing kernels -- a reshape and
-a product, a subtraction and a norm -- so each is written once, in Python,
+a product, a broadcast and a distance -- so each is written once, in Python,
 rather than added to the extension. That keeps the shipped binary the size of
 the operations that actually need a kernel, and it means these inherit the
 accuracy and the gradients of the ones underneath rather than restating them.
@@ -22,7 +22,6 @@ import operator as _operator
 from . import _core as _C
 from ._elementwise import frexp as _frexp
 from ._indexing import ravel_multi_index as _ravel_multi_index
-from ._indexing import triu_indices as _triu_indices
 from ._shape import (
     _atleast_tensor,
     _beside,
@@ -110,87 +109,13 @@ def kron(input: object, other: object) -> Tensor:
     return product.reshape([a_dim * b_dim for a_dim, b_dim in zip(a_dims, b_dims)])
 
 
-def _rounded_once(p: object) -> bool:
-    """Whether a `p`-distance is taken from the exact differences and rounded
-    once: the 1- and the 2-distance."""
-
-    return isinstance(p, (int, float)) and not isinstance(p, bool) and p in (1, 2)
-
-
-def _rounded_order(p: object) -> bool:
-    """Whether `p` is an order `normalize` and `renorm` take each slice over
-    with each value rounded once: any above zero, zero, or an infinity of
-    either sign."""
-
-    number = isinstance(p, (int, float)) and not isinstance(p, bool)
-    return number and (p >= 0 or p == -_math.inf)
-
-
-class _Distances(_Function):
-    """Distances rounded once -- between corresponding rows, each difference
-    shifted by `shift`, or with `cross` between every row of one batch and
-    every row of the other -- with the gradient of the norm of the
-    difference, zero where two rows coincide."""
-
-    @staticmethod
-    def forward(ctx, a, b, p, shift, cross):
-        if cross:
-            result = _F._cross_distances(a, b, p)
-        else:
-            result = _F._row_distances(a, b, p, shift)
-        ctx.save_for_backward(a, b)
-        ctx.p, ctx.shift, ctx.cross = p, shift, cross
-        return result
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        a, b = ctx.saved_tensors
-        grad = grad_output.astype(str(a.dtype))
-        if not ctx.cross:
-            # Each entry the float nearest the slope of the exact shifted
-            # difference's norm, the gradient in `b` its negative.
-            slopes = _F._row_distance_slopes(a, b, ctx.p, ctx.shift, grad)
-            return slopes, -slopes, None, None, None
-        # Each entry the float nearest its sum over the other batch's rows.
-        into_a = _F._cross_distance_slopes(a, b, ctx.p, grad)
-        into_b = _F._cross_distance_slopes(b, a, ctx.p, grad.transpose(1, 2))
-        return into_a, into_b, None, None, None
-
-
-class _PairDistances(_Function):
-    """`pdist`'s distances rounded once, with each row's gradient its sum
-    over the pairs it is in, rounded once: the pairs' incoming gradients set
-    out as a symmetric matrix, and the row's distances to every row, itself
-    included, differentiated at it."""
-
-    @staticmethod
-    def forward(ctx, tensor, p, pairs):
-        first = _F.squeeze(_F.narrow(pairs, 0, 0, 1), 0)
-        second = _F.squeeze(_F.narrow(pairs, 0, 1, 1), 0)
-        left = _F.index_select(tensor, 0, first)
-        right = _F.index_select(tensor, 0, second)
-        ctx.save_for_backward(tensor)
-        ctx.p, ctx.places = p, (first, second)
-        return _F._row_distances(left, right, p, 0.0)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (tensor,) = ctx.saved_tensors
-        rows = int(tensor.shape[0])
-        first, second = ctx.places
-        grad = grad_output.astype(str(tensor.dtype)).reshape(-1)
-        # Each pair's gradient at both its places, a place to each.
-        places = _F.cat([first * rows + second, second * rows + first], 0)
-        matrix = Tensor.zeros([rows * rows], dtype=str(tensor.dtype))
-        matrix = matrix.scatter(0, places, _F.cat([grad, grad], 0))
-        whole = tensor.unsqueeze(0)
-        flows = matrix.reshape([1, rows, rows])
-        slopes = _F._cross_distance_slopes(whole, whole, ctx.p, flows)
-        return slopes.squeeze(0), None, None
-
-
 def dist(input: object, other: object, p: float = 2.0) -> Tensor:
     """The `p`-norm of the difference: how far apart two tensors are.
+
+    The operands are broadcast against each other. The distance is the float
+    nearest the exact one, taken from the exact differences, for any order
+    `norm` takes, and each entry of its gradient the float nearest that
+    entry's exact slope, summed over the places the entry is broadcast to.
 
     Integer inputs widen, as they do for every other distance here. This was
     the one that did not: it reached `norm` with an integer difference and
@@ -200,26 +125,17 @@ def dist(input: object, other: object, p: float = 2.0) -> Tensor:
 
     a, b = _operand_pair(input, other)
     a, b = _require_float(a, "dist"), _require_float(b, "dist")
-    if _rounded_once(p):
-        a, b = _broadcast_tensors(*_promote_pair(a, b))
-        whole = [1, int(a.numel())]
-        distance = _Distances.apply(
-            a.reshape(whole), b.reshape(whole), float(p), 0.0, False
-        )
-        return distance.reshape([])
-    return _F.norm(a - b, p)
+    return _F._distance(a, b, p, shift=0.0, row_axes=max(a.ndim(), b.ndim()))
 
 
 def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
     """Every pairwise `p`-distance between the rows of two batches.
 
-    `input` is `(..., n, d)` and `other` is `(..., m, d)`; the result is
-    `(..., n, m)`. For `p` 1 and 2 each distance is the float nearest the exact
-    one, taken a pair of rows at a time, and each entry of the gradient the
-    float nearest its sum over the other batch's rows. Any other `p` forms the
-    difference in full, at `n * m * d` elements of memory -- fine for the
-    batch sizes a distance matrix is usually wanted at, and the reason to
-    reach for `matmul` instead when it is not.
+    `input` is `(..., n, d)` and `other` is `(..., m, d)`, their batch axes
+    broadcast against each other; the result is `(..., n, m)`. For any order
+    `norm` takes, each distance is the float nearest the exact one, taken a
+    pair of rows at a time, and each entry of the gradient the float nearest
+    its sum over every distance its row is in.
     """
 
     a, b = _operand_pair(input, other)
@@ -230,17 +146,10 @@ def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
         raise ValueError(
             f"cdist needs matching feature counts, got {a.shape[-1]} and {b.shape[-1]}"
         )
-
-    if _rounded_once(p):
-        a, b = _promote_pair(a, b)
-        batch = list(_broadcast_shapes(tuple(a.shape)[:-2], tuple(b.shape)[:-2]))
-        rows, others, width = int(a.shape[-2]), int(b.shape[-2]), int(a.shape[-1])
-        count = _math.prod(batch)
-        a = a.expand([*batch, rows, width]).reshape([count, rows, width])
-        b = b.expand([*batch, others, width]).reshape([count, others, width])
-        distances = _Distances.apply(a, b, float(p), 0.0, True)
-        return distances.reshape([*batch, rows, others])
-    return _F.norm(a.unsqueeze(-2) - b.unsqueeze(-3), p, [-1])
+    # Named here by the batch axes alone, where these do not broadcast.
+    _broadcast_shapes(tuple(a.shape)[:-2], tuple(b.shape)[:-2])
+    a, b = a.unsqueeze(-2), b.unsqueeze(-3)
+    return _F._distance(a, b, p, shift=0.0, row_axes=1)
 
 
 class _Normalized(_Function):
@@ -307,10 +216,7 @@ def normalize(
 
     tensor = _require_float(_atleast_tensor(input), "normalize")
     axis = _normalize_axis(dim, tensor.ndim(), "normalize")
-    if _rounded_order(p):
-        return _Normalized.apply(tensor, float(p), axis, float(eps))
-    lengths = _F.clamp(_F.norm(tensor, p, [axis], True), float(eps), None)
-    return tensor / lengths
+    return _Normalized.apply(tensor, _F._norm_order(p), axis, float(eps))
 
 
 def pairwise_distance(
@@ -327,9 +233,17 @@ def pairwise_distance(
     The operands are broadcast, so a single row can be compared against a
     batch of them.
 
-    `eps` is added to the difference before the norm, which biases every
-    distance upward: two identical rows are `eps * d ** (1 / p)` apart rather
-    than zero.
+    For any order `norm` takes, each distance is the float nearest the exact
+    one of the exact shifted differences, and each entry of its gradient the
+    float nearest that entry's exact slope, summed over the rows and places
+    the entry is broadcast to.
+
+    `eps`, as the wider of the two dtypes holds it, is added to each
+    difference `input - other` before the norm: a difference above zero grows
+    by it and one below shrinks, and two identical rows are `eps * d ** (1 /
+    p)` apart rather than zero. For `p = 0`, which counts the differences that
+    are not zero, it is what counts two equal entries: `eps=0.0` counts those
+    that differ.
 
     It is not needed for the gradient. A `p`-norm has no derivative at the
     origin, and a shift is the usual way to keep a loss that pulls two rows
@@ -339,15 +253,9 @@ def pairwise_distance(
     """
 
     a, b = _operand_pair(input, other)
-    a, b = _require_float(a, "pairwise_distance"), _require_float(
-        b, "pairwise_distance"
-    )
-    if _rounded_once(p):
-        a, b = _broadcast_tensors(*_promote_pair(a, b))
-        if a.ndim() > 0:
-            distances = _Distances.apply(a, b, float(p), float(eps), False)
-            return distances.unsqueeze(-1) if keepdim else distances
-    return _F.norm(a - b + float(eps), p, [-1], keepdim)
+    a, b = (_require_float(side, "pairwise_distance") for side in (a, b))
+    distances = _F._distance(a, b, p, shift=float(eps), row_axes=1)
+    return distances.unsqueeze(-1) if keepdim else distances
 
 
 def pdist(input: object, p: float = 2.0) -> Tensor:
@@ -360,9 +268,10 @@ def pdist(input: object, p: float = 2.0) -> Tensor:
 
     It is built from the pairs rather than from that matrix, so it forms
     `n * (n - 1) / 2` differences instead of `n * n` of them: the half that is
-    wanted, and not the half that would be discarded. For `p` 1 and 2 each
-    distance is the float nearest the exact one, and each entry of a row's
-    gradient the float nearest its sum over the pairs the row is in.
+    wanted, and not the half that would be discarded. For any order `norm`
+    takes, each distance is the float nearest the exact one, and each entry
+    of a row's gradient the float nearest its sum over the pairs the row is
+    in.
     """
 
     tensor = _require_float(_atleast_tensor(input), "pdist")
@@ -370,13 +279,7 @@ def pdist(input: object, p: float = 2.0) -> Tensor:
         raise ValueError(
             f"pdist takes a single matrix of rows, got {tensor.ndim()} dimensions"
         )
-    rows = int(tensor.shape[0])
-    pairs = _triu_indices(rows, rows, 1)
-    if _rounded_once(p):
-        return _PairDistances.apply(tensor, float(p), pairs)
-    left = _F.index_select(tensor, 0, _F.squeeze(_F.narrow(pairs, 0, 0, 1), 0))
-    right = _F.index_select(tensor, 0, _F.squeeze(_F.narrow(pairs, 0, 1, 1), 0))
-    return _F.norm(left - right, p, [-1])
+    return _F._pair_distances(tensor, p)
 
 
 def _histogram_specification(value: object, dims: int, name: str) -> list:

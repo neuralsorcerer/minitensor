@@ -440,7 +440,7 @@ pub(super) fn exact_bessel(x: f64, order: usize, scaled: bool, round: Quotient) 
     if !t.is_finite() || t == 0.0 || (!scaled && t > 1000.0) {
         return bessel_value::<false>(x, order, scaled).unwrap_or(f64::NAN);
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         if scaled && t >= FAR {
             let (parts, root) = asymptotic_wide(t, l);
             if order == 0 {
@@ -489,7 +489,7 @@ pub(super) fn exact_bessel_slope(
     };
     let factor = sign * g;
     let size = [(g.abs(), 0)];
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         if scaled && t >= FAR {
             let (parts, root) = asymptotic_wide(t, l);
             if order == 0 {

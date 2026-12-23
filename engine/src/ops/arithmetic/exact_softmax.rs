@@ -33,11 +33,12 @@
 
 use super::entropy::Shifted;
 use super::regression::in_range;
-use super::wide::{Wide, exp_wide, quotient, scaled_exp};
+use super::wide::{LIMBS, Wide, exp_wide, quotient, scaled_exp};
 use super::{Element, Output, Total, power_of_two, product_of, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu, ln_1p_pair,
 };
+use crate::ops::order::ranked;
 
 /// Below this difference from a slice's largest entry, its exponential is
 /// below 2^-865, and a pair holds it only to its last few bits.
@@ -46,9 +47,6 @@ const FAR: f64 = -600.0;
 /// Below this one, the exponential is below 2^-4297: a zero of either type
 /// times anything a gradient of float64s can be.
 const BEYOND: f64 = -2979.0;
-
-/// The limbs of each level of [`exact_slice`] past the first.
-const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// The power of two a value is kept at where it lies below float64's
 /// ordinary range: `2^1000` times itself.
@@ -679,7 +677,13 @@ fn value_slice<T: Element + Output, const FMA: bool>(
                 error: 0.0,
                 slack: 0.0,
             };
-            if let Some(value) = super::quotient_at::<T>(total, one, SCALE) {
+            // Every other term below `2^-1800`, their sum above nothing.
+            let value = if scaled.0 == 0.0 {
+                Some(T::narrow(-0.0))
+            } else {
+                super::quotient_at::<T>(total, one, SCALE)
+            };
+            if let Some(value) = value {
                 out[t] = value;
                 pending.retain(|&c| c != t);
             }
@@ -1166,18 +1170,23 @@ fn beneath<T: Output>(w: Pair, bound: f64, power: i32) -> Option<T> {
 
 /// The value of `T` nearest `total 2^power`, signed as its bound says: at
 /// `2^SCALE` times itself, where that brings it into float64's ordinary
-/// range, and a zero of its sign where that still leaves it below `2^-1100`.
+/// range, a zero of its sign where that still leaves it below `2^-100`, and
+/// an infinity of its sign where the total is past the largest float.
 pub(super) fn beneath_total<T: Output>(total: super::Carried, power: i32) -> Option<T> {
     let shift = power + SCALE;
     let (high, low) = two_sum(total.sum, total.error);
     let signed = high.abs() > 1.01 * total.slack + low.abs();
     // Where it lands: within float64's range at that scale, or so far below
-    // it that it is a zero.
+    // it that it is a zero, or eight powers of two past the largest float
+    // without it, against the seven the bound may take.
     let place = high.abs().log2() + f64::from(shift);
+    if signed && place > f64::from(SCALE + 1032) {
+        return Some(T::narrow(f64::INFINITY.copysign(high)));
+    }
     if !signed || high.abs() > 2f64.powi(900) || place > 900.0 {
         return None;
     }
-    if place < -1100.0 {
+    if place < -100.0 {
         return Some(T::narrow(0.0 * high));
     }
     let moved = super::Carried {
@@ -1433,7 +1442,9 @@ fn log_slice<T: Element + Output, const FMA: bool>(
         // Every share alike, `1 / k`: the gradient `(k g_c - G) / k` in whole
         // numbers -- the others' sum negated, for one.
         let k = shared as f64;
-        let negated: Vec<_> = halves(known.unwrap_or_else(exactly))
+        let negated: Vec<_> = known
+            .unwrap_or_else(exactly)
+            .pieces()
             .into_iter()
             .map(|(part, place)| ([-part, 1.0, 1.0, 1.0], place))
             .collect();
@@ -1733,7 +1744,8 @@ fn exact_log_slice(
         let [center, mut low, mut high] = parts;
         low.extend_from_slice(&center);
         high.extend_from_slice(&center);
-        let [center, low, high] = [center, low, high].map(|terms| halves(Total::of_scaled(&terms)));
+        let [center, low, high] =
+            [center, low, high].map(|terms| Total::of_scaled(&terms).pieces());
         let last = level == LIMBS.len();
         pending.retain(|&c| {
             let (own, reach) = match kept.binary_search(&c) {
@@ -1741,7 +1753,7 @@ fn exact_log_slice(
                 _ => term(d[c], level, -4296),
             };
             let [e_low, e_high, e_mid] =
-                [Some(-1.0), Some(1.0), None].map(|side| halves(widened(&own, side.zip(reach))));
+                [Some(-1.0), Some(1.0), None].map(|side| widened(&own, side.zip(reach)).pieces());
             // `(g_c S - e G) / S` at `S = R + e`, from `S`'s end and the
             // `e_c` that went into it, and the `e` of the corner.
             let corner = |s: &[(f64, i32)], taken: &[(f64, i32)], e: &[(f64, i32)]| {
@@ -1764,12 +1776,14 @@ fn exact_log_slice(
                         .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
                         .collect::<Vec<_>>(),
                 );
-                let mut numerator: Vec<_> = halves(divisor.clone())
+                let mut numerator: Vec<_> = divisor
+                    .pieces()
                     .into_iter()
                     .map(|(part, place)| ([part, g[c], 1.0, 1.0], place))
                     .collect();
                 numerator.extend(
-                    halves(times(e_total, total.clone()))
+                    times(e_total, total.clone())
+                        .pieces()
                         .into_iter()
                         .map(|(part, place)| ([-part, 1.0, 1.0, 1.0], place)),
                 );
@@ -1926,7 +1940,8 @@ fn dense_slopes<T: Element + Output>(
             } else if !shares(c) {
                 t[c].wide() == 0.0
             } else if let Ok(total) = &whole {
-                let mut terms: Vec<_> = halves(total.clone())
+                let mut terms: Vec<_> = total
+                    .pieces()
                     .into_iter()
                     .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
                     .collect();
@@ -2098,7 +2113,8 @@ fn dense_row<T: Element + Output, const FMA: bool>(
                 let k = shared as f64;
                 let whole =
                     Total::of_wide(targets.iter().copied()).unwrap_or_else(|_| unreachable!());
-                let mut base: Vec<_> = halves(whole)
+                let mut base: Vec<_> = whole
+                    .pieces()
                     .into_iter()
                     .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
                     .collect();
@@ -2583,7 +2599,8 @@ fn exact_dense_logits(
         let [center, mut low, mut high] = parts;
         low.extend_from_slice(&center);
         high.extend_from_slice(&center);
-        let [center, low, high] = [center, low, high].map(|terms| halves(Total::of_scaled(&terms)));
+        let [center, low, high] =
+            [center, low, high].map(|terms| Total::of_scaled(&terms).pieces());
         let last = level == LIMBS.len();
         pending.retain(|&c| {
             let (own, reach) = match kept.binary_search(&c) {
@@ -2591,7 +2608,7 @@ fn exact_dense_logits(
                 _ => term(d[c], level, -4296),
             };
             let [e_low, e_high, e_mid] =
-                [Some(-1.0), Some(1.0), None].map(|side| halves(widened(&own, side.zip(reach))));
+                [Some(-1.0), Some(1.0), None].map(|side| widened(&own, side.zip(reach)).pieces());
             // `(T e - t_c S) g / (count S)` at `S = R + e`, from `S`'s end and
             // the `e_c` that went into it, and the `e` of the corner.
             let corner = |s: &[(f64, i32)], taken: &[(f64, i32)], e: &[(f64, i32)]| {
@@ -2614,12 +2631,14 @@ fn exact_dense_logits(
                         .map(|&(part, place)| ([part, 1.0, 1.0, 1.0], place))
                         .collect::<Vec<_>>(),
                 );
-                let mut numerator: Vec<_> = halves(times(e_total, whole.clone()))
+                let mut numerator: Vec<_> = times(e_total, whole.clone())
+                    .pieces()
                     .into_iter()
                     .map(|(part, place)| ([part, g, 1.0, 1.0], place))
                     .collect();
                 numerator.extend(
-                    halves(divisor.clone())
+                    divisor
+                        .pieces()
                         .into_iter()
                         .map(|(part, place)| ([part, -targets[c], g, 1.0], place)),
                 );
@@ -2723,26 +2742,10 @@ fn push(terms: &mut Vec<([f64; 4], i32)>, value: &Wide, factor: f64, reach: i64)
     );
 }
 
-/// A total's value as exact floats and their powers of two: each limb's
-/// halves.
-pub(super) fn halves(total: Total) -> Vec<(f64, i32)> {
-    let (negative, limbs, least) = total.difference();
-    let sign = if negative { -1.0 } else { 1.0 };
-    let mut parts = Vec::new();
-    for (index, &limb) in limbs.iter().enumerate().filter(|&(_, &limb)| limb != 0) {
-        let place = least + 64 * index as i32;
-        parts.push((sign * (limb >> 32) as f64, place + 32));
-        parts.push((sign * (limb & 0xffff_ffff) as f64, place));
-    }
-    parts
-}
-
 /// Whether a total is below zero, or None where it is an exact zero.
 pub(super) fn sign(total: &Total) -> Option<bool> {
-    match total.negative.iter().rev().cmp(total.positive.iter().rev()) {
-        std::cmp::Ordering::Equal => None,
-        order => Some(order == std::cmp::Ordering::Greater),
-    }
+    let order = total.order();
+    order.is_ne().then(|| order.is_lt())
 }
 
 /// Whether a sum of scaled products is below zero, or None where it is an
@@ -2845,7 +2848,8 @@ fn exact_slice(
             [center, spread, weighted, wide, low, high].map(|terms| Total::of_scaled(&terms));
         let square = |total: &Total| times(total.clone(), total.clone());
         let (small, large, middle) = (square(&low), square(&high), square(&center));
-        let [center, spread, weighted, wide] = [center, spread, weighted, wide].map(halves);
+        let [center, spread, weighted, wide] =
+            [center, spread, weighted, wide].map(|total| total.pieces());
         let last = level == LIMBS.len();
         pending.retain(|&c| {
             // The entry's own exponential: the slice's, but where that is
@@ -2926,8 +2930,7 @@ fn exact_slice(
 /// exponentials of distinct numbers are independent over the rationals, so
 /// it is where `g_c - g_j`, summed over the entries of each value, is.
 fn vanishes(z: &dyn Fn(usize) -> f64, g: &[f64], kept: &[usize], c: usize) -> bool {
-    let mut order = kept.to_vec();
-    order.sort_by(|&a, &b| z(a).total_cmp(&z(b)));
+    let order = ranked(kept.to_vec(), &|a, b| z(a).total_cmp(&z(b)));
     order.chunk_by(|&a, &b| z(a) == z(b)).all(|group| {
         let terms: Vec<_> = group
             .iter()
@@ -2935,4 +2938,53 @@ fn vanishes(z: &dyn Fn(usize) -> f64, g: &[f64], kept: &[usize], c: usize) -> bo
             .collect();
         sign_of(&terms).is_none()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Carried;
+    use super::*;
+
+    #[test]
+    fn a_total_below_every_float_is_a_zero_of_its_sign() {
+        let at = |sum: f64, slack: f64, power: i32| {
+            let total = Carried {
+                sum,
+                error: 0.0,
+                slack,
+            };
+            beneath_total::<f64>(total, power).map(f64::to_bits)
+        };
+        let half = 2f64.powi(-1);
+        for power in [
+            -1074,
+            -1076,
+            -1100,
+            -1999,
+            -2050,
+            -2076,
+            -2100,
+            -4000,
+            -1 << 30,
+        ] {
+            for sign in [1.0, -1.0] {
+                let least = if power == -1074 {
+                    f64::from_bits(1)
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    at(sign, 1e-30, power),
+                    Some((sign * least).to_bits()),
+                    "2^{power}"
+                );
+            }
+            // Within its bound of zero, it has no sign to give.
+            assert_eq!(at(half, 1.0, power), None, "2^{power}");
+        }
+        for sign in [1.0, -1.0] {
+            let past = Some((sign * f64::INFINITY).to_bits());
+            assert_eq!(at(sign, 1e-30, 1 << 20), past);
+        }
+    }
 }

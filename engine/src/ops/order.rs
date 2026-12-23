@@ -17,6 +17,11 @@
 //!
 //! The tensor sort and `mode` both order data this way, so the two cannot
 //! disagree about where a NaN or a negative zero belongs.
+//!
+//! What only a comparison can order -- whole numbers, exact pairs, rows by
+//! their proportions -- is ranked by [`ranked`] instead.
+
+use std::cmp::Ordering;
 
 /// Whether sorting `entry_bytes` of packed entries is worth rayon's parallel
 /// sort rather than one core's.
@@ -30,6 +35,24 @@
 /// 32k. 512 KiB is both crossovers.
 pub(crate) fn sorts_in_parallel(entry_bytes: usize) -> bool {
     entry_bytes >= 512 << 10
+}
+
+/// `places` in the order `compare` gives them, those it calls equal as they
+/// stood: the one sort for what has no key to go by, as pairs of floats and
+/// entries told apart exactly have none.
+///
+/// The comparison is called through a pointer, so that one sort is built for
+/// every such order, where each comparison of its own type brings some 8 KB
+/// of one. The kernels sort this way where they fall back, and interpolation
+/// the samples whose keys are equal; what a tensor's elements are sorted by is
+/// a key.
+#[inline(never)]
+pub(crate) fn ranked(
+    mut places: Vec<usize>,
+    compare: &dyn Fn(usize, usize) -> Ordering,
+) -> Vec<usize> {
+    places.sort_by(|&a, &b| compare(a, b));
+    places
 }
 
 /// The order-preserving unsigned key of a float, as its own width.
@@ -198,6 +221,21 @@ mod tests {
         assert_eq!(float_key64(-0.0), float_key64(0.0));
         assert_eq!(float_key64(f64::NAN), u64::MAX);
         assert_eq!(float_key64(-f64::NAN), u64::MAX);
+    }
+
+    /// Equal places stay as they stood, at any length a sort treats apart.
+    #[test]
+    fn ranked_places_keep_the_order_of_equals() {
+        for count in [0usize, 1, 7, 33, 500] {
+            let value = |place: usize| (place * 7) % 5;
+            let places: Vec<usize> = (0..count).rev().collect();
+            let sorted = ranked(places, &|a, b| value(a).cmp(&value(b)));
+            assert_eq!(sorted.len(), count);
+            for pair in sorted.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                assert!((value(a), b) < (value(b), a), "{a} before {b}");
+            }
+        }
     }
 
     #[test]

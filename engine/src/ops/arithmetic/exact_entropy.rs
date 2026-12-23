@@ -29,7 +29,7 @@
 use super::divergence::{Quotient, rounding};
 use super::regression::{divided, in_range, rounded};
 use super::softmax::SCALE;
-use super::wide::{Wide, exp_wide, scaled_exp};
+use super::wide::{LIMBS, Wide, exp_wide, scaled_exp};
 use super::{Carried, Element, Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_pair,
@@ -601,7 +601,7 @@ impl Mass<'_> {
     }
 
     /// Row `r`'s whole mass `K`, times the scale, as products `a b 2^place`:
-    /// a row of scores' as the halves of their exact sum.
+    /// a row of scores' as the pieces of their exact sum.
     fn whole(&self, r: usize) -> Vec<(f64, f64, i32)> {
         match self {
             Self::Index(_, weights) => vec![(weights.get(r).copied().unwrap_or(1.0), 1.0, 0)],
@@ -612,16 +612,16 @@ impl Mass<'_> {
             Self::Dense(scores, classes, epsilon) => {
                 let row = &scores[r * classes..(r + 1) * classes];
                 let terms: Vec<_> = row.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
-                let halves = super::softmax::halves(Total::of_scaled(&terms));
+                let pieces = Total::of_scaled(&terms).pieces();
                 if *epsilon == 0.0 {
-                    return (halves.into_iter())
+                    return (pieces.into_iter())
                         .map(|(part, place)| (part, 1.0, place))
                         .collect();
                 }
                 // `C A = (C - C ε) T + C ε`, `T` the scores' sum.
                 let count = *classes as f64;
                 let (high, low) = spread(count, *epsilon);
-                let mut whole: Vec<_> = (halves.into_iter())
+                let mut whole: Vec<_> = (pieces.into_iter())
                     .flat_map(|(part, place)| {
                         [count, -high, -low].map(|factor| (factor, part, place))
                     })
@@ -1430,13 +1430,13 @@ fn logs_at(d: &[(f64, f64)], top: Option<usize>, level: usize, l: usize, last: b
     ]
 }
 
-/// `terms` folded, once they pass `limit`, into the halves of their total.
+/// `terms` folded, once they pass `limit`, into the pieces of their total.
 fn fold(terms: &mut Vec<([f64; 4], i32)>, limit: usize) {
     if terms.len() > limit {
         let total = Total::of_scaled(terms);
         terms.clear();
-        let halves = super::softmax::halves(total).into_iter();
-        terms.extend(halves.map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)));
+        let pieces = total.pieces().into_iter();
+        terms.extend(pieces.map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)));
     }
 }
 
@@ -1546,7 +1546,7 @@ impl<'a> Scored<'a> {
         let spread = spread(classes, epsilon);
         let terms: Vec<_> = scores.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
         let mut whole = Vec::new();
-        for (part, place) in super::softmax::halves(Total::of_scaled(&terms)) {
+        for (part, place) in Total::of_scaled(&terms).pieces() {
             // A whole number of at most 32 bits at a place no lower than the
             // scores' least, which a float holds.
             let part = super::softmax::scaled(part, place);
@@ -2200,9 +2200,6 @@ fn term((high, low): (f64, f64), level: usize) -> (Wide, Option<i64>) {
 fn exp_pair_any(x: Pair) -> Pair {
     crate::ops::arithmetic::extended::exp_pair_any_cpu(x)
 }
-
-/// The limbs of each level of [`exact_row`] past the first.
-pub(super) const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// The slopes of a row's classes `pending` in whole numbers: at each level,
 /// its exponentials ([`term`]) with what each may lack taken off and put on,

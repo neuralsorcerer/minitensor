@@ -355,8 +355,8 @@ pub fn movedim(tensor: &Tensor, source: &[isize], destination: &[isize]) -> Resu
     }
 
     let mut src_seen = vec![false; ndim];
-    let mut dst_seen = vec![false; ndim];
-    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(source.len());
+    // The axis moved to each place, where one is.
+    let mut moved: Vec<Option<usize>> = vec![None; ndim];
 
     for (&s, &d) in source.iter().zip(destination.iter()) {
         let s = normalize_dim_named(s, ndim, "movedim: source")?;
@@ -367,23 +367,21 @@ pub fn movedim(tensor: &Tensor, source: &[isize], destination: &[isize]) -> Resu
         }
         src_seen[s] = true;
         let d = normalize_dim_named(d, ndim, "movedim: destination")?;
-        if dst_seen[d] {
+        if moved[d].is_some() {
             return Err(MinitensorError::invalid_operation(
                 "movedim: duplicate dimensions in destination".to_string(),
             ));
         }
-        dst_seen[d] = true;
-        pairs.push((d, s));
+        moved[d] = Some(s);
     }
 
-    // Build permutation order
-    let mut order: Vec<usize> = (0..ndim).filter(|&i| !src_seen[i]).collect();
-    pairs.sort_by_key(|&(d, _)| d);
-    for (d, s) in pairs {
-        order.insert(d, s);
-    }
-    let order_isize: Vec<isize> = order.into_iter().map(|v| v as isize).collect();
-    permute(tensor, order_isize)
+    // The others fill the places left, in the order they had.
+    let mut rest = (0..ndim).filter(|&axis| !src_seen[axis]);
+    let order = (moved.into_iter())
+        .filter_map(|axis| axis.or_else(|| rest.next()))
+        .map(|axis| axis as isize)
+        .collect();
+    permute(tensor, order)
 }
 
 /// Concatenate tensors along a specified dimension

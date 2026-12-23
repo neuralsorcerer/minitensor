@@ -39,13 +39,16 @@
 //! but for `B`, so that its exact zeros come out as such.
 
 use super::divergence::fold;
-use super::entropy::{BEYOND, FAR, LIMBS, Rounding, Wides, chained, pair_rest, scan};
+use super::entropy::{BEYOND, FAR, Rounding, Wides, chained, pair_rest, scan};
 use super::regression::in_range;
-use super::softmax::{halves, log1p_wide_any, sign};
-use super::wide::{Bracket, Span, Wide, bracketed, exp_neg, exp_wide, scaled_exp, widen, zero};
+use super::softmax::{log1p_wide_any, sign};
+use super::wide::{
+    Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, scaled_exp, widen, zero,
+};
 use super::{Carried, Total};
 use crate::ops::activation::ShiftedExp;
 use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, ln_1p_pair};
+use crate::ops::order::ranked;
 
 /// What [`focal_values`] gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1135,7 +1138,7 @@ struct Grouped {
 /// The exact sum of floats, as halves.
 fn sum_of(values: impl Iterator<Item = f64>) -> Vec<(f64, i32)> {
     let terms: Vec<_> = values.map(|value| ([value, 1.0, 1.0, 1.0], 0)).collect();
-    halves(Total::of_scaled(&terms))
+    Total::of_scaled(&terms).pieces()
 }
 
 /// A row read into `s`, in its groups; a target that is not finite, which
@@ -1150,8 +1153,7 @@ fn grouped(row: &Row<'_>, s: &Scratch) -> Grouped {
         (high, _) if high <= f64::MIN => (f64::MIN, row.z.at(c)),
         (high, low) => (high + 0.0, low + 0.0),
     };
-    let mut order: Vec<usize> = (0..n).filter(|&c| !absent(c)).collect();
-    order.sort_by(|&a, &b| {
+    let order = ranked((0..n).filter(|&c| !absent(c)).collect(), &|a, b| {
         let (a, b) = (key(a), key(b));
         b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1))
     });
@@ -1169,7 +1171,7 @@ fn grouped(row: &Row<'_>, s: &Scratch) -> Grouped {
             key: key(members[0]),
             count: members.len(),
             sign: sign(&total),
-            total: halves(total),
+            total: total.pieces(),
         });
     }
     Grouped {
@@ -1192,7 +1194,7 @@ fn difference(sum: &[(f64, i32)], k: f64, t: f64) -> Option<Vec<(f64, i32)>> {
         .collect();
     terms.push(([-k, t, 1.0, 1.0], 0));
     let total = Total::of_scaled(&terms);
-    sign(&total).map(|_| halves(total))
+    sign(&total).map(|_| total.pieces())
 }
 
 /// A group's quantities at a level: `A`, `B`, `p` and `1 - p`.

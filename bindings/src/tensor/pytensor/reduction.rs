@@ -610,25 +610,3 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 }
-
-/// Interpret the `p` argument of `norm`.
-///
-/// Accepts a number, or the string `"fro"`. Frobenius is the 2-norm of the
-/// flattened tensor, so it is the same computation — it is accepted because
-/// that is the name the matrix case goes by and callers reach for it.
-pub(crate) fn parse_norm_order(p: Option<&Bound<PyAny>>) -> PyResult<f64> {
-    let Some(value) = p else {
-        return Ok(2.0);
-    };
-    if let Ok(name) = value.extract::<String>() {
-        return match name.as_str() {
-            "fro" => Ok(2.0),
-            other => Err(PyValueError::new_err(format!(
-                "unsupported norm order '{other}'; expected a number or 'fro'"
-            ))),
-        };
-    }
-    value
-        .extract::<f64>()
-        .map_err(|_| PyTypeError::new_err("norm order p must be a number or 'fro'"))
-}

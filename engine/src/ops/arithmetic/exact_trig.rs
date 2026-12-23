@@ -130,12 +130,12 @@ fn reduced_wide(m: f64, l: usize) -> ((Wide, bool), u64) {
 /// itself: its five leading halves of limbs that are not zero, within
 /// 2^-128 of it, added from the smallest up.
 pub(crate) fn pair_of(wide: &Wide, negative: bool) -> Pair {
-    let mut parts: Vec<_> = (wide.parts(1.0, 0))
+    let leading: Vec<_> = (wide.parts(1.0, 0).rev())
         .filter(|&(part, _)| part != 0.0)
+        .take(5)
         .collect();
-    parts.sort_unstable_by_key(|&(_, place)| place);
     let mut sum = Pair(0.0, 0.0);
-    for &(part, place) in parts.iter().rev().take(5).rev() {
+    for &(part, place) in leading.iter().rev() {
         sum = sum.add(Pair(part * power_of_two(place), 0.0));
     }
     if negative { sum.neg() } else { sum }
@@ -395,7 +395,7 @@ pub(super) fn sinc_value<const FMA: bool>(x: f64) -> Option<f64> {
 pub(super) fn exact_sinc(x: f64, round: Quotient) -> f64 {
     let m = x.abs();
     let f = folded_for_sin(reduced_mod_two(m));
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let pi = pi_wide(l + 1);
         if m <= 0.5 {
             let u = pi.times(&Wide::of(m), l + 1);
@@ -490,7 +490,7 @@ pub(super) fn exact_sinc_slope(x: f64, g: f64, round: Quotient) -> f64 {
     let sign = if x < 0.0 { -g } else { g };
     let r = reduced_mod_two(m);
     let f = folded_for_sin(r);
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let pi = pi_wide(l + 1);
         let u = pi.times(&Wide::of(m), l + 1);
         if m * std::f64::consts::PI < 0.5 {
@@ -1147,7 +1147,7 @@ fn signs(angle: Angle) -> (f64, f64) {
 #[cold]
 #[inline(never)]
 fn exact_turned(u: f64, w: f64, angle: Angle, round: Quotient) -> f64 {
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let ((sin, sin_negative), (cos, cos_negative)) = turn_wide(angle, l);
         let signed = |factor: f64, negative: bool| if negative { -factor } else { factor };
         put(&cos, &[(signed(u, cos_negative), 0)], &[(u.abs(), 0)]);

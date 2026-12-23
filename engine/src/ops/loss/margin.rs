@@ -19,15 +19,16 @@
 
 use std::sync::Arc;
 
-use super::regression_impl::manual_backward_needed;
 use crate::ops::arithmetic::exact_sum::{Poisson, poisson_losses, poisson_slopes};
 use crate::{
-    autograd::{CosineSimilarityBackward, NoGradGuard, with_grad_fn},
+    autograd::{CosineSimilarityBackward, NoGradGuard, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
         activation::relu,
         arithmetic::{add, sub},
+        floats::{Floats, float_tensor, nearest_for},
         loss::{check_finite_parameter, invalid_reduction, reduce_loss},
+        norm_order::{Extreme, Order},
         reduction::norm,
         util::create_scalar_tensor,
     },
@@ -291,7 +292,7 @@ fn margin_values(operands: &[&Tensor], loss: Margin, divisor: Option<f64>) -> Re
     use crate::ops::arithmetic::exact_sum::{hinge_losses, ranking_losses, soft_margin_losses};
     let like = operands[0];
     let values = (operands.iter())
-        .map(|operand| wide_values(operand))
+        .map(|operand| Floats::of(operand).map(Floats::all))
         .collect::<Result<Vec<_>>>()?;
     let (dtype, device) = (like.dtype(), like.device());
     let data = match (loss, dtype == DataType::Float32) {
@@ -348,38 +349,13 @@ fn piecewise_slopes(
     (p, t): (Vec<f64>, Vec<f64>),
 ) -> Result<Tensor> {
     // The pieces are values of the operands' dtype, which takes them exactly.
-    let piece = |values: Vec<f64>| in_dtype(values, like.shape().clone(), like);
+    let kind = (like.dtype(), like.device());
+    let piece = |values: Vec<f64>| float_tensor(values, like.shape().clone(), kind);
     let pieces = (&piece(p)?, &piece(t)?);
     let flowing = grad_output.astype(like.dtype())?;
     let [grad, _] =
         super::regression_impl::regression_gradients(pieces, &flowing, slope, mean, [true, false])?;
     grad.ok_or_else(|| MinitensorError::internal_error("a margin loss's gradient"))
-}
-
-/// `values`, float64s that the dtype of `like` holds exactly, as a tensor of
-/// that dtype, on its device, of `shape`.
-#[inline(never)]
-fn in_dtype(values: Vec<f64>, shape: Shape, like: &Tensor) -> Result<Tensor> {
-    let device = like.device();
-    let data = Arc::new(TensorData::from_vec_f64(values, device));
-    Tensor::new(data, shape, DataType::Float64, device, false).astype(like.dtype())
-}
-
-/// The values of three contiguous operands in float64.
-#[inline(never)]
-fn wide_rows([a, b, c]: &[Tensor; 3]) -> Result<[Vec<f64>; 3]> {
-    Ok([wide_values(a)?, wide_values(b)?, wide_values(c)?])
-}
-
-/// `tensor`'s values in float64.
-fn wide_values(tensor: &Tensor) -> Result<Vec<f64>> {
-    let missing = || MinitensorError::internal_error("a margin loss: a float operand");
-    Ok(match tensor.dtype() {
-        DataType::Float32 => (tensor.data().as_f32_slice().ok_or_else(missing)?.iter())
-            .map(|&v| f64::from(v))
-            .collect(),
-        _ => tensor.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
-    })
 }
 
 /// The gradient of [`hinge_embedding_loss`] in its input: the incoming
@@ -401,10 +377,13 @@ impl crate::autograd::GradientFunction for HingeBackward {
         grad_output: &Tensor,
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
         use crate::ops::arithmetic::exact_sum::Slope;
-        let (x, y) = (wide_values(&self.input)?, wide_values(&self.target)?);
+        let (x, y) = (
+            Floats::of(&self.input)?.all(),
+            Floats::of(&self.target)?.all(),
+        );
         let margin = self.margin;
         // The sign of `p - t` is the slope: one, minus one or nothing.
-        let p = (x.iter().zip(&y))
+        let p = (x.iter().zip(&*y))
             .map(|(&x, &y)| {
                 if y == 1.0 {
                     1.0
@@ -446,9 +425,12 @@ impl crate::autograd::GradientFunction for RankingBackward {
         grad_output: &Tensor,
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
         use crate::ops::arithmetic::exact_sum::{Slope, ranking_active};
-        let a = wide_values(&self.operands[0])?;
-        let b = wide_values(&self.operands[1])?;
-        let y = wide_values(&self.operands[2])?;
+        let [a, b, y] = &self.operands;
+        let (a, b, y) = (
+            Floats::of(a)?.all().into_owned(),
+            Floats::of(b)?.all().into_owned(),
+            Floats::of(y)?.all().into_owned(),
+        );
         let active: Vec<bool> = (0..a.len())
             .map(|i| ranking_active(a[i], b[i], y[i], self.margin))
             .collect();
@@ -609,10 +591,10 @@ pub fn triplet_margin_loss(
     }
 
     use crate::ops::arithmetic::exact_sum::{Measure, Triplet};
-    let measure = match p {
-        1.0 => Some(Measure::Taxicab),
-        2.0 => Some(Measure::Euclidean),
-        f64::INFINITY => Some(Measure::Largest),
+    let measure = match Order::of(p)? {
+        Order::Taxicab => Some(Measure::Taxicab),
+        Order::Euclidean => Some(Measure::Euclidean),
+        Order::Extreme(Extreme::Largest) => Some(Measure::Largest),
         _ => None,
     };
     if let Some(measure) = measure {
@@ -631,25 +613,27 @@ pub fn triplet_margin_loss(
         let count = divisor_of(reduction, rows)?.map(|divisor| divisor as u64);
         let needs_grad = manual_backward_needed(&[anchor, positive, negative]);
         let [a, b, c] = [anchor, positive, negative];
-        let operands = [a.contiguous()?, b.contiguous()?, c.contiguous()?];
-        let [x, y, z] = &wide_rows(&operands)?;
+        let [a, b, c] = [a.contiguous()?, b.contiguous()?, c.contiguous()?];
         let losses = crate::ops::arithmetic::exact_sum::triplet_losses(
             triplet,
-            [x, y, z],
+            [
+                &Floats::of(&a)?.all(),
+                &Floats::of(&b)?.all(),
+                &Floats::of(&c)?.all(),
+            ],
             (rows, width),
             count,
-            nearest_of(anchor.dtype()),
+            nearest_for(anchor.dtype()),
         );
         let shape = if count.is_some() {
             Shape::scalar()
         } else {
             Shape::new(terms)
         };
-        let loss = in_dtype(losses, shape, anchor)?;
+        let loss = float_tensor(losses, shape, (anchor.dtype(), anchor.device()))?;
         if !needs_grad {
             return Ok(loss);
         }
-        let [a, b, c] = operands;
         let grad_fn = Arc::new(TripletBackward {
             operands: [a.detach(), b.detach(), c.detach()],
             triplet,
@@ -679,16 +663,6 @@ pub fn triplet_margin_loss(
     reduce_loss(relu(&gap)?, reduction)
 }
 
-/// How a value is rounded to `dtype`, float32 or float64.
-fn nearest_of(dtype: DataType) -> crate::ops::arithmetic::exact_sum::Nearest {
-    use crate::ops::arithmetic::exact_sum::Nearest;
-    if dtype == DataType::Float32 {
-        Nearest::of::<f32>()
-    } else {
-        Nearest::of::<f64>()
-    }
-}
-
 /// The gradients of [`triplet_margin_loss`] for the 1-, 2- and
 /// largest-difference distances: where a term is above zero exactly, the
 /// incoming gradient over the divisor times each distance's slope in each
@@ -713,21 +687,25 @@ impl crate::autograd::GradientFunction for TripletBackward {
         &self,
         grad_output: &Tensor,
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
-        let like = &self.operands[0];
-        let [x, y, z] = &wide_rows(&self.operands)?;
-        let grad = wide_values(&grad_output.contiguous()?)?;
+        let [a, b, c] = &self.operands;
+        let grad = grad_output.astype(a.dtype())?.contiguous()?;
         let slopes = crate::ops::arithmetic::exact_sum::triplet_slopes(
             self.triplet,
-            [x, y, z],
+            [
+                &Floats::of(a)?.all(),
+                &Floats::of(b)?.all(),
+                &Floats::of(c)?.all(),
+            ],
             self.layout,
-            (&grad, self.count.unwrap_or(1)),
+            (&Floats::of(&grad)?.all(), self.count.unwrap_or(1)),
             self.input_requires_grad,
-            nearest_of(like.dtype()),
+            nearest_for(a.dtype()),
         );
         let mut gradients = rustc_hash::FxHashMap::default();
         for (index, slopes) in slopes.into_iter().enumerate() {
             if self.input_requires_grad[index] {
-                let grad = in_dtype(slopes, like.shape().clone(), like)?;
+                let like = (a.dtype(), a.device());
+                let grad = float_tensor(slopes, a.shape().clone(), like)?;
                 crate::autograd::accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
             }
         }
@@ -785,14 +763,11 @@ impl crate::autograd::GradientFunction for SoftMarginBackward {
         grad_output: &Tensor,
     ) -> Result<rustc_hash::FxHashMap<crate::autograd::TensorId, Tensor>> {
         use crate::ops::arithmetic::exact_sum::soft_margin_slopes;
-        let (x, y) = (
-            wide_values(&self.operands[0])?,
-            wide_values(&self.operands[1])?,
-        );
-        let upstream = wide_values(&grad_output.contiguous()?)?;
-        let count = self.divisor.unwrap_or(1.0);
-        let like = &self.operands[0];
+        let [like, target] = &self.operands;
         let (dtype, device) = (like.dtype(), like.device());
+        let (x, y) = (Floats::of(like)?.all(), Floats::of(target)?.all());
+        let grad = grad_output.astype(dtype)?.contiguous()?;
+        let (upstream, count) = (Floats::of(&grad)?.all(), self.divisor.unwrap_or(1.0));
         let mut gradients = rustc_hash::FxHashMap::default();
         for (index, of_target) in [(0, false), (1, true)] {
             if !self.input_requires_grad[index] {

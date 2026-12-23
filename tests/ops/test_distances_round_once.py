@@ -170,7 +170,7 @@ def test_the_ends_of_the_range():
     assert got.item() == _exact(values, others, 2, "float64")
 
 
-def test_specials_empty_rows_and_other_p():
+def test_specials_and_empty_rows():
     nan = mt.tensor([math.nan, 1.0], dtype="float64")
     one = mt.tensor([1.0, 1.0], dtype="float64")
     assert math.isnan(mt.dist(nan, one).item())
@@ -179,10 +179,6 @@ def test_specials_empty_rows_and_other_p():
     empty = mt.Tensor(np.zeros((3, 0)), dtype="float64")
     assert mt.pairwise_distance(empty, empty, eps=0.0).tolist() == [0.0, 0.0, 0.0]
     assert mt.cdist(empty, empty).tolist() == [[0.0] * 3] * 3
-    # Other orders still take the norm of the difference.
-    x = mt.tensor([1.0, -2.0], dtype="float64")
-    assert math.isclose(mt.dist(x, -x, 3).item(), (2**3 + 4**3) ** (1 / 3))
-    assert mt.dist(x, -x, math.inf).item() == 4.0
 
 
 @pytest.mark.parametrize("p", [1, 2])

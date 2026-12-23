@@ -20,10 +20,10 @@
 //! where the bound does not settle a value it is taken in whole numbers.
 
 use super::divergence::{
-    Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
+    FARTHEST, Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
 };
 use super::regression::{divided, in_range, rounded};
-use super::wide::{Wide, exp_neg, log1p_wide, quotient, settled};
+use super::wide::{Wide, exp_neg, exp_wide, log1p_wide, quotient, settled};
 use super::{Carried, Output, Total, product_error, two_sum};
 use crate::ops::arithmetic::extended::{Pair, exp_pair, ln_1p_pair};
 use std::mem::MaybeUninit;
@@ -59,7 +59,7 @@ pub(crate) fn hinge_losses<T: Output>(
             }
             fold(&mut parts);
         }
-        settled_total(&parts, (&[], &[]), &|_, _, _| {}, divisor, quotient)
+        settled_total(&parts, (&[], &[]), &|_, _| {}, divisor, quotient)
     };
     settled_losses(x.len(), &one_by_one(term), &exact, divisor)
 }
@@ -116,7 +116,7 @@ pub(crate) fn ranking_losses<T: Output>(
             }
             fold(&mut parts);
         }
-        settled_total(&parts, (&[], &[]), &|_, _, _| {}, divisor, quotient)
+        settled_total(&parts, (&[], &[]), &|_, _| {}, divisor, quotient)
     };
     settled_losses(x1.len(), &one_by_one(term), &exact, divisor)
 }
@@ -306,20 +306,22 @@ fn soft_term(x: f64, y: f64, plain: bool, fma: bool) -> Term {
     Term::Carried(linear.merge(tail))
 }
 
-/// `e^-|y x|` to `l` limbs, for a product from zero to 2980 in size.
+/// `e^-|y x|` to `l` limbs, that of [`FARTHEST`] for a product past it.
 fn soft_decay(x: f64, y: f64, l: usize) -> Wide {
     let (x, y) = (x.abs(), y.abs());
     if x == 0.0 || y == 0.0 {
         return Wide::of(1.0);
+    }
+    if x * y > FARTHEST {
+        return exp_wide((FARTHEST, 0.0), l);
     }
     exp_neg(&Wide::of(y).times(&Wide::of(x), l + 1), x * y, l)
 }
 
 /// [`soft_margin_losses`]'s total of `pairs` over `divisor` in whole numbers
 /// (see [`settled_total`]): `-s` exactly where it is positive, and
-/// `log1p(e^-|s|)` to as many limbs as it takes; past `|s| = 2980` a
-/// positive amount below 2^-4298. A term an infinite operand makes zero is
-/// nothing.
+/// `log1p(e^-|s|)` to as many limbs as it takes, an `|s|` past [`FARTHEST`]
+/// at it. A term an infinite operand makes zero is nothing.
 #[cold]
 #[inline(never)]
 fn exact_soft_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
@@ -333,15 +335,8 @@ fn exact_soft_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> 
             fold(&mut exact);
         }
     }
-    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         for &&(x, y) in &finite {
-            if (x * y).abs() > 2980.0 {
-                // Between zero and 2^-4298: its middle, and all of it as
-                // what it may lack.
-                let tiny = Wide::cut(vec![1], -4299, 1);
-                put(&tiny, &[(1.0, 0)], &[(1.0, -reach)]);
-                continue;
-            }
             put(
                 &log1p_wide(&soft_decay(x, y, l), l),
                 &[(1.0, 0)],

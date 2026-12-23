@@ -782,7 +782,7 @@ pub(super) fn exact_gamma(x: f64, g: f64, which: Gamma, round: Quotient) -> f64 
             Gamma::Trigamma => digamma_slope::<false>(x, g).unwrap_or(f64::NAN),
         };
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| put_gamma(x, which, g, l, put);
+    let wides = |l: usize, put: &mut Put<'_>| put_gamma(x, which, g, l, put);
     settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 
@@ -1098,7 +1098,7 @@ pub(super) fn exact_polygamma(order: u32, x: f64, g: f64, round: Quotient) -> f6
     if let Some(special) = polygamma_special(order, x) {
         return g * special;
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| put_polygamma(order, x, g, l, put);
+    let wides = |l: usize, put: &mut Put<'_>| put_polygamma(order, x, g, l, put);
     settled_total(&[], (&[], &[]), &wides, 1.0, round)
 }
 

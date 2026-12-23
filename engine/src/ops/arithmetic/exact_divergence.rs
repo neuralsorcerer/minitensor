@@ -30,7 +30,7 @@
 //! is taken in whole numbers, the logarithm to as many limbs as it takes.
 
 use super::regression::{divided, in_range, rounded};
-use super::wide::{Wide, log_2_wide, log1p_wide};
+use super::wide::{LIMBS, Wide, log_2_wide, log1p_wide};
 use super::{Carried, Element, Exact, Output, Total, power_of_two, product_error, two_sum};
 use crate::ops::arithmetic::extended::{LN_2, Pair, ln_1p_pair};
 use std::mem::MaybeUninit;
@@ -221,7 +221,7 @@ fn slope_near_zero(t: f64, p: f64, fma: bool) -> Pair {
 fn exact_target_slope(operands: (f64, f64), g: f64, count: f64, quotient: Quotient) -> f64 {
     let (sign, k, n, s) = log_parts(operands);
     let k = f64::from(k);
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let u = Wide::of(n as f64).over(s, l);
         put(&log1p_wide(&u, l), &[(sign * g, 0)], &[(g.abs(), 0)]);
     };
@@ -249,9 +249,6 @@ fn log_parts((t, p): (f64, f64)) -> (f64, i32, u64, u64) {
         (sign, eb - es - 1, 2 * b - s, s)
     }
 }
-
-/// The limbs [`settled_total`] takes its parts to, level by level.
-const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
 
 /// `kl_div`'s loss for targets `t` and predictions `p`, neither negative:
 /// each term `t log(t / p)`, or with a divisor their total over it -- one for
@@ -638,7 +635,7 @@ fn exact_losses(pairs: &[(f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
             terms.push((sign * t, t, n, s));
         }
     }
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         for &(signed, t, n, s) in &terms {
             let u = Wide::of(n as f64).over(s, l);
             put(&log1p_wide(&u, l), &[(signed, 0)], &[(t, 0)]);
@@ -655,13 +652,13 @@ pub(super) fn whole(x: f64) -> (u64, i32) {
     (exact.magnitude << shift, exact.exponent - shift as i32)
 }
 
-/// `terms` folded, once they pass 2^16, into the halves of their total.
+/// `terms` folded, once they pass 2^16, into the pieces of their total.
 pub(super) fn fold(terms: &mut Vec<([f64; 4], i32)>) {
     if terms.len() > 1 << 16 {
-        let halves = super::softmax::halves(Total::of_scaled(terms));
+        let pieces = Total::of_scaled(terms).pieces();
         terms.clear();
         terms.extend(
-            halves
+            pieces
                 .into_iter()
                 .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)),
         );
@@ -678,23 +675,31 @@ pub(super) type Products = [([f64; 4], i32)];
 /// measured.
 pub(super) type Put<'a> = dyn FnMut(&Wide, &[(f64, i32)], &[(f64, i32)]) + 'a;
 
+/// How far below one an exponential among a total's parts is taken: past
+/// this `y`, `e^-y` stands at `e^-FARTHEST`, below 2^-23636. A sum of
+/// products of four floats is on a halfway point or further from one than
+/// that, so that either exponential leaves it on the same side.
+pub(super) const FARTHEST: f64 = 16_384.0;
+
 /// The total `exact + c log 2 + Σ f W` over `divisor`, rounded by
 /// `quotient`, in whole numbers: `exact` a sum of exact products, `c` the
 /// sum of `multiple`'s and `size` that of its terms' sizes, and the `W`
-/// positive numbers `wides(l, reach, put)` hands to `put` taken to `l`
-/// limbs, within some 2^-(64 l - 88) of themselves, each with its factors
-/// `f` and their sizes.
+/// positive numbers `wides(l, put)` hands to `put` taken to `l` limbs,
+/// within some 2^-(64 l - 88) of themselves, each with its factors `f` and
+/// their sizes. A part that is a float belongs in `exact`: as one of the
+/// `W` it hides, by what it may lack, another too small for the last level.
 ///
 /// At each level the total is taken at both ends of what the `W` and
-/// `log 2` may lack, 2^`reach` of each in size, and settled where the ends
-/// round alike; past the last level, which no input has needed, it is the
-/// value at the `W` themselves. Gathered as one multiple, `log 2` cancels
-/// exactly where whole multiples of it do, so that such a total is an exact
-/// `+0`.
+/// `log 2` may lack, 2^-(64 l - 96) of each in size, and settled where the
+/// ends round alike; past the last level, some four thousand bits, it is
+/// taken to lie on the halfway point between the two they round to
+/// ([`midpoint`]).
+/// Gathered as one multiple, `log 2` cancels exactly where whole multiples of
+/// it do, so that such a total is an exact `+0`.
 pub(super) fn settled_total(
     exact: &Products,
     pieces: (&Products, &Products),
-    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    wides: &dyn Fn(usize, &mut Put<'_>),
     divisor: f64,
     quotient: Quotient,
 ) -> f64 {
@@ -702,12 +707,23 @@ pub(super) fn settled_total(
     settled_ratio(exact, pieces, wides, &divisor, quotient)
 }
 
+/// How a total between two values may be settled other than by more limbs:
+/// from the two, and whether no level is left.
+pub(super) type Decide<'a> = dyn Fn((f64, f64), bool) -> Option<f64> + 'a;
+
+#[cfg(test)]
+thread_local! {
+    /// How many totals this thread has taken level by level: a kernel's
+    /// bounds are to leave few of its answers to that.
+    pub(super) static LEVELLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`settled_total`] over a divisor that is itself a sum of exact products,
 /// which is not zero.
 pub(super) fn settled_ratio(
     exact: &Products,
     pieces: (&Products, &Products),
-    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    wides: &dyn Fn(usize, &mut Put<'_>),
     divisor: &Products,
     quotient: Quotient,
 ) -> f64 {
@@ -717,18 +733,21 @@ pub(super) fn settled_ratio(
 /// [`settled_ratio`], where at a level past the first whose ends round apart
 /// -- a total on the halfway point between two values, or near it -- `decide`
 /// may settle it by other means from the values the ends round to, `low` and
-/// `high`, asked once for each two it meets: the value it gives, or the next
-/// level where it gives none.
+/// `high`, asked once for each two it meets, and at the last level, which it
+/// is told of, again: the value it gives, or the next level where it gives
+/// none.
 pub(super) fn settled_ratio_or(
     exact: &Products,
     (multiple, size): (&Products, &Products),
-    wides: &dyn Fn(usize, i32, &mut Put<'_>),
+    wides: &dyn Fn(usize, &mut Put<'_>),
     divisor: &Products,
     quotient: Quotient,
-    decide: &dyn Fn(f64, f64) -> Option<f64>,
+    decide: &Decide<'_>,
 ) -> f64 {
-    let halves = |terms: &Products| super::softmax::halves(Total::of_scaled(terms));
-    let (exact, multiple, size) = (halves(exact), halves(multiple), halves(size));
+    #[cfg(test)]
+    LEVELLED.with(|taken| taken.set(taken.get() + 1));
+    let pieces = |terms: &Products| Total::of_scaled(terms).pieces();
+    let (exact, multiple, size) = (pieces(exact), pieces(multiple), pieces(size));
     let divisor = Total::of_scaled(divisor);
     let mut asked = None;
     for (level, &l) in LIMBS.iter().enumerate() {
@@ -751,8 +770,8 @@ pub(super) fn settled_ratio_or(
             fold(&mut spread);
         };
         put(&log_2_wide(l), &multiple, &size);
-        wides(l, reach, &mut put);
-        let (middle, spread) = (halves(&middle), halves(&spread));
+        wides(l, &mut put);
+        let (middle, spread) = (pieces(&middle), pieces(&spread));
         let end = |side: f64| {
             let parts: Vec<_> = (middle.iter().map(|&(part, place)| (part, place)))
                 .chain(spread.iter().map(|&(part, place)| (side * part, place)))
@@ -764,17 +783,41 @@ pub(super) fn settled_ratio_or(
         if low.to_bits() == high.to_bits() {
             return low;
         }
-        if level > 0 && asked != Some((low.to_bits(), high.to_bits())) {
+        let last = level + 1 == LIMBS.len();
+        if level > 0 && (last || asked != Some((low.to_bits(), high.to_bits()))) {
             asked = Some((low.to_bits(), high.to_bits()));
-            if let Some(value) = decide(low, high) {
+            if let Some(value) = decide((low, high), last) {
                 return value;
             }
         }
-        if level + 1 == LIMBS.len() {
-            return end(0.0);
+        if last {
+            return midpoint((low, high), quotient).map_or_else(|| end(0.0), |(_, value)| value);
         }
     }
     unreachable!("the last level returns")
+}
+
+/// The point halfway between two values of the dtype `round` rounds to that
+/// have none between them, `low` below `high`: two floats whose sum it is, and
+/// the value it rounds to, the even one of the two. An infinite value stands
+/// where the next power of two past the other would, which is where the dtype
+/// begins to round to it; the two zeros meet at `+0`. Nothing for values
+/// further apart.
+pub(super) fn midpoint((low, high): (f64, f64), round: Quotient) -> Option<([(f64, i32); 2], f64)> {
+    // Half of each, an infinite one's the power of two at or below the other,
+    // which is the largest float where they are neighbours.
+    let half = |end: f64, other: f64| {
+        if end.is_finite() {
+            return (end, -1);
+        }
+        let top = |other: Exact| other.exponent + 63 - other.magnitude.leading_zeros() as i32;
+        (1f64.copysign(end), Exact::float(other).map_or(0, top))
+    };
+    let ends = [half(low, high), half(high, low)];
+    let sum = ends.map(|(end, at)| ([end, 1.0, 1.0, 1.0], at));
+    let value = round(Total::of_scaled(&sum), Total::of_scaled(&[([1.0; 4], 0)]));
+    let either = [low, high].map(f64::to_bits).contains(&value.to_bits());
+    either.then_some((ends, value))
 }
 
 #[cfg(test)]

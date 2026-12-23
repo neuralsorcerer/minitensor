@@ -36,7 +36,8 @@ use super::activation::{
     inverse_wide, log_wide, pow_rational, pow_term, pow_wide, reciprocal, share_pair, share_power,
 };
 use super::divergence::{Put, Quotient, ln_pair, settled_ratio_or};
-use super::norm::{Nearest, hypot_pair, hypot_slope, inverse_root};
+use super::nearest::Nearest;
+use super::norm::{hypot_pair, hypot_slope, inverse_root};
 use super::pool::{Placed, placed_quotients};
 use super::wide::Wide;
 use super::{Carried, Element, Exact, Output, Total, ratio_settled, two_sum};
@@ -769,13 +770,13 @@ fn exact_summed_slope(
             },
         }
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         for &(a, b, g) in &wide {
             let (w, below) = summed.wide((a, b), second, l);
             put(&w, &[(if below { -g } else { g }, 0)], &[(g.abs(), 0)]);
         }
     };
-    let fraction = |_: f64, _: f64| match summed {
+    let fraction = |_: (f64, f64), _: bool| match summed {
         Summed::Quotient(split) => Some(exact_quotients(&wide, split, nearest.quotient)),
         _ => None,
     };

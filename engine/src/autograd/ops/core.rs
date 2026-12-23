@@ -7,9 +7,11 @@
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::Summed,
+    ops::floats::{float_tensor, nearest_for},
     ops::{arithmetic, linalg, minmax, reduction, selection},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
+use num_traits::Float;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -90,6 +92,33 @@ thread_local! {
 /// Query whether autograd recording is currently enabled on this thread.
 pub fn is_grad_enabled() -> bool {
     GRAD_ENABLED.with(|flag| flag.get())
+}
+
+/// Whether an operation that records one gradient node of its own, written by
+/// hand, is to record it: recording is on, and one of `inputs`, the tensors it
+/// differentiates with respect to, asks for a gradient.
+///
+/// An operation whose forward is made of others must run those with recording
+/// *off* ([`NoGradGuard`]): once its own node is on the result, the nodes they
+/// would have recorded are no longer reachable from it, so a backward pass
+/// never walks them and `release_saved_subgraph` never releases them. They and
+/// every tensor they saved would then sit in the graph until something cleared
+/// the whole thing. With recording off the result does not ask for a gradient
+/// on its own, which is what this decides instead: call it *before* opening
+/// the guard, then mark the finished result with `requires_grad_(true)`.
+pub(crate) fn manual_backward_needed(inputs: &[&Tensor]) -> bool {
+    is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
+}
+
+/// What a magnitude moves by with its number `v`: one, minus one, zero at a
+/// zero of either sign, its corner, and NaN at a NaN.
+#[inline(always)]
+pub(super) fn sign_of<T: Float>(v: T) -> T {
+    if v == T::zero() {
+        T::zero()
+    } else {
+        v.signum()
+    }
 }
 
 /// Enable or disable autograd recording on this thread, returning the
@@ -759,7 +788,7 @@ fn gathered_gradient(
     shape: &Shape,
 ) -> Result<Option<Tensor>> {
     use crate::ops::arithmetic::exact_sum::{
-        Nearest, divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
+        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
     };
     let third = match kind {
         Gathered::Factor => None,
@@ -861,14 +890,10 @@ fn gathered_gradient(
             else {
                 return Err(bad());
             };
-            let nearest = if single {
-                Nearest::of::<f32>()
-            } else {
-                Nearest::of::<f64>()
-            };
             // A dividend past what a float64 holds is its float64 and, after
             // those, the rest.
-            modulus_slopes((g, x.split_at(g.len())), y, (run, floored), nearest)
+            let dividends = x.split_at(g.len());
+            modulus_slopes((g, dividends), y, (run, floored), nearest_for(dtype))
         }
         Gathered::Summed(second_operand, summed, second, narrow) => {
             let quotient = matches!(summed, Summed::Quotient(_));
@@ -892,25 +917,13 @@ fn gathered_gradient(
                 (1, 2) if quotient => (&b[g.len()..], &b[..g.len()], Summed::Quotient(true)),
                 _ => return Ok(None),
             };
-            let nearest = if single || narrow {
-                Nearest::of::<f32>()
-            } else {
-                Nearest::of::<f64>()
-            };
+            let nearest = nearest_for(if narrow { DataType::Float32 } else { dtype });
             summed_slopes((g, a, b), (run, groups), (summed, second), nearest)
         }
     };
     // Each value the float of the gradient's width nearest it, or for one
-    // narrowed float32's, held in float64.
-    let data = TensorData::from_vec(values, DataType::Float64, device);
-    let gradient = Tensor::new(
-        Arc::new(data),
-        shape.clone(),
-        DataType::Float64,
-        device,
-        false,
-    );
-    gradient.astype(dtype).map(Some)
+    // narrowed float32's.
+    float_tensor(values, shape.clone(), (dtype, device)).map(Some)
 }
 
 /// `tensor`'s values as floats of `dtype` that sum to each exactly, and how

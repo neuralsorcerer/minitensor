@@ -12,35 +12,18 @@ use crate::ops::arithmetic::exact_sum::Slope;
 use crate::{
     autograd::{
         BCELossBackward, BCEWithLogitsLossBackward, CrossEntropyLossBackward, FocalLossBackward,
-        KLDivLossBackward, NoGradGuard, RegressionLossBackward, RowWeights,
+        KLDivLossBackward, NoGradGuard, RegressionLossBackward, RowWeights, manual_backward_needed,
     },
     error::{MinitensorError, Result},
     ops::{
         activation::abs as activation_abs,
         arithmetic::sub,
+        floats::{Floats, float_tensor},
         reduction::{mean, sum},
     },
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
-
-/// Whether a loss that carries its own analytical backward should attach one,
-/// given the tensors it differentiates with respect to.
-///
-/// Every loss in this file computes its forward from ordinary tensor ops and
-/// then replaces the resulting `grad_fn` with a single hand-written node. The
-/// ops must therefore run with autograd recording *off*: once the final
-/// `grad_fn` is replaced, the primitive nodes they would have recorded are no
-/// longer reachable from the loss, so a backward pass never walks them and
-/// `release_saved_subgraph` never releases them. They and every tensor they
-/// saved would then sit in the graph until something cleared the whole thing.
-///
-/// With recording off the loss no longer propagates `requires_grad` on its
-/// own, which is what this decides instead -- call it *before* opening the
-/// guard, then mark the finished loss with `requires_grad_(true)`.
-pub(crate) fn manual_backward_needed(inputs: &[&Tensor]) -> bool {
-    crate::autograd::is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
-}
 
 /// Mean Squared Error (MSE) loss function
 ///
@@ -183,7 +166,6 @@ fn dense_entropy(
 ) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum::Mass;
     check_reduction(reduction, false)?;
-    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
     let classes = predictions.size(predictions.ndim() - 1)?;
     let rows = predictions.numel().checked_div(classes).unwrap_or(0);
     if classes == 0 || rows == 0 {
@@ -199,25 +181,11 @@ fn dense_entropy(
         } else {
             Vec::new()
         };
-        let data =
-            TensorData::from_vec(vec![value; count], DataType::Float64, predictions.device());
-        let loss = Tensor::new(
-            Arc::new(data),
-            Shape::new(shape),
-            DataType::Float64,
-            predictions.device(),
-            false,
-        );
-        return loss.astype(predictions.dtype());
+        let like = (predictions.dtype(), predictions.device());
+        return float_tensor(vec![value; count], Shape::new(shape), like);
     }
-    let t = targets.contiguous()?;
-    let scores: Vec<f64> = match t.dtype() {
-        DataType::Float32 => (t.data().as_f32_slice().ok_or_else(missing)?)
-            .iter()
-            .map(|&v| f64::from(v))
-            .collect(),
-        _ => t.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
-    };
+    let targets = targets.contiguous()?;
+    let scores = Floats::of(&targets)?.all();
     let mass = Mass::Dense(&scores, classes, smoothing);
     entropy_tensor(predictions, classes, &mass, reduction, (rows as f64, 0.0))
 }

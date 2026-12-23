@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::ops::map::{par_map_indexed, par_out_chunks};
+use crate::ops::norm_order::Order;
 use crate::ops::shape_ops;
 use crate::{
     error::{MinitensorError, Result},
@@ -731,13 +732,9 @@ impl GradientFunction for QuantileBackward {
 /// written with the ratio inside the power rather than as
 /// `|x_i|^(p-1) / ||x||^(p-1)`: the ratio is bounded by 1, so neither half can
 /// overflow on its own for large `p` or large inputs. Each entry is the float
-/// nearest `g` times it, `g` the incoming gradient: for `p = 2` the nearest
-/// `g x_i / N`, `N` the exact norm of its slice, where `g x / n` in the dtype
-/// rounded twice against the norm itself rounded (see
-/// `ops::reduction::euclidean_norm_gradient`); for `p = 1` the exact
-/// `g sign(x_i)`; and for any other finite order from the same pairs as the
-/// norm, where it was the dtype's `powf` of the ratio to the rounded norm,
-/// rounded at each step (see `ops::reduction::lp_norm_gradient`).
+/// nearest `g` times it, `g` the incoming gradient: for `p = 1` the exact
+/// `g sign(x_i)`, and for any other order taken from the exact entries and
+/// their exact norm (see `ops::reduction::norm_gradient`).
 ///
 /// Two points are genuinely undefined rather than merely awkward, and both are
 /// resolved deliberately:
@@ -748,16 +745,20 @@ impl GradientFunction for QuantileBackward {
 ///   parameter it touches — a weight-decay term on a freshly zeroed parameter
 ///   is enough to trigger it. For an order below one each entry of zero is
 ///   such a corner, steep without bound either side, and takes 0 too, where
-///   `0 * inf` made it NaN.
+///   `0 * inf` made it NaN; and so is a slice whose least magnitude is 0 for
+///   `p = -inf`.
 /// * For `p = ±inf` the norm depends only on the extreme entries, so the
 ///   gradient is zero elsewhere. When several entries tie, the gradient is
 ///   split equally among them, matching the min/max reductions in this crate.
+///
+/// The slope at a NaN entry is NaN for every order, as its sign is: a zero
+/// there would hide what made the norm NaN.
 pub struct NormBackward {
     pub input_id: TensorId,
     pub input: Tensor,
     /// The norm, kept at reduced rank so it broadcasts back over the input.
     pub norm: Tensor,
-    pub p: f64,
+    pub(crate) order: Order,
     pub dims: Vec<usize>,
     pub keepdim_shape: Shape,
 }
@@ -780,44 +781,18 @@ impl GradientFunction for NormBackward {
             return Ok(gradients);
         }
 
-        let full_dims: Vec<isize> = self
-            .input
-            .shape()
-            .dims()
-            .iter()
-            .map(|&d| d as isize)
-            .collect();
-
         // grad_output arrives at the output's rank; restore the reduced rank so
         // it lines up with the input before broadcasting.
-        let grad_kd = grad_output.reshape(self.keepdim_shape.clone())?;
-        if self.p == 2.0 {
-            // A value a slice, against the slices themselves.
-            let grad =
-                crate::ops::reduction::euclidean_norm_gradient(&self.input, &grad_kd, &self.dims)?;
-            gradients.insert(self.input_id, grad);
-            return Ok(gradients);
-        }
-        if self.p.is_finite() && self.p != 1.0 {
-            // A value a slice, against the slices themselves.
-            let grad =
-                crate::ops::reduction::lp_norm_gradient(&self.input, &grad_kd, &self.dims, self.p)?;
-            gradients.insert(self.input_id, grad);
-            return Ok(gradients);
-        }
-        let grad_full = grad_kd.expand(full_dims.clone())?.contiguous()?;
-        let norm_full = self.norm.expand(full_dims.clone())?.contiguous()?;
-
-        let grad_input = if self.p.is_infinite() {
-            // Only the extreme entries move the norm. Build the selection mask,
-            // count the ties per reduced slice, and share the gradient equally.
-            let mask = extremum_mask(&self.input, &norm_full)?;
-            let dims_isize: Vec<isize> = self.dims.iter().map(|&d| d as isize).collect();
-            let counts = reduction::sum(&mask, Some(dims_isize), true)?;
-            let counts_full = counts.expand(full_dims)?.contiguous()?;
-            norm_grad_kernel(&self.input, &counts_full, &grad_full, Some(&mask))?
+        let grad = grad_output.reshape(self.keepdim_shape.clone())?;
+        let grad_input = if self.order == Order::Taxicab {
+            let dims: Vec<isize> = (self.input.shape().dims().iter())
+                .map(|&d| d as isize)
+                .collect();
+            let full = |tensor: Tensor| tensor.expand(dims.clone())?.contiguous();
+            taxicab_gradient(&self.input, &full(self.norm.clone())?, &full(grad)?)?
         } else {
-            norm_grad_kernel(&self.input, &norm_full, &grad_full, None)?
+            // A value a slice, against the slices themselves.
+            crate::ops::reduction::norm_gradient(&self.input, &grad, &self.dims, self.order)?
         };
 
         gradients.insert(self.input_id, grad_input);
@@ -829,103 +804,30 @@ impl GradientFunction for NormBackward {
     }
 }
 
-/// 1.0 where `|x|` equals the (already broadcast) extremum, 0.0 elsewhere.
-fn extremum_mask(input: &Tensor, extremum: &Tensor) -> Result<Tensor> {
-    macro_rules! mask_for {
+/// The 1-norm's gradient, `g sign(x)`, and nothing across a slice whose norm
+/// is zero, `norm` and `grad` broadcast over the input: what
+/// `arithmetic::exact_sum::order_slopes` gives, element by element in the
+/// input's own dtype, which for one long slice is three times as fast.
+fn taxicab_gradient(input: &Tensor, norm: &Tensor, grad: &Tensor) -> Result<Tensor> {
+    macro_rules! slopes {
         ($ty:ty, $slice:ident, $dtype:expr) => {{
-            let x = input.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get slice from norm input")
-            })?;
-            let m = extremum.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get slice from norm extremum")
-            })?;
-            TensorData::from_vec::<$ty>(
-                crate::ops::map::binary_map(
-                    x,
-                    m,
-                    |x: $ty, m: $ty| {
-                        if x.abs() == m { 1.0 } else { 0.0 }
-                    },
-                ),
-                $dtype,
-                input.device(),
-            )
-        }};
-    }
-
-    let data = match input.dtype() {
-        DataType::Float32 => mask_for!(f32, as_f32_slice, DataType::Float32),
-        DataType::Float64 => mask_for!(f64, as_f64_slice, DataType::Float64),
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "norm requires floating point tensors",
-            ));
-        }
-    };
-
-    Ok(Tensor::new(
-        Arc::new(data),
-        input.shape().clone(),
-        input.dtype(),
-        input.device(),
-        false,
-    ))
-}
-
-/// The elementwise gradient itself: `g sign(x)` for the 1-norm, `divisor`
-/// its broadcast norm, or with `mask` for `p = ±inf` the tie count's share
-/// of `g`, `divisor` the broadcast tie count.
-fn norm_grad_kernel(
-    input: &Tensor,
-    divisor: &Tensor,
-    grad: &Tensor,
-    mask: Option<&Tensor>,
-) -> Result<Tensor> {
-    macro_rules! grad_for {
-        ($ty:ty, $slice:ident, $dtype:expr) => {{
-            let x = input.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get slice from norm input")
-            })?;
-            let d = divisor.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get slice from norm divisor")
-            })?;
-            let g = grad.data().$slice().ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get slice from norm grad")
-            })?;
+            let missing =
+                || MinitensorError::internal_error("a 1-norm's operand without its float slice");
+            let [x, n, g] = [input, norm, grad].map(|operand| operand.data().$slice());
             // Each element on its own, in parallel above the map threshold.
-            let values: Vec<$ty> = match mask {
-                Some(mask) => {
-                    let m = mask.data().$slice().ok_or_else(|| {
-                        MinitensorError::internal_error("Failed to get slice from norm mask")
-                    })?;
-                    // d is the tie count here, never zero where m is 1.
-                    let shares = crate::ops::map::binary_map(g, d, |g: $ty, d: $ty| g / d);
-                    crate::ops::map::ternary_map(&shares, x, m, |share: $ty, x: $ty, m: $ty| {
-                        if m == 0.0 { 0.0 } else { share * sign_of(x) }
-                    })
-                }
-                None => crate::ops::map::ternary_map(x, d, g, move |x: $ty, n: $ty, g: $ty| {
-                    if n == 0.0 {
-                        // Every entry of this slice is zero: the norm has a
-                        // corner here, so take the zero subgradient.
-                        0.0
-                    } else {
-                        g * sign_of(x)
-                    }
-                }),
-            };
+            let values = crate::ops::map::ternary_map(
+                x.ok_or_else(missing)?,
+                n.ok_or_else(missing)?,
+                g.ok_or_else(missing)?,
+                |x: $ty, n: $ty, g: $ty| if n == 0.0 { 0.0 } else { g * sign_of(x) },
+            );
             TensorData::from_vec::<$ty>(values, $dtype, input.device())
         }};
     }
 
     let data = match input.dtype() {
-        DataType::Float32 => grad_for!(f32, as_f32_slice, DataType::Float32),
-        DataType::Float64 => grad_for!(f64, as_f64_slice, DataType::Float64),
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "norm requires floating point tensors",
-            ));
-        }
+        DataType::Float32 => slopes!(f32, as_f32_slice, DataType::Float32),
+        _ => slopes!(f64, as_f64_slice, DataType::Float64),
     };
 
     Ok(Tensor::new(
@@ -935,20 +837,6 @@ fn norm_grad_kernel(
         input.device(),
         false,
     ))
-}
-
-fn sign_of<T>(v: T) -> T
-where
-    T: PartialOrd + Default + Copy + std::ops::Neg<Output = T> + From<f32>,
-{
-    let zero = T::default();
-    if v > zero {
-        T::from(1.0f32)
-    } else if v < zero {
-        T::from(-1.0f32)
-    } else {
-        zero
-    }
 }
 
 /// Gradient function for group normalization: the input's and the weight's

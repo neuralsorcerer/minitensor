@@ -1090,16 +1090,7 @@ impl GradientFunction for AbsBackward {
                     MinitensorError::internal_error("Failed to read grad_output for abs backward")
                 })?;
                 TensorData::$from_vec(
-                    binary_map(go, x, |o: $ty, v: $ty| {
-                        let sign: $ty = if v > 0.0 {
-                            1.0
-                        } else if v < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                        o * sign
-                    }),
+                    binary_map(go, x, |o: $ty, v: $ty| o * sign_of(v)),
                     grad_output.device(),
                 )
             }};

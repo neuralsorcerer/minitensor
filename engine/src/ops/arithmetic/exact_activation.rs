@@ -27,10 +27,10 @@
 use std::mem::MaybeUninit;
 
 use super::divergence::{Put, Quotient, rounding, settled_total};
-use super::norm::{LIMBS, inverse_root};
+use super::norm::inverse_root;
 use super::wide::{
-    Ends, Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide, log_2_wide,
-    log1p_wide, pi_wide, settled,
+    Ends, LIMBS, Wide, atanh_twice, exp_neg, exp_wide, gauss_sum_wide, inverse_sqrt_wide,
+    log_2_wide, log1p_wide, pi_wide, settled,
 };
 use super::{Output, Total, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{
@@ -429,7 +429,7 @@ fn exact_atan2_slope(y: f64, x: f64, g: f64, wrt_y: bool, round: Quotient) -> f6
 #[inline(never)]
 fn exact_atan2(y: f64, x: f64, round: Quotient) -> f64 {
     let sign = 1f64.copysign(y);
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (q, s, arc) = angle_wide(y.abs(), x.abs(), l + 1);
         let (q, s) = if x < 0.0 { (2.0 - q, -s) } else { (q, s) };
         let mut half_pi = pi_wide(l + 1);
@@ -589,7 +589,7 @@ fn root_slope_formula(x: f64, g: f64, cube: bool) -> f64 {
 fn exact_root_slope(x: f64, g: f64, cube: bool, round: Quotient) -> f64 {
     let square = Total::of_scaled(&[([x, 1.0, 1.0, 1.0], 0)]);
     let factor = if cube { -g } else { g };
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         put(&inverse_root(&square, l), &[(factor, -1)], &[(g.abs(), -1)]);
     };
     settled_total(&[], (&[], &[]), &wides, if cube { x } else { 1.0 }, round)
@@ -1425,7 +1425,7 @@ fn logit_value<const FMA: bool>(x: f64) -> Option<f64> {
 /// the two are alike, is an exact zero.
 fn exact_logit(x: f64, round: Quotient) -> f64 {
     let (d, rest) = two_sum(1.0, -x);
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (k, u) = split_log(&Wide::of(x), l);
         let (j, v) = split_log(&Wide::pair(Pair(d, rest), 0, l + 1), l);
         let k = (k - j) as f64;
@@ -2015,7 +2015,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
                 Vec::new()
             };
             let y = Wide::of(beta.abs()).times(&Wide::of(m), 3);
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let tail = log1p_wide(&exp_neg(&y, s.abs(), l), l);
                 put(&tail, &[(1.0, 0)], &[(1.0, 0)]);
             };
@@ -2027,7 +2027,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             } else {
                 Vec::new()
             };
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 put(
                     &log1p_wide(&exp_wide((m, 0.0), l), l),
                     &[(-1.0, 0)],
@@ -2133,7 +2133,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             } else {
                 (-(1f64.copysign(x)), &[one])
             };
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 put(&erf_wide(m, l), &[(factor, 0)], &[(1.0, 0)]);
             };
             settled_total(ones, (&[], &[]), &wides, 1.0, round)
@@ -2151,7 +2151,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
                 scaled * scaled,
                 error_of::<false>(scaled, scaled, scaled * scaled),
             );
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 put(
                     &gauss_ratio_wide(m, false, l),
                     &[(square, power), (rest, power)],
@@ -2176,7 +2176,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         // `sin`, `cos` and `tan` in whole numbers, as wide as the reduction
         // and the rounding take.
         Activation::Sin | Activation::Cos | Activation::Tan => {
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let ((sine, sine_below), (cosine, cosine_below)) = trig_wide(x, l + 1);
                 let (value, below) = match kind {
                     Activation::Sin => (sine, sine_below),
@@ -2198,7 +2198,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             } else {
                 1.0
             };
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let (q, s, arc) = arc_wide(x, kind, l + 1);
                 let mut half_pi = pi_wide(l + 1);
                 half_pi.e -= 1;
@@ -2311,7 +2311,7 @@ fn erf_wide_at(m: &Wide, near: f64, l: usize) -> Wide {
 fn exact_inverse_hyperbolic(m: f64, kind: Activation, round: Quotient) -> f64 {
     let one = if kind == Activation::Asinh { 1.0 } else { -1.0 };
     let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (_, limbs, least) = square.clone().difference();
         let whole = Wide::cut(limbs, i64::from(least), l + 1);
         let root = whole.times(&inverse_root(&square, l), l);
@@ -2327,7 +2327,7 @@ fn exact_inverse_hyperbolic(m: f64, kind: Activation, round: Quotient) -> f64 {
 /// arguments exact as pairs. See [`exact_log`].
 fn exact_atanh(m: f64, round: Quotient) -> f64 {
     let ends = [two_sum(1.0, m), two_sum(1.0, -m)];
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let split = ends.map(|(sum, rest)| split_log(&Wide::pair(Pair(sum, rest), 0, l + 1), l));
         let k = (split[0].0 - split[1].0) as f64;
         put(&log_2_wide(l), &[(0.5 * k, 0)], &[(0.5 * k.abs(), 0)]);
@@ -2348,7 +2348,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation, round: Quotient) -> f6
     match kind {
         Activation::Log2 => {
             // `k + log1p(u) / log 2`
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let (_, u) = split_log(&w(l), l);
                 let inverse = inverse_wide(&log_2_wide(l), LOG2_E.0, l);
                 put(
@@ -2362,7 +2362,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation, round: Quotient) -> f6
         Activation::Log10 => {
             // `k log 2 / log 10 + log1p(u) / log 10`, `log 10 = 3 log 2 +
             // log1p(1/4)`.
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let (_, u) = split_log(&w(l), l);
                 let ln10 = (log_2_wide(l).times(&Wide::of(3.0), l)).plus(
                     &log1p_wide(&Wide::of(0.25), l),
@@ -2384,7 +2384,7 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation, round: Quotient) -> f6
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
         }
         _ => {
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let (_, u) = split_log(&w(l), l);
                 put(&log1p_wide(&u, l), &[(1.0, 0)], &[(1.0, 0)]);
             };
@@ -2401,13 +2401,13 @@ fn exact_log(w: &dyn Fn(usize) -> Wide, kind: Activation, round: Quotient) -> f6
 /// pair.
 fn exact_ln1p(x: f64, round: Quotient) -> f64 {
     if (0.0..=1.0).contains(&x) {
-        let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let wides = |l: usize, put: &mut Put<'_>| {
             put(&log1p_wide(&Wide::of(x), l), &[(1.0, 0)], &[(1.0, 0)]);
         };
         return settled_total(&[], (&[], &[]), &wides, 1.0, round);
     }
     if x > -0.5 && x < 0.0 {
-        let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let wides = |l: usize, put: &mut Put<'_>| {
             let m = Wide::of(-x);
             let divisor = Wide::of(2.0).plus(&m, true, l);
             let z = m.times(&inverse_wide(&divisor, 1.0 / (2.0 + x), l), l);
@@ -3389,7 +3389,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         }
         Activation::Log2 | Activation::Log10 => {
             // `g (1 / log b)` over `x`.
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let (base, estimate) = if kind == Activation::Log2 {
                     (log_2_wide(l), LOG2_E.0)
                 } else {
@@ -3413,7 +3413,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
             let n = x.trunc();
             let f = x - n;
             let power = n as i32 + 1;
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
                 let u = exp_neg(
                     &rest.times(&log_2_wide(l + 1), l + 1),
@@ -3446,7 +3446,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Asinh | Activation::Acosh => {
             let one = if kind == Activation::Asinh { 1.0 } else { -1.0 };
             let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, round)
@@ -3463,7 +3463,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         // takes, the products' errors twice the parts'.
         Activation::Erf | Activation::Erfc => {
             let g = if kind == Activation::Erf { g } else { -g };
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let square = Wide::of(m).times(&Wide::of(m), l + 1);
                 let mut slope = exp_neg(&square, m * m, l)
                     .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
@@ -3475,7 +3475,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         // `g / 2 + g x R'`, `R'` GELU's slope's sum, as wide as the
         // cancellation about the slope's zero and below it takes.
         Activation::Gelu => {
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let rise = Wide::of(m).times(&gauss_ratio_wide(m, true, l), l);
                 put(&rise, &[(g * 1f64.copysign(x), 0)], &[(g.abs(), 2)]);
             };
@@ -3486,7 +3486,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         // zero takes.
         Activation::GeluTanh => {
             let twice = tanh_gelu_twice(m);
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let r = exp_neg(&tanh_gelu_twice_wide(m, l + 1), twice, l + 1);
                 let divisor = Wide::of(1.0).plus(&r, false, l + 1);
                 let inverse = inverse_wide(&divisor, 1.0 / (1.0 + (-twice).exp()), l + 1);
@@ -3518,7 +3518,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         }
         // `g cos(x)`, `-g sin(x)` and `g / cos²(x)`.
         Activation::Sin | Activation::Cos | Activation::Tan => {
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 let ((sine, sine_below), (cosine, cosine_below)) = trig_wide(x, l + 1);
                 let (value, below) = match kind {
                     Activation::Sin => (cosine, cosine_below),
@@ -3544,7 +3544,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Asin | Activation::Acos => {
             let g = if kind == Activation::Asin { g } else { -g };
             let square = Total::of_scaled(&[([1.0, 1.0, 1.0, 1.0], 0), ([-m, m, 1.0, 1.0], 0)]);
-            let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+            let wides = |l: usize, put: &mut Put<'_>| {
                 put(&inverse_root(&square, l), &[(g, 0)], &[(g.abs(), 0)]);
             };
             settled_total(&[], (&[], &[]), &wides, 1.0, round)

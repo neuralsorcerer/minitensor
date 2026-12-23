@@ -34,7 +34,7 @@
 
 use super::bce::scaled;
 use super::divergence::{
-    Put, Quotient, Term, fold, rounding, settled_losses, settled_total, times,
+    FARTHEST, Put, Quotient, Term, fold, rounding, settled_losses, settled_total, times,
 };
 use super::regression::{divided, in_range, rounded};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
@@ -44,6 +44,7 @@ use super::{
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
 };
+use crate::ops::order::ranked;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -891,9 +892,14 @@ fn logit_term(x: f64, t: f64, w: f64, plain: bool, tail: impl FnOnce() -> Pair) 
 
 /// [`logit_losses`]'s total of `terms`, each `(x, t, w, v)`, over `divisor`
 /// in whole numbers (see [`settled_total`]): `v k |x|` and `v c` exactly,
-/// and `log1p(u)` to as many limbs as it takes; past [`BEYOND`] a positive
-/// number below 2^-4298. A term at an infinite logit, or of no weight, is
-/// nothing: it reaches here only where its `k` is, or its weight.
+/// and `log1p(u)` to as many limbs as it takes. A term at an infinite logit,
+/// or of no weight, is nothing: it reaches here only where its `k` is, or
+/// its weight.
+///
+/// The `c` of the terms at one size of logit are added exactly, so that they
+/// may cancel. Past [`FARTHEST`] the nearest size stands at it and the
+/// others as far beyond, up to as far again: `c` of either sign, their total
+/// keeps its own.
 #[cold]
 #[inline(never)]
 fn exact_logit_losses(terms: &[(f64, f64, f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
@@ -906,35 +912,39 @@ fn exact_logit_losses(terms: &[(f64, f64, f64, f64)], divisor: f64, quotient: Qu
             exact.push(([w, t, magnitude, v], 0));
         }
         fold(&mut exact);
-        let factors = if w == 1.0 && v == 1.0 {
-            vec![(1.0, 0)]
-        } else {
-            super::softmax::halves(Total::of_scaled(&[
-                ([v, 1.0, 1.0, 1.0], 0),
-                ([-t, v, 1.0, 1.0], 0),
-                ([w, t, v, 1.0], 0),
-            ]))
-        };
-        if !factors.is_empty() {
-            tails.push((magnitude, factors));
+        tails.push((magnitude, ([v, 1.0, 1.0, 1.0], 0)));
+        if w != 1.0 {
+            tails.push((magnitude, ([-t, v, 1.0, 1.0], 0)));
+            tails.push((magnitude, ([w, t, v, 1.0], 0)));
         }
     }
-    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
-        for (magnitude, factors) in &tails {
-            let sizes: Vec<_> = factors.iter().map(|&(part, at)| (part.abs(), at)).collect();
-            if *magnitude > BEYOND {
-                // Between zero and 2^-4298: its middle, and all of it as
-                // what it may lack.
-                let tiny = Wide::cut(vec![1], -4299, 1);
-                let all: Vec<_> = sizes.iter().map(|&(part, at)| (part, at - reach)).collect();
-                put(&tiny, factors, &all);
-                continue;
-            }
-            let u = if *magnitude == 0.0 {
+    let size = |tail: usize| -> f64 { tails[tail].0 };
+    let order = ranked((0..tails.len()).collect(), &|a, b| {
+        size(a).total_cmp(&size(b))
+    });
+    let tails: Vec<_> = (order.chunk_by(|&a, &b| size(a) == size(b)))
+        .map(|level| {
+            let factors: Vec<_> = level.iter().map(|&tail| tails[tail].1).collect();
+            (size(level[0]), Total::of_scaled(&factors).pieces())
+        })
+        .filter(|(_, factors)| !factors.is_empty())
+        .collect();
+    let far = tails.iter().map(|tail| tail.0).find(|&m| m > FARTHEST);
+    let wides = |l: usize, put: &mut Put<'_>| {
+        for &(magnitude, ref factors) in &tails {
+            let y = match far {
+                // Exact: past twice the nearest, the difference is cut.
+                Some(nearest) if magnitude >= nearest => {
+                    two_sum(FARTHEST, (magnitude - nearest).min(FARTHEST))
+                }
+                _ => (magnitude, 0.0),
+            };
+            let u = if y.0 == 0.0 {
                 Wide::of(1.0)
             } else {
-                exp_wide((*magnitude, 0.0), l)
+                exp_wide(y, l)
             };
+            let sizes: Vec<_> = factors.iter().map(|&(part, at)| (part.abs(), at)).collect();
             put(&log1p_wide(&u, l), factors, &sizes);
         }
     };

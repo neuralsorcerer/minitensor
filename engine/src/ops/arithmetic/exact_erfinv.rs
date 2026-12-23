@@ -130,7 +130,7 @@ fn half_sqrt_pi_wide(l: usize) -> Wide {
 /// `y` and that point. `erf` of a float is never one, but at zero.
 fn erfinv_bracket(m: f64) -> (f64, bool) {
     let above = |t: &Wide, near: f64| {
-        let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+        let wides = |l: usize, put: &mut Put<'_>| {
             put(&erf_wide_at(t, near, l), &[(1.0, 0)], &[(1.0, 0)]);
         };
         let difference = settled_total(
@@ -218,7 +218,7 @@ pub(super) fn exact_erfinv_slope(x: f64, g: f64, round: Quotient) -> f64 {
         return erfinv_slope::<false>(x, g).unwrap_or(f64::NAN);
     }
     let start = erfinv_bracket(m).0;
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let y = erfinv_wide(m, start, l + 2);
         let square = y.times(&y, l + 2);
         let growth = inverse_wide(

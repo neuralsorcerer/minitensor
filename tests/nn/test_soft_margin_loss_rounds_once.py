@@ -131,6 +131,21 @@ def test_margins_far_out(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_a_tie_that_only_a_far_margin_breaks(dtype, reduction):
+    # `|s|` on a halfway point between two floats, and `log(1 + e^-|s|)`,
+    # below 2^-4300, on the side of the one above it.
+    eps = float(np.finfo(dtype).eps)
+    for x, y in [
+        ([-3072.0], [1 + 3 * eps]),
+        ([3072.0], [-1 - eps]),
+        ([-3072.0, 4096.0], [1 + 3 * eps, 1.0]),
+        ([-3072.0, 6144.0], [0.5 + 3 * eps, -0.25]),
+    ]:
+        _check(x, y, dtype, reduction, [3.0] * len(x))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_values_that_are_not_finite(dtype):
     inf, nan = math.inf, math.nan
     got = F.soft_margin_loss(

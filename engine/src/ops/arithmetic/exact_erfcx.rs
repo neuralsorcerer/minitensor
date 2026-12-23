@@ -253,7 +253,7 @@ pub(super) fn exact_erfcx(x: f64, round: Quotient) -> f64 {
     if !x.is_finite() || x <= -FAR {
         return erfcx_value::<false>(x).unwrap_or(f64::NAN);
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         if far_enough(x, l) {
             let [even, odd] = asymptotic_wide(x, l);
             // `1 / (x √π)`.
@@ -275,7 +275,7 @@ pub(super) fn exact_erfcx_slope(x: f64, g: f64, round: Quotient) -> f64 {
         return erfcx_slope::<false>(x, g).unwrap_or(f64::NAN);
     }
     let size = [(g.abs(), 0)];
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let mut two_over_root = inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l + 1);
         two_over_root.e += 1;
         if far_enough(x, l) {

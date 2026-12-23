@@ -181,13 +181,23 @@ def test_stirling_terms_that_cancel():
     assert _loss(x, t, "float64", False, True, "none")[0] == want
 
 
-def test_a_tie_the_exponential_breaks():
-    # `t x` lies on a float32 halfway point, 4.5 units above 3072; the
-    # exponential, below 2^-4300 but above zero, lifts the term past it.
-    x = np.array([-3072.0], dtype="float32")
-    t = np.array([1 + 3 * 2.0**-23], dtype="float32")
-    got = _loss(x, t, "float32", True, False, "none")[0]
-    assert got == 3072 + 5 * 2.0**-12
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_a_tie_the_exponential_breaks(dtype, reduction):
+    # `t x` lies on a halfway point, 4.5 units above 3072; the exponential,
+    # below 2^-4300 but above zero, lifts the term past it.
+    eps = float(np.finfo(dtype).eps)
+    x, t = np.array([-3072.0]), np.array([1 + 3 * eps])
+    got = _loss(x, t, dtype, True, False, reduction)
+    assert got.reshape(-1).tolist() == [3072 + 5 * 2048 * eps]
+    if reduction == "none":
+        return
+    # So it does beside a rate of exactly one, which is as large as half a
+    # unit: 1.5 units past a power of two, and only the far one above it.
+    x, t = np.array([0.0, -4096.0]), np.array([0.0, 1 / eps / 2048])
+    want = 2 / eps + 2
+    got = _loss(x, t, dtype, True, False, reduction)
+    assert got.item() == (want if reduction == "sum" else want / 2)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

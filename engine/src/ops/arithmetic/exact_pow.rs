@@ -299,7 +299,7 @@ pub(crate) fn xlogy_of<T: Output>(x: f64, y: f64) -> T {
 #[cold]
 #[inline(never)]
 fn exact_xlogy(x: f64, y: f64, round: Quotient) -> f64 {
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (log, below) = log_wide(y, l + 1);
         put(&log, &[(if below { -x } else { x }, 0)], &[(x.abs(), 0)]);
     };
@@ -480,7 +480,7 @@ pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
 #[cold]
 #[inline(never)]
 fn exact_logaddexp(d: Pair, high: f64, natural: bool, round: Quotient) -> f64 {
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (u, _) = share_power(d.neg(), natural, l + 1);
         let mut tail = log1p_wide(&u, l + 1);
         if !natural {
@@ -553,7 +553,7 @@ pub(super) fn exact_pow<T: Output>(x: f64, y: f64, round: Quotient) -> f64 {
     if let Some(value) = exact_power::<T>(x, y) {
         return value.widen();
     }
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         put(
             &power_wide(x, Pair(y, 0.0), l + 1).0,
             &[(1.0, 0)],
@@ -893,7 +893,7 @@ fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool, round: Quotient) -> f6
         let (high, low) = two_sum(e, -1.0);
         Pair(high, low)
     };
-    let wides = |l: usize, _reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let (w, log, below) = power_wide(b, power, l + 1);
         let (factor, negative) = if of_exponent {
             (log, below)

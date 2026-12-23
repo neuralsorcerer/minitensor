@@ -149,6 +149,33 @@ def test_logits_far_out(dtype, weighted):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_a_tie_that_only_a_far_logit_breaks(dtype, reduction):
+    # The parts `k |x|` come to a halfway point between two floats, 4.5 or
+    # 1.5 units above 3072, and what is left, each `c log(1 + e^-|x|)`, lies
+    # below 2^-4300: the largest of those says which float is the nearest.
+    eps = float(np.finfo(dtype).eps)
+    high, low = 1 + 3 * eps, 1 + eps
+    for x, t, w, units in [
+        ([-3072.0], [high], None, 5),
+        # A factor `c` of `-eps`.
+        ([-3072.0], [2 * low], [0.5], 1),
+        # Beside a term that is that and no more, of the other sign: of a
+        # logit further out, then of one less far.
+        ([-3072.0, 4096.0], [high, 1.0], [1.0, -1.0], 5),
+        ([-3072.0, 3000.0], [low, 1.0], [1.0, -1.0], 1),
+        # And of one as far, which leaves the halfway point.
+        ([-3072.0, 3072.0], [high, 1.0], [1.0, -1.0], 4),
+        ([-3072.0, 3072.0], [low, 1.0], [1.0, -1.0], 2),
+    ]:
+        if reduction == "none" and len(x) > 1:
+            continue
+        want = 3072 + units * 2048 * eps
+        got = _loss(x, t, w, dtype, reduction)
+        assert got.item() == (want if reduction != "mean" else want / len(x)), x
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_targets_and_weights_beyond_the_unit_range(dtype):
     x = [0.5, -0.5, 3.0, -3.0, 1e-8, -40.0, 0.0, 2.0]
     for t in (-1.0, 2.0, 1e20, -3.5):

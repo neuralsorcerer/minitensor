@@ -8,7 +8,8 @@ use crate::error::_convert_error;
 use crate::tensor::PyTensor;
 use crate::tensor::borrow_wrapped_tensor;
 use crate::tensor::{
-    comparison_pair_from_py, operands_from_py, tensor_from_py_value, wide_integer_pair,
+    comparison_pair_from_py, operands_from_py, parse_norm_order, tensor_from_py_value,
+    wide_integer_pair,
 };
 use crate::tensor::{normalize_indexed_axis, normalize_optional_axes};
 use engine::tensor::{Shape, TensorData};
@@ -860,64 +861,43 @@ pub fn affine_product_rounded(
         .map_err(_convert_error)
 }
 
-/// The `p`-distance, `p` 1 or 2, between corresponding rows of `a` and `b`
-/// with every difference shifted by `shift`, each rounded once. Behind the
-/// distance functions, which broadcast and differentiate.
+/// The order `p` names as `norm` reads one: a number, `None` or `"fro"` for
+/// 2. Behind `normalize` and `renorm`.
 #[pyfunction]
-#[pyo3(name = "_row_distances", signature = (a, b, p, shift))]
-pub fn row_distances_rounded(
+#[pyo3(name = "_norm_order", signature = (p))]
+pub fn norm_order(p: Option<&Bound<PyAny>>) -> PyResult<f64> {
+    parse_norm_order(p)
+}
+
+/// The distance of order `p`, read as `norm` reads one, between each pair of
+/// rows of `a` and `b`: a row is the last `row_axes` axes, the two are
+/// broadcast against each other, and every difference is shifted by `shift`.
+/// Behind `dist`, `cdist` and `pairwise_distance`.
+#[pyfunction]
+#[pyo3(name = "_distance", signature = (a, b, p, *, shift, row_axes))]
+pub fn distance_rounded(
     a: &Bound<PyAny>,
     b: &Bound<PyAny>,
-    p: f64,
+    p: Option<&Bound<PyAny>>,
     shift: f64,
+    row_axes: usize,
 ) -> PyResult<PyTensor> {
-    let (a, b) = (borrow_tensor(a)?, borrow_tensor(b)?);
-    engine::ops::reduction::row_distances(a.tensor(), b.tensor(), p, shift)
+    let (a, b, p) = (borrow_tensor(a)?, borrow_tensor(b)?, parse_norm_order(p)?);
+    engine::ops::reduction::distance(a.tensor(), b.tensor(), p, shift, row_axes)
         .map(PyTensor::from_tensor)
         .map_err(_convert_error)
 }
 
-/// The gradient in `a` of each `_row_distances` distance at `grad`, a value
-/// a row: each entry rounded once, the gradient in `b` its negative.
+/// The distance of order `p` between every two rows of the matrix `points`,
+/// each pair once. Behind `pdist`.
 #[pyfunction]
-#[pyo3(name = "_row_distance_slopes", signature = (a, b, p, shift, grad))]
-pub fn row_distance_slopes_rounded(
-    a: &Bound<PyAny>,
-    b: &Bound<PyAny>,
-    p: f64,
-    shift: f64,
-    grad: &Bound<PyAny>,
+#[pyo3(name = "_pair_distances", signature = (points, p))]
+pub fn pair_distances_rounded(
+    points: &Bound<PyAny>,
+    p: Option<&Bound<PyAny>>,
 ) -> PyResult<PyTensor> {
-    let (a, b, grad) = (borrow_tensor(a)?, borrow_tensor(b)?, borrow_tensor(grad)?);
-    engine::ops::reduction::row_distance_slopes(a.tensor(), b.tensor(), p, shift, grad.tensor())
-        .map(PyTensor::from_tensor)
-        .map_err(_convert_error)
-}
-
-/// Every `p`-distance, `p` 1 or 2, between the rows of `a`, `[batch, n, d]`,
-/// and of `b`, `[batch, m, d]`, each rounded once. Behind `cdist`.
-#[pyfunction]
-#[pyo3(name = "_cross_distances", signature = (a, b, p))]
-pub fn cross_distances_rounded(a: &Bound<PyAny>, b: &Bound<PyAny>, p: f64) -> PyResult<PyTensor> {
-    let (a, b) = (borrow_tensor(a)?, borrow_tensor(b)?);
-    engine::ops::reduction::cross_distances(a.tensor(), b.tensor(), p)
-        .map(PyTensor::from_tensor)
-        .map_err(_convert_error)
-}
-
-/// The gradient in `a` of each `_cross_distances` distance at `grad`,
-/// `[batch, n, m]`, each entry rounded once; the gradient in `b` is this
-/// with the two swapped and `grad` transposed.
-#[pyfunction]
-#[pyo3(name = "_cross_distance_slopes", signature = (a, b, p, grad))]
-pub fn cross_distance_slopes_rounded(
-    a: &Bound<PyAny>,
-    b: &Bound<PyAny>,
-    p: f64,
-    grad: &Bound<PyAny>,
-) -> PyResult<PyTensor> {
-    let (a, b, grad) = (borrow_tensor(a)?, borrow_tensor(b)?, borrow_tensor(grad)?);
-    engine::ops::reduction::cross_distance_slopes(a.tensor(), b.tensor(), p, grad.tensor())
+    let (points, p) = (borrow_tensor(points)?, parse_norm_order(p)?);
+    engine::ops::reduction::pair_distances(points.tensor(), p)
         .map(PyTensor::from_tensor)
         .map_err(_convert_error)
 }
@@ -2692,10 +2672,9 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(rad2deg_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(addcdiv_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(affine_product_rounded, parent)?)?;
-    parent.add_function(wrap_pyfunction!(row_distances_rounded, parent)?)?;
-    parent.add_function(wrap_pyfunction!(row_distance_slopes_rounded, parent)?)?;
-    parent.add_function(wrap_pyfunction!(cross_distance_slopes_rounded, parent)?)?;
-    parent.add_function(wrap_pyfunction!(cross_distances_rounded, parent)?)?;
+    parent.add_function(wrap_pyfunction!(norm_order, parent)?)?;
+    parent.add_function(wrap_pyfunction!(distance_rounded, parent)?)?;
+    parent.add_function(wrap_pyfunction!(pair_distances_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(normalized_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(normalized_backward_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(group_norm_rounded, parent)?)?;

@@ -613,13 +613,7 @@ fn squared_step_exact<T: Output>(
     }
     let under = [([v, 1.0, 1.0, 1.0], 0), ([eps, 1.0, 1.0, 1.0], 0)];
     let round = rounding::<T>();
-    T::narrow(settled_ratio(
-        &over,
-        (&[], &[]),
-        &|_, _, _| {},
-        &under,
-        round,
-    ))
+    T::narrow(settled_ratio(&over, (&[], &[]), &|_, _| {}, &under, round))
 }
 
 /// A sum of exact products as whether it is below zero and its size to `l`
@@ -650,7 +644,7 @@ fn exact_step(
     }
     let exact: Vec<([f64; 4], i32)> = terms.iter().map(|&[a, b, c]| ([a, b, c, 1.0], 0)).collect();
     let (first, second) = step.scales;
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 2;
         let (negative, numerator) = signed(&[([n, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], l);
         if step.factor == 0.0 || numerator.top() < i64::MIN / 8 {
@@ -680,14 +674,14 @@ fn exact_step(
         put(&size, &[(-sign, 0)], &[(1.0, 0)]);
     };
     let exactly = OnceCell::new();
-    let decide = |low: f64, high: f64| {
+    let decide = |ends: (f64, f64), _: bool| {
         let (first, second) = step.scales;
         if first.digits().max(second.digits()) > DIGITS {
             return None;
         }
         exactly
             .get_or_init(|| Exactly::of((n, w, x), (d, e), step))
-            .settle(terms, single, (low, high))
+            .settle(terms, single, ends)
     };
     let one = [([1.0, 1.0, 1.0, 1.0], 0)];
     settled_ratio_or(&exact, (&[], &[]), &wides, &one, round, &decide)
@@ -894,7 +888,7 @@ pub(super) fn clipped_exact<T: Output>(g: f64, (cap, eps): (f64, f64), squares: 
     }
     let size = Wide::of(g.abs()).times(&Wide::of(cap), ALL);
     let sign = if g < 0.0 { -1.0 } else { 1.0 };
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 2;
         let below = root_wide(squares, l).plus(&Wide::of(eps), false, l);
         put(
@@ -913,7 +907,7 @@ pub(super) fn clipped_exact<T: Output>(g: f64, (cap, eps): (f64, f64), squares: 
         rate: None,
         root: true,
     };
-    let decide = |low: f64, high: f64| exactly.settle(&[], T::PLAIN, (low, high));
+    let decide = |ends: (f64, f64), _: bool| exactly.settle(&[], T::PLAIN, ends);
     let one = [([1.0, 1.0, 1.0, 1.0], 0)];
     T::narrow(settled_ratio_or(
         &[],
@@ -978,12 +972,12 @@ pub(crate) fn scheduled_product(product: f64, beta: f64, decay: f64, step: f64) 
     }
     // `P β1` exactly, less `P β1 q / 2`.
     let exact = [([product, beta, 1.0, 1.0], 0)];
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 2;
         let part = schedule_power(step, decay, l).times(&Wide::of(product), l);
         put(&part, &[(-beta, -1)], &[(beta, -1)]);
     };
-    let decide = |_: f64, _: f64| {
+    let decide = |_: (f64, f64), _: bool| {
         let n = whole_exponent(step, decay)?;
         let mut products = exact.to_vec();
         let power = power_of(SCHEDULE, n, ALL);
@@ -1277,7 +1271,7 @@ fn nesterov_exact(
         let zero = zero || step.factor == 0.0;
         return x - if zero { f64::NAN } else { sign * f64::INFINITY };
     }
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 2;
         let (a, b) = schedule.wide(l);
         let (negative, numerator, reach) = nesterov_numerator((&a, &b), (d, w, x, m), l);
@@ -1297,7 +1291,7 @@ fn nesterov_exact(
         put(&reach.times(&rate, l), &[], &[(1.0, 0)]);
     };
     let exactly = OnceCell::new();
-    let decide = |low: f64, high: f64| {
+    let decide = |ends: (f64, f64), _: bool| {
         if second.digits() > DIGITS {
             return None;
         }
@@ -1313,9 +1307,7 @@ fn nesterov_exact(
                 root: true,
             })
         });
-        exactly
-            .as_ref()?
-            .settle(&[[1.0, x, 1.0]], single, (low, high))
+        exactly.as_ref()?.settle(&[[1.0, x, 1.0]], single, ends)
     };
     let one = [([1.0, 1.0, 1.0, 1.0], 0)];
     settled_ratio_or(

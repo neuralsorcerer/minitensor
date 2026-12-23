@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
-    ops::reduction,
+    ops::{floats::Floats, reduction},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
@@ -902,25 +902,8 @@ impl GradientFunction for FocalLossBackward {
         // count.
         let classes = self.predictions_shape.last().copied().unwrap_or(1).max(1);
         let samples = self.predictions_shape.iter().product::<usize>() / classes;
-        let up: Vec<f64> = match grad_output.dtype() {
-            DataType::Float32 => grad_output
-                .contiguous()?
-                .data()
-                .as_f32_slice()
-                .map(|g| g.iter().map(|&v| f64::from(v)).collect())
-                .unwrap_or_default(),
-            DataType::Float64 => grad_output
-                .contiguous()?
-                .data()
-                .as_f64_slice()
-                .map(<[f64]>::to_vec)
-                .unwrap_or_default(),
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "focal_loss requires floating point tensors",
-                ));
-            }
-        };
+        let grad_output = grad_output.contiguous()?;
+        let up = Floats::of(&grad_output)?.all();
         // The mean's count is the values' divisor, so that each is rounded
         // once rather than after a quotient rounded already.
         let divisor = match self.reduction.as_str() {
@@ -1013,18 +996,7 @@ impl GradientFunction for CosineSimilarityBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
         let grad_output = grad_output.contiguous()?;
-        let mut up: Vec<f64> = match grad_output.dtype() {
-            DataType::Float32 => grad_output
-                .data()
-                .as_f32_slice()
-                .map(|g| g.iter().map(|&v| f64::from(v)).collect())
-                .unwrap_or_default(),
-            _ => grad_output
-                .data()
-                .as_f64_slice()
-                .map(<[f64]>::to_vec)
-                .unwrap_or_default(),
-        };
+        let mut up = Floats::of(&grad_output)?.all().into_owned();
         let pairs = self.a.numel() / self.a.size(self.axis)?.max(1);
         if up.len() == 1 && pairs != 1 {
             up = vec![up[0]; pairs];

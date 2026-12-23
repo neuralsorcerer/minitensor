@@ -29,7 +29,7 @@ import operator as _operator
 import struct as _struct
 
 from . import _core as _C
-from ._derived import _require_float, _rounded_order
+from ._derived import _require_float
 from ._elementwise import signbit as _signbit
 from ._shape import _atleast_tensor, _element_count, _normalize_axis, _operand_pair
 from .autograd import Function as _Function
@@ -388,15 +388,16 @@ class _Renormed(_Function):
         # columns where `axis` is the last, read in place, and otherwise the
         # rows of `axis` moved to the front, which only a middle axis copies.
         shape, length = list(tensor.shape), int(tensor.shape[axis])
+        size = tensor.numel() // max(length, 1)
         if axis == len(shape) - 1 and axis > 0:
             result, scaled = _F._normalized(
-                tensor.reshape([-1, length]), p, 0, maxnorm, True
+                tensor.reshape([size, length]), p, 0, maxnorm, True
             )
             result = result.reshape(shape)
         else:
             moved = _F.movedim(tensor, axis, 0)
             result, scaled = _F._normalized(
-                moved.reshape([length, -1]), p, 1, maxnorm, True
+                moved.reshape([length, size]), p, 1, maxnorm, True
             )
             result = _F.movedim(result.reshape(list(moved.shape)), 0, axis)
         ctx.save_for_backward(tensor)
@@ -408,6 +409,7 @@ class _Renormed(_Function):
         (tensor,) = ctx.saved_tensors
         grad_output = grad_output.astype(str(tensor.dtype))
         shape, length, axis = list(tensor.shape), int(tensor.shape[ctx.axis]), ctx.axis
+        size = tensor.numel() // max(length, 1)
         # A scaled sub-tensor is `x · maxnorm / |x|`, and its length moves
         # with it: along the norm's own slopes, its direction for the 2-norm,
         # its signs for the 1-norm, and for an infinity the signs of the
@@ -417,8 +419,8 @@ class _Renormed(_Function):
         # slopes is formed whole, over the same slices the forward took.
         if axis == len(shape) - 1 and axis > 0:
             grad = _F._normalized_backward(
-                tensor.reshape([-1, length]),
-                grad_output.reshape([-1, length]),
+                tensor.reshape([size, length]),
+                grad_output.reshape([size, length]),
                 ctx.scaled,
                 ctx.p,
                 0,
@@ -428,8 +430,8 @@ class _Renormed(_Function):
             return grad.reshape(shape), None, None, None
         moved = _F.movedim(tensor, axis, 0)
         grad = _F._normalized_backward(
-            moved.reshape([length, -1]),
-            _F.movedim(grad_output, axis, 0).reshape([length, -1]),
+            moved.reshape([length, size]),
+            _F.movedim(grad_output, axis, 0).reshape([length, size]),
             ctx.scaled,
             ctx.p,
             1,
@@ -449,8 +451,8 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     bit-for-bit, which is what makes this usable as an embedding constraint
     applied every step.
 
-    For any `p` above zero, `inf`, `-inf` and `0` the comparison is with the
-    exact norm, and each scaled element is the float nearest its exact value,
+    For any order `norm` takes the comparison is with the exact norm, and
+    each scaled element is the float nearest its exact value,
     `maxnorm` as the dtype holds it; an integer input widens as `normalize`'s
     does, and the gradient of a scaled sub-tensor is formed as `normalize`'s
     is. A NaN in a sub-tensor makes NaN of all of it, but for `0`, whose
@@ -462,19 +464,8 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     if not maxnorm >= 0:
         raise ValueError(f"renorm requires a non-negative maxnorm, got {maxnorm}")
     axis = _normalize_axis(dim, tensor.ndim(), "renorm")
-    if _rounded_order(p):
-        tensor = _require_float(tensor, "renorm")
-        if tensor.numel() == 0:
-            return tensor * 1
-        return _Renormed.apply(tensor, float(p), axis, maxnorm)
-
-    # The norm of each slice, over every axis but `dim`, kept broadcastable.
-    others = [i for i in range(tensor.ndim()) if i != axis]
-    norms = _F.norm(tensor, p, others, True) if others else _F.abs(tensor)
-    # A factor of exactly 1 where the norm is at or under the limit, and
-    # multiplying by 1 is exact; a NaN norm is neither, and makes NaN.
-    scale = _F.where(norms <= maxnorm, 1.0, maxnorm / norms)
-    return tensor * scale
+    tensor = _require_float(tensor, "renorm")
+    return _Renormed.apply(tensor, _F._norm_order(p), axis, maxnorm)
 
 
 def vander(x: object, N: int | None = None, increasing: bool = False) -> Tensor:

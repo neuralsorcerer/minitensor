@@ -13,6 +13,10 @@ each was taken in whole numbers, element by element; so was a log-probability
 whose `x - max` lay on a halfway point, beside a logarithm too small for a
 bound to tell from zero: a confident float32 batch of `[4096, 1000]` took 64 s.
 Each is the float nearest its exact value, down to the subnormals.
+
+A gradient further below than any float is a zero of the exact slope's own
+sign. Between about 1440 and 1455 below the largest entry it was `+0`
+whatever that sign.
 """
 
 from __future__ import annotations
@@ -121,3 +125,40 @@ def test_an_axis_inside(dtype, log):
     z = rng.standard_normal((2, 5, 3))
     z[:, 2, :] += 720.0
     _assert_nearest(z.astype(dtype), dtype, log, dim=1)
+
+
+def _zero(sign):
+    """The float a value too small for any goes to: a zero of its sign."""
+
+    return math.copysign(0.0, sign)
+
+
+def _bits(values):
+    return [(v, math.copysign(1.0, v)) for v in values]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_vanished_slope_keeps_its_sign(dtype):
+    for far in (
+        *range(-1600, -1500, 25),
+        *range(-1460, -1430),
+        *range(-1400, -749, 50),
+    ):
+        for g in ([1.0, -3.0], [-3.0, 1.0], [2.0, 5.0], [5.0, 2.0]):
+            # With `p` the far entry's share, `softmax` moves by `p (g_1 -
+            # g_0)` there and by its negative at the largest.
+            x = mt.Tensor([0.0, float(far)], dtype=dtype, requires_grad=True)
+            F.softmax(x, dim=0).backward(mt.Tensor(g, dtype=dtype))
+            want = [_zero(g[0] - g[1]), _zero(g[1] - g[0])]
+            assert _bits(x.grad.tolist()) == _bits(want), (far, g)
+            # `log_softmax`'s largest alone: `p g_0`, and its negative.
+            x = mt.Tensor([0.0, float(far)], dtype=dtype, requires_grad=True)
+            F.log_softmax(x, dim=0).backward(mt.Tensor([g[0], 0.0], dtype=dtype))
+            want = [_zero(g[0]), _zero(-g[0])]
+            assert _bits(x.grad.tolist()) == _bits(want), (far, g)
+        x = mt.Tensor([[0.0, float(far)]], dtype=dtype, requires_grad=True)
+        F.cross_entropy(x, mt.Tensor([0], dtype="int64")).backward()
+        assert _bits(x.grad.tolist()[0]) == _bits([-0.0, 0.0]), far
+        x = mt.Tensor([0.0, float(far)], dtype=dtype, requires_grad=True)
+        mt.logsumexp(x, 0).backward(mt.Tensor(-2.0, dtype=dtype))
+        assert _bits(x.grad.tolist()) == _bits([-2.0, -0.0]), far

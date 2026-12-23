@@ -61,9 +61,8 @@
 //! carries a hand-written gradient node like the others in this directory
 //! rather than being differentiated by the engine.
 
-use super::regression_impl::manual_backward_needed;
 use crate::{
-    autograd::{CtcLossBackward, NoGradGuard, with_grad_fn},
+    autograd::{CtcLossBackward, NoGradGuard, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{Batch, Rounding, ctc_losses, ctc_slopes},
     ops::util::log_add_exp,

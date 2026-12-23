@@ -205,7 +205,7 @@ fn sort_rows_with_parallel_sort<T, E, M>(
         for r in 0..inner {
             let base = o * outer_stride + r;
             let mut entries: Vec<E> = packed_entries(input, base, inner, dim_size, make);
-            crate::parallel::sort_unstable_by(&mut entries, E::cmp);
+            crate::parallel::sort_unstable(&mut entries);
             scatter_entries(&entries, input, values, indices, base, inner, dim_size);
         }
     }

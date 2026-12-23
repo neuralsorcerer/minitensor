@@ -559,8 +559,18 @@ pub(crate) fn map_tasks<R: Send>(count: usize, work: &(dyn Fn(usize) -> R + Sync
 /// longer than this, the `MAX_SEQUENTIAL` of its quicksort.
 const SORT_SPLITS_ABOVE: usize = 2000;
 
-/// Sort `v` unstably by `compare`: on the pool when it is long enough for a
-/// parallel sort to split, and in place, without crossing to it, otherwise.
+/// Sort `v` unstably: on the pool when it is long enough for a parallel sort
+/// to split, and in place, without crossing to it, otherwise.
+pub fn sort_unstable<T: Ord + Send>(v: &mut [T]) {
+    use rayon::slice::ParallelSliceMut;
+    if v.len() <= SORT_SPLITS_ABOVE {
+        v.sort_unstable();
+    } else {
+        install(|| v.par_sort_unstable());
+    }
+}
+
+/// [`sort_unstable`] by `compare`, for what has no order of its own.
 pub fn sort_unstable_by<T: Send>(
     v: &mut [T],
     compare: impl Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,

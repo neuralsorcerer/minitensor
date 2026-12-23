@@ -21,7 +21,7 @@
 
 use super::activation::{alternating, reciprocal};
 use super::divergence::{
-    Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
+    FARTHEST, Put, Quotient, Term, fold, one_by_one, rounding, settled_losses, settled_total,
 };
 use super::regression::{Operands, divided, in_range, rounded};
 use super::wide::{Wide, exp_neg, log1p_wide};
@@ -289,7 +289,7 @@ fn exact_slope((head, tail): (f64, f64), g: f64, count: f64, nudge: f64, round: 
         let numerator = Total::of_terms(&[(sign, g, 1.0), (-sign, g, nudge)]);
         return round(numerator, Total::of_terms(&[(count, 1.0, 1.0)]));
     }
-    let wides = |l: usize, _: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 1;
         // `2|d|`, exactly.
         let x = Wide::of(2.0 * size).plus(&Wide::of(2.0 * tail.abs()), sign * tail < 0.0, l);
@@ -404,8 +404,7 @@ fn log_cosh_term(p: f64, (high, low): (f64, f64), plain: bool, fma: bool) -> Ter
 /// [`log_cosh_losses`]'s total of `terms` over `divisor` in whole numbers
 /// (see [`settled_total`]): below `|d| = 1` `log1p` of `cosh(d) - 1`, its
 /// series to as many limbs as it takes, and from one up `|d|` exactly less
-/// `log 2` and the `log1p` of `e^(-2|d|)`, which below `e^-2980` is a
-/// positive amount under 2^-4298.
+/// `log 2` and the `log1p` of `e^(-2|d|)`, one past [`FARTHEST`] at it.
 #[cold]
 #[inline(never)]
 fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -> f64 {
@@ -414,7 +413,6 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
     enum Piece {
         Cosh(Vec<u64>, i64),
         Exp(Vec<u64>, i64, f64),
-        Tiny,
     }
     let (mut exact, mut multiple, mut size, mut pieces) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -437,8 +435,8 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
         exact.extend(difference.map(|([part, ..], place)| ([sign * part, 1.0, 1.0, 1.0], place)));
         multiple.push(([-1.0, 1.0, 1.0, 1.0], 0));
         size.push(([1.0, 1.0, 1.0, 1.0], 0));
-        pieces.push(if approx > 1490.0 {
-            Piece::Tiny
+        pieces.push(if 2.0 * approx > FARTHEST {
+            Piece::Exp(vec![FARTHEST as u64], 0, FARTHEST)
         } else {
             Piece::Exp(limbs, i64::from(least) + 1, 2.0 * approx)
         });
@@ -446,7 +444,7 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
             fold(terms);
         }
     }
-    let wides = |l: usize, reach: i32, put: &mut Put<'_>| {
+    let wides = |l: usize, put: &mut Put<'_>| {
         for piece in &pieces {
             match piece {
                 Piece::Cosh(limbs, least) => {
@@ -471,12 +469,6 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
                         &[(1.0, 0)],
                         &[(1.0, 0)],
                     );
-                }
-                Piece::Tiny => {
-                    // Between zero and 2^-4298: its middle, and all of it as
-                    // what it may lack.
-                    let tiny = Wide::cut(vec![1], -4299, 1);
-                    put(&tiny, &[(1.0, 0)], &[(1.0, -reach)]);
                 }
             }
         }

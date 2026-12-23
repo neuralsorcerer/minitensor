@@ -14,6 +14,7 @@ use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{exact_ratio, interpolated},
     ops::arithmetic::rounded_once::two_sum,
+    ops::order::{Entry, float_key64, pack64, ranked, sorts_in_parallel},
     tensor::{DataType, Tensor, TensorData},
 };
 
@@ -257,6 +258,30 @@ fn compare(x: Place, y: Place) -> Ordering {
     }
 }
 
+/// Which of `places` comes where going around the circle, those at one place
+/// as they stand: by their keys, and only among equal ones, of which there are
+/// seldom any, by what is left of each.
+fn around(places: &[Place]) -> Vec<usize> {
+    let mut entries: Vec<u128> = (places.iter().enumerate())
+        .map(|(i, place)| pack64(float_key64(place.key), i))
+        .collect();
+    if sorts_in_parallel(size_of_val(&entries[..])) {
+        crate::parallel::sort_unstable(&mut entries);
+    } else {
+        entries.sort_unstable();
+    }
+    let mut order = Vec::with_capacity(places.len());
+    for run in entries.chunk_by(|a, b| a.key() == b.key()) {
+        if let [only] = run {
+            order.push(only.position());
+            continue;
+        }
+        let tied = run.iter().map(|entry| entry.position()).collect();
+        order.extend(ranked(tied, &|i, j| compare(places[i], places[j])));
+    }
+    order
+}
+
 /// `x - y` for two places, as the exact sum of at most six floats.
 struct Terms {
     terms: [f64; 6],
@@ -346,11 +371,11 @@ impl Circle {
         let n = xp.len();
         let undefined = xp.iter().any(|point| !point.is_finite());
         let wrapped: Vec<Place> = xp.iter().map(|&point| wrap(point, span)).collect();
-        let mut order: Vec<usize> = (0..n).collect();
-        if !undefined {
-            // Stable, so samples at one place keep their order.
-            order.sort_by(|&i, &j| compare(wrapped[i], wrapped[j]));
-        }
+        let order = if undefined {
+            (0..n).collect()
+        } else {
+            around(&wrapped)
+        };
         let (first, last) = (order[0], order[n - 1]);
         let mut places = Vec::with_capacity(n + 2);
         places.push(wrapped[last].turned(-1, span));
@@ -467,6 +492,22 @@ mod tests {
             None,
         );
         assert_eq!(got, vec![5.0, 9.0]);
+    }
+
+    /// A hair below a period a sample shares its key with the period itself,
+    /// and only what is left of each tells them apart.
+    #[test]
+    fn samples_go_around_in_the_order_of_their_places() {
+        let samples = (0..400).map(|i| match i * i % 7 {
+            0 => -1e-20 * f64::from(i % 3 + 1),
+            1 => f64::from(i % 5) * 0.75,
+            2 => -3.0 * f64::from(i % 2),
+            _ => f64::from(i * 37 % 101) - 50.0,
+        });
+        let places: Vec<Place> = samples.map(|sample| wrap(sample, 3.0)).collect();
+        let mut expected: Vec<usize> = (0..places.len()).collect();
+        expected.sort_by(|&i, &j| compare(places[i], places[j]));
+        assert_eq!(around(&places), expected);
     }
 
     #[test]

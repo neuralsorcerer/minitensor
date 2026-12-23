@@ -63,9 +63,17 @@ pub(crate) use self::broadcast::{
 mod covariance;
 pub(crate) use self::covariance::{Refusal, Sample, covariances};
 
+#[path = "exact_distance.rs"]
+mod distances;
+pub(crate) use self::distances::{Against, Crossing, order_norm, order_slope_sums, order_slopes};
+
 #[path = "exact_divergence.rs"]
 mod divergence;
 pub(crate) use self::divergence::{kl_losses, kl_target_slopes};
+
+#[path = "exact_entries.rs"]
+mod entries;
+pub(crate) use self::entries::{Entries, Spread};
 
 #[path = "exact_entropy.rs"]
 mod entropy;
@@ -73,9 +81,15 @@ pub(crate) use self::entropy::{
     Mass, Reduce, Rounding, Smoothing, Wides, entropy_losses, entropy_slopes,
 };
 
+#[path = "exact_extreme.rs"]
+mod extreme;
+
 #[path = "exact_focal.rs"]
 mod focal;
 pub(crate) use self::focal::{Focal, focal_values};
+
+#[path = "exact_form.rs"]
+mod form;
 
 #[path = "exact_huber.rs"]
 mod huber;
@@ -101,6 +115,9 @@ pub(crate) use self::adam::{
     AdaptiveStep, Nesterov, Scale, adaptive, nesterov, rectified, scheduled_product, squared_step,
 };
 
+#[path = "exact_addend.rs"]
+mod addend;
+
 #[path = "exact_clip.rs"]
 mod clip;
 pub(crate) use self::clip::{Gradients, NormClip};
@@ -110,16 +127,32 @@ pub(crate) use self::schedule::{annealed, decayed, polynomial, warmed};
 
 #[path = "exact_lp.rs"]
 mod lp;
-pub(crate) use self::lp::{lp_norm, lp_normalized, lp_normalized_slopes, lp_slopes};
+
+#[path = "exact_lp_normalize.rs"]
+mod lp_normalize;
+pub(crate) use self::lp_normalize::{lp_normalized, lp_normalized_slopes};
+
+#[path = "exact_lp_sum.rs"]
+mod lp_sum;
+
+#[path = "exact_lp_total.rs"]
+mod lp_total;
+
+#[path = "exact_lp_whole.rs"]
+mod lp_whole;
+
+#[path = "exact_nearest.rs"]
+mod nearest;
+pub(crate) use self::nearest::Nearest;
 
 #[path = "exact_norm.rs"]
 mod norm;
-pub(crate) use self::norm::{Nearest, cross_norm_slopes, hypot_slope, row_norm_slopes};
+pub(crate) use self::norm::{hypot_slope, row_norm_slopes};
 
 #[path = "exact_normalize.rs"]
 mod normalize_slopes;
 pub(crate) use self::normalize_slopes::{
-    Norm, extreme_normalized, extreme_slopes, normalized_slopes,
+    Norm, count_normalized_slopes, exactly_normalized, extreme_normalized_slopes, normalized_slopes,
 };
 
 #[path = "exact_pool.rs"]
@@ -153,6 +186,9 @@ pub(crate) use self::cosine_terms::{Embedding, cosine_row_slopes, embedding_loss
 #[path = "exact_triplet.rs"]
 mod triplet;
 pub(crate) use self::triplet::{Measure, Triplet, triplet_losses, triplet_slopes};
+
+#[path = "exact_taxicab.rs"]
+mod taxicab;
 
 #[path = "exact_wide.rs"]
 mod wide;
@@ -2750,11 +2786,11 @@ pub(crate) fn weighted_deviations<T: Element + Output>(
         *cell = settled.unwrap_or_else(|| {
             let (whole, dotted, square) = exact.get_or_insert_with(|| {
                 let terms: Vec<_> = weights.iter().map(|&w| ([w, 1.0, 1.0, 1.0], 0)).collect();
-                let whole = softmax::halves(Total::of_scaled(&terms));
+                let whole = Total::of_scaled(&terms).pieces();
                 let products: Vec<_> = (kept.iter().zip(&weights))
                     .map(|(&v, &w)| ([v, w, 1.0, 1.0], 0))
                     .collect();
-                let dotted = softmax::halves(Total::of_scaled(&products));
+                let dotted = Total::of_scaled(&products).pieces();
                 let mut squares = Vec::new();
                 for &(a, p) in &whole {
                     for &(b, q) in &whole {
@@ -2882,12 +2918,12 @@ fn quotient_settled<T: Output>(numerator: Carried, denominator: Carried) -> Opti
 /// [`quotient_settled`], or over one the total rounded as it stands, and a
 /// numerator below the splits' range scaled up by `2^1000` into it. At a
 /// power, a zero of `T` where the quotient lies below half its least value
-/// throughout; for float32, whose values all lie among float64's normals,
-/// the quotient at its own scale; and for float64 the scaled quotient
-/// rounded, scaled back where that is a normal, and below them `2^1074`
-/// times the quotient with `2^52` added, whose float64 nearest lies that far
-/// past the subnormal nearest the quotient, the grid there being whole
-/// numbers.
+/// throughout and the bound says of which sign, or it is nothing; for
+/// float32, whose values all lie among float64's normals, the quotient at its
+/// own scale; and for float64 the scaled quotient rounded, scaled back where
+/// that is a normal, and below them `2^1074` times the quotient with `2^52`
+/// added, whose float64 nearest lies that far past the subnormal nearest the
+/// quotient, the grid there being whole numbers.
 fn quotient_at<T: Output>(numerator: Carried, divisor: Carried, power: i32) -> Option<T> {
     let (n1, n2) = two_sum(numerator.sum, numerator.error);
     if power == 0 {
@@ -2910,7 +2946,8 @@ fn quotient_at<T: Output>(numerator: Carried, divisor: Carried, power: i32) -> O
     let largest = (n1.abs() + n2.abs() + numerator.slack) / (d1.abs() * (1.0 - 2f64.powi(-29)));
     let half = power_of_two(power - if T::PLAIN { 150 } else { 1075 });
     if largest < half {
-        return Some(T::narrow(0.0 * (n1 / d1)));
+        let signed = n1.abs() > n2.abs() + numerator.slack || largest == 0.0;
+        return signed.then(|| T::narrow(0.0 * (n1 / d1)));
     }
     if T::PLAIN {
         return quotient_settled::<T>(scaled_by(numerator, -power), divisor);
@@ -4461,21 +4498,13 @@ pub(crate) fn distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool,
     if let ([a], [b]) = (x, y)
         && shift == 0.0
     {
-        // `|a - b|` either way, a two-sum's pair, rounded once: to odd at
-        // float64's last bit for a narrower float, which keeps whether
-        // anything lay below it.
+        // `|a - b|` either way, a two-sum's pair, rounded once: for float64
+        // its head as it is, already the float64 nearest `|a - b|`, ties to
+        // even, and for a narrower float with its tail beside it, which says
+        // on which side of a halfway point the two lie.
         let (head, tail) = two_sum(a.wide(), -b.wide());
-        if tail == 0.0 || !head.is_finite() {
-            return T::narrow(head.abs());
-        }
-        let odd = if head.to_bits() & 1 == 1 {
-            head
-        } else if (tail > 0.0) == (head > 0.0) {
-            f64::from_bits(head.to_bits() + 1)
-        } else {
-            f64::from_bits(head.to_bits() - 1)
-        };
-        return T::narrow(odd.abs());
+        let tail = if head < 0.0 { -tail } else { tail };
+        return T::settle(head.abs(), tail, 0.0).unwrap_or_else(|| T::narrow(head.abs()));
     }
     if T::PLAIN
         && let Some(value) = plain_distance(x, y, euclidean, shift)
@@ -8070,11 +8099,32 @@ impl Total {
         rounded(false, (root << 1) | u128::from(inexact), exponent as i32)
     }
 
+    /// How the sum stands to zero.
+    fn order(&self) -> std::cmp::Ordering {
+        self.positive.iter().rev().cmp(self.negative.iter().rev())
+    }
+
+    /// The sum as the halves of its limbs that are not zero: floats of at most
+    /// 32 bits, signed as the sum is, each with the power of two it stands at,
+    /// the lowest first.
+    fn pieces(&self) -> Vec<(f64, i32)> {
+        let (negative, limbs, least) = self.clone().difference();
+        let sign = if negative { -1.0 } else { 1.0 };
+        let mut pieces = Vec::new();
+        for (index, &limb) in limbs.iter().enumerate() {
+            for (half, bits) in [(0, limb & 0xFFFF_FFFF), (32, limb >> 32)] {
+                if bits != 0 {
+                    pieces.push((sign * bits as f64, least + 64 * index as i32 + half));
+                }
+            }
+        }
+        pieces
+    }
+
     /// Whether the sum is negative, its magnitude, and the exponent of that
     /// magnitude's least significant bit.
     fn difference(self) -> (bool, Vec<u64>, i32) {
-        let negative = self.negative.iter().rev().cmp(self.positive.iter().rev())
-            == std::cmp::Ordering::Greater;
+        let negative = self.order().is_lt();
         let (mut larger, smaller) = if negative {
             (self.negative, self.positive)
         } else {

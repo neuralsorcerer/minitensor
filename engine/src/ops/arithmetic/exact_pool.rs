@@ -443,7 +443,7 @@ pub(crate) fn sum_of_quotients<T: Output>(terms: &[(f64, u64)]) -> T {
 /// over the product of the divisors: one whole fraction, divided in limbs.
 #[cold]
 #[inline(never)]
-fn quotients_summed(terms: &[(f64, u64)], round: Quotient) -> f64 {
+pub(super) fn quotients_summed(terms: &[(f64, u64)], round: Quotient) -> f64 {
     if terms.iter().any(|&(value, _)| !value.is_finite()) {
         let quotients = terms.iter().map(|&(value, divisor)| value / divisor as f64);
         return quotients.sum::<f64>();

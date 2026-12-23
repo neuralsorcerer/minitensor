@@ -4,243 +4,592 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Distances between rows, each rounded once.
+//! Distances between rows, each rounded once, and slices over their norms.
 //!
 //! A distance was the norm of the difference, and the difference was rounded
 //! before the norm saw it: between rows of a hundred normal values, one
 //! float64 2-distance in five and nearly half the 1-distances were not the
-//! float nearest the exact one. Each 1- and 2-distance is now the float
-//! nearest the exact value of the exact differences; see
-//! `arithmetic::exact_sum::distance`.
+//! float nearest the exact one. A distance of any order is now the float
+//! nearest the exact value of the exact differences, and each entry of its
+//! gradient the float nearest its own exact value. The 1- and the 2-distance
+//! have a kernel of their own, `arithmetic::exact_sum::distance`; any other
+//! order takes the norm's, `order_norm` there, handed each difference as the
+//! pair of floats it is rather than rounded.
+//!
+//! The operands are broadcast where they are read and not before. One that is
+//! put to several places moves by the sum of the distances' slopes there, and
+//! that sum is what is rounded: of an expanded operand each slope would be, and
+//! their float sum again ([`Rows::slope_sums`]).
 
+use super::norm_impl::{NormRows, TASK, norm_slope_tensor};
+use crate::{
+    autograd::{GradientFunction, TensorId, accumulate_grad, manual_backward_needed, with_grad_fn},
+    error::{MinitensorError, Result},
+    ops::{
+        arithmetic::{
+            exact_sum::{
+                self, Against, Crossing, Element, Entries, Nearest, Norm, Output, Spread, cosine,
+                count_normalized_slopes, exactly_normalized, extreme_normalized_slopes,
+                lp_normalized, lp_normalized_slopes, normalized, normalized_slopes, order_norm,
+                order_slope_sums,
+            },
+            neg,
+        },
+        floats::{Floats, float_tensor, held, nearest_for},
+        map::{PAR_THRESHOLD, par_out_chunks, par_out_chunks_gated},
+        norm_order::Order,
+    },
+    tensor::{DataType, Shape, Strides, Tensor, TensorData},
+};
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-use crate::{
-    error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::{
-        Element, Norm, Output, cosine, distance, extreme_normalized, extreme_slopes, lp_normalized,
-        lp_normalized_slopes, normalized, normalized_slopes,
-    },
-    ops::map::{PAR_THRESHOLD, par_out_chunks_gated},
-    tensor::{DataType, Shape, Tensor, TensorData},
-};
+/// Pairs of rows named at a time.
+const RUN: usize = 256;
 
-/// Elements of work a task takes at least.
-const TASK: usize = 1 << 14;
-
-/// The `p`-distance, `p` 1 or 2, between each pair of corresponding rows of
-/// `a` and `b` -- their last axis -- with every difference shifted by
-/// `shift`, read at the operands' width. `a` and `b` share a shape and a float
-/// dtype; the result drops the last axis.
-pub fn row_distances(a: &Tensor, b: &Tensor, p: f64, shift: f64) -> Result<Tensor> {
-    let euclidean = check(a, b, p, "row_distances")?;
-    if a.shape() != b.shape() || a.ndim() == 0 {
-        return Err(MinitensorError::invalid_operation(format!(
-            "row_distances takes two tensors of one shape with rows, got {:?} and {:?}",
-            a.shape().dims(),
-            b.shape().dims()
-        )));
-    }
-    let (a, b) = (a.contiguous()?, b.contiguous()?);
-    let dims = a.shape().dims();
-    let width = dims[dims.len() - 1];
-    let shape = Shape::new(dims[..dims.len() - 1].to_vec());
-    let rows = shape.numel();
-    let data = match a.dtype() {
-        DataType::Float32 => {
-            let shift = f64::from(shift as f32);
-            let read = TensorData::as_f32_slice;
-            let out = pairs(read, &a, &b, rows, width, euclidean, shift, same_rows)?;
-            TensorData::from_vec_f32(out, a.device())
-        }
-        _ => {
-            let read = TensorData::as_f64_slice;
-            let out = pairs(read, &a, &b, rows, width, euclidean, shift, same_rows)?;
-            TensorData::from_vec_f64(out, a.device())
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        shape,
-        a.dtype(),
-        a.device(),
-        false,
-    ))
+/// The places of a few axes, the last of them fastest, and beside each place
+/// where two layouts stand, each moving by a step of its own along each axis.
+struct Walk {
+    axes: Vec<(usize, [usize; 2])>,
 }
 
-/// The gradient in `a` of each [`row_distances`] distance at `grad`, a value
-/// a row of the same float dtype: each entry the float nearest `g d / |d|`
-/// for the 2-distance and `g sign(d)` for the 1-distance, `d` the exact
-/// shifted difference, `+0` for the sign of a zero and nothing across a row
-/// of zeros; see `arithmetic::exact_sum::row_norm_slopes`. The gradient in
-/// `b` is its negative.
-pub fn row_distance_slopes(
-    a: &Tensor,
-    b: &Tensor,
-    p: f64,
-    shift: f64,
-    grad: &Tensor,
-) -> Result<Tensor> {
-    let euclidean = check(a, b, p, "row_distance_slopes")?;
-    let dims = a.shape().dims();
-    if a.shape() != b.shape() || a.ndim() == 0 || grad.shape().dims() != &dims[..dims.len() - 1] {
-        return Err(MinitensorError::invalid_operation(format!(
-            "row_distance_slopes takes two tensors of one shape with rows and a gradient a row, \
-             got {:?}, {:?} and {:?}",
-            dims,
-            b.shape().dims(),
-            grad.shape().dims()
-        )));
-    }
-    let (a, b) = (a.contiguous()?, b.contiguous()?);
-    norm_slope_rows(&a, Some(&b), shift, grad, dims[dims.len() - 1], !euclidean)
-}
-
-/// The gradient in `a` of each [`cross_distances`] distance at `grad`,
-/// laid out `[batch, n, m]` as they are: each entry the float nearest
-/// `Σ_j g_j d_j / |d_j|` for the 2-distance and `Σ_j g_j sign(d_j)` for the
-/// 1-distance, `d_j` its exact difference from row `j` of `b`, a row of `b`
-/// that coincides with it adding nothing; see
-/// `arithmetic::exact_sum::cross_norm_slopes`. The gradient in `b` is this
-/// with the two swapped and `grad` transposed.
-pub fn cross_distance_slopes(a: &Tensor, b: &Tensor, p: f64, grad: &Tensor) -> Result<Tensor> {
-    let euclidean = check(a, b, p, "cross_distance_slopes")?;
-    let (ad, bd, gd) = (a.shape().dims(), b.shape().dims(), grad.shape().dims());
-    if ad.len() != 3
-        || bd.len() != 3
-        || ad[0] != bd[0]
-        || ad[2] != bd[2]
-        || gd != [ad[0], ad[1], bd[1]]
-    {
-        return Err(MinitensorError::invalid_operation(format!(
-            "cross_distance_slopes takes [batch, n, d], [batch, m, d] and a gradient \
-             [batch, n, m], got {ad:?}, {bd:?} and {gd:?}"
-        )));
-    }
-    use crate::ops::arithmetic::exact_sum::{Nearest, cross_norm_slopes};
-    // In float64, which holds the operands and the slopes exactly, each
-    // slope rounded to the operands' dtype.
-    let (dtype, layout) = (a.dtype(), (ad[1], bd[1], ad[2]));
-    let nearest = if dtype == DataType::Float32 {
-        Nearest::of::<f32>()
-    } else {
-        Nearest::of::<f64>()
-    };
-    let wide = |t: &Tensor| t.astype(DataType::Float64)?.contiguous();
-    let (a, b, grad) = (wide(a)?, wide(b)?, wide(grad)?);
-    let missing = || MinitensorError::internal_error("cross_distance_slopes: a float slice");
-    let read = |t: &Tensor| {
-        t.data()
-            .as_f64_slice()
-            .map(<[f64]>::to_vec)
-            .ok_or_else(missing)
-    };
-    let (x, y, g) = (read(&a)?, read(&b)?, read(&grad)?);
-    let slopes = cross_norm_slopes((&x, &y), &g, layout, !euclidean, nearest);
-    Tensor::new(
-        Arc::new(TensorData::from_vec_f64(slopes, a.device())),
-        a.shape().clone(),
-        DataType::Float64,
-        a.device(),
-        false,
-    )
-    .astype(dtype)
-}
-
-/// `arithmetic::exact_sum::row_norm_slopes` of the rows of contiguous float
-/// `a` -- and of `b`, like it -- `len` long, at `grad`, a value a row, as a
-/// tensor of `a`'s shape; `shift` as the dtype holds it.
-pub(crate) fn norm_slope_rows(
-    a: &Tensor,
-    b: Option<&Tensor>,
-    shift: f64,
-    grad: &Tensor,
-    len: usize,
-    taxicab: bool,
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::row_norm_slopes;
-    let missing = || MinitensorError::internal_error("norm slopes: a float slice");
-    let grad = grad.astype(a.dtype())?.contiguous()?;
-    let data = match a.dtype() {
-        DataType::Float32 => {
-            let read = TensorData::as_f32_slice;
-            let x = read(a.data()).ok_or_else(missing)?;
-            let y = b.map(|b| read(b.data()).ok_or_else(missing)).transpose()?;
-            let g = read(grad.data()).ok_or_else(missing)?;
-            let shift = f64::from(shift as f32);
-            let slopes = row_norm_slopes::<f32, f32>((x, y), shift, g, len, taxicab);
-            TensorData::from_vec_f32(slopes, a.device())
-        }
-        _ => {
-            let read = TensorData::as_f64_slice;
-            let x = read(a.data()).ok_or_else(missing)?;
-            let y = b.map(|b| read(b.data()).ok_or_else(missing)).transpose()?;
-            let g = read(grad.data()).ok_or_else(missing)?;
-            let slopes = row_norm_slopes::<f64, f64>((x, y), shift, g, len, taxicab);
-            TensorData::from_vec_f64(slopes, a.device())
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        a.shape().clone(),
-        a.dtype(),
-        a.device(),
-        false,
-    ))
-}
-
-/// Every `p`-distance, `p` 1 or 2, between the rows of `a`, laid out
-/// `[batch, n, d]`, and the rows of `b`, `[batch, m, d]`, of one float dtype:
-/// `[batch, n, m]`.
-pub fn cross_distances(a: &Tensor, b: &Tensor, p: f64) -> Result<Tensor> {
-    let euclidean = check(a, b, p, "cross_distances")?;
-    let (ad, bd) = (a.shape().dims(), b.shape().dims());
-    if ad.len() != 3 || bd.len() != 3 || ad[0] != bd[0] || ad[2] != bd[2] {
-        return Err(MinitensorError::invalid_operation(format!(
-            "cross_distances takes [batch, n, d] and [batch, m, d], got {ad:?} and {bd:?}"
-        )));
-    }
-    let (batch, n, m, width) = (ad[0], ad[1], bd[1], ad[2]);
-    let (a, b) = (a.contiguous()?, b.contiguous()?);
-    let shape = Shape::new(vec![batch, n, m]);
-    // Output `(k, i, j)` pairs row `k · n + i` of `a` with row `k · m + j`
-    // of `b`; the indices are found once a block and then counted on.
-    let rows = move |start: usize| {
-        let (k, rest) = (start / (n * m).max(1), start % (n * m).max(1));
-        let (mut i, mut j) = (k * n + rest / m.max(1), rest % m.max(1));
-        let mut k = k;
-        std::iter::from_fn(move || {
-            let pair = (i, k * m + j);
-            j += 1;
-            if j == m {
-                j = 0;
-                i += 1;
-                if i == (k + 1) * n {
-                    k += 1;
+impl Walk {
+    /// Over axes of these extents and steps, any that one step takes both
+    /// layouts through made one.
+    fn over(axes: impl Iterator<Item = (usize, [usize; 2])>) -> Self {
+        let mut joined: Vec<(usize, [usize; 2])> = Vec::new();
+        for (extent, steps) in axes.filter(|&(extent, _)| extent != 1) {
+            match joined.last_mut() {
+                Some((outer, last)) if *last == steps.map(|step| step * extent) => {
+                    *outer *= extent;
+                    *last = steps;
                 }
+                _ => joined.push((extent, steps)),
             }
-            Some(pair)
+        }
+        Self { axes: joined }
+    }
+
+    /// Of an operand of extents `own` broadcast to `full`, which `steps` move
+    /// along: the walk over the axes that are its own, and the one over those
+    /// it is broadcast along.
+    fn split(own: &[usize], full: &[usize], steps: [&[usize]; 2]) -> [Self; 2] {
+        [false, true].map(|across| {
+            let axes = (0..full.len()).filter(|&axis| (own[axis] != full[axis]) == across);
+            Self::over(axes.map(|axis| (full[axis], steps.map(|steps| steps[axis]))))
         })
+    }
+
+    fn len(&self) -> usize {
+        self.axes.iter().map(|&(extent, _)| extent).product()
+    }
+
+    /// Where the layouts stand at the place `index`.
+    fn at(&self, mut index: usize) -> [usize; 2] {
+        let mut stands = [0; 2];
+        for &(extent, steps) in self.axes.iter().rev() {
+            let along = index % extent;
+            index /= extent;
+            for (stand, step) in stands.iter_mut().zip(steps) {
+                *stand += along * step;
+            }
+        }
+        stands
+    }
+
+    /// Where they stand at the place `start` and each one after it.
+    fn from(&self, start: usize) -> impl Iterator<Item = [usize; 2]> {
+        let (extent, steps) = self.axes.last().copied().unwrap_or((1, [0; 2]));
+        let (mut index, mut stands, mut left) = (start, [0; 2], 0);
+        std::iter::from_fn(move || {
+            if left == 0 {
+                stands = self.at(index);
+                left = extent - index % extent;
+            }
+            let found = stands;
+            index += 1;
+            left -= 1;
+            for (stand, step) in stands.iter_mut().zip(steps) {
+                *stand += step;
+            }
+            Some(found)
+        })
+    }
+
+    /// Where they stand at every place.
+    fn all(&self) -> impl Iterator<Item = [usize; 2]> {
+        self.from(0).take(self.len())
+    }
+}
+
+/// Refuses an operand of a distance that holds no floats.
+fn check_float(operand: &Tensor) -> Result<()> {
+    if operand.dtype().is_float() {
+        return Ok(());
+    }
+    Err(MinitensorError::invalid_operation(format!(
+        "a distance is taken between floating point tensors, got {:?}",
+        operand.dtype()
+    )))
+}
+
+/// Two operands broadcast against each other, a row of either being its last
+/// few axes: what a distance is taken between.
+struct Rows {
+    /// The operands, contiguous and of the wider dtype of the two, broadcast
+    /// along a row's axes and no others.
+    values: [Tensor; 2],
+    /// Their own extents, of one rank with ones in front.
+    own: [Vec<usize>; 2],
+    /// How many rows each moves on by along each axis before a row's.
+    steps: [Vec<usize>; 2],
+    /// The axes before a row's as they are broadcast, which are the
+    /// distances', and a row's.
+    lead: Shape,
+    row: Shape,
+}
+
+impl Rows {
+    /// `a` and `b` as rows over their last `row_axes` axes.
+    fn of(a: &Tensor, b: &Tensor, row_axes: usize) -> Result<Self> {
+        check_float(a)?;
+        check_float(b)?;
+        if a.device() != b.device() {
+            return Err(MinitensorError::device_mismatch(
+                format!("{:?}", a.device()),
+                format!("{:?}", b.device()),
+            ));
+        }
+        let rank = a.ndim().max(b.ndim());
+        let Some(split) = rank.checked_sub(row_axes) else {
+            return Err(MinitensorError::dim_out_of_range(
+                -(row_axes as isize),
+                rank,
+            ));
+        };
+        let dtype = if a.dtype() == b.dtype() {
+            a.dtype()
+        } else {
+            DataType::Float64
+        };
+        let own = [a, b].map(|operand| {
+            let mut extents = vec![1; rank - operand.ndim()];
+            extents.extend(operand.shape().dims());
+            extents
+        });
+        // Each part apart, as no tensor of all the axes is ever made; shapes
+        // that do not broadcast are named whole.
+        let part = |of: fn(&[usize], usize) -> &[usize]| {
+            let [a_part, b_part] = [0, 1].map(|which| Shape::new(of(&own[which], split).to_vec()));
+            (a_part.broadcast_with_dtype(&b_part, dtype))
+                .or_else(|error| a.shape().broadcast_with(b.shape()).and(Err(error)))
+        };
+        let (lead, row) = (part(|own, at| &own[..at])?, part(|own, at| &own[at..])?);
+        let steps = [0, 1].map(|which| {
+            let lead = &own[which][..split];
+            let strides = Strides::from_shape(&Shape::new(lead.to_vec()));
+            (strides.as_slice().iter().zip(lead))
+                .map(|(&step, &extent)| if extent == 1 { 0 } else { step })
+                .collect()
+        });
+        let spread = |operand: &Tensor, own: &[usize]| {
+            let dims = [&own[..split], row.dims()].concat();
+            if row.numel() == 0 {
+                let shape = Shape::new(dims);
+                return Ok(Tensor::zeros(shape, dtype, operand.device(), false));
+            }
+            let dims = dims.into_iter().map(|extent| extent as isize).collect();
+            let operand = operand.detach().astype(dtype)?;
+            operand.expand(dims)?.contiguous()
+        };
+        Ok(Self {
+            values: [spread(a, &own[0])?, spread(b, &own[1])?],
+            own,
+            steps,
+            lead,
+            row,
+        })
+    }
+
+    fn dtype(&self) -> DataType {
+        self.values[0].dtype()
+    }
+
+    /// The rows of either operand that each distance is between.
+    fn pairs(&self) -> Walk {
+        let (lead, [a, b]) = (self.lead.dims(), &self.steps);
+        let [pairs, _] = Walk::split(lead, lead, [a, b]);
+        pairs
+    }
+
+    /// The distances of `order`, every difference shifted by `shift`.
+    fn distances(&self, order: Order, shift: f64) -> Result<Tensor> {
+        let pairs = self.pairs();
+        let name = |start: usize, names: &mut [[usize; 2]]| {
+            for (name, pair) in names.iter_mut().zip(pairs.from(start)) {
+                *name = pair;
+            }
+        };
+        let [a, b] = &self.values;
+        measured([a, b], self.row.numel(), (order, shift), &self.lead, &name)
+    }
+
+    /// Whether the operand `which` is broadcast along any axis.
+    fn broadcasts(&self, which: usize) -> bool {
+        self.own[which] != [self.lead.dims(), self.row.dims()].concat()
+    }
+
+    /// The slopes of [`Rows::distances`] in the differences at `grad`, laid
+    /// out as an operand that is not broadcast and rounded to its dtype: the
+    /// gradient in the first operand, and in the second its negative.
+    fn slopes(
+        &self,
+        (order, shift): (Order, f64),
+        grad: &Tensor,
+        operand: &Tensor,
+    ) -> Result<Tensor> {
+        let ([a, b], pairs) = (&self.values, self.pairs());
+        let rows = NormRows {
+            a,
+            b: Some(b),
+            shift,
+            width: self.row.numel(),
+            at: &|row| pairs.at(row),
+        };
+        norm_slope_tensor(
+            &rows,
+            grad,
+            order,
+            (operand.shape().clone(), operand.dtype()),
+        )
+    }
+
+    /// The gradient of [`Rows::distances`] at `grad` in the operand `which`,
+    /// broadcast along some axes: each entry the float of its dtype nearest
+    /// the exact sum over the places it is put to.
+    fn slope_sums(
+        &self,
+        which: usize,
+        (order, shift): (Order, f64),
+        grad: &Tensor,
+        operand: &Tensor,
+    ) -> Result<Tensor> {
+        let (lead, row) = (self.lead.dims(), self.row.dims());
+        let (own_lead, own_row) = self.own[which].split_at(lead.len());
+        let (places, coordinates) = (
+            Strides::from_shape(&self.lead),
+            Strides::from_shape(&self.row),
+        );
+        // The other operand's rows and the distances' places, and the
+        // coordinates of a row that each float of this one's stands at.
+        let steps = [&self.steps[1 - which][..], places.as_slice()];
+        let [rows, across] = Walk::split(own_lead, lead, steps);
+        let [floats, copies] = Walk::split(own_row, row, [coordinates.as_slice(); 2]);
+        let spread = Spread::of(
+            (floats.all())
+                .flat_map(|[k, _]| copies.all().map(move |[step, _]| k + step))
+                .collect(),
+            floats.len(),
+        );
+        let others = |row: usize| {
+            let [other, at] = rows.at(row);
+            (across.all())
+                .map(|[step, place]| Against {
+                    row: other + step,
+                    place: at + place,
+                })
+                .collect()
+        };
+        let crossing = Crossing {
+            x: &Floats::of(&self.values[which])?.all(),
+            y: &Floats::of(&self.values[1 - which])?.all(),
+            rows: rows.len(),
+            width: self.row.numel(),
+            shift: if which == 0 { shift } else { -shift },
+            grad: &Floats::of(grad)?.all(),
+            spread: &spread,
+            others: &others,
+            others_per_row: across.len(),
+        };
+        let slopes = order_slope_sums(&crossing, order, nearest_for(operand.dtype()));
+        let like = (operand.dtype(), operand.device());
+        float_tensor(slopes, operand.shape().clone(), like)
+    }
+}
+
+/// The distance of order `p`, any a norm has, between each pair of rows of
+/// float tensors `a` and `b`, every difference shifted by `shift`, which is
+/// read as the wider dtype holds it. A row is the last `row_axes` axes, or a
+/// single entry for none of them; the operands are broadcast against each
+/// other, and the result, of that dtype, has the axes before a row's.
+///
+/// Each distance is the float nearest its exact value, and so is each entry
+/// of the gradient, in its operand's own dtype, over all the places the
+/// operand is broadcast to: see [`Rows`]. Rows that coincide add nothing to
+/// it. Order zero counts the differences that are not zero, and a count does
+/// not move with what it counts: there is no gradient to record.
+pub fn distance(a: &Tensor, b: &Tensor, p: f64, shift: f64, row_axes: usize) -> Result<Tensor> {
+    let order = Order::of(p)?;
+    let rows = Rows::of(a, b, row_axes)?;
+    let shift = held(shift, rows.dtype());
+    let distances = rows.distances(order, shift)?;
+    if order == Order::Count || !manual_backward_needed(&[a, b]) {
+        return Ok(distances);
+    }
+    let backward = DistanceBackward {
+        input_ids: [a.id(), b.id()],
+        needed: [a.requires_grad(), b.requires_grad()],
+        operands: [a.detach(), b.detach()],
+        measure: (order, shift),
+        row_axes,
     };
-    let data = match a.dtype() {
-        DataType::Float32 => {
-            let read = TensorData::as_f32_slice;
-            let out = pairs(read, &a, &b, batch * n * m, width, euclidean, 0.0, rows)?;
-            TensorData::from_vec_f32(out, a.device())
+    with_grad_fn(distances.requires_grad_(true), Arc::new(backward))
+}
+
+/// The gradient of [`distance`].
+struct DistanceBackward {
+    input_ids: [TensorId; 2],
+    needed: [bool; 2],
+    operands: [Tensor; 2],
+    /// The order and the shift.
+    measure: (Order, f64),
+    row_axes: usize,
+}
+
+impl GradientFunction for DistanceBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let [a, b] = &self.operands;
+        let rows = Rows::of(a, b, self.row_axes)?;
+        let grad = grad_output.astype(rows.dtype())?.contiguous()?;
+        let mut gradients = FxHashMap::default();
+        // The slopes in the differences, which both operands may move by.
+        let mut slopes: Option<Tensor> = None;
+        for (which, operand) in self.operands.iter().enumerate() {
+            if !self.needed[which] {
+                continue;
+            }
+            let gradient = if rows.broadcasts(which) {
+                rows.slope_sums(which, self.measure, &grad, operand)?
+            } else {
+                let known = slopes
+                    .take()
+                    .filter(|known| known.dtype() == operand.dtype());
+                let known = match known {
+                    Some(known) => known.reshape(operand.shape().clone())?,
+                    None => rows.slopes(self.measure, &grad, operand)?,
+                };
+                slopes = Some(known.clone());
+                if which == 0 { known } else { neg(&known)? }
+            };
+            accumulate_grad(&mut gradients, self.input_ids[which], gradient)?;
         }
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        &self.input_ids
+    }
+}
+
+/// The pairs of `n` rows, each of a row and one after it, ordered by the
+/// first of the two and then by the second: a place for each.
+#[derive(Clone, Copy)]
+struct RowPairs {
+    n: usize,
+}
+
+impl RowPairs {
+    fn count(self) -> usize {
+        self.n * self.n.saturating_sub(1) / 2
+    }
+
+    /// The rows of the pair at `place`, found from how many come after it:
+    /// the last row that is a first has one pair, the one before it two.
+    fn at(self, place: usize) -> [usize; 2] {
+        let after = self.count() - 1 - place;
+        let back = ((8 * after + 1).isqrt() - 1) / 2;
+        let along = after - back * (back + 1) / 2;
+        [self.n - 2 - back, self.n - 1 - along]
+    }
+
+    /// The rows of each pair from `place` on, into `names`.
+    fn name(self, place: usize, names: &mut [[usize; 2]]) {
+        let mut pair = self.at(place);
+        for name in names {
+            *name = pair;
+            pair[1] += 1;
+            if pair[1] == self.n {
+                pair = [pair[0] + 1, pair[0] + 2];
+            }
+        }
+    }
+
+    /// The place of the pair that two rows are, in either order.
+    fn place(self, one: usize, other: usize) -> usize {
+        let (first, second) = (one.min(other), one.max(other));
+        first * self.n - first * (first + 1) / 2 + (second - first - 1)
+    }
+}
+
+/// The distance of order `p`, any a norm has, between each pair of rows of
+/// the float matrix `points`, laid out as [`RowPairs`] orders them.
+///
+/// Each distance is the float nearest its exact value, and so is each entry
+/// of the gradient, over all the pairs its row is in; as [`distance`] has it.
+pub fn pair_distances(points: &Tensor, p: f64) -> Result<Tensor> {
+    let order = Order::of(p)?;
+    check_float(points)?;
+    let &[n, width] = points.shape().dims() else {
+        return Err(MinitensorError::invalid_operation(format!(
+            "pair_distances takes a matrix of rows, got {} dimensions",
+            points.ndim()
+        )));
+    };
+    let pairs = RowPairs { n };
+    let name = |place: usize, names: &mut [[usize; 2]]| pairs.name(place, names);
+    let rows = points.detach().contiguous()?;
+    let shape = Shape::new(vec![pairs.count()]);
+    let distances = measured([&rows, &rows], width, (order, 0.0), &shape, &name)?;
+    if order == Order::Count || !manual_backward_needed(&[points]) {
+        return Ok(distances);
+    }
+    let backward = PairDistanceBackward {
+        input_id: points.id(),
+        points: rows,
+        order,
+    };
+    with_grad_fn(distances.requires_grad_(true), Arc::new(backward))
+}
+
+/// The gradient of [`pair_distances`].
+struct PairDistanceBackward {
+    input_id: TensorId,
+    /// The rows, contiguous.
+    points: Tensor,
+    order: Order,
+}
+
+impl GradientFunction for PairDistanceBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let points = &self.points;
+        let (dtype, dims) = (points.dtype(), points.shape().dims());
+        let (n, width) = (dims[0], dims[1]);
+        let grad = grad_output.astype(dtype)?.contiguous()?;
+        let values = Floats::of(points)?.all();
+        // Every other row, and where its pair with this one stands.
+        let pairs = RowPairs { n };
+        let others = |row: usize| {
+            (0..n)
+                .filter(|&other| other != row)
+                .map(|other| Against {
+                    row: other,
+                    place: pairs.place(row, other),
+                })
+                .collect()
+        };
+        let crossing = Crossing {
+            x: &values,
+            y: &values,
+            rows: n,
+            width,
+            shift: 0.0,
+            grad: &Floats::of(&grad)?.all(),
+            spread: &Spread::whole(width),
+            others: &others,
+            others_per_row: n.saturating_sub(1),
+        };
+        let slopes = order_slope_sums(&crossing, self.order, nearest_for(dtype));
+        let like = (dtype, points.device());
+        let mut gradients = FxHashMap::default();
+        gradients.insert(
+            self.input_id,
+            float_tensor(slopes, points.shape().clone(), like)?,
+        );
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        std::slice::from_ref(&self.input_id)
+    }
+}
+
+/// Names the rows of two operands that each of a run of distances is between,
+/// from the place of the first on.
+type Pairing<'a> = dyn Fn(usize, &mut [[usize; 2]]) + Sync + 'a;
+
+/// The distances of `order` between rows `width` long of contiguous `a` and
+/// `b`, tensors of one float dtype, every difference shifted by `shift`: laid
+/// out as `shape`, each between the rows `pairing` names.
+fn measured(
+    [a, b]: [&Tensor; 2],
+    width: usize,
+    (order, shift): (Order, f64),
+    shape: &Shape,
+    pairing: &Pairing<'_>,
+) -> Result<Tensor> {
+    let (dtype, device) = (a.dtype(), a.device());
+    let layout = (shape.numel(), width);
+    let euclidean = match order {
+        Order::Taxicab => false,
+        Order::Euclidean => true,
         _ => {
-            let read = TensorData::as_f64_slice;
-            let out = pairs(read, &a, &b, batch * n * m, width, euclidean, 0.0, rows)?;
-            TensorData::from_vec_f64(out, a.device())
+            let (x, y, nearest) = (
+                Floats::of(a)?.all(),
+                Floats::of(b)?.all(),
+                nearest_for(dtype),
+            );
+            let distances = each_pair((&x, &y), layout, pairing, |x, y| {
+                order_norm(Entries::between(x, y, shift), order, nearest)
+            });
+            return float_tensor(distances, shape.clone(), (dtype, device));
         }
+    };
+    let missing = || MinitensorError::internal_error("a distance operand without its float slice");
+    let data = if dtype == DataType::Float32 {
+        let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
+        let operands = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
+        let distances = each_pair(operands, layout, pairing, |x, y| {
+            exact_sum::distance::<f32, f32>(x, y, euclidean, shift)
+        });
+        TensorData::from_vec_f32(distances, device)
+    } else {
+        let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
+        let operands = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
+        let distances = each_pair(operands, layout, pairing, |x, y| {
+            exact_sum::distance::<f64, f64>(x, y, euclidean, shift)
+        });
+        TensorData::from_vec_f64(distances, device)
     };
     Ok(Tensor::new(
         Arc::new(data),
-        shape,
-        a.dtype(),
-        a.device(),
+        shape.clone(),
+        dtype,
+        device,
         false,
     ))
+}
+
+/// `count` values, each what `between` makes of the rows `width` long of `a`
+/// and `b` that `pairing` names.
+fn each_pair<T: Sync, U: Clone + Default + Send>(
+    (a, b): (&[T], &[T]),
+    (count, width): (usize, usize),
+    pairing: &Pairing<'_>,
+    between: impl Fn(&[T], &[T]) -> U + Sync,
+) -> Vec<U> {
+    let mut out = vec![U::default(); count];
+    let per_task = (TASK / width.max(1)).max(1);
+    par_out_chunks(&mut out, per_task, &|start, block| {
+        let mut names = [[0; 2]; RUN];
+        for (run, slots) in block.chunks_mut(RUN).enumerate() {
+            let names = &mut names[..slots.len()];
+            pairing(start + run * RUN, names);
+            for (slot, &mut [i, j]) in slots.iter_mut().zip(names) {
+                *slot = between(&a[i * width..][..width], &b[j * width..][..width]);
+            }
+        }
+    });
+    out
 }
 
 /// Each slice of float `tensor` along `dim` over the greater of its
@@ -249,7 +598,7 @@ pub fn cross_distances(a: &Tensor, b: &Tensor, p: f64) -> Result<Tensor> {
 /// nearest the exact quotient; or with `capped`, each slice whose norm
 /// exceeds `eps`, which is not negative, times `eps` over its norm, and any
 /// other as it is. See `arithmetic::exact_sum::normalized` for the 1- and
-/// the 2-norm, `extreme_normalized` for zero and the infinities -- the count
+/// the 2-norm, `exactly_normalized` for zero and the infinities -- the count
 /// of entries that are not zero, the largest and the least magnitude -- and
 /// `lp_normalized` for any other. With it, whether each slice was taken over
 /// its norm, `tensor`'s shape with one place along `dim`. No gradient:
@@ -261,11 +610,7 @@ pub fn normalized_slices(
     eps: f64,
     capped: bool,
 ) -> Result<(Tensor, Tensor)> {
-    if !(p >= 0.0 || p == f64::NEG_INFINITY) {
-        return Err(MinitensorError::invalid_operation(format!(
-            "normalized_slices takes an order above zero, zero or an infinity, got {p}"
-        )));
-    }
+    let order = Order::of(p)?;
     if dim >= tensor.ndim() || (capped && (eps.is_nan() || eps < 0.0)) {
         return Err(MinitensorError::invalid_operation(format!(
             "normalized_slices takes one of the {} axes, and a cap that is a number not below \
@@ -283,7 +628,7 @@ pub fn normalized_slices(
     let mut kept = dims.to_vec();
     kept[dim] = 1;
     let mut over = vec![false; kept.iter().product()];
-    let setting = (len, inner, p, eps, capped);
+    let setting = (len, inner, order, eps, capped);
     match tensor.dtype() {
         DataType::Float32 => {
             let values = tensor.data().as_f32_slice().ok_or_else(missing)?;
@@ -326,7 +671,7 @@ fn over_norms<T: Element + Output>(
     values: &[T],
     out: &mut [T],
     over: &mut [bool],
-    (len, inner, p, eps, capped): (usize, usize, f64, f64, bool),
+    (len, inner, order, eps, capped): (usize, usize, Order, f64, bool),
 ) {
     if values.is_empty() || len == 0 {
         return;
@@ -338,25 +683,41 @@ fn over_norms<T: Element + Output>(
         crate::parallel::Parts::of(out),
         crate::parallel::Parts::of(over),
     );
-    // A slice over its norm: of zero or an infinity, in float64; of another
-    // order, in float64 where it has a largest magnitude to scale by and a
-    // cap in range; else as the 1- and 2-norm take it, which is the same for
-    // every finite order there.
-    let one = |values: &[T], out: &mut [T], (scratch, wide): &mut (Vec<f64>, Vec<f64>)| {
-        if p != 1.0 && p != 2.0 {
-            wide.clear();
-            wide.extend(values.iter().map(|v| v.wide()));
-            if p == 0.0 || p.is_infinite() {
-                return extreme_normalized(wide, out, p, eps, capped);
+    let nearest = Nearest::of::<T>();
+    // A slice over its norm: a count or a magnitude, exact in float64; of
+    // another order, in float64 where it has a largest magnitude to scale by
+    // and a cap in range; else as the 1- and 2-norm take it, which is the
+    // same for every finite order there.
+    let one = |values: &[T], out: &mut [T], scratch: &mut [Vec<f64>; 3]| {
+        let [wide, quotients, scratch] = scratch;
+        let taken = match order {
+            Order::Taxicab | Order::Euclidean => None,
+            Order::Count | Order::Power(_) | Order::Extreme(_) => {
+                wide.clear();
+                wide.extend(values.iter().map(|v| v.wide()));
+                quotients.clear();
+                quotients.resize(values.len(), 0.0);
+                let floor = (eps, capped);
+                if let Order::Power(p) = order {
+                    lp_normalized(wide, quotients, p, floor, nearest)
+                } else {
+                    let norm = exact_norm(wide, order);
+                    Some(exactly_normalized(wide, quotients, norm, floor, nearest))
+                }
             }
-            if let Some(taken) = lp_normalized(wide, out, p, eps, capped) {
-                return taken;
-            }
+        };
+        let Some(taken) = taken else {
+            let taxicab = order == Order::Taxicab;
+            return normalized(values, out, taxicab, eps, capped, scratch);
+        };
+        for (slot, &value) in out.iter_mut().zip(quotients.iter()) {
+            *slot = T::narrow(value);
         }
-        normalized(values, out, p == 1.0, eps, capped, scratch)
+        taken
     };
     let task = |index: usize| {
-        let (mut scratch, mut row, mut normal) = (Default::default(), Vec::new(), Vec::new());
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let (mut row, mut normal) = (Vec::new(), Vec::new());
         for slice in index * per_task..((index + 1) * per_task).min(slices) {
             let base = slice / inner * slab + slice % inner;
             let taken = if inner == 1 {
@@ -387,6 +748,12 @@ fn over_norms<T: Element + Output>(
     } else {
         crate::parallel::for_each_task(tasks, &task);
     }
+}
+
+/// The norm of a slice for an order that makes it a float itself, a count of
+/// the entries or one of their magnitudes.
+fn exact_norm(x: &[f64], order: Order) -> f64 {
+    order_norm(Entries::of(x), order, Nearest::of::<f64>())
 }
 
 /// The cosine of the angle between each pair of corresponding slices of `a`
@@ -449,31 +816,24 @@ pub(crate) fn cosine_embedding_slices(
     (eps, margin): (f64, f64),
     count: Option<u64>,
 ) -> Result<(Tensor, Vec<f64>)> {
-    use crate::ops::arithmetic::exact_sum::{Embedding, Nearest, embedding_losses};
+    use crate::ops::arithmetic::exact_sum::{Embedding, embedding_losses};
     let (a, b, len, inner, kept) = cosine_operands(a, b, dim, "cosine_embedding_slices")?;
     let pairs = kept.iter().product::<usize>();
-    let missing = || MinitensorError::internal_error("cosine_embedding_slices: a float slice");
     let target = target.contiguous()?;
-    let target = wide_slice(&target).ok_or_else(missing)?;
+    let target = Floats::of(&target)?.all();
     if target.len() != pairs {
-        return Err(missing());
+        return Err(MinitensorError::internal_error(
+            "cosine_embedding_slices: one target a pair of slices",
+        ));
     }
-    let (x, y) = (
-        wide_slice(&a).ok_or_else(missing)?,
-        wide_slice(&b).ok_or_else(missing)?,
-    );
+    let (x, y) = (Floats::of(&a)?.all(), Floats::of(&b)?.all());
     let (x, y) = (rows_of(&x, (len, inner)), rows_of(&y, (len, inner)));
-    let float32 = a.dtype() == DataType::Float32;
-    let floor = if float32 { f64::from(eps as f32) } else { eps };
+    let floor = held(eps, a.dtype());
     let embedding = Embedding {
         margin,
         floor: if floor > 0.0 { floor } else { 0.0 },
     };
-    let nearest = if float32 {
-        Nearest::of::<f32>()
-    } else {
-        Nearest::of::<f64>()
-    };
+    let nearest = nearest_for(a.dtype());
     let (values, weights) =
         embedding_losses(embedding, (&x, &y), &target, (pairs, len), count, nearest);
     let shape = if count.is_some() {
@@ -481,26 +841,8 @@ pub(crate) fn cosine_embedding_slices(
     } else {
         Shape::new(kept)
     };
-    let data = if float32 {
-        TensorData::from_vec::<f32>(
-            values.iter().map(|&v| v as f32).collect(),
-            a.dtype(),
-            a.device(),
-        )
-    } else {
-        TensorData::from_vec::<f64>(values, a.dtype(), a.device())
-    };
-    let terms = Tensor::new(Arc::new(data), shape, a.dtype(), a.device(), false);
+    let terms = float_tensor(values, shape, (a.dtype(), a.device()))?;
     Ok((terms, weights))
-}
-
-/// A float tensor's values, contiguous, in float64.
-fn wide_slice(tensor: &Tensor) -> Option<Vec<f64>> {
-    match tensor.dtype() {
-        DataType::Float32 => (tensor.data().as_f32_slice())
-            .map(|values| values.iter().map(|&v| f64::from(v)).collect()),
-        _ => tensor.data().as_f64_slice().map(<[f64]>::to_vec),
-    }
 }
 
 /// `values` laid out `[outer, len, inner]` as the rows along `len`, one
@@ -580,12 +922,12 @@ pub(crate) fn cosine_gradient_slices(
 ///
 /// Each slope of a slice taken over its norm is the value of the dtype
 /// nearest its exact value, an exact zero `+0`: see
-/// `arithmetic::exact_sum::normalized_slopes`, `extreme_slopes` and
-/// `lp_normalized_slopes`. As `g - d (x . g) / |x|` in the dtype it was two
-/// terms that all but cancel for an incoming gradient almost along `d`. `g /
-/// under` is rounded once, and an infinite incoming gradient is taken as
-/// `unbounded_slope` says, or for zero and the infinities as
-/// `extreme_slopes` says.
+/// `arithmetic::exact_sum::normalized_slopes`, `extreme_normalized_slopes`,
+/// `count_normalized_slopes` and `lp_normalized_slopes`. As `g - d (x . g) /
+/// |x|` in the dtype it was two terms that all but cancel for an incoming
+/// gradient almost along `d`. `g / under` is rounded once, and an infinite
+/// incoming gradient is taken as `unbounded_slope` says, or for zero and the
+/// infinities as those two say.
 pub fn normalized_gradient_slices(
     x: &Tensor,
     grad: &Tensor,
@@ -594,11 +936,7 @@ pub fn normalized_gradient_slices(
     dim: usize,
     (scale, under): (f64, f64),
 ) -> Result<Tensor> {
-    if !(p >= 0.0 || p == f64::NEG_INFINITY) {
-        return Err(MinitensorError::invalid_operation(format!(
-            "normalized_gradient_slices takes an order above zero, zero or an infinity, got {p}"
-        )));
-    }
+    let order = Order::of(p)?;
     let (x, grad, len, inner, kept) = cosine_operands(x, grad, dim, "normalized_gradient_slices")?;
     let over = over.contiguous()?;
     let flags = over.data().as_bool_slice();
@@ -608,7 +946,7 @@ pub fn normalized_gradient_slices(
         .filter(|f| f.len() == kept.iter().product::<usize>())
         .ok_or_else(missing)?;
     let mut data = TensorData::uninitialized_on_device(x.numel(), x.dtype(), x.device());
-    let setting = (len, inner, p, scale, under);
+    let setting = (len, inner, order, scale, under);
     if x.dtype() == DataType::Float32 {
         let (values, g) = (x.data().as_f32_slice(), grad.data().as_f32_slice());
         let out = data.as_f32_slice_mut().ok_or_else(missing)?;
@@ -647,9 +985,10 @@ fn normalized_gradient_pairs<T: Element + Output>(
     grad: &[T],
     over: &[bool],
     out: &mut [T],
-    (len, inner, p, scale, under): (usize, usize, f64, f64, f64),
+    (len, inner, order, scale, under): (usize, usize, Order, f64, f64),
 ) {
     let (scale, under) = (T::narrow(scale).widen(), T::narrow(under).widen());
+    let nearest = Nearest::of::<T>();
     let block = len * inner;
     if block == 0 {
         return;
@@ -669,28 +1008,42 @@ fn normalized_gradient_pairs<T: Element + Output>(
                     xs[k] = x[at + i + k * inner].wide();
                     gs[k] = grad[at + i + k * inner].wide();
                 }
-                let slice = (&*xs, &*gs);
+                let slice @ (values, flows) = (&*xs, &*gs);
                 if !over[outer * inner + i] {
                     // Divided by the floor, or by one: rounded once.
-                    for (slot, &value) in slope.iter_mut().zip(slice.1) {
+                    for (slot, &value) in slope.iter_mut().zip(flows) {
                         *slot = value / under;
                     }
-                } else if p == 0.0 || p.is_infinite() {
-                    extreme_slopes::<T>(slice, p, scale, &mut scratch, slope);
-                } else if scale.is_nan() || slice.0.iter().chain(slice.1).any(|v| !v.is_finite()) {
-                    unbounded_slope(slice.0, slice.1, scale, slope);
-                } else if slice.0.iter().all(|&v| v == 0.0) {
-                    // A zero slice with no floor: its quotients are zero over zero.
-                    slope.fill(f64::NAN);
-                } else if p == 1.0 || p == 2.0 {
-                    let norm = if p == 1.0 {
-                        Norm::Taxicab
-                    } else {
-                        Norm::Euclidean
-                    };
-                    normalized_slopes::<T>(slice, norm, scale, &mut scratch, slope);
                 } else {
-                    lp_normalized_slopes::<T>(slice, p, scale, &mut scratch, slope);
+                    let endless = |v: &f64| !v.is_finite();
+                    match order {
+                        Order::Count => {
+                            let count = exact_norm(values, order);
+                            count_normalized_slopes(flows, count, scale, nearest, slope);
+                        }
+                        Order::Extreme(_) => {
+                            let (norm, scratch) = (exact_norm(values, order), &mut scratch);
+                            extreme_normalized_slopes(slice, norm, scale, nearest, scratch, slope);
+                        }
+                        _ if scale.is_nan() || values.iter().chain(flows).any(endless) => {
+                            unbounded_slope(values, flows, scale, slope);
+                        }
+                        // A zero slice with no floor: its quotients are zero
+                        // over zero.
+                        _ if values.iter().all(|&v| v == 0.0) => slope.fill(f64::NAN),
+                        Order::Taxicab => {
+                            let (norm, scratch) = (Norm::Taxicab, &mut scratch);
+                            normalized_slopes(slice, norm, scale, nearest, scratch, slope);
+                        }
+                        Order::Euclidean => {
+                            let (norm, scratch) = (Norm::Euclidean, &mut scratch);
+                            normalized_slopes(slice, norm, scale, nearest, scratch, slope);
+                        }
+                        Order::Power(p) => {
+                            let scratch = &mut scratch;
+                            lp_normalized_slopes(slice, p, scale, nearest, scratch, slope);
+                        }
+                    }
                 }
                 for (k, &value) in slope.iter().enumerate() {
                     o[i + k * inner] = T::narrow(value);
@@ -701,13 +1054,14 @@ fn normalized_gradient_pairs<T: Element + Output>(
 }
 
 /// The slopes of [`normalized_gradient_slices`] for a slice taken over its
-/// norm where `x` or `g` is not finite: NaN where either holds a NaN, `x` an infinity or the cap is
-/// zero, and otherwise -- `g` holding infinities -- each entry the sum of its
-/// row of the slope times `g` as float sums take it: an infinity where the
-/// infinite entries' terms share a sign, NaN where they do not or one meets
-/// a zero of the slope. For either norm the slope is `-sign(x_j) sign(x_k)`
-/// times a positive number off its diagonal, and positive on it while the
-/// slice holds an entry that is not zero beside `x_j`.
+/// norm where `x` or `g` is not finite: NaN where either holds a NaN, `x` an
+/// infinity or the cap is zero, and otherwise -- `g` holding infinities --
+/// each entry the sum of its row of the slope times `g` as float sums take
+/// it: an infinity where the infinite entries' terms share a sign, NaN where
+/// they do not or one meets a zero of the slope. For any finite order above
+/// zero the slope is `-sign(x_j) sign(x_k)` times a positive number off its
+/// diagonal, and positive on it while the slice holds an entry that is not
+/// zero beside `x_j`.
 #[inline(never)]
 fn unbounded_slope(x: &[f64], g: &[f64], scale: f64, out: &mut [f64]) {
     let unknown = scale.is_nan() || scale <= 0.0;
@@ -765,7 +1119,7 @@ fn cosine_operands(
     dim: usize,
     name: &str,
 ) -> Result<(Tensor, Tensor, usize, usize, Vec<usize>)> {
-    check(a, b, 2.0, name)?;
+    check_operands(a, b, name)?;
     if a.shape() != b.shape() || dim >= a.ndim() {
         return Err(MinitensorError::invalid_operation(format!(
             "{name} takes two tensors of one shape and an axis of it, got {:?}, {:?} and \
@@ -793,7 +1147,7 @@ fn gradient_pairs<T: Element + Output>(
     eps: f64,
     which: usize,
 ) {
-    use crate::ops::arithmetic::exact_sum::{Nearest, cosine_row_slopes};
+    use crate::ops::arithmetic::exact_sum::cosine_row_slopes;
     let floor = T::narrow(eps).widen();
     let floor = if floor > 0.0 { floor } else { 0.0 };
     let nearest = Nearest::of::<T>();
@@ -877,9 +1231,8 @@ fn over_pairs<T: Element + Output>(
     }
 }
 
-/// Whether `p` asks for the 2-distance, after checking the operands are two
-/// tensors of one float dtype and `p` is 1 or 2.
-fn check(a: &Tensor, b: &Tensor, p: f64, name: &str) -> Result<bool> {
+/// An error unless `a` and `b` are tensors of one float dtype on one device.
+fn check_operands(a: &Tensor, b: &Tensor, name: &str) -> Result<()> {
     if a.dtype() != b.dtype() || !matches!(a.dtype(), DataType::Float32 | DataType::Float64) {
         return Err(MinitensorError::invalid_operation(format!(
             "{name} takes two float32 or two float64 tensors, got {:?} and {:?}",
@@ -893,46 +1246,56 @@ fn check(a: &Tensor, b: &Tensor, p: f64, name: &str) -> Result<bool> {
             format!("{:?}", b.device()),
         ));
     }
-    match p {
-        1.0 => Ok(false),
-        2.0 => Ok(true),
-        _ => Err(MinitensorError::invalid_operation(format!(
-            "{name} takes p = 1 or p = 2, got {p}"
-        ))),
-    }
+    Ok(())
 }
 
-/// The rows `row_distances` pairs from output `start` on: each with itself.
-fn same_rows(start: usize) -> impl Iterator<Item = (usize, usize)> {
-    (start..).map(|row| (row, row))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
 
-/// `count` distances, the `index`-th between the rows of `a` and `b` that
-/// `rows(start)` names in turn from `start` on, each `width` long and read
-/// by `read`, a block of them to a task.
-#[allow(clippy::too_many_arguments)]
-fn pairs<T: Element + Output, R: Iterator<Item = (usize, usize)>>(
-    read: fn(&TensorData) -> Option<&[T]>,
-    a: &Tensor,
-    b: &Tensor,
-    count: usize,
-    width: usize,
-    euclidean: bool,
-    shift: f64,
-    rows: impl Fn(usize) -> R + Sync,
-) -> Result<Vec<T>> {
-    let missing = || MinitensorError::internal_error("a distance operand without its float slice");
-    let (x, y) = (
-        read(a.data()).ok_or_else(missing)?,
-        read(b.data()).ok_or_else(missing)?,
-    );
-    let mut out = vec![T::narrow(0.0); count];
-    let per_task = (TASK / width.max(1)).max(1);
-    crate::ops::map::par_out_chunks(&mut out, per_task, &|start, block| {
-        for (slot, (i, j)) in block.iter_mut().zip(rows(start)) {
-            let (row_x, row_y) = (&x[i * width..][..width], &y[j * width..][..width]);
-            *slot = distance(row_x, row_y, euclidean, shift);
+    #[test]
+    fn each_pair_of_rows_has_one_place() {
+        for n in 0..24 {
+            let pairs = RowPairs { n };
+            let all: Vec<_> = (0..n)
+                .flat_map(|i| (i + 1..n).map(move |j| [i, j]))
+                .collect();
+            assert_eq!(pairs.count(), all.len());
+            for (place, &[i, j]) in all.iter().enumerate() {
+                assert_eq!(pairs.at(place), [i, j]);
+                assert_eq!((pairs.place(i, j), pairs.place(j, i)), (place, place));
+                let mut named = vec![[0; 2]; (all.len() - place).min(9)];
+                pairs.name(place, &mut named);
+                assert_eq!(named, all[place..][..named.len()]);
+            }
         }
-    });
-    Ok(out)
+        // As many as a tensor could ever hold the distances of.
+        let pairs = RowPairs { n: 1 << 24 };
+        let count = pairs.count();
+        for place in [0, pairs.n - 2, pairs.n - 1, count / 2, count - 2, count - 1] {
+            let [i, j] = pairs.at(place);
+            assert!(i < j && j < pairs.n);
+            assert_eq!(pairs.place(i, j), place);
+        }
+    }
+
+    #[test]
+    fn a_distance_between_whole_numbers_is_refused_by_name() {
+        let whole = Tensor::new(
+            Arc::new(TensorData::from_vec_i64(vec![1, 2, 3, 4], Device::cpu())),
+            Shape::new(vec![2, 2]),
+            DataType::Int64,
+            Device::cpu(),
+            false,
+        );
+        let float = whole.astype(DataType::Float32).expect("a cast");
+        let refused = |taken: Result<Tensor>| taken.expect_err("no float").to_string();
+        for error in [
+            refused(pair_distances(&whole, 2.0)),
+            refused(distance(&float, &whole, 2.0, 0.0, 1)),
+        ] {
+            assert!(error.contains("between floating point tensors"), "{error}");
+        }
+    }
 }

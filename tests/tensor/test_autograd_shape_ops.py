@@ -67,6 +67,17 @@ def test_abs_grad():
     _check(lambda t: t.abs())
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_magnitude_moves_by_its_numbers_sign(dtype):
+    # Zero at either zero, the corner, and NaN at a NaN, whose sign is NaN.
+    values = [2.0, -3.0, 0.0, -0.0, np.nan, np.inf, -np.inf, 1e-40]
+    x = mt.Tensor(values, dtype=dtype, requires_grad=True)
+    x.abs().backward(mt.Tensor([2.5] * 8, dtype=dtype))
+    np.testing.assert_array_equal(
+        x.grad.numpy(), [2.5, -2.5, 0.0, 0.0, np.nan, 2.5, -2.5, 2.5]
+    )
+
+
 def test_clamp_grad():
     _check(lambda t: t.clamp(-0.3, 0.5))
     _check(lambda t: t.clamp_min(-0.2))

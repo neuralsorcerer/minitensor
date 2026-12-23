@@ -13,6 +13,9 @@ use super::softmax::sign;
 use super::{Exact, Total, at_least, product_error, product_of, shifted, subtract};
 use crate::ops::arithmetic::extended::{LN_2, LOG2_E, Pair, exp_pair_any_cpu};
 
+/// The limbs the last resorts take a value to, level by level.
+pub(super) const LIMBS: [usize; 6] = [3, 5, 9, 17, 33, 65];
+
 /// `log 2`'s third float64, past [`LN_2`]'s two, which leave out 2^-164.
 const LN_2_THIRD: f64 = 5.707_708_438_416_212e-34;
 
@@ -164,13 +167,17 @@ impl Wide {
     }
 
     /// Its value times `sign 2^power` as exact floats and their powers of
-    /// two: each limb's halves.
-    pub(super) fn parts(&self, sign: f64, power: i64) -> impl Iterator<Item = (f64, i32)> + '_ {
+    /// two: each limb's halves, from the least up.
+    pub(super) fn parts(
+        &self,
+        sign: f64,
+        power: i64,
+    ) -> impl DoubleEndedIterator<Item = (f64, i32)> + '_ {
         self.m.iter().enumerate().flat_map(move |(index, &limb)| {
             let place = self.e + 64 * index as i64 + power;
             [
-                (sign * (limb >> 32) as f64, (place + 32) as i32),
                 (sign * (limb & 0xffff_ffff) as f64, place as i32),
+                (sign * (limb >> 32) as f64, (place + 32) as i32),
             ]
         })
     }
@@ -197,18 +204,24 @@ pub(super) fn atanh_twice(z: &Wide, l: usize) -> Wide {
     sum
 }
 
-/// `e^r`, for `r` from zero to `log 4`: `1 + r + r^2 / 2 + ...`, every term
-/// positive, to where a term falls below the limbs kept.
-pub(super) fn exp_series(r: &Wide, l: usize) -> Wide {
-    let (mut term, mut sum) = (Wide::of(1.0), Wide::of(1.0));
-    for n in 1u64.. {
+/// `e^r - 1`, for `r` from zero to `log 4`: `r + r^2 / 2 + ...`, every term
+/// positive, to where a term falls below the limbs kept, so that it is as
+/// close relative to itself however small; zero for zero.
+pub(super) fn expm1_series(r: &Wide, l: usize) -> Wide {
+    let (mut term, mut sum) = (r.clone(), r.clone());
+    for n in 2u64.. {
         term = term.times(r, l).over(n, l);
-        if term.top() < sum.top() - 64 * l as i64 - 8 {
+        if zero(&term) || term.top() < sum.top() - 64 * l as i64 - 8 {
             break;
         }
         sum = sum.plus(&term, false, l);
     }
     sum
+}
+
+/// `e^r`, for `r` from zero to `log 4`.
+pub(super) fn exp_series(r: &Wide, l: usize) -> Wide {
+    Wide::of(1.0).plus(&expm1_series(r, l), false, l)
 }
 
 /// `u = e^-y` to `l` limbs, within a relative 2^-(64 l - 88) of itself, for
@@ -357,7 +370,7 @@ pub(super) type Ends<'a> = dyn Fn(&[(f64, i32)]) -> f64 + 'a;
 /// limbs, which no input has needed, the value at the number itself.
 pub(super) fn settled(wide: &dyn Fn(usize) -> Wide, at: &Ends<'_>) -> f64 {
     let mut value = Wide::of(0.0);
-    for l in [3, 5, 9, 17, 33, 65] {
+    for l in LIMBS {
         value = wide(l);
         let reach = 88 - 64 * l as i64;
         let [low, high] = [-1.0, 1.0].map(|side| {
@@ -514,6 +527,28 @@ mod tests {
             return 0.0;
         }
         gap.quotient::<f64>(Total::of_scaled(&reference))
+    }
+
+    #[test]
+    fn an_exponential_less_one_keeps_its_digits_however_small() {
+        // Beside one it keeps as many digits as limbs hold past the gap.
+        for (x, limbs) in [
+            (1.25, 9),
+            (0.5, 9),
+            (2f64.powi(-9), 9),
+            (2f64.powi(-500), 17),
+        ] {
+            let r = Wide::of(x);
+            let got = expm1_series(&r, 5);
+            let want = exp_series(&r, limbs).plus(&Wide::of(1.0), true, limbs);
+            let gap = match got.exceeds(&want) {
+                true => got.plus(&want, true, limbs),
+                false => want.plus(&got, true, limbs),
+            };
+            let digits = want.top() - gap.top();
+            assert!(digits >= 64 * 5 - 88, "{x}: {digits}");
+        }
+        assert!(zero(&expm1_series(&Wide::of(0.0), 5)));
     }
 
     #[test]
