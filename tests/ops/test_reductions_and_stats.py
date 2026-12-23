@@ -1000,7 +1000,7 @@ def test_topk_zero_k():
 
 def test_topk_out_of_range():
     x = mt.tensor([[1.0, 2.0, 3.0]])
-    with pytest.raises(ValueError, match="selected index k out of range"):
+    with pytest.raises(ValueError, match=r"the 3 elements of dimension 1, got k = 4"):
         x.topk(4, dim=1)
 
 

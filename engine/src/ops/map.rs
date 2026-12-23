@@ -532,7 +532,7 @@ pub(crate) fn reduction_band(outer: usize, inner: usize) -> usize {
 type OutWork<'a, T> = &'a (dyn Fn(usize, &mut [T]) + Sync);
 
 /// [`OutWork`] for kernels that fill two outputs in step — values and indices,
-/// as `sort`, `topk` and the quantile kernels do.
+/// as `sort` does.
 type OutWork2<'a, T, U> = &'a (dyn Fn(usize, &mut [T], &mut [U]) + Sync);
 
 /// Split `out` into contiguous chunks of `chunk` elements and run `work` on

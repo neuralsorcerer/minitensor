@@ -5,6 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use super::*;
+use crate::autograd::{GatherBackward, with_grad_fn};
 use crate::ops::map::{
     SIMD_PAR_CHUNK, build_vec, par_fold_chunks, par_out_chunks, par_out_chunks2,
 };
@@ -14,8 +15,7 @@ use crate::ops::order::{
 };
 use crate::ops::shape_ops;
 use crate::ops::simd::*;
-use crate::ops::util::check_dim;
-use crate::ops::util::{Accumulate, accumulating_dtype};
+use crate::ops::util::{Accumulate, normalize_dim};
 use crate::{
     error::{MinitensorError, Result},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -679,10 +679,33 @@ pub fn sort(
         false,
     );
 
-    // `values = gather(input, axis, indices)`; scatter the gradient back.
-    let values = attach_gather_like_grad(values, tensor, axis, &indices)?;
-
+    let values = with_gathered_grad(values, tensor, axis, &indices)?;
     Ok((values, indices))
+}
+
+/// `values`, which are what gathering `input` along `axis` at `indices`
+/// gives, with the gradient of that: each value's, back to the element it is.
+fn with_gathered_grad(
+    values: Tensor,
+    input: &Tensor,
+    axis: usize,
+    indices: &Tensor,
+) -> Result<Tensor> {
+    if !input.requires_grad() || !input.dtype().is_float() {
+        return Ok(values);
+    }
+    let index = indices
+        .data()
+        .as_i64_slice()
+        .ok_or_else(|| MinitensorError::internal_error("a sort's places are int64"))?
+        .to_vec();
+    let grad_fn = Arc::new(GatherBackward {
+        input_id: input.id(),
+        input_shape: input.shape().dims().to_vec(),
+        dim: axis,
+        index,
+    });
+    with_grad_fn(values, grad_fn)
 }
 
 pub fn argsort(
@@ -706,12 +729,6 @@ pub fn std(
     unbiased: bool,
 ) -> Result<Tensor> {
     spread(tensor, dim, keepdim, unbiased, true, false)
-}
-
-/// The axes a statistic over `dim` reduces, every one when `dim` is `None`.
-pub(crate) fn statistic_dims(tensor: &Tensor, dim: &Option<Vec<isize>>) -> Result<Vec<usize>> {
-    Ok(normalize_reduction_dims(dim.clone(), tensor.ndim())?
-        .unwrap_or_else(|| (0..tensor.ndim()).collect()))
 }
 
 /// A statistic taken again by `compute` over `tensor` divided by `scales`,
@@ -792,13 +809,13 @@ pub(crate) fn spread(
     let output = values.requires_grad_(true);
     let grad_fn = Arc::new(VarianceBackward {
         input: tensor.detach(),
-        dims: statistic_dims(tensor, &dim)?,
+        dims: reduced_axes(dim, tensor.ndim())?,
         ddof: usize::from(unbiased),
         skip_nan,
         root,
         input_ids: [tensor.id()],
     });
-    crate::autograd::with_grad_fn(output, grad_fn)
+    with_grad_fn(output, grad_fn)
 }
 
 /// The variance of each slice of `tensor` over `dim`, or with `root` its
@@ -822,7 +839,7 @@ fn rounded_variance(
             ));
         }
     };
-    let dims = statistic_dims(tensor, &dim)?;
+    let dims = reduced_axes(dim, tensor.ndim())?;
     let shape = tensor.shape().dims().to_vec();
     let kept: Vec<usize> = (0..shape.len())
         .filter(|axis| !dims.contains(axis))
@@ -1432,157 +1449,6 @@ pub(crate) fn prod_all_i64(tensor: &Tensor, result_data: &mut TensorData) -> Res
 
     result_slice[0] = prod;
     Ok(())
-}
-
-pub(crate) fn sum_all_f32(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
-    let data = tensor
-        .data()
-        .as_f32_slice()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get f32 slice"))?;
-
-    // The float32 nearest the exact sum; see `arithmetic::exact_sum`.
-    let sum: f32 = crate::ops::arithmetic::exact_sum::sum_to(data);
-
-    let result_slice = result_data
-        .as_f32_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable f32 slice"))?;
-
-    result_slice[0] = sum;
-    Ok(())
-}
-
-pub(crate) fn sum_all_f64(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
-    let data = tensor
-        .data()
-        .as_f64_slice()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get f64 slice"))?;
-
-    // The float64 nearest the exact sum; see `arithmetic::exact_sum`.
-    let sum = crate::ops::arithmetic::exact_sum::sum_f64(data);
-
-    let result_slice = result_data
-        .as_f64_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable f64 slice"))?;
-
-    result_slice[0] = sum;
-    Ok(())
-}
-
-pub(crate) fn sum_all_i32(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
-    let data = tensor
-        .data()
-        .as_i32_slice()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get i32 slice"))?;
-
-    // Reads i32, totals in i64 -- see `accumulating_dtype`.
-    let sum: i64 = if data.len() >= 1024 {
-        par_fold_chunks(
-            data,
-            8192,
-            0i64,
-            &|_, c| simd_sum_i32_to_i64(c),
-            &|a: i64, b| a.acc_add(b),
-        )
-    } else {
-        simd_sum_i32_to_i64(data)
-    };
-
-    let result_slice = result_data
-        .as_i64_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
-
-    result_slice[0] = sum;
-    Ok(())
-}
-
-pub(crate) fn sum_all_i64(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
-    let data = tensor
-        .data()
-        .as_i64_slice()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get i64 slice"))?;
-
-    let sum: i64 = if data.len() > 8192 {
-        crate::parallel::install(|| {
-            data.par_chunks(8192)
-                .map(simd_sum_i64)
-                .reduce(|| 0, |a, b| a.acc_add(b))
-        })
-    } else {
-        simd_sum_i64(data)
-    };
-
-    let result_slice = result_data
-        .as_i64_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
-
-    result_slice[0] = sum;
-    Ok(())
-}
-
-/// The count of `true`s in a mask, which is what summing one means.
-///
-/// Kept native rather than reached by widening the mask to `int64` first: the
-/// widening is an eightfold copy of the data to answer a question about it, and
-/// it dominated everything. See [`simd_count_true`].
-pub(crate) fn sum_all_bool(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
-    let data = tensor
-        .data()
-        .as_bool_slice()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get bool slice"))?;
-
-    let sum: i64 = if data.len() >= 1024 {
-        par_fold_chunks(
-            data,
-            1 << 16,
-            0i64,
-            &|_, c| simd_count_true(c),
-            &|a: i64, b| a.acc_add(b),
-        )
-    } else {
-        simd_count_true(data)
-    };
-
-    let result_slice = result_data
-        .as_i64_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
-
-    result_slice[0] = sum;
-    Ok(())
-}
-
-#[inline]
-pub fn sum_along_dim(tensor: &Tensor, dim: usize, keepdim: bool) -> Result<Tensor> {
-    check_dim(dim, tensor.ndim())?;
-
-    let input_shape = tensor.shape().dims();
-    let mut output_shape = input_shape.to_vec();
-
-    if keepdim {
-        output_shape[dim] = 1;
-    } else {
-        output_shape.remove(dim);
-    }
-
-    let output_shape_obj = Shape::new(output_shape);
-    let out_dtype = accumulating_dtype(tensor.dtype());
-    let mut result_data =
-        TensorData::zeros_on_device(output_shape_obj.numel(), out_dtype, tensor.device());
-
-    match tensor.dtype() {
-        DataType::Float32 => sum_along_dim_f32(tensor, &mut result_data, dim)?,
-        DataType::Float64 => sum_along_dim_f64(tensor, &mut result_data, dim)?,
-        DataType::Int32 => sum_along_dim_i32(tensor, &mut result_data, dim)?,
-        DataType::Int64 => sum_along_dim_i64(tensor, &mut result_data, dim)?,
-        DataType::Bool => sum_along_dim_bool(tensor, &mut result_data, dim)?,
-    }
-
-    Ok(Tensor::new(
-        Arc::new(result_data),
-        output_shape_obj,
-        out_dtype,
-        tensor.device(),
-        tensor.requires_grad(),
-    ))
 }
 
 #[cfg(test)]

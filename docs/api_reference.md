@@ -1244,7 +1244,13 @@ another. The values agree either way; the gradients do not. `amax` over both
 axes of `[[3, 3], [3, 1]]` has three tied maxima and gives each a third, where
 reducing axis by axis would split within each axis first and hand out a
 quarter, a quarter and a half. Naming every axis is the same request as naming
-none, and a repeated axis is reduced once.
+none, and a repeated axis is reduced once. An empty list names no axis: each
+element is then a slice of its own.
+
+A 0-d tensor has no axis to name, so naming one is refused, and an empty list
+gives the element itself. What reads a slice in order -- `sort`,
+`argsort`, `topk`, `median`, `nanmedian`, the quantiles and the percentiles --
+takes it for a slice of one element, whose axis is 0 or -1.
 
 Two things hold wherever a `dim` appears, and
 `tests/test_dim_and_keepdim_invariants.py` sweeps the whole surface for both
@@ -2501,6 +2507,7 @@ an identity element:
 | `logsumexp` | `-inf` (`log 0`) |
 | `max`, `min`, `amax`, `amin`, `nanmax`, `nanmin`, `nanamax`, `nanamin`, `argmax`, `argmin`, `nanargmax`, `nanargmin` | raises |
 | `median`, `quantile`, `nanquantile` | raises |
+| `nanmedian` | `NaN`; raises for an integer tensor |
 | `sort`, `argsort` | returns the empty input unchanged |
 
 The extrema raise because they have no identity to fall back on. Returning the
@@ -2546,16 +2553,24 @@ A `quantile` reads its ranks off the float64 nearest `q * (n - 1)`, so that
 the `0.1` quantile of eleven values sits on the second of them as the decimal
 does, and its `"linear"` value between the two ranks is the float nearest the
 exact interpolation at that position, where `lower + (upper - lower) * weight`
-rounded the gap, the product and the sum. Its gradient gives the upper rank the
-float nearest `g * weight` and the lower the float nearest `g - g * weight`, a
-whole position's one rank the whole of `g`, and no other element anything.
+rounded the gap, the product and the sum. An integer's elements go into it
+whole, those past `2^53` too, and it is rounded once: to `float32` for `int32`,
+to `float64` for `int64`.
+
+Its gradient gives the upper rank `g * weight` and the lower `g - g * weight`,
+a whole position's one rank the whole of `g`, and no other element anything. An
+element that several quantiles are read from takes the float nearest the exact
+sum of its shares. Elements that are equal have the ranks `sort` gives them, the
+first in the tensor the lowest: of `[0.0, -0.0]` the `0` quantile is `0.0`, the
+`1` quantile `-0.0`, and each one's gradient goes to the element it read.
 
 `nanmedian(dim=None, keepdim=False)` is available as a tensor method,
 functional helper, and top-level helper. It ignores `NaN` values in floating
-point tensors, returns `NaN` for all-NaN or empty reduced slices without
-emitting a Python warning, and rejects non-floating tensors. `dim` accepts a
-single integer axis or `None`; use `keepdim=True` to preserve the reduced axis
-with length one.
+point tensors, and returns `NaN` for all-NaN or empty reduced slices without
+emitting a Python warning. An integer tensor holds no `NaN`: its median is one
+of its own values and keeps its dtype, and an empty slice of it raises. `dim`
+accepts one axis, several, or `None` for all of them; use `keepdim=True` to
+preserve the reduced axes with length one.
 
 Example:
 

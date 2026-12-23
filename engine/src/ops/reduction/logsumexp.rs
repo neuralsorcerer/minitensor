@@ -14,8 +14,10 @@ use crate::ops::activation::{EXP_GROUP, ShiftedExp, exp_columns_into, lanes_to_c
 use crate::ops::arithmetic::exact_sum::{exp_rest, logsumexp_value};
 use crate::ops::arithmetic::extended::Pair;
 use crate::ops::map::{par_map_indexed, par_out_chunks};
-use crate::ops::util::check_dim;
-use crate::ops::util::{RUN_SUM_CHUNK, accumulating_dtype, pairwise_fold, pairwise_fold_vectors};
+use crate::ops::util::{
+    RUN_SUM_CHUNK, accumulating_dtype, check_dim, normalize_dim, pairwise_fold,
+    pairwise_fold_vectors,
+};
 use crate::ops::{activation, arithmetic, shape_ops};
 use crate::{
     autograd::with_grad_fn,
@@ -41,11 +43,7 @@ pub fn logsumexp(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Res
         }
     }
 
-    let dims = match normalize_reduction_dims(dim, tensor.ndim())? {
-        Some(dims) => dims,
-        None => (0..tensor.ndim()).collect(),
-    };
-
+    let dims = reduced_axes(dim, tensor.ndim())?;
     if dims.is_empty() {
         return Ok(tensor.clone());
     }
@@ -1024,7 +1022,7 @@ fn rescue_mean(
     if tensor.dtype() != DataType::Float64 || tensor.numel() == 0 {
         return Ok(result);
     }
-    let dims = super::sort_impl::statistic_dims(tensor, &dim)?;
+    let dims = reduced_axes(dim.clone(), tensor.ndim())?;
     if dims.is_empty() {
         return Ok(result);
     }

@@ -11,7 +11,10 @@ the product and the sum -- and a float32 result once more, narrowed from
 float64 -- and of random float64 samples about one quantile in four came
 out other than the float nearest the exact value. The position is the
 float64 nearest `q * (n - 1)`, as it was, and the interpolation at it is
-exact and rounded once.
+exact and rounded once. So is an integer tensor's, whose elements were
+rounded to float64 first and an int32's answer once more to float32, and the
+gradient of an element that several quantiles are read from, where each one's
+share was rounded and their sum again.
 """
 
 from __future__ import annotations
@@ -52,7 +55,7 @@ def _rounded(value: Fraction, dtype: str) -> float:
 def _want(values, q: float, mode: str, dtype: str) -> float:
     """The exact quantile of finite `values`, rounded once."""
 
-    ordered = sorted(Fraction(float(value)) for value in values)
+    ordered = sorted(Fraction(np.asarray(value).item()) for value in values)
     # The float64 nearest `q * (n - 1)`, which Python's own product is.
     position = Fraction(min(max(float(q) * (len(ordered) - 1), 0.0), len(ordered) - 1))
     lower = math.floor(position)
@@ -251,3 +254,121 @@ def test_a_rank_read_alone_takes_the_whole_gradient(dtype):
         pooled = mt.quantile(x, 0.5, interpolation="midpoint")
         (pooled * mt.tensor(g, dtype=dtype)).backward()
         assert x.grad.tolist() == [0.0, 0.0, 0.0, 0.0, g]
+
+
+INTEGERS = [("int32", "float32", 31), ("int64", "float64", 63)]
+
+
+@pytest.mark.parametrize("dtype, answer, bits", INTEGERS)
+@pytest.mark.parametrize("mode", MODES)
+def test_integers_are_read_exactly(dtype, answer, bits, mode):
+    # Of every size up to the largest there are, neighbours far apart and
+    # close together: past 2^53 an element is no float64 of its own.
+    rng = np.random.default_rng(751)
+    for trial in range(200):
+        n = int(rng.integers(1, 12))
+        values = rng.integers(-(2**bits), 2**bits, n, dtype=dtype)
+        values >>= rng.integers(0, bits) if trial % 2 else 0
+        if trial % 3 == 0:
+            values = values[0] // 2 + rng.integers(-3, 4, n, dtype=dtype)
+        q = float(rng.choice([0.5, 0.25, 1 / 3, rng.uniform()]))
+        got = mt.quantile(mt.tensor(values, dtype=dtype), q, interpolation=mode)
+        assert got.dtype == answer
+        assert got.item() == _want(values, q, mode, answer), (trial, list(values), q)
+
+
+@pytest.mark.parametrize("dtype, answer, bits", INTEGERS)
+def test_integers_over_axes(dtype, answer, bits):
+    rng = np.random.default_rng(757)
+    cube = rng.integers(-(2**bits), 2**bits, (4, 5, 6), dtype=dtype)
+    tensor = mt.tensor(cube, dtype=dtype)
+    probabilities = [0.1, 0.5, 0.75]
+    for quantile in (mt.quantile, mt.nanquantile):
+        got = quantile(tensor, probabilities, dim=1).numpy()
+        for index, q in enumerate(probabilities):
+            for i, j in np.ndindex(4, 6):
+                want = _want(cube[i, :, j], q, "linear", answer)
+                assert got[index, i, j] == want, (q, i, j)
+        got = quantile(tensor, 0.3, dim=(0, 2), keepdim=True).numpy()
+        assert got.shape == (1, 5, 1)
+        for i in range(5):
+            assert got[0, i, 0] == _want(cube[:, i].ravel(), 0.3, "linear", answer)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("mode", MODES)
+def test_shares_of_several_quantiles_are_summed_once(dtype, mode):
+    rng = np.random.default_rng(761)
+    for trial in range(100):
+        n = int(rng.integers(1, 6))
+        values = rng.permutation(n).astype(dtype) + rng.uniform(0, 0.5, n).astype(dtype)
+        qs = [float(q) for q in rng.uniform(size=int(rng.integers(2, 6)))]
+        g = (rng.normal(size=len(qs)) * 2.0 ** rng.integers(-20, 20, len(qs))).astype(
+            dtype
+        )
+        x = mt.tensor(values, dtype=dtype, requires_grad=True)
+        mt.quantile(x, qs, interpolation=mode).backward(mt.tensor(g, dtype=dtype))
+        exact = [Fraction(0)] * n
+        for q, flow in zip(qs, g):
+            shares = _shares(values, q, mode, Fraction(float(flow)))
+            for index, share in shares.items():
+                exact[index] += share
+        want = [_rounded(share, dtype) for share in exact]
+        assert x.grad.tolist() == want, (trial, n, qs, list(g))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_several_quantiles_over_an_axis_share_their_gradients(dtype):
+    rng = np.random.default_rng(769)
+    matrix = rng.permutation(35).reshape(5, 7).astype(dtype)
+    matrix[2, 3] = np.nan
+    qs = [0.2, 0.55, 0.6]
+    g = rng.normal(size=(3, 7)).astype(dtype)
+    x = mt.tensor(matrix, dtype=dtype, requires_grad=True)
+    mt.quantile(x, qs, dim=0).backward(mt.tensor(g, dtype=dtype))
+    for j in range(7):
+        column = matrix[:, j]
+        exact = [Fraction(0)] * 5
+        # A NaN is every quantile of its column, which then has no gradient.
+        if not np.isnan(column).any():
+            for q, flow in zip(qs, g[:, j]):
+                shares = _shares(column, q, "linear", Fraction(float(flow)))
+                for index, share in shares.items():
+                    exact[index] += share
+        want = [_rounded(share, dtype) for share in exact]
+        assert x.grad.numpy()[:, j].tolist() == want, j
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_equal_elements_are_read_as_they_stand(dtype):
+    # The two zeros are equal, so the first of them is read first, and of
+    # equal elements the first takes the gradient of the lower rank.
+    for values, signs in (([0.0, -0.0], [1, -1]), ([-0.0, 0.0], [-1, 1])):
+        x = mt.tensor(values, dtype=dtype, requires_grad=True)
+        for q, sign, want in ((0.0, signs[0], [1.0, 0.0]), (1.0, signs[1], [0.0, 1.0])):
+            x.grad = None
+            read = mt.quantile(x, q)
+            assert math.copysign(1.0, read.item()) == sign, (values, q)
+            read.backward()
+            assert x.grad.tolist() == want, (values, q)
+    x = mt.tensor([7.0, 2.0, 7.0, 7.0], dtype=dtype, requires_grad=True)
+    mt.quantile(x, 0.5).backward()
+    assert x.grad.tolist() == [0.5, 0.0, 0.5, 0.0]
+
+
+@pytest.mark.parametrize("name", ("quantile", "nanquantile"))
+def test_an_error_names_the_function_called(name):
+    x = mt.tensor([1.0, 2.0])
+    empty = mt.tensor(np.empty((0,), dtype="float32"))
+    named = rf"\b{name}\(\)"
+    for call in (getattr(mt, name), getattr(mt.Tensor, name)):
+        for q in ([], (), empty):
+            with pytest.raises(ValueError, match=named + ".* at least one probability"):
+                call(x, q)
+        for q in (1.5, [0.5, -0.1], math.nan):
+            with pytest.raises(ValueError, match=named + r".* q in \[0, 1\]"):
+                call(x, q)
+        with pytest.raises(ValueError, match=named):
+            call(empty, 0.5)
+        with pytest.raises(ValueError, match=named + ".* booleans"):
+            call(mt.tensor([True, False]), 0.5)

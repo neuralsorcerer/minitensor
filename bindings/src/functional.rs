@@ -2354,7 +2354,7 @@ pub fn cholesky_solve(b: &Bound<PyAny>, factor: &Bound<PyAny>, upper: bool) -> P
     borrow_tensor(b)?.cholesky_solve(factor, upper)
 }
 
-/// The `k` largest elements along `dim`, with their indices. Pass `largest=False` for the smallest.
+/// The `k` largest elements along `dim`, the last axis unless named, with their indices. Pass `largest=False` for the smallest.
 #[pyfunction]
 #[pyo3(signature = (input, k, dim=None, largest=true, sorted=true))]
 pub fn topk(
@@ -2368,7 +2368,7 @@ pub fn topk(
     tensor.topk(k, dim, Some(largest), Some(sorted))
 }
 
-/// Sort along `dim`, returning the sorted values and the indices that produced them.
+/// Sort along `dim`, the last axis unless named, returning the sorted values and the indices that produced them.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, descending=false, stable=false))]
 pub fn sort(
@@ -2381,7 +2381,7 @@ pub fn sort(
     tensor.sort(dim, Some(descending), Some(stable))
 }
 
-/// The indices that would sort along `dim`.
+/// The indices that would sort along `dim`, the last axis unless named.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, descending=false, stable=false))]
 pub fn argsort(

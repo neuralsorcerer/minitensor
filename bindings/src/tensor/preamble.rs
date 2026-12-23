@@ -289,31 +289,18 @@ fn parse_quantile_arg(q: &Bound<PyAny>) -> PyResult<QuantileArg> {
             .as_f64_slice()
             .ok_or_else(|| PyRuntimeError::new_err("quantile: probabilities are not float64"))?
             .to_vec();
-        return match (tensor.inner.ndim(), values.as_slice()) {
-            (0, &[value]) => Ok(QuantileArg::Scalar(value)),
-            (_, []) => Err(PyValueError::new_err(
-                "quantile() expected at least one probability value",
-            )),
-            _ => Ok(QuantileArg::Multiple(values)),
-        };
+        return Ok(match (tensor.inner.ndim(), values.as_slice()) {
+            (0, &[value]) => QuantileArg::Scalar(value),
+            _ => QuantileArg::Multiple(values),
+        });
     }
     if let Ok(value) = q.extract::<f64>() {
         return Ok(QuantileArg::Scalar(value));
     }
 
-    if let Ok(values) = q.extract::<Vec<f64>>() {
-        if values.is_empty() {
-            Err(PyValueError::new_err(
-                "quantile() expected at least one probability value",
-            ))
-        } else {
-            Ok(QuantileArg::Multiple(values))
-        }
-    } else {
-        Err(PyTypeError::new_err(
-            "q must be a float or a sequence of floats",
-        ))
-    }
+    q.extract::<Vec<f64>>()
+        .map(QuantileArg::Multiple)
+        .map_err(|_| PyTypeError::new_err("q must be a float or a sequence of floats"))
 }
 
 #[pyclass(name = "Shape", module = "minitensor._core", from_py_object)]

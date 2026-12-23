@@ -16,6 +16,8 @@ mod cosine_impl;
 mod covariance_impl;
 #[path = "reduction/distance.rs"]
 mod distance_impl;
+#[path = "reduction/elements.rs"]
+mod elements_impl;
 #[path = "reduction/integral.rs"]
 mod integral_impl;
 #[path = "reduction/logsumexp.rs"]
@@ -26,8 +28,6 @@ mod minmax_indices_impl;
 mod nan_minmax_impl;
 #[path = "reduction/nan_stats.rs"]
 mod nan_stats_impl;
-#[path = "reduction/nanquantile.rs"]
-mod nanquantile_impl;
 #[path = "reduction/norm.rs"]
 mod norm_impl;
 #[path = "reduction/normalize.rs"]
@@ -36,18 +36,22 @@ mod normalize_impl;
 mod quantile_impl;
 #[path = "reduction/range.rs"]
 mod range_impl;
+#[path = "reduction/runs.rs"]
+mod runs_impl;
 #[path = "reduction/scan.rs"]
 mod scan_impl;
 #[path = "reduction/sort.rs"]
 mod sort_impl;
 #[path = "reduction/sum_prod.rs"]
 mod sum_prod_impl;
+#[path = "reduction/topk.rs"]
+mod topk_impl;
 #[path = "reduction/walk.rs"]
 mod walk_impl;
 
 pub(crate) use self::argminmax_impl::*;
 pub use self::boolean_impl::*;
-pub use self::core_impl::*;
+pub(crate) use self::core_impl::*;
 pub use self::cosine_impl::cosine_slices;
 pub(crate) use self::cosine_impl::{cosine_embedding_slices, cosine_gradient_slices};
 pub use self::covariance_impl::covariance_matrix;
@@ -57,11 +61,13 @@ pub use self::logsumexp_impl::*;
 pub(crate) use self::minmax_indices_impl::*;
 pub(crate) use self::nan_minmax_impl::*;
 pub use self::nan_stats_impl::*;
-pub use self::nanquantile_impl::*;
 pub use self::norm_impl::*;
 pub use self::normalize_impl::{normalized_gradient_slices, normalized_slices};
-pub(crate) use self::quantile_impl::*;
+pub use self::quantile_impl::{
+    QuantileInterpolation, median, nanmedian, nanquantile, nanquantiles, quantile, quantiles,
+};
 pub(crate) use self::range_impl::*;
 pub use self::scan_impl::*;
 pub use self::sort_impl::*;
 pub use self::sum_prod_impl::*;
+pub use self::topk_impl::topk;

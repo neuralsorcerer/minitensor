@@ -476,7 +476,7 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 
-    /// The `k` largest elements along `dim`, with their indices. Pass `largest=False` for the smallest.
+    /// The `k` largest elements along `dim`, the last axis unless named, with their indices. Pass `largest=False` for the smallest.
     #[pyo3(signature = (k, dim=None, largest=true, sorted=true))]
     pub fn topk(
         &self,
@@ -498,7 +498,7 @@ impl PyTensor {
         Ok((Self::from_tensor(values), Self::from_tensor(indices)))
     }
 
-    /// Sort along `dim`, returning the sorted values and the indices that produced them.
+    /// Sort along `dim`, the last axis unless named, returning the sorted values and the indices that produced them.
     #[pyo3(signature = (dim=None, descending=false, stable=false))]
     pub fn sort(
         &self,
@@ -515,7 +515,7 @@ impl PyTensor {
         Ok((Self::from_tensor(values), Self::from_tensor(indices)))
     }
 
-    /// The indices that would sort along `dim`.
+    /// The indices that would sort along `dim`, the last axis unless named.
     #[pyo3(signature = (dim=None, descending=false, stable=false))]
     pub fn argsort(
         &self,

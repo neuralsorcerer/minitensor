@@ -4,9 +4,9 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use crate::autograd::with_grad_fn;
+use super::{core_impl::reduced_axes, runs_impl::Runs};
 use crate::{
-    autograd::{NormBackward, manual_backward_needed},
+    autograd::{NormBackward, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
         activation, arithmetic,
@@ -26,37 +26,6 @@ use std::sync::Arc;
 /// Elements of work a task takes at least, where a few operations an element
 /// are all it does.
 pub(super) const TASK: usize = 1 << 14;
-
-/// Normalise `dim` into a sorted, deduplicated list of axes. `None` means every
-/// axis, which is what makes `norm(t)` the norm of the flattened tensor.
-pub(crate) fn normalize_norm_dims(dim: Option<Vec<isize>>, ndim: usize) -> Result<Vec<usize>> {
-    match dim {
-        None => Ok((0..ndim).collect()),
-        Some(dims) => {
-            let n = ndim as isize;
-            let mut out = Vec::with_capacity(dims.len());
-            for d in dims {
-                let normalized = if d < 0 { d + n } else { d };
-                if normalized < 0 || normalized >= n {
-                    return Err(MinitensorError::dim_out_of_range(d, ndim));
-                }
-                out.push(normalized as usize);
-            }
-            out.sort_unstable();
-            out.dedup();
-            Ok(out)
-        }
-    }
-}
-
-/// The shape a reduction over `dims` produces with `keepdim = true`.
-fn keepdim_shape(shape: &Shape, dims: &[usize]) -> Shape {
-    let mut out = shape.dims().to_vec();
-    for &d in dims {
-        out[d] = 1;
-    }
-    Shape::new(out)
-}
 
 /// Reduce `tensor` over every axis in `dims` with `max` (or `min`), keeping the
 /// rank. Applying one axis at a time keeps the remaining axis indices valid,
@@ -141,8 +110,8 @@ fn count_nonzero_over(tensor: &Tensor, dims: &[usize]) -> Result<Tensor> {
     reduction::sum(&indicator, Some(dims_isize), true)
 }
 
-/// The 2-norm over `dims` of a float tensor, each the float nearest the
-/// exact `sqrt(Σ x²)`; see `arithmetic::exact_sum::norm_f32` and `norm_f64`.
+/// The 2-norm of each of the `runs` of a float tensor, each the float nearest
+/// the exact `sqrt(Σ x²)`; see `arithmetic::exact_sum::norm_f32` and `norm_f64`.
 ///
 /// Rounded from float64 sums of the squares, a float64 norm was a few ulps
 /// out on ordinary data and a float32 one occasionally an ulp, and a sum of
@@ -155,30 +124,16 @@ fn count_nonzero_over(tensor: &Tensor, dims: &[usize]) -> Result<Tensor> {
 /// The squares are never written down: each run is read in place, where the
 /// reduced axes are a trailing block of the tensor, and from a copy with them
 /// moved last otherwise.
-fn euclidean_norm(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
-    let shape = input.shape().dims();
-    let product = |axes: &[usize]| axes.iter().product::<usize>();
-    // A block of consecutive axes is read in place as `[outer, len, inner]`;
-    // any other set is moved last into a copy first, which makes `inner` 1.
-    let consecutive = !dims.is_empty() && dims.windows(2).all(|pair| pair[1] == pair[0] + 1);
-    let (source, outer, len, inner) = if consecutive {
-        let (first, last) = (dims[0], dims[dims.len() - 1]);
-        (
-            input.contiguous()?,
-            product(&shape[..first]),
-            product(&shape[first..=last]),
-            product(&shape[last + 1..]),
-        )
-    } else {
-        let kept: Vec<usize> = (0..shape.len()).filter(|d| !dims.contains(d)).collect();
-        let order: Vec<isize> = kept.iter().chain(dims).map(|&d| d as isize).collect();
-        let outputs = kept.iter().map(|&d| shape[d]).product();
-        let len = dims.iter().map(|&d| shape[d]).product();
-        (input.permute(order)?.contiguous()?, outputs, len, 1)
+fn euclidean_norm(input: &Tensor, runs: &Runs) -> Result<Tensor> {
+    // Axes side by side are read in place; any others are moved last into a
+    // copy first.
+    let (source, [outer, len, inner]) = match runs.block() {
+        Some(block) => (input.contiguous()?, block),
+        None => (runs.rows(input)?, [runs.count, runs.len, 1]),
     };
     // Rows enough to a task for a block's work; one long row spreads its own
     // blocks across the pool instead.
-    let rows_per_task = (65_536 / len.max(1)).max(1);
+    let rows_per_task = runs.per_task(1 << 16);
     macro_rules! norms {
         ($accessor:ident, $from_vec:ident, $norm:path, $ty:ty) => {{
             let data = source.data().$accessor().ok_or_else(|| {
@@ -204,7 +159,7 @@ fn euclidean_norm(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
     };
     Ok(Tensor::new(
         Arc::new(data),
-        keepdim_shape(input.shape(), dims),
+        runs.output_shape(true),
         input.dtype(),
         input.device(),
         false,
@@ -300,60 +255,28 @@ pub(crate) fn norm_gradient(
     dims: &[usize],
     order: Order,
 ) -> Result<Tensor> {
-    let (source, width, axes) = runs_over(input, dims)?;
+    let runs = Runs::over(input.shape(), dims);
+    let source = runs.rows(input)?;
     let rows = NormRows {
         a: &source,
         b: None,
         shift: 0.0,
-        width,
+        width: runs.len,
         at: &|row| [row; 2],
     };
     let like = (source.shape().clone(), source.dtype());
-    moved_back(norm_slope_tensor(&rows, grad, order, like)?, axes)
+    runs.restored(&norm_slope_tensor(&rows, grad, order, like)?)
 }
 
-/// `input` with the axes in `dims` moved behind the rest and contiguous, so
-/// that each slice over them is a run; the runs' length; and the order the
-/// axes were put in, where that moved any.
-fn runs_over(input: &Tensor, dims: &[usize]) -> Result<(Tensor, usize, Option<Vec<usize>>)> {
-    let shape = input.shape().dims();
-    let order: Vec<usize> = (0..shape.len())
-        .filter(|d| !dims.contains(d))
-        .chain(dims.iter().copied())
-        .collect();
-    let moved = order.iter().enumerate().any(|(place, &axis)| place != axis);
-    let source = if moved {
-        input.permute(order.iter().map(|&d| d as isize).collect())?
-    } else {
-        input.clone()
-    }
-    .contiguous()?;
-    let len = dims.iter().map(|&d| shape[d]).product();
-    Ok((source, len, moved.then_some(order)))
-}
-
-/// A tensor laid out as [`runs_over`] laid its input, its axes put back.
-fn moved_back(tensor: Tensor, order: Option<Vec<usize>>) -> Result<Tensor> {
-    let Some(order) = order else {
-        return Ok(tensor);
-    };
-    let mut back = vec![0isize; order.len()];
-    for (place, &axis) in order.iter().enumerate() {
-        back[axis] = place as isize;
-    }
-    tensor.permute(back)?.contiguous()
-}
-
-/// The norm of `order` over `dims` of a float tensor, each the float nearest
-/// the exact one of its slice; see `arithmetic::exact_sum::order_norm`. The
+/// The norm of `order` of each of the `runs` of a float tensor, each the
+/// float nearest the exact one; see `arithmetic::exact_sum::order_norm`. The
 /// slices are read from a copy with the reduced axes moved last where they
 /// are not already.
-fn order_norm_over(input: &Tensor, dims: &[usize], order: Order) -> Result<Tensor> {
-    let (source, len, _) = runs_over(input, dims)?;
+fn order_norm_over(input: &Tensor, runs: &Runs, order: Order) -> Result<Tensor> {
+    let (source, len) = (runs.rows(input)?, runs.len);
     let (values, nearest) = (Floats::of(&source)?, nearest_for(input.dtype()));
-    let mut norms = vec![0.0; source.numel().checked_div(len).unwrap_or(0)];
-    let rows_per_task = (TASK / len.max(1)).max(1);
-    par_out_chunks(&mut norms, rows_per_task, &|start, block| {
+    let mut norms = vec![0.0; runs.count];
+    par_out_chunks(&mut norms, runs.per_task(TASK), &|start, block| {
         for (offset, slot) in block.iter_mut().enumerate() {
             let row = start + offset;
             let row = values.span(row * len..(row + 1) * len);
@@ -361,7 +284,7 @@ fn order_norm_over(input: &Tensor, dims: &[usize], order: Order) -> Result<Tenso
         }
     });
     let like = (input.dtype(), input.device());
-    float_tensor(norms, keepdim_shape(input.shape(), dims), like)
+    float_tensor(norms, runs.output_shape(true), like)
 }
 
 /// Vector p-norm over `dim`, or over the flattened tensor when `dim` is `None`.
@@ -392,8 +315,9 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
         ));
     }
     let order = Order::of(p)?;
-    let dims = normalize_norm_dims(dim, tensor.ndim())?;
-    let reduced_shape = keepdim_shape(tensor.shape(), &dims);
+    let runs = Runs::over(tensor.shape(), &reduced_axes(dim, tensor.ndim())?);
+    let dims = runs.axes();
+    let reduced_shape = runs.output_shape(true);
 
     let input = tensor.detach();
 
@@ -407,37 +331,29 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
         )
     } else {
         match order {
-            Order::Extreme(Extreme::Largest) => abs_max_over(&input, &dims)?,
+            Order::Extreme(Extreme::Largest) => abs_max_over(&input, dims)?,
             // The *smallest* magnitude is not recoverable from the reductions
             // of `x` alone -- a slice straddling zero has neither endpoint
             // nearest it -- so this order still materialises `|x|`.
             Order::Extreme(Extreme::Least) => {
-                reduce_extremum(&activation::abs(&input)?, &dims, false)?
+                reduce_extremum(&activation::abs(&input)?, dims, false)?
             }
-            Order::Count => count_nonzero_over(&input, &dims)?,
+            Order::Count => count_nonzero_over(&input, dims)?,
             // The sum of the magnitudes *is* the answer, each of them exact,
             // so there is no power to take and the sum rounds once.
             Order::Taxicab => {
                 let axes = dims.iter().map(|&d| d as isize).collect();
                 reduction::sum(&activation::abs(&input)?, Some(axes), true)?
             }
-            Order::Euclidean => euclidean_norm(&input, &dims)?,
-            Order::Power(_) => order_norm_over(&input, &dims, order)?,
+            Order::Euclidean => euclidean_norm(&input, &runs)?,
+            Order::Power(_) => order_norm_over(&input, &runs, order)?,
         }
     };
 
     let output = if keepdim {
         value_kd.clone()
     } else {
-        let kept: Vec<usize> = tensor
-            .shape()
-            .dims()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !dims.contains(i))
-            .map(|(_, &d)| d)
-            .collect();
-        value_kd.reshape(Shape::new(kept))?
+        value_kd.reshape(runs.output_shape(false))?
     };
 
     // Order zero counts non-zeros: it is a step function, so its derivative is
@@ -448,7 +364,7 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
             input,
             norm: value_kd,
             order,
-            dims,
+            dims: dims.to_vec(),
             keepdim_shape: reduced_shape,
         });
         let output = output.requires_grad_(true);
@@ -637,7 +553,7 @@ mod tests {
             vec![0],            // a leading axis
             vec![0, 2],         // axes that are not a block
         ] {
-            let exact = euclidean_norm(&t, &dims).unwrap();
+            let exact = euclidean_norm(&t, &Runs::over(t.shape(), &dims)).unwrap();
 
             let squared = arithmetic::mul(&t, &t).unwrap();
             let dims_isize: Vec<isize> = dims.iter().map(|&d| d as isize).collect();
@@ -689,7 +605,7 @@ mod tests {
                     .sum::<f64>()
                     .sqrt() as f32;
                 let t = float32(values);
-                let got = euclidean_norm(&t, &[0]).unwrap();
+                let got = euclidean_norm(&t, &Runs::over(t.shape(), &[0])).unwrap();
                 let got = got.data().as_f32_slice().unwrap()[0];
                 assert!(
                     got == near || got == near.next_up() || got == near.next_down(),

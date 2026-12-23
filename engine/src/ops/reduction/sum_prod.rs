@@ -4,18 +4,23 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+use super::core_impl::{non_nan_mask, normalize_reduction_dims, reduced_axes};
+use super::runs_impl::Runs;
+use super::sort_impl::rounded_nan_total;
+use crate::autograd::{NanSumBackward, SumBackward, is_grad_enabled, with_grad_fn};
 use crate::ops::arithmetic::exact_sum::{
-    Element, Output, Reduction, reduce_axis_exactly, weighted_deviations as deviations_row,
-    weighted_mean_i64, weighted_mean_row, weighted_shares as shares_row,
+    Element, Output, Reduction, reduce_axis_exactly, sum_f64, sum_to,
+    weighted_deviations as deviations_row, weighted_mean_i64, weighted_mean_row,
+    weighted_shares as shares_row,
 };
 use crate::ops::map::{
     FOLD_PAR_BYTES, PAR_CHUNK, outputs_per_task, par_all_chunk, par_any_chunk, par_fold_chunks,
     par_map_indexed, par_out_chunks, par_out_chunks_sized, reduction_band,
 };
 use crate::ops::simd::*;
-use crate::ops::util::check_dim;
 use crate::ops::util::{
-    Accumulate, RUN_SUM_CHUNK, accumulating_dtype, accurate_run_sum, pairwise_fold_vectors,
+    Accumulate, RUN_SUM_CHUNK, accumulating_dtype, accurate_run_sum, check_dim,
+    pairwise_fold_vectors,
 };
 use crate::{
     error::{MinitensorError, Result},
@@ -441,6 +446,154 @@ macro_rules! sum_along_dim_kernel {
     };
 }
 
+fn sum_all_f32(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    let data = tensor
+        .data()
+        .as_f32_slice()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get f32 slice"))?;
+
+    // The float32 nearest the exact sum; see `arithmetic::exact_sum`.
+    let sum: f32 = sum_to(data);
+
+    let result_slice = result_data
+        .as_f32_slice_mut()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable f32 slice"))?;
+
+    result_slice[0] = sum;
+    Ok(())
+}
+
+fn sum_all_f64(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    let data = tensor
+        .data()
+        .as_f64_slice()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get f64 slice"))?;
+
+    // The float64 nearest the exact sum; see `arithmetic::exact_sum`.
+    let sum = sum_f64(data);
+
+    let result_slice = result_data
+        .as_f64_slice_mut()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable f64 slice"))?;
+
+    result_slice[0] = sum;
+    Ok(())
+}
+
+fn sum_all_i32(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    let data = tensor
+        .data()
+        .as_i32_slice()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get i32 slice"))?;
+
+    // Reads i32, totals in i64 -- see `accumulating_dtype`.
+    let sum: i64 = if data.len() >= 1024 {
+        par_fold_chunks(
+            data,
+            8192,
+            0i64,
+            &|_, c| simd_sum_i32_to_i64(c),
+            &|a: i64, b| a.acc_add(b),
+        )
+    } else {
+        simd_sum_i32_to_i64(data)
+    };
+
+    let result_slice = result_data
+        .as_i64_slice_mut()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
+
+    result_slice[0] = sum;
+    Ok(())
+}
+
+fn sum_all_i64(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    let data = tensor
+        .data()
+        .as_i64_slice()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get i64 slice"))?;
+
+    let sum: i64 = if data.len() > 8192 {
+        par_fold_chunks(data, 8192, 0i64, &|_, c| simd_sum_i64(c), &|a: i64, b| {
+            a.acc_add(b)
+        })
+    } else {
+        simd_sum_i64(data)
+    };
+
+    let result_slice = result_data
+        .as_i64_slice_mut()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
+
+    result_slice[0] = sum;
+    Ok(())
+}
+
+/// The count of `true`s in a mask, which is what summing one means.
+///
+/// Kept native rather than reached by widening the mask to `int64` first: the
+/// widening is an eightfold copy of the data to answer a question about it, and
+/// it dominated everything. See [`simd_count_true`].
+fn sum_all_bool(tensor: &Tensor, result_data: &mut TensorData) -> Result<()> {
+    let data = tensor
+        .data()
+        .as_bool_slice()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get bool slice"))?;
+
+    let sum: i64 = if data.len() >= 1024 {
+        par_fold_chunks(
+            data,
+            1 << 16,
+            0i64,
+            &|_, c| simd_count_true(c),
+            &|a: i64, b| a.acc_add(b),
+        )
+    } else {
+        simd_count_true(data)
+    };
+
+    let result_slice = result_data
+        .as_i64_slice_mut()
+        .ok_or_else(|| MinitensorError::internal_error("Failed to get mutable i64 slice"))?;
+
+    result_slice[0] = sum;
+    Ok(())
+}
+
+fn sum_along_dim(tensor: &Tensor, dim: usize, keepdim: bool) -> Result<Tensor> {
+    check_dim(dim, tensor.ndim())?;
+
+    let input_shape = tensor.shape().dims();
+    let mut output_shape = input_shape.to_vec();
+
+    if keepdim {
+        output_shape[dim] = 1;
+    } else {
+        output_shape.remove(dim);
+    }
+
+    let output_shape_obj = Shape::new(output_shape);
+    let out_dtype = accumulating_dtype(tensor.dtype());
+    let mut result_data =
+        TensorData::zeros_on_device(output_shape_obj.numel(), out_dtype, tensor.device());
+
+    match tensor.dtype() {
+        DataType::Float32 => sum_along_dim_f32(tensor, &mut result_data, dim)?,
+        DataType::Float64 => sum_along_dim_f64(tensor, &mut result_data, dim)?,
+        DataType::Int32 => sum_along_dim_i32(tensor, &mut result_data, dim)?,
+        DataType::Int64 => sum_along_dim_i64(tensor, &mut result_data, dim)?,
+        DataType::Bool => sum_along_dim_bool(tensor, &mut result_data, dim)?,
+    }
+
+    Ok(Tensor::new(
+        Arc::new(result_data),
+        output_shape_obj,
+        out_dtype,
+        tensor.device(),
+        tensor.requires_grad(),
+    ))
+}
+
 /// The float32 axis sum, each the float32 nearest the exact sum. Summed in
 /// float32 it took a rounding per addition against a growing total; carried
 /// in float64 and narrowed, it lost what lay below float64's last bit where
@@ -555,6 +708,128 @@ pub(crate) fn reduce_along_dim_exactly<T: ExactFloat>(
     Ok(())
 }
 
+/// Sum reduction along specified dimensions
+pub fn sum(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
+    // Summing a mask counts its true entries, which is the most common thing
+    // anyone does with one: an accuracy is `(prediction == label).sum()`, and
+    // a sequence length is `mask.sum(dim=1)`. `bool` has no addition to
+    // accumulate in, so the count lands in `int64` -- but it is counted where
+    // it lies rather than widened there first, which was an eightfold copy of
+    // the input to answer a question about it: 128MB of scratch to count
+    // sixteen million bytes.
+
+    // Normalise negative dimensions and deduplicate
+    let dim = normalize_reduction_dims(dim, tensor.ndim())?;
+    let dims_clone = dim.clone();
+
+    // A reduction over every axis is the whole sum, rounded once, rather
+    // than one axis at a time, each rounding its own partial sums.
+    let dim = dim.filter(|dims| dims.is_empty() || dims.len() < tensor.ndim());
+    let result = match dim {
+        None => {
+            // Sum all elements
+            let result_shape = if keepdim {
+                Shape::new(vec![1; tensor.ndim()])
+            } else {
+                Shape::scalar()
+            };
+
+            let out_dtype = accumulating_dtype(tensor.dtype());
+            let mut result_data = TensorData::zeros_on_device(1, out_dtype, tensor.device());
+
+            match tensor.dtype() {
+                DataType::Float32 => sum_all_f32(tensor, &mut result_data)?,
+                DataType::Float64 => sum_all_f64(tensor, &mut result_data)?,
+                DataType::Int32 => sum_all_i32(tensor, &mut result_data)?,
+                DataType::Int64 => sum_all_i64(tensor, &mut result_data)?,
+                DataType::Bool => sum_all_bool(tensor, &mut result_data)?,
+            }
+
+            Tensor::new(
+                Arc::new(result_data),
+                result_shape,
+                out_dtype,
+                tensor.device(),
+                tensor.requires_grad(),
+            )
+        }
+        Some(dims) => {
+            // Sum along specific dimensions
+            if dims.is_empty() {
+                // Reducing over no axes is the tensor itself, which is already
+                // in the graph. Recording a node for it made the input its own
+                // output -- a cycle backward refused.
+                return Ok(tensor.clone());
+            } else if tensor.dtype().is_float() && dims.len() > 1 {
+                // Each output's values summed as one run and rounded once;
+                // through `sum_along_dim` each axis rounded its own.
+                let sum = Reduction::Sum;
+                let requires_grad = tensor.requires_grad();
+                if tensor.dtype() == DataType::Float32 {
+                    reduce_dims_exactly::<f32>(tensor, &dims, keepdim, sum, requires_grad)?
+                } else {
+                    reduce_dims_exactly::<f64>(tensor, &dims, keepdim, sum, requires_grad)?
+                }
+            } else {
+                let mut result = tensor.clone();
+                if keepdim {
+                    for &d in &dims {
+                        result = sum_along_dim(&result, d, true)?;
+                    }
+                } else {
+                    for &d in dims.iter().rev() {
+                        result = sum_along_dim(&result, d, false)?;
+                    }
+                }
+                result
+            }
+        }
+    };
+
+    if result.requires_grad() {
+        let grad_fn = Arc::new(SumBackward {
+            input_id: tensor.id(),
+            input_shape: tensor.shape().dims().to_vec(),
+            dims: dims_clone,
+            keepdim,
+        });
+        with_grad_fn(result, grad_fn)
+    } else {
+        Ok(result)
+    }
+}
+
+/// NaN-aware sum reduction along specified dimensions: each the float
+/// nearest the exact sum of its slice's values that are not NaN. A slice of
+/// nothing but NaN sums to zero; one holding infinities of both signs sums to
+/// NaN, a NaN that is the answer rather than one to skip. The gradient is one
+/// at each value kept and zero at each NaN skipped.
+pub fn nansum(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
+    if !tensor.dtype().is_float() {
+        return sum(tensor, dim, keepdim);
+    }
+    let dims = normalize_reduction_dims(dim, tensor.ndim())?;
+    if dims.as_ref().is_some_and(|dims| dims.is_empty()) {
+        // Reducing over no axes is the tensor itself, which is already in the
+        // graph. Recording a node for it made the input its own output -- a
+        // cycle backward refused.
+        return Ok(tensor.clone());
+    }
+    let axes = dims.clone().unwrap_or_else(|| (0..tensor.ndim()).collect());
+    let result = rounded_nan_total(tensor, &axes, keepdim, false)?;
+    if !(tensor.requires_grad() && is_grad_enabled()) {
+        return Ok(result);
+    }
+    let grad_fn = Arc::new(NanSumBackward {
+        input_id: tensor.id(),
+        input_shape: tensor.shape().dims().to_vec(),
+        dims,
+        keepdim,
+        mask: non_nan_mask(tensor)?,
+    });
+    with_grad_fn(result.requires_grad_(true), grad_fn)
+}
+
 /// Each weighted mean of `values` over `dims` -- every axis for `None` --
 /// with `weights` of the same shape and dtype: `Σ values · weights /
 /// Σ weights`, the exact quotient rounded once to `dtype`.
@@ -587,119 +862,17 @@ pub fn weighted_mean(
             )));
         }
     };
-    let rows = Rows::of(weights, dims)?;
-    let values_moved = rows.moved(values)?;
-    let weights_moved = rows.moved(weights)?;
-    let mut data = TensorData::zeros_on_device(rows.count, dtype, values.device());
-    mean(
-        values_moved.data(),
-        weights_moved.data(),
-        &mut data,
-        rows.len,
-    )?;
-    let shape = values.shape().dims();
-    let result_shape: Vec<usize> = if keepdim {
-        (0..values.ndim())
-            .map(|d| if rows.axes.contains(&d) { 1 } else { shape[d] })
-            .collect()
-    } else {
-        rows.kept.iter().map(|&d| shape[d]).collect()
-    };
+    let runs = Runs::over(weights.shape(), &reduced_axes(dims, weights.ndim())?);
+    let (value_rows, weight_rows) = (runs.rows(values)?, runs.rows(weights)?);
+    let mut data = TensorData::zeros_on_device(runs.count, dtype, values.device());
+    mean(value_rows.data(), weight_rows.data(), &mut data, runs.len)?;
     Ok(Tensor::new(
         Arc::new(data),
-        Shape::new(result_shape),
+        runs.output_shape(keepdim),
         dtype,
         values.device(),
         false,
     ))
-}
-
-/// The runs a reduction over some axes reads: the axes kept and those
-/// reduced, each in order, how many runs and how long each is.
-struct Rows {
-    kept: Vec<usize>,
-    axes: Vec<usize>,
-    count: usize,
-    len: usize,
-}
-
-impl Rows {
-    /// The runs of a reduction of `tensor` over `dims` -- every axis for
-    /// `None`.
-    fn of(tensor: &Tensor, dims: Option<Vec<isize>>) -> Result<Self> {
-        let ndim = tensor.ndim();
-        let mut axes = Vec::new();
-        for dim in dims.unwrap_or_else(|| (0..ndim as isize).collect()) {
-            let axis = if dim < 0 { dim + ndim as isize } else { dim };
-            if axis < 0 || axis as usize >= ndim {
-                return Err(MinitensorError::dim_out_of_range(dim, ndim));
-            }
-            if !axes.contains(&(axis as usize)) {
-                axes.push(axis as usize);
-            }
-        }
-        axes.sort_unstable();
-        let shape = tensor.shape().dims();
-        let kept: Vec<usize> = (0..ndim).filter(|d| !axes.contains(d)).collect();
-        let count = kept.iter().map(|&d| shape[d]).product();
-        let len = axes.iter().map(|&d| shape[d]).product();
-        Ok(Self {
-            kept,
-            axes,
-            count,
-            len,
-        })
-    }
-
-    /// The kept axes and then the reduced ones, as a permutation.
-    fn order(&self) -> Vec<isize> {
-        self.kept
-            .iter()
-            .chain(&self.axes)
-            .map(|&d| d as isize)
-            .collect()
-    }
-
-    /// Whether the reduced axes are already the last.
-    fn in_place(&self) -> bool {
-        self.order()
-            .iter()
-            .enumerate()
-            .all(|(i, &d)| i as isize == d)
-    }
-
-    /// `tensor` with the reduced axes last, contiguous, so that each run
-    /// is one slice.
-    fn moved(&self, tensor: &Tensor) -> Result<Tensor> {
-        if self.in_place() {
-            tensor.detach().contiguous()
-        } else {
-            tensor.detach().permute(self.order())?.contiguous()
-        }
-    }
-
-    /// `data`, laid out as [`Rows::moved`] lays out `like`, as a tensor of
-    /// `like`'s shape.
-    fn restored(&self, data: TensorData, like: &Tensor) -> Result<Tensor> {
-        let shape = like.shape().dims();
-        let order = self.order();
-        let moved_shape = order.iter().map(|&d| shape[d as usize]).collect();
-        let tensor = Tensor::new(
-            Arc::new(data),
-            Shape::new(moved_shape),
-            like.dtype(),
-            like.device(),
-            false,
-        );
-        if self.in_place() {
-            return Ok(tensor);
-        }
-        let mut back = vec![0isize; order.len()];
-        for (position, &d) in order.iter().enumerate() {
-            back[d as usize] = position as isize;
-        }
-        tensor.permute(back)?.contiguous()
-    }
 }
 
 /// The gradient of a weighted mean over `dims` -- every axis for `None` --
@@ -715,28 +888,36 @@ pub fn weighted_shares(
     divide: bool,
     negate: bool,
 ) -> Result<Tensor> {
-    let rows = Rows::of(weights, dims)?;
+    let runs = Runs::over(weights.shape(), &reduced_axes(dims, weights.ndim())?);
     let float = matches!(weights.dtype(), DataType::Float32 | DataType::Float64);
-    if !float || grad.dtype() != weights.dtype() || grad.numel() != rows.count {
+    if !float || grad.dtype() != weights.dtype() || grad.numel() != runs.count {
         return Err(MinitensorError::invalid_operation(format!(
             "weighted_shares needs float weights and one gradient of theirs per mean, {}; got {:?} weights and {} of {:?}",
-            rows.count,
+            runs.count,
             weights.dtype(),
             grad.numel(),
             grad.dtype()
         )));
     }
-    let moved = rows.moved(weights)?;
+    let rows = runs.rows(weights)?;
     let grad = grad.detach().contiguous()?;
-    let mut data = TensorData::zeros_on_device(moved.numel(), weights.dtype(), weights.device());
+    let mut data = TensorData::zeros_on_device(rows.numel(), weights.dtype(), weights.device());
     let sign = if negate { -1.0 } else { 1.0 };
-    let (input, slopes) = (moved.data(), grad.data());
+    let (input, slopes) = (rows.data(), grad.data());
     if weights.dtype() == DataType::Float32 {
-        shares::<f32>(input, slopes, &mut data, rows.len, sign, divide)?;
+        shares::<f32>(input, slopes, &mut data, runs.len, sign, divide)?;
     } else {
-        shares::<f64>(input, slopes, &mut data, rows.len, sign, divide)?;
+        shares::<f64>(input, slopes, &mut data, runs.len, sign, divide)?;
     }
-    rows.restored(data, weights)
+    let shape = rows.shape().clone();
+    let slopes = Tensor::new(
+        Arc::new(data),
+        shape,
+        weights.dtype(),
+        weights.device(),
+        false,
+    );
+    runs.restored(&slopes)
 }
 
 /// [`weighted_shares`] in `T` over runs of `len`, one slope a run.
@@ -775,35 +956,42 @@ pub fn weighted_deviations(
     grad: &Tensor,
     dims: Option<Vec<isize>>,
 ) -> Result<Tensor> {
-    let rows = Rows::of(weights, dims)?;
+    let runs = Runs::over(weights.shape(), &reduced_axes(dims, weights.ndim())?);
     let float = matches!(weights.dtype(), DataType::Float32 | DataType::Float64);
     let grad = grad.detach().astype(DataType::Float64)?.contiguous()?;
     if !float
         || values.dtype() != weights.dtype()
         || values.shape() != weights.shape()
-        || grad.numel() != rows.count
+        || grad.numel() != runs.count
     {
         return Err(MinitensorError::invalid_operation(format!(
             "weighted_deviations needs float values and weights of one dtype and shape and one \
              gradient per mean, {}; got {:?} values, {:?} weights and {} gradients",
-            rows.count,
+            runs.count,
             values.dtype(),
             weights.dtype(),
             grad.numel(),
         )));
     }
-    let (moved_values, moved_weights) = (rows.moved(values)?, rows.moved(weights)?);
-    let mut data =
-        TensorData::zeros_on_device(moved_weights.numel(), weights.dtype(), weights.device());
+    let (value_rows, rows) = (runs.rows(values)?, runs.rows(weights)?);
+    let mut data = TensorData::zeros_on_device(rows.numel(), weights.dtype(), weights.device());
     let missing = || MinitensorError::internal_error("Failed to get a float slice");
     let slopes = grad.data().as_f64_slice().ok_or_else(missing)?;
-    let (values_data, weights_data) = (moved_values.data(), moved_weights.data());
+    let (values_data, weights_data) = (value_rows.data(), rows.data());
     if weights.dtype() == DataType::Float32 {
-        deviations::<f32>(values_data, weights_data, slopes, &mut data, rows.len)?;
+        deviations::<f32>(values_data, weights_data, slopes, &mut data, runs.len)?;
     } else {
-        deviations::<f64>(values_data, weights_data, slopes, &mut data, rows.len)?;
+        deviations::<f64>(values_data, weights_data, slopes, &mut data, runs.len)?;
     }
-    rows.restored(data, weights)
+    let shape = rows.shape().clone();
+    let slopes = Tensor::new(
+        Arc::new(data),
+        shape,
+        weights.dtype(),
+        weights.device(),
+        false,
+    );
+    runs.restored(&slopes)
 }
 
 /// [`weighted_deviations`] in `T` over runs of `len`, one slope a run.

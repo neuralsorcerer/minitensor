@@ -15,7 +15,7 @@
 //! | `linalg`        | dot, matmul, solve                                      |
 //! | `loss`          | MSE, MAE, Huber, cross-entropy, BCE, KL, focal          |
 //! | `pooling`       | conv2d, max/avg pool                                    |
-//! | `reduction`     | min/max, median, quantile, norm, layer norm             |
+//! | `reduction`     | min/max, norm, mean, logsumexp, the normalizing layers  |
 //! | `shape`         | reshape, expand, concat, index/gather/scatter, repeat   |
 //!
 //! Each `Backward` type is declared in the same module as its

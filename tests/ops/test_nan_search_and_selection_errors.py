@@ -92,7 +92,7 @@ def test_an_integer_sequence_is_unaffected():
     ids=["method", "function"],
 )
 def test_a_k_past_the_axis_is_a_value_error(call):
-    with pytest.raises(ValueError, match="selected index k out of range"):
+    with pytest.raises(ValueError, match=r"topk\(\) takes at most the 3 .* k = 4"):
         call(mt.Tensor([1.0, 2.0, 3.0]))
 
 

@@ -15,8 +15,9 @@
 //! to fall through to. On two million float32 that was 62ms of comparisons
 //! against 18.
 //!
-//! The tensor sort and `mode` both order data this way, so the two cannot
-//! disagree about where a NaN or a negative zero belongs.
+//! The tensor sort, `unique` and `mode`, and the selections behind `topk`,
+//! the quantiles and the medians all order data this way, so no two of them
+//! can disagree about where a NaN or a negative zero belongs.
 //!
 //! What only a comparison can order -- whole numbers, exact pairs, rows by
 //! their proportions -- is ranked by [`ranked`] instead.
@@ -125,6 +126,11 @@ pub(crate) trait Entry: Ord + Copy + Send + Sync {
 
     /// The order key above the position, which equal elements share.
     fn key(self) -> u64;
+
+    /// `key` above `position`. Eight bytes hold 32 bits of each, a `u128` any
+    /// two: a `u64` is for the keys of four-byte elements and slices of no more
+    /// than `u32::MAX`.
+    fn pack(key: u64, position: usize) -> Self;
 }
 
 impl Entry for u64 {
@@ -136,6 +142,12 @@ impl Entry for u64 {
     #[inline(always)]
     fn key(self) -> u64 {
         self >> 32
+    }
+
+    #[inline(always)]
+    fn pack(key: u64, position: usize) -> Self {
+        debug_assert!(key >> 32 == 0 && position as u64 >> 32 == 0);
+        (key << 32) | position as u64
     }
 }
 
@@ -149,6 +161,11 @@ impl Entry for u128 {
     fn key(self) -> u64 {
         (self >> 64) as u64
     }
+
+    #[inline(always)]
+    fn pack(key: u64, position: usize) -> Self {
+        ((key as u128) << 64) | position as u128
+    }
 }
 
 /// Pack a four-byte key above a position, for a slice no longer than
@@ -156,14 +173,14 @@ impl Entry for u128 {
 /// sixteen.
 #[inline(always)]
 pub(crate) fn pack32(key: u32, position: usize) -> u64 {
-    ((key as u64) << 32) | position as u64
+    Entry::pack(key.into(), position)
 }
 
 /// Pack an eight-byte key above a position. The general form: every dtype fits
 /// and so does every axis length.
 #[inline(always)]
 pub(crate) fn pack64(key: u64, position: usize) -> u128 {
-    ((key as u128) << 64) | position as u128
+    Entry::pack(key, position)
 }
 
 #[cfg(test)]
