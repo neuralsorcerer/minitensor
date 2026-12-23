@@ -22,7 +22,10 @@ use crate::{
     autograd::{self, GradientFunction, IdentityBackward, TensorId},
     device::Device,
     error::{MinitensorError, Result},
-    ops::{arithmetic::add, reduction::QuantileInterpolation},
+    ops::{
+        arithmetic::add,
+        reduction::{QuantileInterpolation, QuantileRule},
+    },
 };
 
 use std::{borrow::Cow, mem::MaybeUninit, sync::Arc};
@@ -1240,17 +1243,17 @@ impl Tensor {
         median(self, dim, keepdim)
     }
 
-    /// Quantile reduction with configurable interpolation
+    /// Quantile reduction, asked for and read as `rule` says
     #[inline(always)]
     pub fn quantile(
         &self,
         q: f64,
         dim: Option<Vec<isize>>,
         keepdim: bool,
-        interpolation: QuantileInterpolation,
+        rule: impl Into<QuantileRule>,
     ) -> Result<Self> {
         use crate::ops::reduction::quantile;
-        quantile(self, q, dim, keepdim, interpolation)
+        quantile(self, q, dim, keepdim, rule)
     }
 
     /// Quantile reduction that ignores NaN values
@@ -1273,17 +1276,17 @@ impl Tensor {
         nanmedian(self, dim, keepdim)
     }
 
-    /// Batched quantile reduction for multiple probabilities at once
+    /// Several quantiles at once, along an axis of their own in front
     #[inline(always)]
     pub fn quantiles(
         &self,
         qs: &[f64],
         dim: Option<Vec<isize>>,
         keepdim: bool,
-        interpolation: QuantileInterpolation,
+        rule: impl Into<QuantileRule>,
     ) -> Result<Self> {
         use crate::ops::reduction::quantiles;
-        quantiles(self, qs, dim, keepdim, interpolation)
+        quantiles(self, qs, dim, keepdim, rule)
     }
 
     /// Batched quantile reduction that ignores NaN values

@@ -26,7 +26,7 @@ use crate::{
     },
     error::{MinitensorError, Result},
     ops::{
-        arithmetic::exact_sum::{Output, exact_dot_to, lerp_of},
+        arithmetic::exact_sum::{Output, exact_dot_to, lerp_of, weighted_quotient},
         floats::{Floats, float_tensor},
         map::par_out_chunks,
         order::{Entry, ranked, sorts_in_parallel},
@@ -61,6 +61,38 @@ pub enum QuantileInterpolation {
     Nearest,
 }
 
+/// How quantiles are asked for, and how one is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantileRule {
+    /// What a quantile between two elements is.
+    pub interpolation: QuantileInterpolation,
+    /// Whether a NaN is passed over, or is every quantile of its slice.
+    pub skips_nan: bool,
+    /// Whether `q` is out of 100, or out of 1.
+    pub percent: bool,
+}
+
+impl From<QuantileInterpolation> for QuantileRule {
+    /// Quantiles out of 1, each NaN where its slice holds one.
+    fn from(interpolation: QuantileInterpolation) -> Self {
+        Self {
+            interpolation,
+            skips_nan: false,
+            percent: false,
+        }
+    }
+}
+
+impl QuantileRule {
+    /// Quantiles out of 1 of the numbers, NaN passed over.
+    pub fn of_numbers(interpolation: QuantileInterpolation) -> Self {
+        Self {
+            skips_nan: true,
+            ..interpolation.into()
+        }
+    }
+}
+
 /// The elements a quantile is read from and how far from the lower to the
 /// upper it lies: 0 where the lower is all of it, and NaN where there was no
 /// number to read, `lower` then being the first NaN. The elements are named
@@ -90,9 +122,18 @@ impl Reading {
     /// number that the decimal's is -- the 0.1 quantile of eleven values a
     /// hair past the second -- where the rounded one lies on it. How far it
     /// lies past the rank below it is then exact.
-    fn of(q: f64, count: usize, interpolation: QuantileInterpolation) -> Self {
-        let last = (count - 1) as f64;
-        let position = (q * last).clamp(0.0, last);
+    ///
+    /// In percent it is the float64 nearest `q (count - 1) / 100`. A whole
+    /// percent is a float64, where the hundredth of it is a neighbour's: the
+    /// 29th percentile of a hundred and one values is the 30th of them, and
+    /// 0.29 times a hundred lies below it.
+    fn of(q: f64, count: usize, rule: QuantileRule) -> Self {
+        let last = count - 1;
+        let position = if rule.percent {
+            weighted_quotient([(last as u64, q)].iter().copied(), 100)
+        } else {
+            q * last as f64
+        };
         let share = position.fract();
         let lower = position as usize;
         if share == 0.0 {
@@ -103,7 +144,7 @@ impl Reading {
             upper: lower + 1,
             share,
         };
-        match interpolation {
+        match rule.interpolation {
             QuantileInterpolation::Linear => between(share),
             QuantileInterpolation::Midpoint => between(0.5),
             QuantileInterpolation::Lower => Self::alone(lower),
@@ -148,25 +189,37 @@ impl Reading {
     }
 }
 
-/// The readings of several quantiles of `count` numbers, by rank, and every
+/// The readings of the quantiles `qs` of `count` numbers, by rank, and every
 /// rank they name, once each and in order.
-#[derive(Default)]
-struct Ranked {
+struct Ranked<'a> {
+    qs: &'a [f64],
+    rule: QuantileRule,
     count: usize,
     readings: Vec<Reading>,
     ranks: Vec<usize>,
 }
 
-impl Ranked {
-    /// Those of the quantiles `qs` of `count` numbers, which they already are
-    /// where the last run had as many.
-    fn rank(&mut self, count: usize, qs: &[f64], interpolation: QuantileInterpolation) {
+impl<'a> Ranked<'a> {
+    /// Those of no numbers yet.
+    fn new(qs: &'a [f64], rule: QuantileRule) -> Self {
+        Self {
+            qs,
+            rule,
+            count: 0,
+            readings: Vec::with_capacity(qs.len()),
+            ranks: Vec::with_capacity(2 * qs.len()),
+        }
+    }
+
+    /// Makes them those of `count` numbers, one or more, which they already
+    /// are where the last run had as many.
+    fn rank(&mut self, count: usize) {
         if self.count == count {
             return;
         }
         self.count = count;
         self.readings.clear();
-        let readings = qs.iter().map(|&q| Reading::of(q, count, interpolation));
+        let readings = self.qs.iter().map(|&q| Reading::of(q, count, self.rule));
         self.readings.extend(readings);
         self.ranks.clear();
         let ranks = self.readings.iter().flat_map(|r| [r.lower, r.upper]);
@@ -181,20 +234,21 @@ impl Ranked {
 ///
 /// It is the float nearest the exact value, float32 for an int32 tensor and
 /// float64 for an int64 one, whose elements are taken exactly. A NaN makes
-/// the quantiles of its slice NaN, and they have no gradient: there was no
-/// number they were read from. An infinity beside a number is all that lies
-/// between the two.
+/// the quantiles of its slice NaN unless `rule` passes it over, and so does
+/// having no number to read; those have no gradient, there being none they
+/// were read from. An infinity beside a number is all that lies between the
+/// two.
+///
+/// Where `rule` is a [`QuantileInterpolation`] alone, `q` is out of 1 and a
+/// NaN counts.
 pub fn quantile(
     tensor: &Tensor,
     q: f64,
     dim: Option<Vec<isize>>,
     keepdim: bool,
-    interpolation: QuantileInterpolation,
+    rule: impl Into<QuantileRule>,
 ) -> Result<Tensor> {
-    let rule = Rule {
-        interpolation,
-        skips_nan: false,
-    };
+    let rule = rule.into();
     rule.quantiles(tensor, &[q], false, dim, keepdim)
 }
 
@@ -205,12 +259,9 @@ pub fn quantiles(
     qs: &[f64],
     dim: Option<Vec<isize>>,
     keepdim: bool,
-    interpolation: QuantileInterpolation,
+    rule: impl Into<QuantileRule>,
 ) -> Result<Tensor> {
-    let rule = Rule {
-        interpolation,
-        skips_nan: false,
-    };
+    let rule = rule.into();
     rule.quantiles(tensor, qs, true, dim, keepdim)
 }
 
@@ -222,11 +273,8 @@ pub fn nanquantile(
     keepdim: bool,
     interpolation: QuantileInterpolation,
 ) -> Result<Tensor> {
-    let rule = Rule {
-        interpolation,
-        skips_nan: true,
-    };
-    rule.quantiles(tensor, &[q], false, dim, keepdim)
+    let rule = QuantileRule::of_numbers(interpolation);
+    quantile(tensor, q, dim, keepdim, rule)
 }
 
 /// [`quantiles`] of the numbers, NaN passed over; NaN where there are none.
@@ -237,19 +285,8 @@ pub fn nanquantiles(
     keepdim: bool,
     interpolation: QuantileInterpolation,
 ) -> Result<Tensor> {
-    let rule = Rule {
-        interpolation,
-        skips_nan: true,
-    };
-    rule.quantiles(tensor, qs, true, dim, keepdim)
-}
-
-/// How quantiles are read.
-#[derive(Clone, Copy)]
-struct Rule {
-    interpolation: QuantileInterpolation,
-    /// Whether a NaN is passed over, or is every quantile of its run.
-    skips_nan: bool,
+    let rule = QuantileRule::of_numbers(interpolation);
+    quantiles(tensor, qs, dim, keepdim, rule)
 }
 
 /// The quantiles `qs` of every run of `keys`, which hold `runs.count` runs
@@ -258,7 +295,7 @@ struct Selection<'a> {
     keys: Keys<'a>,
     runs: &'a Runs,
     qs: &'a [f64],
-    rule: Rule,
+    rule: QuantileRule,
 }
 
 impl Selection<'_> {
@@ -281,7 +318,7 @@ impl Selection<'_> {
             self.runs.per_task(TASK) * each,
             &|start, block| {
                 let mut entries: Vec<E> = Vec::with_capacity(self.runs.len);
-                let mut ranked = Ranked::default();
+                let mut ranked = Ranked::new(self.qs, self.rule);
                 for (run, readings) in (start / each..).zip(block.chunks_mut(each)) {
                     self.read(run, &mut entries, &mut ranked, readings);
                 }
@@ -312,7 +349,7 @@ impl Selection<'_> {
             return;
         }
         // In order, every NaN stands behind the numbers.
-        ranked.rank(len - nans, self.qs, self.rule.interpolation);
+        ranked.rank(len - nans);
         if ranked.ranks.len() <= SELECTED {
             select(entries, 0, &ranked.ranks);
         } else if self.runs.count == 1 && sorts_in_parallel(size_of_val(&entries[..])) {
@@ -346,13 +383,31 @@ fn select<E: Entry>(entries: &mut [E], first: usize, ranks: &[usize]) {
     }
 }
 
-impl Rule {
-    /// The function's name, for its errors.
+impl QuantileRule {
+    /// The name its quantiles go by, for their errors.
     fn name(self) -> &'static str {
-        if self.skips_nan {
-            "nanquantile"
-        } else {
-            "quantile"
+        match (self.percent, self.skips_nan) {
+            (false, false) => "quantile",
+            (false, true) => "nanquantile",
+            (true, false) => "percentile",
+            (true, true) => "nanpercentile",
+        }
+    }
+
+    /// An error unless `qs` holds a value, and each lies in the range a
+    /// quantile is asked for in.
+    fn check(self, qs: &[f64]) -> Result<()> {
+        let (name, whole) = (self.name(), if self.percent { 100.0 } else { 1.0 });
+        if qs.is_empty() {
+            return Err(MinitensorError::invalid_argument(format!(
+                "{name}() expected at least one value of q"
+            )));
+        }
+        match qs.iter().find(|q| !(0.0..=whole).contains(*q)) {
+            Some(q) => Err(MinitensorError::invalid_argument(format!(
+                "{name}() expected q in [0, {whole}], got {q}"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -373,7 +428,7 @@ impl Rule {
         let name = self.name();
         let runs = Runs::over(tensor.shape(), &sliced_axes(dim, tensor.ndim())?);
         ensure_non_empty(runs.len, name)?;
-        check_probabilities(qs, name)?;
+        self.check(qs)?;
         let dtype = match tensor.dtype() {
             DataType::Float32 | DataType::Int32 => DataType::Float32,
             DataType::Float64 | DataType::Int64 => DataType::Float64,
@@ -427,21 +482,6 @@ fn values<T: Output>(readings: &[Reading], elements: Elements, runs: &Runs) -> V
         }
     });
     values
-}
-
-/// An error unless `qs` holds a probability, and nothing but probabilities.
-fn check_probabilities(qs: &[f64], name: &str) -> Result<()> {
-    if qs.is_empty() {
-        return Err(MinitensorError::invalid_argument(format!(
-            "{name}() expected at least one probability value"
-        )));
-    }
-    match qs.iter().find(|q| !(0.0..=1.0).contains(*q)) {
-        Some(q) => Err(MinitensorError::invalid_argument(format!(
-            "{name}() expected q in [0, 1], got {q}"
-        ))),
-        None => Ok(()),
-    }
 }
 
 /// The gradient of quantiles: each run's elements move the quantiles read
@@ -585,14 +625,13 @@ impl Share {
 /// two where there are two of them, so that it always is one of the
 /// elements, and has a place. Where there is none it is the first NaN's.
 fn median_places(rows: &Tensor, runs: &Runs, skips_nan: bool) -> Result<Tensor> {
-    let interpolation = QuantileInterpolation::Lower;
     let readings = Selection {
         keys: Keys::of(Elements::of(rows)?),
         runs,
         qs: &[0.5],
-        rule: Rule {
-            interpolation,
+        rule: QuantileRule {
             skips_nan,
+            ..QuantileInterpolation::Lower.into()
         },
     }
     .readings();
@@ -768,6 +807,30 @@ mod tests {
         let three = floats(&[5.0, 1.0, 3.0], &[3]);
         let nearest = quantile(&three, 0.75, None, false, Nearest).unwrap();
         assert_eq!(read(&nearest), [5.0]);
+    }
+
+    /// A percentile lies where its exact position rounds to, not where a
+    /// hundredth of it, rounded, puts it: every whole percent of a hundred
+    /// and one numbers is one of them.
+    #[test]
+    fn a_percentile_lies_at_its_own_position() {
+        let percent = |interpolation: QuantileInterpolation| QuantileRule {
+            percent: true,
+            ..interpolation.into()
+        };
+        for q in 0..=100u32 {
+            for mode in [Linear, Lower, Higher, Midpoint, Nearest] {
+                let reading = Reading::of(q.into(), 101, percent(mode));
+                assert_eq!(reading, Reading::alone(q as usize), "{mode:?}");
+            }
+        }
+        // Between two of them, as far as it is past the lower: exactly, and
+        // to the float64 nearest where that is none.
+        let reading = Reading::of(12.5, 4, percent(Linear));
+        assert_eq!((reading.lower, reading.upper, reading.share), (0, 1, 0.375));
+        let reading = Reading::of(5.0, 4, percent(Linear));
+        assert_eq!((reading.lower, reading.upper, reading.share), (0, 1, 0.15));
+        assert_eq!(Reading::of(77.7, 1, percent(Linear)), Reading::alone(0));
     }
 
     /// Beside an infinity all that lies between is that infinity, and between

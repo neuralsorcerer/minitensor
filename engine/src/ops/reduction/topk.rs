@@ -22,7 +22,7 @@ use crate::{
     ops::{map::par_out_chunks, order::Entry, shape_ops::gather, util::normalize_dim},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
-use std::sync::Arc;
+use std::{collections::BinaryHeap, sync::Arc};
 
 /// The most bytes of entries a scan keeps: what the second level of cache of
 /// most machines holds.
@@ -131,21 +131,22 @@ impl Selection<'_> {
     /// them, for the next element to be set against.
     fn scan<E: Entry>(&self, first: usize, kept: &mut Vec<E>) {
         self.keys.pack(first, self.k, kept);
-        for root in (0..self.k / 2).rev() {
-            sift_down(kept, root);
-        }
+        let mut heap = BinaryHeap::from(std::mem::take(kept));
         self.keys
             .blocks(first, self.k..self.runs.len, |from, keys| {
-                let mut most = kept[0].key();
+                let most = |heap: &BinaryHeap<E>| heap.peek().map_or(0, |entry| entry.key());
+                let mut bound = most(&heap);
                 for (place, &key) in (from..).zip(keys) {
                     // One with the same key stands after it.
-                    if key < most {
-                        kept[0] = E::pack(key, place);
-                        sift_down(kept, 0);
-                        most = kept[0].key();
+                    if key < bound {
+                        if let Some(mut greatest) = heap.peek_mut() {
+                            *greatest = E::pack(key, place);
+                        }
+                        bound = most(&heap);
                     }
                 }
             });
+        *kept = heap.into_vec();
         kept.sort_unstable();
     }
 
@@ -160,27 +161,6 @@ impl Selection<'_> {
         if self.sorted {
             entries.sort_unstable();
         }
-    }
-}
-
-/// Puts the entry at `root` in its place below, in a heap whose every entry
-/// is above the two after it.
-fn sift_down<E: Entry>(heap: &mut [E], mut root: usize) {
-    loop {
-        let left = 2 * root + 1;
-        let Some(children) = heap.get(left..) else {
-            return;
-        };
-        let greater = match *children {
-            [a, b, ..] => left + usize::from(b > a),
-            [_] => left,
-            [] => return,
-        };
-        if heap[greater] <= heap[root] {
-            return;
-        }
-        heap.swap(root, greater);
-        root = greater;
     }
 }
 

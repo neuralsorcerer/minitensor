@@ -1033,18 +1033,15 @@ def percentile(
     keepdim: bool = False,
     interpolation: str = "linear",
 ) -> Tensor:
-    """The `q`-th percentile, with `q` in `[0, 100]`.
+    """The `q`-th percentile, with `q` in `[0, 100]`, a number or several.
 
-    `quantile` in the units people quote: the same computation with `q` divided
-    by a hundred, so the two cannot drift apart.
+    `quantile` in the units people quote: among `n` elements in order it is at
+    the position `q * (n - 1) / 100`, rounded once, so that a whole percent is
+    where it says. Its hundredth, a probability, may lie beside that.
     """
 
-    return _F.quantile(
-        _atleast_tensor(input),
-        _percentile_fraction(q, "percentile"),
-        dim,
-        keepdim,
-        interpolation,
+    return _F._percentile(
+        _atleast_tensor(input), q, dim, keepdim, interpolation, skips_nan=False
     )
 
 
@@ -1057,32 +1054,9 @@ def nanpercentile(
 ) -> Tensor:
     """`percentile` ignoring NaN, as `nanquantile` is to `quantile`."""
 
-    return _F.nanquantile(
-        _atleast_tensor(input),
-        _percentile_fraction(q, "nanpercentile"),
-        dim,
-        keepdim,
-        interpolation,
+    return _F._percentile(
+        _atleast_tensor(input), q, dim, keepdim, interpolation, skips_nan=True
     )
-
-
-def _percentile_fraction(q: object, name: str) -> object:
-    """`q` in percent, checked and turned into a fraction."""
-
-    if isinstance(q, (builtins.int, builtins.float)) and not isinstance(
-        q, builtins.bool
-    ):
-        if not 0.0 <= builtins.float(q) <= 100.0:
-            raise ValueError(f"{name} requires q in [0, 100], got {q}")
-        return builtins.float(q) / 100.0
-
-    fractions = _atleast_tensor(q)
-    if fractions.numel() and (
-        builtins.float(_F.amin(fractions).item()) < 0.0
-        or builtins.float(_F.amax(fractions).item()) > 100.0
-    ):
-        raise ValueError(f"{name} requires every q in [0, 100]")
-    return fractions / 100.0
 
 
 def _float64_operand(value: object) -> Tensor:

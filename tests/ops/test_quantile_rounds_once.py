@@ -340,6 +340,24 @@ def test_several_quantiles_over_an_axis_share_their_gradients(dtype):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_runs_of_different_tasks_are_read_as_each_alone(dtype):
+    # Two runs of 4096 are a task's work, so the third is another's, whose
+    # quantiles, places and gradients begin where the first task's end.
+    rows = np.random.default_rng(83).standard_normal((3, 4096)).astype(dtype)
+    qs = [0.0, 0.1, 0.5, 0.1001, 1.0]
+    flows = np.random.default_rng(89).standard_normal((5, 3)).astype(dtype)
+    x = mt.tensor(rows, dtype=dtype, requires_grad=True)
+    out = mt.quantile(x, qs, dim=1)
+    out.backward(mt.tensor(flows, dtype=dtype))
+    for row in range(3):
+        alone = mt.tensor(rows[row], dtype=dtype, requires_grad=True)
+        value = mt.quantile(alone, qs)
+        value.backward(mt.tensor(flows[:, row], dtype=dtype))
+        assert out.numpy()[:, row].tolist() == value.tolist(), row
+        assert x.grad.numpy()[row].tolist() == alone.grad.tolist(), row
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_equal_elements_are_read_as_they_stand(dtype):
     # The two zeros are equal, so the first of them is read first, and of
     # equal elements the first takes the gradient of the lower rank.
@@ -363,7 +381,7 @@ def test_an_error_names_the_function_called(name):
     named = rf"\b{name}\(\)"
     for call in (getattr(mt, name), getattr(mt.Tensor, name)):
         for q in ([], (), empty):
-            with pytest.raises(ValueError, match=named + ".* at least one probability"):
+            with pytest.raises(ValueError, match=named + ".* at least one value of q"):
                 call(x, q)
         for q in (1.5, [0.5, -0.1], math.nan):
             with pytest.raises(ValueError, match=named + r".* q in \[0, 1\]"):

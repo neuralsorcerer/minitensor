@@ -8,14 +8,15 @@ use crate::error::_convert_error;
 use crate::tensor::PyTensor;
 use crate::tensor::borrow_wrapped_tensor;
 use crate::tensor::{
-    comparison_pair_from_py, operands_from_py, parse_norm_order, tensor_from_py_value,
-    wide_integer_pair,
+    Selected, comparison_pair_from_py, operands_from_py, parse_norm_order,
+    parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
 };
 use crate::tensor::{normalize_indexed_axis, normalize_optional_axes};
+use engine::ops::reduction::QuantileRule;
 use engine::tensor::{Shape, TensorData};
 use engine::{DataType, Device, Tensor};
 use pyo3::Py;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyInt, PyList, PyTuple};
 use std::sync::Arc;
@@ -1397,55 +1398,15 @@ pub fn nanamin(
 /// Largest element over `dim`; with a `dim` it returns the values and their indices.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
-pub fn max(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<Py<PyAny>> {
-    let tensor = borrow_tensor(input)?;
-    let py = input.py();
-    let dim = normalize_indexed_axis(
-        dim,
-        "max",
-        Some("`amax` reduces as many axes as it is given."),
-    )?;
-    if let Some(dim) = dim {
-        let (values, indices) = tensor
-            .tensor()
-            .max_with_indices(dim, keepdim)
-            .map_err(_convert_error)?;
-        let values_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(values))?.into();
-        let indices_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(indices))?.into();
-        let tuple = PyTuple::new(py, [values_any, indices_any])?;
-        let tuple_py: Py<PyTuple> = tuple.into();
-        Ok(tuple_py.into())
-    } else {
-        let values: Py<PyTensor> = Py::new(py, tensor.max_values(None, keepdim)?)?;
-        Ok(values.into())
-    }
+pub fn max(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<Selected> {
+    borrow_tensor(input)?.max(dim, Some(keepdim))
 }
 
 /// Smallest element over `dim`; with a `dim` it returns the values and their indices.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
-pub fn min(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<Py<PyAny>> {
-    let tensor = borrow_tensor(input)?;
-    let py = input.py();
-    let dim = normalize_indexed_axis(
-        dim,
-        "min",
-        Some("`amin` reduces as many axes as it is given."),
-    )?;
-    if let Some(dim) = dim {
-        let (values, indices) = tensor
-            .tensor()
-            .min_with_indices(dim, keepdim)
-            .map_err(_convert_error)?;
-        let values_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(values))?.into();
-        let indices_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(indices))?.into();
-        let tuple = PyTuple::new(py, [values_any, indices_any])?;
-        let tuple_py: Py<PyTuple> = tuple.into();
-        Ok(tuple_py.into())
-    } else {
-        let values: Py<PyTensor> = Py::new(py, tensor.min_values(None, keepdim)?)?;
-        Ok(values.into())
-    }
+pub fn min(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<Selected> {
+    borrow_tensor(input)?.min(dim, Some(keepdim))
 }
 
 /// Index of the largest element over `dim`. Ties go to the first occurrence.
@@ -1715,28 +1676,8 @@ pub fn nanmax(
     input: &Bound<PyAny>,
     dim: Option<&Bound<PyAny>>,
     keepdim: bool,
-) -> PyResult<Py<PyAny>> {
-    let tensor = borrow_tensor(input)?;
-    let py = input.py();
-    let dim = normalize_indexed_axis(
-        dim,
-        "nanmax",
-        Some("`nanamax` reduces as many axes as it is given."),
-    )?;
-    if let Some(dim) = dim {
-        let (values, indices) = tensor
-            .tensor()
-            .nanmax_with_indices(dim, keepdim)
-            .map_err(_convert_error)?;
-        let values_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(values))?.into();
-        let indices_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(indices))?.into();
-        let tuple = PyTuple::new(py, [values_any, indices_any])?;
-        let tuple_py: Py<PyTuple> = tuple.into();
-        Ok(tuple_py.into())
-    } else {
-        let values: Py<PyTensor> = Py::new(py, tensor.nanmax_values(None, keepdim)?)?;
-        Ok(values.into())
-    }
+) -> PyResult<Selected> {
+    borrow_tensor(input)?.nanmax(dim, Some(keepdim))
 }
 
 /// Like `min`, ignoring NaN.
@@ -1746,28 +1687,8 @@ pub fn nanmin(
     input: &Bound<PyAny>,
     dim: Option<&Bound<PyAny>>,
     keepdim: bool,
-) -> PyResult<Py<PyAny>> {
-    let tensor = borrow_tensor(input)?;
-    let py = input.py();
-    let dim = normalize_indexed_axis(
-        dim,
-        "nanmin",
-        Some("`nanamin` reduces as many axes as it is given."),
-    )?;
-    if let Some(dim) = dim {
-        let (values, indices) = tensor
-            .tensor()
-            .nanmin_with_indices(dim, keepdim)
-            .map_err(_convert_error)?;
-        let values_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(values))?.into();
-        let indices_any: Py<PyAny> = Py::new(py, PyTensor::from_tensor(indices))?.into();
-        let tuple = PyTuple::new(py, [values_any, indices_any])?;
-        let tuple_py: Py<PyTuple> = tuple.into();
-        Ok(tuple_py.into())
-    } else {
-        let values: Py<PyTensor> = Py::new(py, tensor.nanmin_values(None, keepdim)?)?;
-        Ok(values.into())
-    }
+) -> PyResult<Selected> {
+    borrow_tensor(input)?.nanmin(dim, Some(keepdim))
 }
 
 fn finite_predicate(
@@ -2354,7 +2275,7 @@ pub fn cholesky_solve(b: &Bound<PyAny>, factor: &Bound<PyAny>, upper: bool) -> P
     borrow_tensor(b)?.cholesky_solve(factor, upper)
 }
 
-/// The `k` largest elements along `dim`, the last axis unless named, with their indices. Pass `largest=False` for the smallest.
+/// The `k` largest elements along `dim`, the last axis unless named, with their indices, or the `k` smallest with `largest=False`. They come in order, equal ones as they stand in the tensor and NaN above every number; `sorted=False` leaves the order open.
 #[pyfunction]
 #[pyo3(signature = (input, k, dim=None, largest=true, sorted=true))]
 pub fn topk(
@@ -2394,38 +2315,18 @@ pub fn argsort(
     tensor.argsort(dim, Some(descending), Some(stable))
 }
 
-/// Middle element over `dim`. For an even count this is the lower of the two, not their average -- use `quantile(0.5)` for the interpolated definition.
+/// Middle element over `dim`; with a `dim` it returns the values and their indices. For an even count this is the lower of the two, not their average -- use `quantile(0.5)` for the interpolated definition.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn median(
     input: &Bound<PyAny>,
     dim: Option<&Bound<PyAny>>,
     keepdim: bool,
-) -> PyResult<Py<PyAny>> {
-    let tensor = borrow_tensor(input)?;
-    let dim = normalize_indexed_axis(
-        dim,
-        "median",
-        Some("`nanmedian` and `quantile(0.5)` each reduce as many axes as they are given."),
-    )?;
-    let (values, indices_opt) = tensor.median_with_indices(dim, keepdim)?;
-    let py = input.py();
-    if dim.is_some() {
-        let indices = indices_opt.ok_or_else(|| {
-            PyRuntimeError::new_err("median returned no indices for the requested dimension")
-        })?;
-        let values_any: Py<PyAny> = Py::new(py, values)?.into();
-        let indices_any: Py<PyAny> = Py::new(py, indices)?.into();
-        let tuple = PyTuple::new(py, [values_any, indices_any])?;
-        let tuple_py: Py<PyTuple> = tuple.into();
-        Ok(tuple_py.into())
-    } else {
-        let values_py: Py<PyTensor> = Py::new(py, values)?;
-        Ok(values_py.into())
-    }
+) -> PyResult<Selected> {
+    borrow_tensor(input)?.median(dim, Some(keepdim))
 }
 
-/// Like `median`, ignoring NaN.
+/// The median of the elements that are not NaN, over one axis, several or all. It returns the values alone.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn nanmedian(
@@ -2437,7 +2338,7 @@ pub fn nanmedian(
     tensor.nanmedian(dim, Some(keepdim))
 }
 
-/// The `q`-th quantile over `dim`, interpolating between neighbouring elements.
+/// The `q`-th quantile over `dim`, interpolating between neighbouring elements. Several `q` stand along a new first axis.
 #[pyfunction]
 #[pyo3(signature = (input, q, dim=None, keepdim=false, interpolation="linear"))]
 pub fn quantile(
@@ -2463,6 +2364,26 @@ pub fn nanquantile(
 ) -> PyResult<PyTensor> {
     let tensor = borrow_tensor(input)?;
     tensor.nanquantile(q, dim, Some(keepdim), Some(interpolation))
+}
+
+/// The quantiles of `input` at `q` percent, of its numbers where `skips_nan`.
+/// Behind `percentile` and `nanpercentile`.
+#[pyfunction]
+#[pyo3(name = "_percentile", signature = (input, q, dim, keepdim, interpolation, *, skips_nan))]
+pub fn percentile_rounded(
+    input: &Bound<PyAny>,
+    q: &Bound<PyAny>,
+    dim: Option<&Bound<PyAny>>,
+    keepdim: bool,
+    interpolation: &str,
+    skips_nan: bool,
+) -> PyResult<PyTensor> {
+    let rule = QuantileRule {
+        interpolation: parse_quantile_interpolation(Some(interpolation))?,
+        skips_nan,
+        percent: true,
+    };
+    borrow_tensor(input)?.quantiles_by(q, dim, keepdim, rule)
 }
 
 /// Normalize over the trailing `normalized_shape` dimensions using that slice's own mean and variance, then scale and shift.
@@ -2872,6 +2793,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(nanmedian, parent)?)?;
     parent.add_function(wrap_pyfunction!(quantile, parent)?)?;
     parent.add_function(wrap_pyfunction!(nanquantile, parent)?)?;
+    parent.add_function(wrap_pyfunction!(percentile_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(layer_norm, parent)?)?;
     parent.add_function(wrap_pyfunction!(rms_norm, parent)?)?;
     parent.add_function(wrap_pyfunction!(scaled_dot_product_attention, parent)?)?;

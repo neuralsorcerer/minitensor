@@ -108,7 +108,7 @@ of convenience aliases.
 | `histogram_bin_edges(input, bins=10, range=None, weights=None)` | The edges `histogram` would use, without counting anything -- for choosing one set of edges and reusing it across several tensors, which is the only way two histograms are comparable. `weights` is accepted and ignored: no edge rule depends on them. |
 | `average(input, dim=None, weights=None, keepdim=False, returned=False)` | The mean, or `sum(a * w) / sum(w)` when `weights` is given -- the divisor is the weight total, so weights that do not sum to one still give an average rather than a scaled one. `weights` may have the tensor's shape or be 1-D and as long as the reduced axis. `returned=True` also gives the weight total, which a caller combining averages needs and cannot recover afterwards. A weighted average is the exact `sum(a * w)` over the exact `sum(w)`, rounded once to the float dtype the pair promotes to (float64 for two integer operands): the two totals are carried with their exact errors and their quotient settled by a bound, or taken exactly and divided in whole limbs where the bound cannot say, so a weight total that nearly cancels, or products past the largest float or below the least, still give the nearest value. Formed in floats, each product, both sums and the quotient were rounded on their own, and two integer operands were multiplied in their own dtype, where a product past it wrapped. An int64 operand past 2^53 beside a float one is the exception, read through ordinary float arithmetic. The gradient in `input` is the float nearest each `w g / sum(w)`, `g` the incoming gradient, and a zero weight has a slope of zero; as `g w` rounded and divided by the rounded total, a third of its entries were not the nearest. The gradient in `weights` is the float nearest each `(a - M) g / sum(w)`, `M` the average, taken as `(a sum(w) - sum(a * w)) g / sum(w)^2` from both totals exactly; from the rounded average and total, and rounded twice more, two of its entries in five were not the nearest. A value at the average has a slope of `+0` times `g`. |
 | `ptp(input, dim=None, keepdim=False)` | The peak-to-peak span: `amax` less `amin`. |
-| `percentile(input, q, dim=None, keepdim=False, interpolation='linear')` | `quantile` with `q` in `[0, 100]` rather than `[0, 1]` -- the same computation, so the two cannot drift apart. `q` may be a scalar or a tensor of them. |
+| `percentile(input, q, dim=None, keepdim=False, interpolation='linear')` | `quantile` with `q` in `[0, 100]` rather than `[0, 1]`. Among `n` elements in order it is at the position `q * (n - 1) / 100`, rounded once, so that a whole percent is where it says: the 29th percentile of 101 values is the 30th of them, where 0.29 of the way through lies just below it. `q` may be a number, a list or a tensor, several of them along a new first axis of the result. |
 | `nanpercentile(input, q, dim=None, keepdim=False, interpolation='linear')` | `percentile` ignoring NaN, as `nanquantile` is to `quantile`. |
 | `interp(x, xp, fp, left=None, right=None, period=None)` | Piecewise linear interpolation of the samples `(xp, fp)` at `x`, which may be a tensor of any shape. `xp` must increase; each query is placed by binary search, so the cost is `n log m` rather than `n * m`. Outside the range the value is held at the end point, or at `left`/`right` when given -- `left` applies strictly below the first sample, so a query landing *on* it still returns its value, and one sample still has `left` and `right` beside it. `period` wraps both queries and samples onto one period, each by its exact remainder, so the ends join up and a query far from zero lands where it should; `left` and `right` do not apply. Each value is the float64 nearest the exact `(y_lo (x_hi - x) + y_hi (x - x_lo)) / (x_hi - x_lo)`: the slope, the offset, their product and the sum each rounded had put about two values in five an ulp or more out. A query on a sample returns that sample's value, the last of several at one position. A tensor or an array is widened to float64 from its own dtype, and a Python number or list is read at float64. An infinite sample value outweighs a finite neighbour, and a NaN query gives NaN. |
 | `digitize(input, bins, right=False)` | Which bin each value falls in, as an index into the edges `bins`: `0` below every edge, `len(bins)` above them all. `right` moves which side of an edge counts as inside it. The edges may increase *or* decrease -- a decreasing sequence is answered by searching the reversed edges and counting back from the total, which is why this is not simply `searchsorted`, whose contract is an increasing sequence. |
@@ -1243,14 +1243,17 @@ Several axes are *gathered* and reduced together, not reduced one after
 another. The values agree either way; the gradients do not. `amax` over both
 axes of `[[3, 3], [3, 1]]` has three tied maxima and gives each a third, where
 reducing axis by axis would split within each axis first and hand out a
-quarter, a quarter and a half. Naming every axis is the same request as naming
-none, and a repeated axis is reduced once. An empty list names no axis: each
-element is then a slice of its own.
+quarter, a quarter and a half. Naming every axis is the same request as leaving
+`dim` out, and a repeated axis is reduced once. An empty list is another
+request: it names no axis, and each element is then a slice of its own. `sum`,
+`mean`, `prod`, `amax`, `amin` and `logsumexp` give it back, `norm` its
+magnitude, and `var` and `std` what they give for a single value.
 
-A 0-d tensor has no axis to name, so naming one is refused, and an empty list
-gives the element itself. What reads a slice in order -- `sort`,
-`argsort`, `topk`, `median`, `nanmedian`, the quantiles and the percentiles --
-takes it for a slice of one element, whose axis is 0 or -1.
+A 0-d tensor has no axis to name, so naming one is refused; without a `dim`,
+and with an empty list, its one element is the slice. What reads a slice in
+order -- `sort`, `argsort`, `topk`, `median`, `nanmedian`, the quantiles and
+the percentiles -- gives that slice an axis, which is 0 or -1. `mode` and
+`kthvalue` refuse a 0-d tensor.
 
 Two things hold wherever a `dim` appears, and
 `tests/test_dim_and_keepdim_invariants.py` sweeps the whole surface for both
@@ -2272,7 +2275,7 @@ of the most common reduction in the library.
 
 Reductions that *select* keep the input dtype, because they report a value that
 was already there: `max`, `min`, `amax`, `amin`, `sort`, `topk` and the
-quantiles. `argmax` and `argmin` return `int64` positions.
+medians. `argmax` and `argmin` return `int64` positions.
 
 `max(dim=...)` and `min(dim=...)` return `(values, indices)`. `amax`/`amin`
 return the values alone, and are considerably cheaper for it: carrying the
@@ -2542,8 +2545,9 @@ Invalid argument: max() does not support empty tensors
 With an even number of elements, `median` and `nanmedian` return the
 **lower** of the two middle values rather than averaging them. That is what
 lets `median(dim=...)` report the
-index of the element it selected, and the index always names that element —
-`take_along_dim(x, indices, dim)` gives back the values. A `NaN` anywhere in a
+index of the element it selected, and the index always names that element:
+with `keepdim=True`, `take_along_dim(x, indices, dim)` gives back the values. A
+`NaN` anywhere in a
 reduced slice makes that slice's median `NaN`, and the index then names the
 first `NaN` in the slice rather than a number it did not return. Use
 `quantile(0.5)` / `nanquantile(0.5)` when you want the interpolated
@@ -2563,6 +2567,16 @@ element that several quantiles are read from takes the float nearest the exact
 sum of its shares. Elements that are equal have the ranks `sort` gives them, the
 first in the tensor the lowest: of `[0.0, -0.0]` the `0` quantile is `0.0`, the
 `1` quantile `-0.0`, and each one's gradient goes to the element it read.
+Several `q`, a list or a 1-D tensor of them, stand along a new first axis of the
+result, before the axes that are left.
+
+`topk(k, dim=None, largest=True, sorted=True)` gives the `k` largest elements of
+each slice along `dim`, the last axis unless named, or the `k` smallest with
+`largest=False`, as `(values, indices)`. They come in order, equal ones as they
+stand in the tensor, and with `sorted=False` in no particular order. `NaN` is
+above every number, as it is to `sort`: first of the largest and last of the
+smallest. The gradient goes to the elements chosen. A `k` greater than the
+slice is refused.
 
 `nanmedian(dim=None, keepdim=False)` is available as a tensor method,
 functional helper, and top-level helper. It ignores `NaN` values in floating

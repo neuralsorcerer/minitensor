@@ -221,9 +221,8 @@ def test_choose_picks_position_by_position():
 # and both zeros together, exactly as the comparison it replaced did, and the
 # tests below stand over the three places a fold could show: NaN's side of the
 # order, the two zeros being one value, and equal values keeping their input
-# order. The bounded top-`k` scan keeps the branching form, because a scan asks
-# once per element against a settled root and the branch predicts; these run
-# over both.
+# order. The scan that keeps the best `k` so far compares the same keys, and
+# these run over both it and the selection.
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
@@ -259,9 +258,9 @@ def test_topk_breaks_ties_by_position_at_both_ends(k, largest):
 @pytest.mark.parametrize("k", [1, 5, 40])
 @pytest.mark.parametrize("largest", [True, False])
 def test_topk_puts_nan_where_the_sort_does(k, largest):
-    """The scan path and the selection path take different comparators, so run
-    both: `k` of 1 and 5 stay under the heap's footprint cap and 40 of 60 does
-    not."""
+    """The scan keeps the best `k` so far and the selection is among entries of
+    every element, so run both: a `k` of 1 or 5 is at most an eighth of the 60
+    and is scanned for, and 40 is not."""
     rng = np.random.default_rng(4)
     values = rng.standard_normal(60)
     values[::7] = np.nan

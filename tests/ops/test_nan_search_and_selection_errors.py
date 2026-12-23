@@ -102,7 +102,7 @@ def test_a_k_past_the_axis_is_a_value_error(call):
     ids=["method", "function"],
 )
 def test_a_negative_k_is_a_value_error_naming_k(call):
-    with pytest.raises(ValueError, match="k must be non-negative, got -1"):
+    with pytest.raises(ValueError, match=r"topk\(\): k must be non-negative, got -1"):
         call(mt.Tensor([1.0, 2.0, 3.0]))
 
 

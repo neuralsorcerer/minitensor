@@ -58,7 +58,7 @@ use crate::error::_convert_error;
 use crate::numpy_compat::cross_impl;
 use engine::nn;
 use engine::ops::binary::{BinaryOpKind, coerce_binary_operands};
-use engine::ops::reduction::QuantileInterpolation;
+use engine::ops::reduction::{QuantileInterpolation, QuantileRule};
 use engine::ops::shape_ops::RepeatInterleaveSpec;
 use engine::random;
 use engine::tensor::{Shape, TensorData};
@@ -247,7 +247,7 @@ fn extract_real_scalar(value: &Bound<PyAny>, name: &str) -> PyResult<f64> {
     )))
 }
 
-fn parse_quantile_interpolation(mode: Option<&str>) -> PyResult<QuantileInterpolation> {
+pub(crate) fn parse_quantile_interpolation(mode: Option<&str>) -> PyResult<QuantileInterpolation> {
     let mode = mode.unwrap_or("linear");
     if mode.eq_ignore_ascii_case("linear") {
         Ok(QuantileInterpolation::Linear)
@@ -475,12 +475,19 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 
-    pub fn median_with_indices(
+    /// The quantiles `q`, a number or several, asked for and read by `rule`.
+    pub(crate) fn quantiles_by(
         &self,
-        dim: Option<isize>,
+        q: &Bound<PyAny>,
+        dim: Option<&Bound<PyAny>>,
         keepdim: bool,
-    ) -> PyResult<(Self, Option<Self>)> {
-        let (values, indices) = self.inner.median(dim, keepdim).map_err(_convert_error)?;
-        Ok((Self::from_tensor(values), indices.map(Self::from_tensor)))
+        rule: QuantileRule,
+    ) -> PyResult<Self> {
+        let dim = normalize_optional_axes(dim)?;
+        let result = match parse_quantile_arg(q)? {
+            QuantileArg::Scalar(q) => self.inner.quantile(q, dim, keepdim, rule),
+            QuantileArg::Multiple(qs) => self.inner.quantiles(&qs, dim, keepdim, rule),
+        };
+        result.map(Self::from_tensor).map_err(_convert_error)
     }
 }

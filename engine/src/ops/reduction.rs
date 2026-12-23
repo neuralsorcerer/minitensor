@@ -64,7 +64,8 @@ pub use self::nan_stats_impl::*;
 pub use self::norm_impl::*;
 pub use self::normalize_impl::{normalized_gradient_slices, normalized_slices};
 pub use self::quantile_impl::{
-    QuantileInterpolation, median, nanmedian, nanquantile, nanquantiles, quantile, quantiles,
+    QuantileInterpolation, QuantileRule, median, nanmedian, nanquantile, nanquantiles, quantile,
+    quantiles,
 };
 pub(crate) use self::range_impl::*;
 pub use self::scan_impl::*;

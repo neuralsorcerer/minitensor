@@ -238,9 +238,8 @@ def test_several_quantiles_report_a_gradient():
 
 
 def test_the_batched_quantile_still_answers_the_same_values():
-    """The gradient path is a different computation -- one sorted pass per
-    probability instead of one for all of them -- so it has to agree with the
-    batched one it replaces, value for value."""
+    """Asked for with a gradient or without one, several quantiles are the
+    same values."""
     for axes in ([1], [0, 2], None):
         want = mt.quantile(_t(VALUES), [0.1, 0.5, 0.9], axes).numpy()
         got = mt.quantile(_t(VALUES, requires_grad=True), [0.1, 0.5, 0.9], axes).numpy()

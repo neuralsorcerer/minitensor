@@ -7,8 +7,9 @@
 """What `dim` means to a reduction of a tensor without axes.
 
 There is no axis for a sum or an extremum to name, so naming one is an
-`IndexError`, and an empty list reduces nothing: the answer is the element
-itself. An order statistic takes the scalar for a slice of one element, as
+`IndexError`, and an empty list reduces nothing: the element is a slice of its
+own, whose sum or extremum it is, whose norm is its magnitude and which has no
+spread. An order statistic takes the scalar for a slice of one element, as
 `sort` and `topk` do, whose axis is 0 or -1.
 """
 
@@ -52,6 +53,18 @@ def test_over_no_axes_the_answer_is_the_element(name, dim, keepdim):
     out.backward()
     assert x.grad.shape == ()
     assert x.grad.item() == 1.0
+
+
+@pytest.mark.parametrize("dim", (None, [], ()))
+def test_over_no_axes_the_element_is_a_slice_of_its_own(dim):
+    x = mt.tensor(-3.0, dtype="float64")
+    assert mt.norm(x, dim=dim).item() == 3.0
+    for name in ("var", "std", "nanvar", "nanstd"):
+        spread = getattr(mt, name)
+        assert math.isnan(spread(x, dim=dim).item()), name
+        assert spread(x, dim=dim, unbiased=False).item() == 0.0, name
+    assert mt.all(x, dim=dim).item() is True
+    assert mt.any(x, dim=dim).item() is True
 
 
 @pytest.mark.parametrize("dim", (0, -1, 1, [0], [0, 0]))

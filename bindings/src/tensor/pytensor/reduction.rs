@@ -18,6 +18,26 @@ impl PyTensor {
             None => Ok((self.inner.flatten_all().map_err(_convert_error)?, 0)),
         }
     }
+
+    /// An extremum along the one axis `dim`, its places with it, or over
+    /// every axis without. `names` are its own and that of the function that
+    /// takes several axes.
+    fn extremum(
+        &self,
+        dim: Option<&Bound<PyAny>>,
+        keepdim: Option<bool>,
+        [name, over_several]: [&str; 2],
+        along: fn(&Tensor, isize, bool) -> engine::error::Result<(Tensor, Tensor)>,
+        over: fn(&Tensor, Option<Vec<isize>>, bool) -> engine::error::Result<Tensor>,
+    ) -> PyResult<Selected> {
+        let keepdim = keepdim.unwrap_or(false);
+        let instead = format!("`{over_several}` reduces as many axes as it is given.");
+        let result = match normalize_indexed_axis(dim, name, Some(&instead))? {
+            Some(dim) => along(&self.inner, dim, keepdim).map(|(values, at)| (values, Some(at))),
+            None => over(&self.inner, None, keepdim).map(|values| (values, None)),
+        };
+        result.map(Selected::from).map_err(_convert_error)
+    }
 }
 
 #[pymethods]
@@ -230,145 +250,47 @@ impl PyTensor {
 
     /// Largest element over `dim`; with a `dim` it returns the values and their indices.
     #[pyo3(signature = (dim=None, keepdim=false))]
-    pub fn max<'py>(
-        &self,
-        py: Python<'py>,
-        dim: Option<&Bound<PyAny>>,
-        keepdim: Option<bool>,
-    ) -> PyResult<Py<PyAny>> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_indexed_axis(
-            dim,
-            "max",
-            Some("`amax` reduces as many axes as it is given."),
-        )?;
-        if let Some(dim) = dim {
-            let (values, indices) = self
-                .inner
-                .max_with_indices(dim, keepdim)
-                .map_err(_convert_error)?;
-            let values = Py::new(py, PyTensor::from_tensor(values))?.into_any();
-            let indices = Py::new(py, PyTensor::from_tensor(indices))?.into_any();
-            let tuple = PyTuple::new(py, [values, indices])?;
-            Ok(tuple.into_any().unbind())
-        } else {
-            Ok(Py::new(py, self.max_values(None, keepdim)?)?.into_any())
-        }
+    pub fn max(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
+        let (along, over) = (Tensor::max_with_indices, Tensor::amax);
+        self.extremum(dim, keepdim, ["max", "amax"], along, over)
     }
 
     /// Like `max`, ignoring NaN.
     #[pyo3(signature = (dim=None, keepdim=false))]
-    pub fn nanmax<'py>(
-        &self,
-        py: Python<'py>,
-        dim: Option<&Bound<PyAny>>,
-        keepdim: Option<bool>,
-    ) -> PyResult<Py<PyAny>> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_indexed_axis(
-            dim,
-            "nanmax",
-            Some("`nanamax` reduces as many axes as it is given."),
-        )?;
-        if let Some(dim) = dim {
-            let (values, indices) = self
-                .inner
-                .nanmax_with_indices(dim, keepdim)
-                .map_err(_convert_error)?;
-            let values = Py::new(py, PyTensor::from_tensor(values))?.into_any();
-            let indices = Py::new(py, PyTensor::from_tensor(indices))?.into_any();
-            let tuple = PyTuple::new(py, [values, indices])?;
-            Ok(tuple.into_any().unbind())
-        } else {
-            Ok(Py::new(py, self.nanmax_values(None, keepdim)?)?.into_any())
-        }
+    pub fn nanmax(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
+        let (along, over) = (Tensor::nanmax_with_indices, Tensor::nanamax);
+        self.extremum(dim, keepdim, ["nanmax", "nanamax"], along, over)
     }
 
     /// Smallest element over `dim`; with a `dim` it returns the values and their indices.
     #[pyo3(signature = (dim=None, keepdim=false))]
-    pub fn min<'py>(
-        &self,
-        py: Python<'py>,
-        dim: Option<&Bound<PyAny>>,
-        keepdim: Option<bool>,
-    ) -> PyResult<Py<PyAny>> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_indexed_axis(
-            dim,
-            "min",
-            Some("`amin` reduces as many axes as it is given."),
-        )?;
-        if let Some(dim) = dim {
-            let (values, indices) = self
-                .inner
-                .min_with_indices(dim, keepdim)
-                .map_err(_convert_error)?;
-            let values = Py::new(py, PyTensor::from_tensor(values))?.into_any();
-            let indices = Py::new(py, PyTensor::from_tensor(indices))?.into_any();
-            let tuple = PyTuple::new(py, [values, indices])?;
-            Ok(tuple.into_any().unbind())
-        } else {
-            Ok(Py::new(py, self.min_values(None, keepdim)?)?.into_any())
-        }
+    pub fn min(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
+        let (along, over) = (Tensor::min_with_indices, Tensor::amin);
+        self.extremum(dim, keepdim, ["min", "amin"], along, over)
     }
 
     /// Like `min`, ignoring NaN.
     #[pyo3(signature = (dim=None, keepdim=false))]
-    pub fn nanmin<'py>(
-        &self,
-        py: Python<'py>,
-        dim: Option<&Bound<PyAny>>,
-        keepdim: Option<bool>,
-    ) -> PyResult<Py<PyAny>> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_indexed_axis(
-            dim,
-            "nanmin",
-            Some("`nanamin` reduces as many axes as it is given."),
-        )?;
-        if let Some(dim) = dim {
-            let (values, indices) = self
-                .inner
-                .nanmin_with_indices(dim, keepdim)
-                .map_err(_convert_error)?;
-            let values = Py::new(py, PyTensor::from_tensor(values))?.into_any();
-            let indices = Py::new(py, PyTensor::from_tensor(indices))?.into_any();
-            let tuple = PyTuple::new(py, [values, indices])?;
-            Ok(tuple.into_any().unbind())
-        } else {
-            Ok(Py::new(py, self.nanmin_values(None, keepdim)?)?.into_any())
-        }
+    pub fn nanmin(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
+        let (along, over) = (Tensor::nanmin_with_indices, Tensor::nanamin);
+        self.extremum(dim, keepdim, ["nanmin", "nanamin"], along, over)
     }
 
-    /// Middle element over `dim`. For an even count this is the lower of the two, not their average -- use `quantile(0.5)` for the interpolated definition.
+    /// Middle element over `dim`; with a `dim` it returns the values and their indices. For an even count this is the lower of the two, not their average -- use `quantile(0.5)` for the interpolated definition.
     #[pyo3(signature = (dim=None, keepdim=false))]
-    pub fn median<'py>(
-        &self,
-        py: Python<'py>,
-        dim: Option<&Bound<PyAny>>,
-        keepdim: Option<bool>,
-    ) -> PyResult<Py<PyAny>> {
-        let keepdim = keepdim.unwrap_or(false);
+    pub fn median(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
         let dim = normalize_indexed_axis(
             dim,
             "median",
             Some("`nanmedian` and `quantile(0.5)` each reduce as many axes as they are given."),
         )?;
-        let (values, indices) = self.median_with_indices(dim, keepdim)?;
-        if dim.is_some() {
-            let indices = indices.ok_or_else(|| {
-                PyRuntimeError::new_err("median returned no indices for the requested dimension")
-            })?;
-            let values = Py::new(py, values)?.into_any();
-            let indices = Py::new(py, indices)?.into_any();
-            let tuple = PyTuple::new(py, [values, indices])?;
-            Ok(tuple.into_any().unbind())
-        } else {
-            Ok(Py::new(py, values)?.into_any())
-        }
+        self.inner
+            .median(dim, keepdim.unwrap_or(false))
+            .map(Selected::from)
+            .map_err(_convert_error)
     }
 
-    /// Like `median`, ignoring NaN.
+    /// The median of the elements that are not NaN, over one axis, several or all. It returns the values alone.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn nanmedian(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Self> {
         let keepdim = keepdim.unwrap_or(false);
@@ -380,7 +302,7 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 
-    /// The `q`-th quantile over `dim`, interpolating between neighbouring elements.
+    /// The `q`-th quantile over `dim`, interpolating between neighbouring elements. Several `q` stand along a new first axis.
     #[pyo3(signature = (q, dim=None, keepdim=false, interpolation="linear"))]
     pub fn quantile(
         &self,
@@ -389,25 +311,8 @@ impl PyTensor {
         keepdim: Option<bool>,
         interpolation: Option<&str>,
     ) -> PyResult<Self> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_optional_axes(dim)?;
-        let interpolation = parse_quantile_interpolation(interpolation)?;
-        match parse_quantile_arg(q)? {
-            QuantileArg::Scalar(prob) => {
-                let result = self
-                    .inner
-                    .quantile(prob, dim, keepdim, interpolation)
-                    .map_err(_convert_error)?;
-                Ok(Self::from_tensor(result))
-            }
-            QuantileArg::Multiple(qs) => {
-                let result = self
-                    .inner
-                    .quantiles(&qs, dim, keepdim, interpolation)
-                    .map_err(_convert_error)?;
-                Ok(Self::from_tensor(result))
-            }
-        }
+        let rule = parse_quantile_interpolation(interpolation)?.into();
+        self.quantiles_by(q, dim, keepdim.unwrap_or(false), rule)
     }
 
     /// Like `quantile`, ignoring NaN.
@@ -419,25 +324,8 @@ impl PyTensor {
         keepdim: Option<bool>,
         interpolation: Option<&str>,
     ) -> PyResult<Self> {
-        let keepdim = keepdim.unwrap_or(false);
-        let dim = normalize_optional_axes(dim)?;
-        let interpolation = parse_quantile_interpolation(interpolation)?;
-        match parse_quantile_arg(q)? {
-            QuantileArg::Scalar(prob) => {
-                let result = self
-                    .inner
-                    .nanquantile(prob, dim, keepdim, interpolation)
-                    .map_err(_convert_error)?;
-                Ok(Self::from_tensor(result))
-            }
-            QuantileArg::Multiple(qs) => {
-                let result = self
-                    .inner
-                    .nanquantiles(&qs, dim, keepdim, interpolation)
-                    .map_err(_convert_error)?;
-                Ok(Self::from_tensor(result))
-            }
-        }
+        let rule = QuantileRule::of_numbers(parse_quantile_interpolation(interpolation)?);
+        self.quantiles_by(q, dim, keepdim.unwrap_or(false), rule)
     }
 
     /// Index of the largest element over `dim`. Ties go to the first occurrence.
@@ -476,7 +364,7 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 
-    /// The `k` largest elements along `dim`, the last axis unless named, with their indices. Pass `largest=False` for the smallest.
+    /// The `k` largest elements along `dim`, the last axis unless named, with their indices, or the `k` smallest with `largest=False`. They come in order, equal ones as they stand in the tensor and NaN above every number; `sorted=False` leaves the order open.
     #[pyo3(signature = (k, dim=None, largest=true, sorted=true))]
     pub fn topk(
         &self,
@@ -487,8 +375,9 @@ impl PyTensor {
     ) -> PyResult<(Self, Self)> {
         // Signed, so a negative count is refused with a message about `k`
         // rather than an OverflowError from the conversion.
-        let k = usize::try_from(k)
-            .map_err(|_| PyValueError::new_err(format!("k must be non-negative, got {k}")))?;
+        let k = usize::try_from(k).map_err(|_| {
+            PyValueError::new_err(format!("topk(): k must be non-negative, got {k}"))
+        })?;
         let largest = largest.unwrap_or(true);
         let sorted = sorted.unwrap_or(true);
         let (values, indices) = self

@@ -120,7 +120,7 @@ fn index_select_backward_grad(
 }
 
 /// Scatter-add `grad_output` back to the input positions named by a full `index`
-/// tensor (`gather` backward, also reused by min/max/sort/topk along a dim). The
+/// tensor (`gather` backward, which `sort`'s along a dim is too). The
 /// `index` slice is laid out identically to `grad_output`; entry `index[..]` is
 /// the source coordinate along `dim`. A position several entries name receives
 /// the sum of their gradients, rounded once from the exact one.
@@ -272,7 +272,8 @@ pub(crate) fn empty_result_of(input: &Tensor, shape: Shape) -> Result<Tensor> {
     )
 }
 
-/// Gradient function for `gather` (and, reused, min/max/sort/topk along a dim).
+/// Gradient function for `gather`, and for `sort`, whose values are those at
+/// its indices. `topk` and `median` along a dim gather theirs.
 pub struct GatherBackward {
     pub input_id: TensorId,
     pub input_shape: Vec<usize>,

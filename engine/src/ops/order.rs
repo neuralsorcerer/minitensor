@@ -44,9 +44,10 @@ pub(crate) fn sorts_in_parallel(entry_bytes: usize) -> bool {
 ///
 /// The comparison is called through a pointer, so that one sort is built for
 /// every such order, where each comparison of its own type brings some 8 KB
-/// of one. The kernels sort this way where they fall back, and interpolation
-/// the samples whose keys are equal; what a tensor's elements are sorted by is
-/// a key.
+/// of one. The kernels sort this way where they fall back, interpolation the
+/// samples whose keys are equal, and a gradient of several quantiles the few
+/// shares of a run by their places, which are not worth a sort of their own.
+/// What a tensor's elements are sorted by is a key.
 #[inline(never)]
 pub(crate) fn ranked(
     mut places: Vec<usize>,

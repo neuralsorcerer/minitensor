@@ -9,6 +9,39 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyFloat;
 
+/// What a reduction that can say where its values stand gives Python: over
+/// every axis the values alone, and along one the values and their places in
+/// it.
+#[derive(IntoPyObject)]
+pub enum Selected {
+    Placed((PyTensor, PyTensor)),
+    Values(PyTensor),
+}
+
+impl From<(Tensor, Option<Tensor>)> for Selected {
+    fn from((values, places): (Tensor, Option<Tensor>)) -> Self {
+        let values = PyTensor::from_tensor(values);
+        match places {
+            Some(places) => Self::Placed((values, PyTensor::from_tensor(places))),
+            None => Self::Values(values),
+        }
+    }
+}
+
+/// The deepest nesting a sequence may have, as many levels as an array can have
+/// dimensions.
+///
+/// Every walk over a nested Python sequence checks it, because the walks
+/// recurse (or step) once per level, and a list that contains itself has no
+/// bottom: it overflowed the stack and took the interpreter with it.
+const MAX_NESTING: usize = 64;
+
+fn too_deeply_nested() -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        "sequence is nested more than {MAX_NESTING} levels deep, or contains itself"
+    ))
+}
+
 /// Build a tensor from a Python object, then mark it trainable.
 ///
 /// The order matters. Several of the paths below reach the requested dtype by
@@ -23,19 +56,6 @@ use pyo3::types::PyFloat;
 /// Marking it afterwards makes what a caller constructs a leaf every time,
 /// whatever conversions it took to get there. The flag still respects
 /// `no_grad`, matching what `Tensor::new` would have done with it.
-/// The deepest nesting a sequence may have: NumPy's own limit on dimensions.
-///
-/// Every walk over a nested Python sequence checks it, because the walks
-/// recurse (or step) once per level, and a list that contains itself has no
-/// bottom: it overflowed the stack and took the interpreter with it.
-const MAX_NESTING: usize = 64;
-
-fn too_deeply_nested() -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-        "sequence is nested more than {MAX_NESTING} levels deep, or contains itself"
-    ))
-}
-
 pub(crate) fn convert_python_data_to_tensor(
     data: &Bound<PyAny>,
     dtype: DataType,

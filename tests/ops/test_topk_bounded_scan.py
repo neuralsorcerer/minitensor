@@ -6,21 +6,20 @@
 
 """Taking the top 100 of two million must not cost four copies of the tensor.
 
-`topk` built an `(index, value)` pair for every element of the slice and ran
-`select_nth_unstable_by` over the lot. That is the right algorithm when `k` is
-a decent fraction of the slice and badly wrong when it is not: the top 100 of
-two million float32 meant allocating and writing 32MB of pairs -- four times
-the tensor -- to look at 100 of them, 36.7ms of work.
+`topk` made an entry of every element of the slice, with its place, and
+selected among the lot. That is the right algorithm when `k` is a decent
+fraction of the slice and badly wrong when it is not: the top 100 of two
+million float32 meant writing 32MB of entries -- four times the tensor -- to
+look at 100 of them, 36.7ms of work.
 
 A bounded heap of `k` reads the input once and touches nothing else, and takes
-that case to 5.5ms. It stops paying once the heap
-leaves cache, so the select path is still there for large `k` and the choice
-between them is made on the heap's footprint.
+that case to 5.5ms. It stops paying once the heap leaves cache, so the
+selection is still there for large `k`, and the choice between them is made on
+the heap's footprint.
 
-That makes two implementations of one operation, which is the thing this
-library keeps getting wrong. So most of what follows is the two paths being
-handed the same input and required to answer identically -- and both being
-required to match NumPy, which is a third opinion.
+That makes two implementations of one operation. So most of what follows is
+the two of them handed the same input and required to answer identically, and
+both required to give what a plain sort of the values does.
 """
 
 from __future__ import annotations
@@ -31,10 +30,25 @@ import pytest
 import minitensor as mt
 
 # The heap is taken when it fits in 256KB *and* k is at most an eighth of the
-# slice. A `(usize, f32)` pair is 16 bytes, so 16384 is the last k that fits.
-# These straddle both conditions.
-SCAN = [(100_000, 1), (100_000, 10), (100_000, 1000), (200_000, 16_384)]
-SELECT = [(100_000, 20_000), (100_000, 50_000), (1000, 500), (1000, 999)]
+# slice. An entry is an order key and a place in one integer, 8 bytes of a
+# float32 and 16 of a float64, so 32768 and 16384 are the last k that fit.
+# These stand on either side of both conditions.
+SCAN = [
+    ("float32", 100_000, 1),
+    ("float32", 100_000, 10),
+    ("float32", 100_000, 1000),
+    ("float32", 100_000, 12_500),
+    ("float32", 300_000, 32_768),
+    ("float64", 200_000, 16_384),
+]
+SELECT = [
+    ("float32", 100_000, 12_501),
+    ("float32", 100_000, 50_000),
+    ("float32", 300_000, 32_769),
+    ("float64", 200_000, 16_385),
+    ("float32", 1000, 500),
+    ("float32", 1000, 999),
+]
 
 
 def _reference(values, k, largest=True):
@@ -61,17 +75,17 @@ def _reference(values, k, largest=True):
     return values[idx], idx
 
 
-def _data(n, seed=5):
+def _data(n, seed=5, dtype="float32"):
     rng = np.random.default_rng(seed)
-    return rng.standard_normal(n).astype(np.float32)
+    return rng.standard_normal(n).astype(dtype)
 
 
-@pytest.mark.parametrize("n,k", SCAN + SELECT)
+@pytest.mark.parametrize("dtype,n,k", SCAN + SELECT)
 @pytest.mark.parametrize("largest", [True, False])
-def test_topk_matches_a_python_reference(n, k, largest):
-    values = _data(n)
+def test_topk_matches_a_python_reference(dtype, n, k, largest):
+    values = _data(n, dtype=dtype)
     want_v, want_i = _reference(values, k, largest)
-    got_v, got_i = mt.Tensor(values, dtype="float32").topk(k, largest=largest)
+    got_v, got_i = mt.Tensor(values, dtype=dtype).topk(k, largest=largest)
     np.testing.assert_array_equal(got_v.numpy(), want_v)
     np.testing.assert_array_equal(got_i.numpy(), want_i)
 
@@ -134,8 +148,8 @@ def test_unsorted_returns_the_same_set(k):
 
 @pytest.mark.parametrize("dim", [0, 1])
 def test_topk_along_a_dimension_still_lands_in_the_right_place(dim):
-    """`inner > 1` means the slice is strided, which the heap reads through a
-    closure rather than a slice; an off-by-one there would scramble columns."""
+    """Along any axis but the last the elements of a slice stand apart and are
+    brought together first; an off-by-one there would scramble columns."""
     rng = np.random.default_rng(19)
     values = rng.standard_normal((4000, 3)).astype(np.float32)
     got_v, got_i = mt.Tensor(values, dtype="float32").topk(2, dim=dim)
