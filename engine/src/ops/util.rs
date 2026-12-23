@@ -568,27 +568,9 @@ pub(crate) fn narrowed_as(
     result: Result<Tensor>,
     kind: crate::ops::arithmetic::exact_sum::Activation,
 ) -> Result<Tensor> {
-    let result = result?;
-    if input.dtype() != DataType::Int32 || result.dtype() != DataType::Float64 {
-        return Ok(result);
-    }
-    let (widened, wide) = (widened.contiguous()?, result.contiguous()?);
-    let (Some(x), Some(values)) = (widened.data().as_f64_slice(), wide.data().as_f64_slice())
-    else {
-        return result.astype(DataType::Float32);
-    };
-    let narrow = crate::ops::arithmetic::exact_sum::narrowed_values(x, values, kind);
-    Ok(Tensor::new(
-        std::sync::Arc::new(TensorData::from_vec(
-            narrow,
-            DataType::Float32,
-            wide.device(),
-        )),
-        wide.shape().clone(),
-        DataType::Float32,
-        wide.device(),
-        false,
-    ))
+    narrowed_beside(input, widened, result, &|x, _| {
+        crate::ops::arithmetic::exact_sum::exact_f32(x, kind)
+    })
 }
 
 /// [`narrowed`] for an op whose float64 result is the float nearest its
@@ -602,7 +584,41 @@ pub(crate) fn narrowed_by(
     input: &Tensor,
     widened: &Tensor,
     result: Result<Tensor>,
-    side: &dyn Fn(f64, f64) -> std::cmp::Ordering,
+    side: &(dyn Fn(f64, f64) -> std::cmp::Ordering + Sync),
+) -> Result<Tensor> {
+    narrowed_beside(input, widened, result, &|x, v| {
+        let tie = v as f32;
+        // The neighbours either side of `v`, the tie being one of them.
+        let step = |f: f32, up: bool| {
+            let toward = if up { f32::INFINITY } else { f32::NEG_INFINITY };
+            if f == toward {
+                f
+            } else {
+                next_toward(f, toward)
+            }
+        };
+        let (below, above) = if f64::from(tie) > v {
+            (step(tie, false), tie)
+        } else {
+            (tie, step(tie, true))
+        };
+        match side(x, v) {
+            std::cmp::Ordering::Less => below,
+            std::cmp::Ordering::Greater => above,
+            std::cmp::Ordering::Equal => tie,
+        }
+    })
+}
+
+/// [`narrowed`] for an op whose float64 result is the float nearest its
+/// exact value: an int32's result rounded to float32 once, each value
+/// narrowed but where it lies halfway between two float32s, and there what
+/// `beside` gives for its widened input and it.
+fn narrowed_beside(
+    input: &Tensor,
+    widened: &Tensor,
+    result: Result<Tensor>,
+    beside: &(dyn Fn(f64, f64) -> f32 + Sync),
 ) -> Result<Tensor> {
     let result = result?;
     if input.dtype() != DataType::Int32 || result.dtype() != DataType::Float64 {
@@ -613,40 +629,25 @@ pub(crate) fn narrowed_by(
     else {
         return result.astype(DataType::Float32);
     };
-    let narrow: Vec<f32> = (values.iter().zip(x))
-        .map(|(&v, &x)| {
-            let tie = v as f32;
-            if !crate::ops::arithmetic::exact_sum::halfway_f32(v) {
-                return tie;
+    let mut narrow = vec![0f32; values.len()];
+    crate::ops::map::par_out_chunks(&mut narrow, crate::ops::map::PAR_CHUNK, &|start, block| {
+        let values = &values[start..][..block.len()];
+        // Apart from the few that lie halfway, so that the rest go several
+        // to an instruction.
+        for (out, &v) in block.iter_mut().zip(values) {
+            *out = v as f32;
+        }
+        for (place, (out, &v)) in block.iter_mut().zip(values).enumerate() {
+            if crate::ops::arithmetic::exact_sum::halfway_f32(v) {
+                *out = beside(x[start + place], v);
             }
-            // The neighbours either side of `v`, the tie being one of them.
-            let step = |f: f32, up: bool| {
-                let toward = if up { f32::INFINITY } else { f32::NEG_INFINITY };
-                if f == toward {
-                    f
-                } else {
-                    next_toward(f, toward)
-                }
-            };
-            let (below, above) = if f64::from(tie) > v {
-                (step(tie, false), tie)
-            } else {
-                (tie, step(tie, true))
-            };
-            match side(x, v) {
-                std::cmp::Ordering::Less => below,
-                std::cmp::Ordering::Greater => above,
-                std::cmp::Ordering::Equal => tie,
-            }
-        })
-        .collect();
+        }
+    });
+    let data = TensorData::from_vec(narrow, DataType::Float32, wide.device());
+    let (data, shape) = (std::sync::Arc::new(data), wide.shape().clone());
     Ok(Tensor::new(
-        std::sync::Arc::new(TensorData::from_vec(
-            narrow,
-            DataType::Float32,
-            wide.device(),
-        )),
-        wide.shape().clone(),
+        data,
+        shape,
         DataType::Float32,
         wide.device(),
         false,

@@ -45,10 +45,10 @@ pub(crate) use self::activation::{
     Activation, SELU_ALPHA, SELU_SCALE, activation_slope_f32, activation_slopes,
     activation_value_f32, activation_values, activation_values_f32, atan2_narrow, atan2_of,
     atan2_slope_narrow, atan2_slope_x, atan2_slope_x_f32, atan2_slope_y, atan2_slope_y_f32,
-    atan2_value_f32, bessel_slope_estimate, gamma_estimate, gate_slopes, halfway_f32, logaddexp_of,
-    narrowed_values, polygamma_estimate, pow_of, pow_rounded_f32, pow_slope_base,
-    pow_slope_exponent, pow_slope_f32, pow_value_f32, root_slope_f32, root_slope_of, rotary,
-    share_slope, sinc_slope_of, slope_f32_of, xlogy_of,
+    atan2_value_f32, bessel_slope_estimate, exact_f32, gamma_estimate, gate_slopes, halfway_f32,
+    logaddexp_of, polygamma_estimate, pow_of, pow_rounded_f32, pow_slope_base, pow_slope_exponent,
+    pow_slope_f32, pow_value_f32, root_slope_f32, root_slope_of, rotary, share_slope,
+    sinc_slope_of, slope_f32_of, xlogy_of,
 };
 
 #[path = "exact_bce.rs"]

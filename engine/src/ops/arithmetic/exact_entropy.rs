@@ -2014,8 +2014,8 @@ fn far_slope<T: Output>(
     (factor, count, inverse): Factors,
 ) -> Option<T> {
     if high < BEYOND {
-        let lifted = factor.0.abs() * inverse.abs() < 2f64.powi(3000);
-        return lifted.then(|| T::narrow(0.0 * factor.0 * inverse));
+        let within = (factor.0 * inverse).is_finite();
+        return within.then(|| T::narrow(0.0 * factor.0 * inverse));
     }
     let (share, power) = scaled_exp((-high, -low));
     let quotient = share.mul::<false>(reciprocal);

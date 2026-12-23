@@ -41,7 +41,7 @@
 use super::carried::in_range;
 use super::entropy::{BEYOND, FAR, Rounding, Wides, chained, pair_rest, scan};
 use super::wide::{
-    Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, log1p_wide_any, reciprocal,
+    Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, log1p_wide_any, pair_of, reciprocal,
     scaled_exp, widen, zero,
 };
 use super::{Carried, Total, fold};
@@ -1068,13 +1068,6 @@ fn far_logit<const FMA: bool>(
     (rounding.settled)(numerator, divisor, k)
 }
 
-/// A wide number's value in float64, near enough to place an exponential's
-/// reduction.
-fn approx(w: &Wide) -> f64 {
-    let parts = w.parts(1.0, 0).filter(|&(part, _)| part != 0.0);
-    parts.map(|(part, place)| part * 2f64.powi(place)).sum()
-}
-
 /// 2^-4299, above every exponential past `BEYOND`.
 fn beyond() -> Wide {
     let mut w = Wide::of(1.0);
@@ -1085,7 +1078,7 @@ fn beyond() -> Wide {
 /// `e^-v` for `v` not below zero, as the lower end or the `high` one: past
 /// 2980 zero below and 2^-4299 above.
 fn exp_minus(v: &Wide, high: bool, l: usize) -> Wide {
-    let approx = approx(v);
+    let approx = pair_of(v, false).0;
     match approx {
         _ if zero(v) => Wide::of(1.0),
         _ if approx > 2980.0 && high => beyond(),

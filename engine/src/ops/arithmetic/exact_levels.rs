@@ -14,8 +14,9 @@
 //! values.
 
 use super::nearest::{Quotient, midpoint};
-use super::wide::{LIMBS, Wide, log_2_wide};
+use super::wide::{LIMBS, Wide, exp_neg, log_2_wide, pair_of, reciprocal};
 use super::{Products, Total, fold};
+use crate::ops::order::ranked;
 
 /// What [`settled_total`] hands its parts to: a positive number to `l`
 /// limbs, the factors it is taken at, each with a power of two, and the
@@ -32,6 +33,87 @@ pub(super) type Decide<'a> = dyn Fn((f64, f64), bool) -> Option<f64> + 'a;
 /// products of four floats is on a halfway point or further from one than
 /// that, so that either exponential leaves it on the same side.
 pub(super) const FARTHEST: f64 = 16_384.0;
+
+/// A part of a total that no product holds: the key of the number it is, two
+/// floats, and the exact product it takes that at, with a power of two.
+pub(super) type Keyed = ((f64, f64), ([f64; 4], i32));
+
+/// The parts at one key: what they take the number at in all, as floats of
+/// its sign, each with a power of two.
+pub(super) type Gathered = ((f64, f64), Vec<(f64, i32)>);
+
+/// `parts` with their factors at each key added exactly, which may cancel:
+/// the keys left, in order.
+pub(super) fn gathered(parts: &[Keyed]) -> Vec<Gathered> {
+    let order = ranked((0..parts.len()).collect(), &|a, b| {
+        let ((a, below_a), (b, below_b)) = (parts[a].0, parts[b].0);
+        a.total_cmp(&b).then(below_a.total_cmp(&below_b))
+    });
+    (order.chunk_by(|&a, &b| parts[a].0 == parts[b].0))
+        .map(|level| {
+            let factors: Vec<_> = level.iter().map(|&part| parts[part].1).collect();
+            (parts[level[0]].0, Total::of_scaled(&factors).pieces())
+        })
+        .filter(|(_, factors)| !factors.is_empty())
+        .collect()
+}
+
+/// How far above one an exponential's logarithm lies at most in a total: past
+/// it, beyond any float times any other by far, only its size against the
+/// others' matters.
+pub(super) const HIGHEST: f64 = 1_048_576.0;
+
+/// How deep an exponential `e^-y` lies: the size of `y`, and whether that is
+/// below zero.
+pub(super) type Depth = (Wide, bool);
+
+/// `e^-y` to `l` limbs for the depth `y` of each of a total's exponentials
+/// that has one, as far down as says on which side of a halfway point they
+/// leave the total. Where the least lies past [`FARTHEST`], or below zero past
+/// [`HIGHEST`], it is taken there; and the others as far beyond it as they
+/// are, at most [`FARTHEST`]. They keep their order and so, at factors
+/// [`gathered`] at each depth, their total its sign.
+///
+/// It is their first order that decides. Where that cancels exactly, as
+/// shares in base two whole distances apart can, and whole powers of a
+/// rational base past the range they are taken in whole, the total stays on
+/// its halfway point and goes to even, though the next order lies to one
+/// side of it.
+pub(super) fn decays(depths: Vec<Option<Depth>>, l: usize) -> Vec<Option<Wide>> {
+    let less = |(a, below): &Depth, (b, under): &Depth| -> Depth {
+        if below != under {
+            (a.plus(b, false, l), *below)
+        } else if a.exceeds(b) {
+            (a.plus(b, true, l), *below)
+        } else {
+            (b.plus(a, true, l), !below)
+        }
+    };
+    let least = |a, b| if less(a, b).1 { a } else { b };
+    let Some(least) = depths.iter().flatten().reduce(least).cloned() else {
+        return vec![None; depths.len()];
+    };
+    let farthest = Wide::of(FARTHEST);
+    let limit = Wide::of(if least.1 { HIGHEST } else { FARTHEST });
+    let first = if least.0.exceeds(&limit) {
+        (limit, least.1)
+    } else {
+        least.clone()
+    };
+    let decay = |depth: &Depth| {
+        let (beyond, _) = less(depth, &least);
+        let beyond = if beyond.exceeds(&farthest) {
+            farthest.clone()
+        } else {
+            beyond
+        };
+        let (y, below) = less(&first, &(beyond, true));
+        let w = exp_neg(&y, pair_of(&y, false).0, l);
+        if below { reciprocal(&w, l) } else { w }
+    };
+    let decay = |depth: &Option<Depth>| depth.as_ref().map(decay);
+    depths.iter().map(decay).collect()
+}
 
 #[cfg(test)]
 thread_local! {

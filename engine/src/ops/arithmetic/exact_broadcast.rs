@@ -24,21 +24,24 @@
 //! slope's terms, and a numerator that of the incoming gradient over the
 //! divisor: each a pair within a bound, carried and settled once, and where
 //! that cannot say, every term to more limbs in whole numbers -- those that
-//! are rational exactly, and a sum of quotients, which may be a halfway
-//! point itself, as one whole fraction.
+//! are rational exactly, a sum of quotients, which may be a halfway point
+//! itself, as one whole fraction, and an exponential however far below the
+//! others on the side it moves their sum to.
 //!
 //! These read their operands as the float64s that hold them, an integer or
 //! a float32 beside a float64 as well as either alone, and round as asked:
 //! one build for every dtype, and a sum rounded to float32 may be held in
 //! float64.
 
-use super::activation::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
-use super::levels::{Put, settled_ratio_or};
+use super::activation::{
+    log_wide, pow_depth, pow_rational, pow_term, pow_wide, share_depth, share_pair,
+};
+use super::levels::{Depth, Gathered, Keyed, Put, decays, gathered, settled_ratio_or};
 use super::nearest::{Nearest, Quotient};
 use super::norm::{hypot_pair, hypot_slope};
 use super::pool::{Placed, placed_quotients};
-use super::wide::{Wide, inverse_root, inverse_wide, reciprocal};
-use super::{Carried, Element, Exact, Output, Total, ratio_settled, two_sum};
+use super::wide::{Wide, inverse_root, reciprocal};
+use super::{Carried, Element, Exact, Output, Total, power_of_two, ratio_settled, two_sum};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of, ln_pair};
 use std::mem::MaybeUninit;
 
@@ -383,21 +386,56 @@ impl Summed {
         }
     }
 
-    /// A term that is no one product but rational, as exact products: over
-    /// the run's one `y`, `xlogy`'s in `y`; and `pow`'s in the base where
-    /// `b^(e - 1)` is rational.
-    fn rational(self, (a, b, g): (f64, f64, f64), second: bool) -> Option<Vec<Scaled>> {
+    /// A term that is no one product, as the exact products of what is
+    /// rational in it -- over the run's one `y`, `xlogy`'s in `y`; `pow`'s in
+    /// the base where `b^(e - 1)` is; and `g` itself for the larger operand's
+    /// share, one less the other's -- and what is left at its key: the size
+    /// of the difference for a share, below zero where that is half of it,
+    /// and else the operands.
+    fn split(
+        self,
+        (a, b, g): (f64, f64, f64),
+        second: bool,
+        exact: &mut Vec<Scaled>,
+        parts: &mut Vec<Keyed>,
+    ) {
+        let alone = |g: f64| ([g, 1.0, 1.0, 1.0], 0);
         match self {
-            Self::Xlogy if second => Some(vec![([g, a, 1.0, 1.0], 0)]),
-            Self::Pow if !second => pow_rational(a, b, g),
+            Self::Share(_) => {
+                let (Pair(t, rest), half) = if second { apart(b, a) } else { apart(a, b) };
+                let side = if (t < 0.0) == half { 1.0 } else { -1.0 };
+                if t > 0.0 {
+                    exact.push(alone(g));
+                }
+                let g = if t > 0.0 { -g } else { g };
+                parts.push(((side * t, side * rest), alone(g)));
+            }
+            Self::Xlogy if second => exact.push(([g, a, 1.0, 1.0], 0)),
+            Self::Pow if !second && let Some(terms) = pow_rational(a, b, g) => exact.extend(terms),
+            _ => parts.push(((a, b), alone(g))),
+        }
+    }
+
+    /// The `y` of the exponential `e^-y` in the part at `key`, to `l` limbs
+    /// below the point, where it has one.
+    fn depth(self, (a, b): (f64, f64), second: bool, l: usize) -> Option<Depth> {
+        match self {
+            Self::Share(natural) => {
+                let (size, half) = (Pair(a, b), a < 0.0);
+                let size = if half { size.neg() } else { size };
+                let mut y = share_depth(size, natural, l);
+                y.e += i64::from(half);
+                Some((y, false))
+            }
+            Self::Pow => Some(pow_depth(a, b, second, l)),
             _ => None,
         }
     }
 
-    /// The size of the slope at `(a, b)` that is not exact, to `l` limbs
-    /// and some, well within 2^-(64 l - 88) of itself, and whether it is
-    /// below zero. A term [`Summed::rational`] takes never comes here.
-    fn wide(self, (a, b): (f64, f64), second: bool, l: usize) -> (Wide, bool) {
+    /// The size of the part at `key` [`Summed::split`] leaves, its
+    /// exponential `decay` where it has one, to `l` limbs and some, well
+    /// within 2^-(64 l - 88) of itself, and whether it is below zero.
+    fn wide(self, (a, b): (f64, f64), second: bool, decay: Option<Wide>, l: usize) -> (Wide, bool) {
         let (x, y) = if second { (b, a) } else { (a, b) };
         // `1 / √(x² + y²)`.
         let root = |x: f64, y: f64| {
@@ -405,7 +443,12 @@ impl Summed {
             inverse_root(&square, l + 1)
         };
         match self {
-            Self::Share(natural) => (share_wide(x, y, natural, l + 1), false),
+            // The smaller operand's share, `u / (1 + u)`.
+            Self::Share(_) => {
+                let u = decay.expect("a share's");
+                let whole = Wide::of(1.0).plus(&u, false, l + 1);
+                (u.times(&reciprocal(&whole, l + 1), l + 1), false)
+            }
             Self::Hypot => (Wide::of(x.abs()).times(&root(x, y), l + 1), x < 0.0),
             Self::Xlogy => log_wide(b, l + 1),
             Self::Atan2 => {
@@ -414,7 +457,7 @@ impl Summed {
                 let w = Wide::of(num.abs()).times(&inverse.times(&inverse, l + 1), l + 1);
                 (w, num < 0.0)
             }
-            Self::Pow => pow_wide(a, b, second, l + 1),
+            Self::Pow => pow_wide(a, b, second, &decay.expect("a power's"), l + 1),
             Self::Quotient(split) => {
                 let low = if split { a } else { 0.0 };
                 let size = Wide::of(b.abs());
@@ -431,7 +474,7 @@ type Scaled = ([f64; 4], i32);
 
 /// `logaddexp`'s slope in `x` times `g`, or `logaddexp2`'s, as a term:
 /// [`share_slope`]'s pair and bound, and its exact limits -- `g / 2` at
-/// equal operands, at an infinite difference the share's limit, a zero or
+/// equal operands, at an infinite operand the share's limit, a zero or
 /// infinite `g` that times one. Past 1000 apart, 2200 for base two, `u`
 /// lies below 2^-1442: the larger's slope is `g` within `|g| 2^-1000`, and
 /// the smaller's within the least subnormal of zero, but where `g` may
@@ -439,11 +482,11 @@ type Scaled = ([f64; 4], i32);
 ///
 /// [`share_slope`]: super::activation::share_slope
 fn share_term(x: f64, y: f64, g: f64, natural: bool) -> Term {
-    let least = 2f64.powi(-1074);
+    let least = power_of_two(-1074);
     if x == y {
         return exact_term(g, if x == f64::NEG_INFINITY { 0.0 } else { 0.5 });
     }
-    let (t, rest) = two_sum(x, -y);
+    let (Pair(t, rest), _) = apart(x, y);
     if !t.is_finite() || g == 0.0 || !g.is_finite() {
         let share = if t.is_nan() {
             f64::NAN
@@ -482,24 +525,15 @@ fn share_term(x: f64, y: f64, g: f64, natural: bool) -> Term {
     Term::Pair(value, rest, value.abs() * 2f64.powi(-90) + 4.0 * least)
 }
 
-/// `1 / (1 + u)`, or where `x` is the smaller `u / (1 + u)`, for `u =
-/// b^-|x - y|` from [`share_power`], to `l` limbs: `1 + u` inverted by
-/// Newton's iteration.
-fn share_wide(x: f64, y: f64, natural: bool, l: usize) -> Wide {
+/// `x - y` as an exact pair, or half of it, and that it is, where two floats
+/// lie further apart than the largest.
+fn apart(x: f64, y: f64) -> (Pair, bool) {
     let (t, rest) = two_sum(x, -y);
-    let m = if t < 0.0 {
-        Pair(-t, -rest)
-    } else {
-        Pair(t, rest)
-    };
-    let (u, estimate) = share_power(m, natural, l);
-    let sum = Wide::of(1.0).plus(&u, false, l);
-    let inverse = inverse_wide(&sum, 1.0 / (1.0 + estimate), l);
-    if t > 0.0 {
-        inverse
-    } else {
-        u.times(&inverse, l)
+    if t.is_infinite() && x.is_finite() && y.is_finite() {
+        let (t, rest) = two_sum(0.5 * x, -0.5 * y);
+        return (Pair(t, rest), true);
     }
+    (Pair(t, rest), false)
 }
 
 /// `xlogy`'s slope times `g` as a term: in `x`, `g log y` -- `log y` the
@@ -612,25 +646,23 @@ fn quotient_term(g: f64, (high, low): (f64, f64)) -> Term {
     Term::Pair(value, rest, value.abs() * 2f64.powi(-96))
 }
 
-/// `Σ g / y` over the terms `(a, b, g)` of a run, every value finite, rounded
-/// by `round`: `y` the float `b`, or where `split` the whole number `b + a`.
-/// Each divisor is taken apart into its odd part and a power of two, the
-/// values over each odd part summed exactly, and the sums brought over the
-/// product of those parts: one whole fraction, which says even where the
-/// sum is a halfway point exactly, as a sum of quotients may be.
+/// `Σ g / y` over the `parts` of a run, `(a, b)` and what `g` sums to there,
+/// every value finite, rounded by `round`: `y` the float `b`, or where
+/// `split` the whole number `b + a`. Each divisor is taken apart into its odd
+/// part and a power of two, the values over each odd part summed exactly,
+/// and the sums brought over the product of those parts: one whole fraction,
+/// which says even where the sum is a halfway point exactly, as a sum of
+/// quotients may be.
 #[cold]
 #[inline(never)]
-fn exact_quotients(terms: &[(f64, f64, f64)], split: bool, round: Quotient) -> f64 {
-    // Each term's divisor's odd part, its sign, and its value's digits and
-    // their place, the divisor's power of two taken out.
+fn exact_quotients(parts: &[Gathered], split: bool, round: Quotient) -> f64 {
+    // Each value's divisor's odd part, its sign, and its digits and their
+    // place, the divisor's power of two taken out.
     let mut placed: Vec<Placed> = Vec::new();
-    for &(a, b, g) in terms {
-        let (Some(value), Some(high)) = (Exact::float(g), Exact::float(b)) else {
+    for &((a, b), ref values) in parts {
+        let Some(high) = Exact::float(b).filter(|high| high.magnitude != 0) else {
             continue;
         };
-        if value.magnitude == 0 || high.magnitude == 0 {
-            continue;
-        }
         let (negative, digits, power) = if split && a != 0.0 {
             let whole = b as i128 + a as i128;
             (whole < 0, whole.unsigned_abs() as u64, 0)
@@ -638,13 +670,16 @@ fn exact_quotients(terms: &[(f64, f64, f64)], split: bool, round: Quotient) -> f
             (high.negative, high.magnitude, high.exponent)
         };
         let zeros = digits.trailing_zeros();
-        let place = value.exponent - power - zeros as i32;
-        placed.push((
-            digits >> zeros,
-            value.negative != negative,
-            value.magnitude,
-            place,
-        ));
+        for &(value, at) in values {
+            if let Some(value) = Exact::float(value) {
+                placed.push((
+                    digits >> zeros,
+                    value.negative != negative,
+                    value.magnitude,
+                    value.exponent + at - power - zeros as i32,
+                ));
+            }
+        }
     }
     placed_quotients(&placed, round)
 }
@@ -740,12 +775,12 @@ fn summed_slope(g: &[f64], (a, b): (&[f64], &[f64]), how: (Summed, bool), neares
     exact_summed_slope(g, (a, b), how, nearest)
 }
 
-/// [`summed_slope`] in whole numbers: each exact term as its product, each
-/// rational one as [`Summed::rational`] gives it, and every other to more
-/// limbs until both ends of what the run may lack round alike; `xlogy`'s
-/// in `y` over the one `y` of the run, as the exact sum of `g x` over it.
-/// A sum of quotients, where the ends do not settle it, is one whole
-/// fraction.
+/// [`summed_slope`] in whole numbers: each exact term as its product, what is
+/// rational in any other as [`Summed::split`] gives it, and the rest, the `g`
+/// of those at one key added exactly, to more limbs until both ends of what
+/// the run may lack round alike; `xlogy`'s in `y` over the one `y` of the
+/// run, as the exact sum of `g x` over it. A sum of quotients, where the ends
+/// do not settle it, is one whole fraction.
 #[cold]
 #[inline(never)]
 fn exact_summed_slope(
@@ -757,25 +792,30 @@ fn exact_summed_slope(
     let over = matches!(summed, Summed::Xlogy) && second;
     let divisor = if over { b[0] } else { 1.0 };
     let mut exact = Vec::new();
-    let mut wide = Vec::new();
+    let mut parts = Vec::new();
     for ((&g, &a), &b) in g.iter().zip(a).zip(b) {
         let operands = (a, b, g);
         match summed.term(operands, second) {
             Term::Exact(p, q) => exact.push(([p, q, divisor, 1.0], 0)),
-            _ => match summed.rational(operands, second) {
-                Some(parts) => exact.extend(parts),
-                None => wide.push(operands),
-            },
+            _ => summed.split(operands, second, &mut exact, &mut parts),
         }
     }
+    let parts = gathered(&parts);
     let wides = |l: usize, put: &mut Put<'_>| {
-        for &(a, b, g) in &wide {
-            let (w, below) = summed.wide((a, b), second, l);
-            put(&w, &[(if below { -g } else { g }, 0)], &[(g.abs(), 0)]);
+        let depths = parts
+            .iter()
+            .map(|&(key, _)| summed.depth(key, second, l + 1));
+        let decays = decays(depths.collect(), l + 1);
+        for (&(key, ref factors), decay) in parts.iter().zip(decays) {
+            let (w, below) = summed.wide(key, second, decay, l);
+            let side = if below { -1.0 } else { 1.0 };
+            let signed: Vec<_> = factors.iter().map(|&(g, at)| (side * g, at)).collect();
+            let sizes: Vec<_> = factors.iter().map(|&(g, at)| (g.abs(), at)).collect();
+            put(&w, &signed, &sizes);
         }
     };
     let fraction = |_: (f64, f64), _: bool| match summed {
-        Summed::Quotient(split) => Some(exact_quotients(&wide, split, nearest.quotient)),
+        Summed::Quotient(split) => Some(exact_quotients(&parts, split, nearest.quotient)),
         _ => None,
     };
     let divisor = [([divisor, 1.0, 1.0, 1.0], 0)];
@@ -973,6 +1013,113 @@ mod tests {
         )[0];
         let exact = -3.0 * 2f64.powi(-106) * (1.0 - 2f64.powi(-53));
         assert_eq!(pair, exact);
+    }
+
+    /// `1 + 2^-52 + 2^-53`, a halfway point whose float64s are `BELOW`, odd,
+    /// and `ABOVE`, even: as the sum of two floats.
+    const TIE: [f64; 2] = [1.0 + f64::EPSILON, f64::EPSILON / 2.0];
+    const BELOW: f64 = 1.0 + f64::EPSILON;
+    const ABOVE: f64 = 1.0 + 2.0 * f64::EPSILON;
+
+    /// `summed`'s slope in one first operand `a` beside each of `b`, `g` times
+    /// each, gathered; and all of it below zero, which is to mirror it.
+    fn slope_beside(summed: Summed, a: f64, b: &[f64], g: &[f64]) -> f64 {
+        let nearest = Nearest::of::<f64>();
+        let a = vec![a; b.len()];
+        let at = |g: &[f64]| summed_slopes((g, &a, b), (b.len(), 1), (summed, false), nearest)[0];
+        let negated: Vec<f64> = g.iter().map(|g| -g).collect();
+        assert_eq!(at(&negated), -at(g), "{b:?}, {g:?}");
+        at(g)
+    }
+
+    #[test]
+    fn shares_however_far_apart_say_which_side_of_a_tie_they_leave() {
+        let [one, half] = TIE;
+        for natural in [true, false] {
+            let share =
+                |x: f64, y: &[f64], g: &[f64]| slope_beside(Summed::Share(natural), x, y, g);
+            for far in [5e3, 1e4, 2e4, 1e6, 1e10, 1e16, 1e300] {
+                // The larger operand's share is one less next to nothing.
+                assert_eq!(share(0.0, &[-far, -2.0 * far], &TIE), BELOW, "{far}");
+                assert_eq!(share(0.0, &[-far, -far], &TIE), BELOW, "{far}");
+                // The smaller's is more than nothing: the nearer one says.
+                let g = [one, half, 1.0];
+                assert_eq!(share(0.0, &[-far, -far, 0.75 * far], &g), ABOVE, "{far}");
+                assert_eq!(share(0.0, &[-far, -far, 1.25 * far], &g), BELOW, "{far}");
+                // Shares at one distance cancel, and leave it to the next.
+                let y = [-far, -far, far, far, 1.5 * far];
+                assert_eq!(share(0.0, &y, &[one, half, one, half, 1.0]), ABOVE, "{far}");
+                assert_eq!(
+                    share(0.0, &y, &[one, half, one, half, -1.0]),
+                    BELOW,
+                    "{far}"
+                );
+            }
+            // Further apart than the largest float, by twice it and half again:
+            // the nearer one says.
+            let (x, y) = (f64::MAX, -f64::MAX);
+            assert_eq!(share(x, &[y, y], &TIE), BELOW);
+            let y = [0.5 * y, y, y, y];
+            assert_eq!(share(x, &y, &[-0.5, 0.5, one, half]), ABOVE);
+            assert_eq!(share(x, &y, &[0.5, -0.5, one, half]), BELOW);
+            // A sum of the smaller operand's shares alone is below every
+            // float, and a zero of its own sign.
+            let zero = share(0.0, &[1e10, 2e10, 1e10], &[1.0, -5.0, -1.0]);
+            assert!(zero == 0.0 && zero.is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn powers_however_small_say_which_side_of_a_tie_they_leave() {
+        let [one, half] = TIE;
+        // `g e b^(e - 1)`: `g` for an exponent of one.
+        let slope = |b: f64, e: &[f64], g: &[f64]| slope_beside(Summed::Pow, b, e, g);
+        for b in [0.7, 0.5, 0.25, 0.75, 1e-300, 1.0 - f64::EPSILON / 2.0] {
+            let scale = 1.0 / -b.log2();
+            for far in [2e4, 1e5, 1e6, 1e9, 1e12, 1e300] {
+                let far = (far * scale).min(f64::MAX / 4.0);
+                let e = [1.0, 1.0, far];
+                assert_eq!(slope(b, &e, &[one, half, 1.0]), ABOVE, "{b} ** {far}");
+                assert_eq!(slope(b, &e, &[one, half, -1.0]), BELOW, "{b} ** {far}");
+                let e = [1.0, 1.0, 1.5 * far, far];
+                let g = [one, half, -1e9, 1.0];
+                assert_eq!(slope(b, &e, &g), ABOVE, "{b} ** {far} and beyond");
+                let g = [one, half, 1e9, -1.0];
+                assert_eq!(slope(b, &e, &g), BELOW, "{b} ** {far} and beyond");
+            }
+        }
+        // Above one with a negative exponent, whose slope is below zero.
+        assert_eq!(slope(1.5, &[1.0, 1.0, -1e9], &[one, half, 1.0]), BELOW);
+        assert_eq!(slope(1.5, &[1.0, 1.0, -1e9], &[one, half, -1.0]), ABOVE);
+        // A negative base's odd power.
+        assert_eq!(slope(-0.7, &[1.0, 1.0, 1e9], &[one, half, 1.0]), BELOW);
+        assert_eq!(
+            slope(-0.7, &[1.0, 1.0, 1e9 + 1.0], &[one, half, 1.0]),
+            ABOVE
+        );
+        // Past every float, the largest one says which infinity.
+        for (e, sign) in [
+            ([1e5, 2e5, 1.0], -1.0),
+            ([3e7, 2e7, 1e5], 1.0),
+            ([1e300, -1e5, 5e299], 1.0),
+        ] {
+            let got = slope(1.5, &e, &[1.0, -1.0, -1.0]);
+            assert_eq!(got, sign * f64::INFINITY, "{e:?}");
+            let got = slope(2.0, &e, &[1.0, -1.0, -1.0]);
+            assert_eq!(got, sign * f64::INFINITY, "{e:?}");
+        }
+        // Whole powers of two that cancel exactly, far past the range.
+        let run = &[6001.0 * 2.0, -6000.0, 0.75][..];
+        assert_eq!(slope(2.0, &[6000.0, 6001.0, 3.0], run), 9.0);
+        // Slopes that cancel, and one far below every float beside them.
+        let nearest = Nearest::of::<f64>();
+        let how = (Summed::Pow, true);
+        let bases = [0.5, 0.5, 0.25];
+        for (last, negative) in [(1.0, true), (-1.0, false)] {
+            let run = (&[1.0, -1.0, last][..], &bases[..], &[1e6; 3][..]);
+            let zero = summed_slopes(run, (3, 1), how, nearest)[0];
+            assert!(zero == 0.0 && zero.is_sign_negative() == negative);
+        }
     }
 
     /// `-(Σ g q)` for int64 dividends, each the float64 nearest it and the

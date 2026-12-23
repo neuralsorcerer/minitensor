@@ -2276,21 +2276,22 @@ fn dense_row<T: Element + Output, const FMA: bool>(
     });
     cold.retain(|&c| {
         // `p_c` as a pair and a power of two: below `FAR` scaled, and past
-        // `BEYOND` anything below 2^-4296.
-        let (share, own, below) = if near(d[c]) {
-            (e[c].mul::<FMA>(reciprocal), 0, 0.0)
-        } else if d[c].0 >= BEYOND {
-            let (value, power) = scaled_exp((-d[c].0, -d[c].1));
-            (value.mul::<FMA>(reciprocal), -power, 0.0)
+        // `BEYOND` nothing, being below 2^-4296.
+        let beyond = !near(d[c]) && d[c].0 < BEYOND;
+        let (share, own) = if beyond {
+            (Pair(0.0, 0.0), 0)
+        } else if near(d[c]) {
+            (e[c].mul::<FMA>(reciprocal), 0)
         } else {
-            (Pair(0.0, 0.0), 0, 2f64.powi(-4296))
+            let (value, power) = scaled_exp((-d[c].0, -d[c].1));
+            (value.mul::<FMA>(reciprocal), -power)
         };
         let q = share.mul::<FMA>(sum);
-        if targets[c] == 0.0 && below > 0.0 {
+        if targets[c] == 0.0 && beyond {
             // `T p_c` a zero signed as `T g`, where the sum leaves no doubt of
-            // the sign and nothing it is times can lift it into range.
-            let lifted = (high.abs() + off) * scale.abs() * inverse >= 2f64.powi(3000);
-            if !lifted && high.abs() > 1.01 * off + low.abs() {
+            // the sign and what it is times is no larger than a float.
+            let within = ((high.abs() + off) * scale.abs() * inverse).is_finite();
+            if within && high.abs() > 1.01 * off + low.abs() {
                 out[c] = T::narrow(0.0 * high * scale);
                 return false;
             }
@@ -2310,7 +2311,6 @@ fn dense_row<T: Element + Output, const FMA: bool>(
         let bound = q.0.abs() * (3.0 * relative + reach)
             + 2f64.powi(-104) * (q.0.abs() + terms[c].abs())
             + 1.01 * scaled(share.0.abs() * off, own)
-            + below * (high.abs() + off)
             + power_of_two(-1070);
         (scale.abs() < 2f64.powi(990))
             .then(|| super::entropy::carried::<T, FMA>(slope, bound, scale, (count, inverse)))

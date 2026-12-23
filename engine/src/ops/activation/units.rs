@@ -796,9 +796,9 @@ pub fn hardtanh(tensor: &Tensor, min_val: f64, max_val: f64) -> Result<Tensor> {
 
 /// `hardtanh` on `[0, 6]`: the clipped ReLU that quantized networks use.
 pub fn relu6(tensor: &Tensor) -> Result<Tensor> {
-    // Named separately because it is what the literature and every other
-    // library call it, but there is nothing else to it -- including how it
-    // treats an integer, which `hardtanh` decides.
+    // Named separately because it is what the literature calls it, but there is
+    // nothing else to it -- including how it treats an integer, which
+    // `hardtanh` decides.
     hardtanh(tensor, 0.0, 6.0)
 }
 
@@ -828,9 +828,17 @@ pub fn threshold(tensor: &Tensor, threshold: f64, value: f64) -> Result<Tensor> 
 /// Shrinks each element towards zero by `lambd`, flattening `[-lambd, lambd]`.
 pub fn softshrink(tensor: &Tensor, lambd: f64) -> Result<Tensor> {
     // An integer argument widens: `|x| - lambd` is not an integer, so neither is
-    // the answer.
+    // the answer. What its float64 leaves of the exact difference says which
+    // side of a halfway point of float32 that lies on.
     if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, softshrink(&widened, lambd));
+        let shrunk = softshrink(&widened, lambd);
+        return crate::ops::util::narrowed_by(tensor, &widened, shrunk, &|x, _| {
+            let exact = crate::ops::arithmetic::rounded_once::two_sum(x, -lambd.copysign(x));
+            exact
+                .1
+                .partial_cmp(&0.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
     if lambd.is_nan() || lambd < 0.0 {
         return Err(MinitensorError::invalid_argument(format!(

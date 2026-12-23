@@ -328,6 +328,24 @@ def test_pow_one_element_operands(dtype, shape):
         _check(gb, want_b, dtype, "pow d/db")
 
 
+def _far_shares(x, ys, ws, natural):
+    """The sum over a run of ``w`` times the share of ``x`` beside each ``y``,
+    however far apart: the distances brought down together until the nearest is
+    800, where its exponential is below every float and still in the decimals'
+    range. The others' order, and so the side of a halfway point or of zero that
+    the sum lies on, stays as it is."""
+    with localcontext() as context:
+        context.prec = 1200
+        scale = Decimal(1) if natural else Decimal(2).ln()
+        apart = [(_d(x) - _d(y)) * scale for y in ys]
+        drop = max(min(map(abs, apart)) - 800, Decimal(0))
+        total = Decimal(0)
+        for d, w in zip(apart, ws):
+            u = (drop - abs(d)).exp()
+            total += _d(w) * (1 if d >= 0 else u) / (1 + u)
+        return total
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("name", list(OPS))
 def test_operands_far_out(dtype, name):
@@ -346,7 +364,12 @@ def test_operands_far_out(dtype, name):
     g = np.random.default_rng(303).standard_normal((5, 7)).astype(dtype)
     with np.errstate(all="ignore"):
         ga, gb = _gradients(OPS[name], a, b, g, dtype)
-        want_a, want_b = _reference(name, a, b, g)
+        if name in ("logaddexp", "logaddexp2"):
+            natural = name == "logaddexp"
+            want_a = [_far_shares(x, b[0], w, natural) for x, w in zip(a[:, 0], g)]
+            want_b = [_far_shares(y, a[:, 0], w, natural) for y, w in zip(b[0], g.T)]
+        else:
+            want_a, want_b = _reference(name, a, b, g)
     _check(ga, want_a, dtype, f"{name} d/da")
     _check(gb, want_b, dtype, f"{name} d/db")
 
@@ -385,3 +408,64 @@ def test_special_values_keep_their_conventions(dtype):
     ga, gb = _gradients(mt.atan2, a, b, g, dtype)
     assert np.isnan(ga[0, 0]) and ga[1, 0] == 0.0
     assert np.isnan(gb[0])
+
+
+def _summed_over(op, a, b, g, dtype):
+    """The gradient of a one-element ``a`` that is read beside each ``b``."""
+    x = mt.tensor([a], dtype=dtype, requires_grad=True)
+    op(x, mt.tensor(b, dtype=dtype)).backward(mt.tensor(g, dtype=dtype))
+    grad = x.grad.tolist()[0]
+    mt.clear_autograd_graph()
+    return grad
+
+
+def _tie(dtype):
+    """Two floats whose sum is halfway between the next two, the odd one below
+    and the even one above; and those."""
+    unit = 2.0**-52 if dtype == "float64" else 2.0**-23
+    return [1.0 + unit, unit / 2.0], 1.0 + unit, 1.0 + 2.0 * unit
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", ["logaddexp", "logaddexp2"])
+@pytest.mark.parametrize("far", [5e3, 1e6, 1e10, 1e16, 1e30])
+def test_an_operand_however_far_below_moves_a_share_off_a_tie(dtype, name, far):
+    op = getattr(mt, name)
+    g, below, above = _tie(dtype)
+
+    def share(b, g):
+        assert _summed_over(op, 0.0, b, [-w for w in g], dtype) == -value(b, g)
+        return value(b, g)
+
+    def value(b, g):
+        return _summed_over(op, 0.0, b, g, dtype)
+
+    # The larger operand's share is next to nothing below one.
+    assert share([-far, -2.0 * far], g) == below
+    # The smaller one's is above nothing: the nearest one says which way.
+    assert share([-far, -far, 0.75 * far], g + [1.0]) == above
+    assert share([-far, -far, 1.25 * far], g + [1.0]) == below
+    assert share([-far, -far, 1.25 * far, 1.5 * far], g + [1.0, -1e6]) == below
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("base", [0.5, 0.75, 0.3])
+@pytest.mark.parametrize("far", [1e4, 1e6, 1e9, 1e12, 1e30])
+def test_a_power_however_small_moves_a_slope_off_a_tie(dtype, base, far):
+    g, below, above = _tie(dtype)
+
+    def slope(base, e, g):
+        # `g e b^(e - 1)`, just `g` for an exponent of one.
+        return _summed_over(mt.pow, base, [1.0, 1.0] + e, g, dtype)
+
+    assert slope(base, [far], g + [1.0]) == above
+    assert slope(base, [far], g + [-1.0]) == below
+    # Of two such, the nearer one, however much the further is times.
+    assert slope(base, [far, 1.5 * far], g + [1.0, -1e6]) == above
+    assert slope(base, [1.5 * far, far], g + [1e6, -1.0]) == below
+    # Above one, with a negative exponent: its slope is below zero.
+    assert slope(1.0 + base, [-far], g + [1.0]) == below
+    assert slope(1.0 + base, [-far], g + [-1.0]) == above
+    # Past every float, the larger of two says which infinity.
+    assert slope(1.0 + base, [far, 1.5 * far], [0.0, 0.0, 1e6, -1.0]) == -INF
+    assert slope(1.0 + base, [1.5 * far, far], [0.0, 0.0, 1.0, -1e6]) == INF

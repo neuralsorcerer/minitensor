@@ -192,6 +192,25 @@ def test_far_apart_and_far_out(dtype, natural):
 
 
 @pytest.mark.parametrize("natural", [True, False])
+@pytest.mark.parametrize("apart", [1001, 5000, 10**7, 2**30])
+def test_a_far_smaller_operand_moves_the_sum_off_a_halfway_point(natural, apart):
+    op = mt.logaddexp if natural else mt.logaddexp2
+    # Halfway between two float32s, the even one below and then above: the
+    # sum is past the point whatever is added.
+    n = [2**24 + 1, 2**24 + 3, -(2**24) - 1, -(2**24) - 3, 2**30 + 64]
+    want = [2.0**24 + 2, 2.0**24 + 4, -(2.0**24), -(2.0**24) - 2, 2.0**30 + 128]
+    x = mt.tensor(n, dtype="int32")
+    y = mt.tensor([value - apart for value in n], dtype="int32")
+    assert op(x, y).tolist() == want
+    assert op(y, x).tolist() == want
+    # So a zero is above zero.
+    for dtype in ("float32", "float64"):
+        far = mt.tensor([-3.0 * apart], dtype=dtype)
+        zero = op(mt.tensor([-0.0], dtype=dtype), far)
+        assert zero.tolist() == [0.0] and not np.signbit(zero.tolist()[0])
+
+
+@pytest.mark.parametrize("natural", [True, False])
 def test_integer_beside_float32_rounds_once(natural):
     # Just past a float32 halfway point: the float64 value lands on it.
     op = mt.logaddexp if natural else mt.logaddexp2

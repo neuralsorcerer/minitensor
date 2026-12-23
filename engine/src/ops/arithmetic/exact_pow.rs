@@ -28,6 +28,7 @@
 use super::*;
 use crate::ops::arithmetic::exact_product::{integer_power_of, whole_exponent};
 use crate::ops::arithmetic::exact_sum::broadcast::{Term, exact_term};
+use crate::ops::arithmetic::exact_sum::levels::{Depth, HIGHEST};
 
 /// `x ** y` where it does not follow from `e^(y log x)` for a positive `x`:
 /// one at a zero `y` or an `x` of one, NaN beside a NaN, a whole `y`'s whole
@@ -224,7 +225,7 @@ pub(in crate::ops::arithmetic::exact_sum) fn log_wide(x: f64, l: usize) -> (Wide
 }
 
 /// `x ** y` to `l` limbs for a positive, finite `x` other than one and a
-/// pair `y`, `|y log x|` at most [`FAR`], with `|log x|` and whether it is
+/// pair `y`, `|y log x|` at most [`HIGHEST`], with `|log x|` and whether it is
 /// below zero, from [`log_wide`]: `e^t`, `t = y log x`, below zero
 /// [`exp_neg`]'s, and above it `2^j e^(t - j log 2)` by [`exp_series`], `j`
 /// one short of `t / log 2`, so that the series' argument lies from `log 2`
@@ -412,7 +413,8 @@ pub(in crate::ops::arithmetic::exact_sum) fn share_pair(
 /// numbers. A NaN is NaN, `+inf` takes anything and `-inf` adds nothing.
 /// Equal operands in base two are `a + 1`, rounded once; any other sum is
 /// irrational -- `log(1 + u)` of a positive algebraic `u` -- and never a
-/// float or a halfway point.
+/// float or a halfway point, but above the larger operand where that is
+/// one.
 pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
     if a.is_nan() || b.is_nan() {
         return T::narrow(f64::NAN);
@@ -426,34 +428,35 @@ pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
         return T::settle(value, rest, 0.0).unwrap_or(T::narrow(value));
     }
     let (d, e) = two_sum(low, -high);
-    let least = 2f64.powi(-1074);
-    // Past these `u` is below 2^-1442, and the sum is `high` within it.
-    let (value, rest, bound) = if -d > if natural { 1000.0 } else { 2200.0 } {
-        (high, 0.0, 2f64.powi(-1400))
+    let least = power_of_two(-1074);
+    // Past these `u` is below 2^-1442: the sum is `high` and more than
+    // nothing, by less than any two floats are apart, so that a zero is `+0`.
+    if -d > if natural { 1000.0 } else { 2200.0 } {
+        let high = high + 0.0;
+        return T::settle(high, least, 0.0).unwrap_or(T::narrow(high));
+    }
+    let (power, k) = if natural {
+        let (p, n) = exp_split::<false>(Pair(d, e));
+        (p, -n)
     } else {
-        let (power, k) = if natural {
-            let (p, n) = exp_split::<false>(Pair(d, e));
-            (p, -n)
-        } else {
-            let k = (-d).floor();
-            let (fraction, below) = two_sum(-d - k, -e);
-            let p = exp_pair::<false>(Pair(fraction, below).mul::<false>(LN_2).neg());
-            (p, k as i32)
-        };
-        // `u` scaled down, each part among the subnormals at most half the
-        // least one out, twice; and `log1p` moves it by at most as much.
-        let half = k / 2;
-        let scale = |v: f64| v * power_of_two(-half) * power_of_two(half - k);
-        let tail = ln_1p_pair::<false>(Pair(scale(power.0), scale(power.1)));
-        let tail = if natural {
-            tail
-        } else {
-            tail.mul::<false>(LOG2_E)
-        };
-        let (sum, error) = two_sum(high, tail.0);
-        let (value, rest) = two_sum(sum, error + tail.1);
-        (value, rest, tail.0.abs() * 2f64.powi(-90) + 8.0 * least)
+        let k = (-d).floor();
+        let (fraction, below) = two_sum(-d - k, -e);
+        let p = exp_pair::<false>(Pair(fraction, below).mul::<false>(LN_2).neg());
+        (p, k as i32)
     };
+    // `u` scaled down, each part among the subnormals at most half the
+    // least one out, twice; and `log1p` moves it by at most as much.
+    let half = k / 2;
+    let scale = |v: f64| v * power_of_two(-half) * power_of_two(half - k);
+    let tail = ln_1p_pair::<false>(Pair(scale(power.0), scale(power.1)));
+    let tail = if natural {
+        tail
+    } else {
+        tail.mul::<false>(LOG2_E)
+    };
+    let (sum, error) = two_sum(high, tail.0);
+    let (value, rest) = two_sum(sum, error + tail.1);
+    let bound = tail.0.abs() * 2f64.powi(-90) + 8.0 * least;
     let ordinary = value == 0.0 || value.abs() > 2f64.powi(-960);
     if ordinary && let Some(settled) = T::settle(value, rest, bound) {
         return settled;
@@ -469,8 +472,7 @@ pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
 #[inline(never)]
 fn exact_logaddexp(d: Pair, high: f64, natural: bool, round: Quotient) -> f64 {
     let wides = |l: usize, put: &mut Put<'_>| {
-        let (u, _) = share_power(d.neg(), natural, l + 1);
-        let mut tail = log1p_wide(&u, l + 1);
+        let mut tail = log1p_wide(&share_power(d.neg(), natural, l + 1), l + 1);
         if !natural {
             let log_2 = log_2_wide(l + 1);
             tail = tail.times(&inverse_wide(&log_2, LOG2_E.0, l + 1), l + 1);
@@ -486,41 +488,39 @@ fn exact_logaddexp(d: Pair, high: f64, natural: bool, round: Quotient) -> f64 {
     )
 }
 
-/// `u = b^-m` for `m` at least zero to `l` limbs, `b = e` where `natural`
-/// and two elsewhere, and a float near it: [`exp_neg`]'s, `m log 2` its
-/// argument for base two, within some 2^-(64 l - 1) of itself times its
-/// power of two -- under 2^52 -- and past 2^50, where it is below
-/// 2^-(2^50), nothing.
-pub(in crate::ops::arithmetic::exact_sum) fn share_power(
-    m: Pair,
-    natural: bool,
-    l: usize,
-) -> (Wide, f64) {
-    if m.0 > 2f64.powi(50) {
-        (Wide::of(0.0), 0.0)
-    } else if natural {
-        (exp_neg(&Wide::pair(m, 0, l), m.0, l), (-m.0).exp())
+/// The `y` of `b^-m = e^-y` for `m` at least zero, `m` where `natural` and `m
+/// log 2` for base two, to `l` limbs below the point.
+pub(in crate::ops::arithmetic::exact_sum) fn share_depth(m: Pair, natural: bool, l: usize) -> Wide {
+    let l = l + limbs_above(m.0);
+    let m = Wide::pair(m, 0, l);
+    if natural {
+        m
     } else {
-        let y = Wide::pair(m, 0, l).times(&log_2_wide(l), l);
-        (exp_neg(&y, m.0 * LN_2.0, l), (-m.0).exp2())
+        m.times(&log_2_wide(l), l)
     }
 }
 
+/// `u = b^-m` for `m` from zero to some thousands to `l` limbs, `b = e`
+/// where `natural` and two elsewhere.
+fn share_power(m: Pair, natural: bool, l: usize) -> Wide {
+    let y = share_depth(m, natural, l + 1);
+    exp_neg(&y, pair_of(&y, false).0, l)
+}
+
+/// The limbs a number the size of `y`, or of `y` times a small one, may have
+/// above the point.
+fn limbs_above(y: f64) -> usize {
+    (y.abs().log2().clamp(0.0, 1024.0) / 64.0) as usize + 1
+}
+
 /// [`share_slope`] in whole numbers, rounded by `round`: `u = b^-|t|` from
-/// [`exp_wide`] or [`power_wide`], and the slope at both ends of what it
-/// may lack, the exact value lying between them.
+/// [`share_power`], and the slope at both ends of what it may lack, the
+/// exact value lying between them.
 #[cold]
 #[inline(never)]
 fn exact_share(t: Pair, g: f64, natural: bool, round: Quotient) -> f64 {
     let size = if t.0 < 0.0 { t.neg() } else { t };
-    let u = |l: usize| {
-        if natural {
-            exp_wide((size.0, size.1), l)
-        } else {
-            power_wide(2.0, size.neg(), l + 1).0
-        }
-    };
-    settled(&u, &|parts| {
+    settled(&|l| share_power(size, natural, l + 1), &|parts| {
         let numerator = if t.0 > 0.0 {
             vec![([g, 1.0, 1.0, 1.0], 0)]
         } else {
@@ -835,19 +835,12 @@ fn rational_slope(b: f64, e: f64, g: f64, round: Quotient) -> Option<f64> {
 }
 
 /// [`rational_slope`]'s product as exact products, each times a power of
-/// two.
-pub(in crate::ops::arithmetic::exact_sum) fn rational_terms(
-    b: f64,
-    e: f64,
-    g: f64,
-) -> Option<Vec<([f64; 4], i32)>> {
+/// two, for a `b^(e - 1)` of some 2^-5000 to 2^(2^21).
+fn rational_terms(b: f64, e: f64, g: f64) -> Option<Vec<([f64; 4], i32)>> {
     let (root, n, k) = rational_root(b, e)?;
     let n = n.checked_sub(1 << k)?;
     Some(match root {
-        Root::Two(power) => vec![(
-            [g, e, 1.0, 1.0],
-            power.saturating_mul(n).clamp(-5000, 5000) as i32,
-        )],
+        Root::Two(power) => vec![([g, e, 1.0, 1.0], (power * n) as i32)],
         Root::Float(root) => {
             if !(0..=34).contains(&n) {
                 return None;
@@ -875,12 +868,7 @@ fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool, round: Quotient) -> f6
     if !of_exponent && let Some(value) = rational_slope(b, e, g, round) {
         return value;
     }
-    let power = if of_exponent {
-        Pair(e, 0.0)
-    } else {
-        let (high, low) = two_sum(e, -1.0);
-        Pair(high, low)
-    };
+    let power = slope_power(e, of_exponent);
     let wides = |l: usize, put: &mut Put<'_>| {
         let (w, log, below) = power_wide(b, power, l + 1);
         let (factor, negative) = if of_exponent {
@@ -899,8 +887,8 @@ fn exact_slope(b: f64, e: f64, g: f64, of_exponent: bool, round: Quotient) -> f6
 /// size, and its pair -- `g` times [`slope_pair`]'s, within the bound it
 /// gives and 2^-98 for the product -- where that and its power of two stay
 /// clear of the range's ends. Past 1000 in `t`'s size, a term below 2^-1100
-/// is nothing within the least subnormal, and one past 2^20, beyond any
-/// float by far, infinite as the slope is; between, whole numbers.
+/// is nothing within the least subnormal, and any other one for whole
+/// numbers, which past the range weigh it against the others.
 pub(in crate::ops::arithmetic::exact_sum) fn pow_term(
     b: f64,
     e: f64,
@@ -927,9 +915,7 @@ pub(in crate::ops::arithmetic::exact_sum) fn pow_term(
         };
         let size = t * std::f64::consts::LOG2_E + factor.abs().log2() + g.abs().log2();
         return if size < -1100.0 {
-            Term::Pair(0.0, 0.0, 2f64.powi(-1074))
-        } else if t > FAR {
-            Term::Special(factor.signum() * g.signum() * f64::INFINITY)
+            Term::Pair(0.0, 0.0, power_of_two(-1074))
         } else {
             Term::Open
         };
@@ -955,47 +941,63 @@ pub(in crate::ops::arithmetic::exact_sum) fn pow_term(
 }
 
 /// A term of [`pow_term`]'s in the base that is rational, as the exact
-/// products [`rational_terms`] gives.
+/// products [`rational_terms`] gives. None for one whose power lies so far
+/// below every float, or above, that [`pow_depth`] is to place it among the
+/// others.
 pub(in crate::ops::arithmetic::exact_sum) fn pow_rational(
     b: f64,
     e: f64,
     g: f64,
 ) -> Option<Vec<([f64; 4], i32)>> {
     let (b, g) = general(b, e, g, false).ok()?;
+    if !(-3400.0..=HIGHEST).contains(&((e - 1.0) * b.ln())) {
+        return None;
+    }
     rational_terms(b, e, g)
 }
 
-/// How far from zero `t` may lie for [`pow_wide`]: [`power_wide`]'s
-/// steps, each within 2^-(64 l - 64) of its result, carried by `t` into
-/// the power's relative error, stay within 2^-(64 l - 84) of it.
-const FAR: f64 = 1_048_576.0;
+/// The power a slope of `|b|^e` takes: `e`, or for the slope in the base `e -
+/// 1` as an exact pair.
+fn slope_power(e: f64, of_exponent: bool) -> Pair {
+    if of_exponent {
+        return Pair(e, 0.0);
+    }
+    let (high, low) = two_sum(e, -1.0);
+    Pair(high, low)
+}
 
-/// The size of a [`pow_term`] that is not exact, over `g`, to `l` limbs
-/// and some, as [`exact_slope`] takes it -- `|b|^(e - 1) |e|`, or `|b|^e
-/// |log |b||` -- and whether the slope is below zero against `g`: the
-/// sign of `e` or of the logarithm, against that of an odd power of a
-/// negative `b`. Past [`FAR`] in `t`'s size, where the term is below the
-/// least subnormal by more than any level reaches, nothing.
-pub(in crate::ops::arithmetic::exact_sum) fn pow_wide(
+/// The `y` of a [`pow_term`]'s power as `e^-y`, to `l` limbs below the
+/// point: below zero for a power above one.
+pub(in crate::ops::arithmetic::exact_sum) fn pow_depth(
     b: f64,
     e: f64,
     of_exponent: bool,
     l: usize,
+) -> Depth {
+    let power = slope_power(e, of_exponent);
+    let size = if power.0 < 0.0 { power.neg() } else { power };
+    // `|log b|` below 2^10, which a further limb takes in.
+    let l = l + limbs_above(size.0) + 1;
+    let (log, below_one) = log_wide(b.abs(), l);
+    let y = log.times(&Wide::pair(size, 0, l), l);
+    (y, below_one == (power.0 < 0.0))
+}
+
+/// The size of a [`pow_term`] that is not exact, over `g`, to `l` limbs
+/// and some, as [`exact_slope`] takes it -- `|b|^(e - 1) |e|`, or `|b|^e
+/// |log |b||`, its power `w` from [`pow_depth`] -- and whether the slope is
+/// below zero against `g`: the sign of `e` or of the logarithm, against
+/// that of an odd power of a negative `b`.
+pub(in crate::ops::arithmetic::exact_sum) fn pow_wide(
+    b: f64,
+    e: f64,
+    of_exponent: bool,
+    w: &Wide,
+    l: usize,
 ) -> (Wide, bool) {
     let odd = !of_exponent && b < 0.0 && (e.abs() >= 2f64.powi(53) || 0.5 * e == (0.5 * e).trunc());
-    let b = b.abs();
-    let power = if of_exponent {
-        Pair(e, 0.0)
-    } else {
-        let (high, low) = two_sum(e, -1.0);
-        Pair(high, low)
-    };
-    if (power.0 * b.ln()).abs() > FAR {
-        return (Wide::of(0.0), false);
-    }
-    let (w, log, below) = power_wide(b, power, l);
     let (factor, negative) = if of_exponent {
-        (log, below)
+        log_wide(b.abs(), l)
     } else {
         (Wide::of(e.abs()), e < 0.0)
     };

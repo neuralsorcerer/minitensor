@@ -1006,7 +1006,7 @@ fn turned<const FMA: bool>(u: f64, w: f64, turn: &Turn) -> (f64, f64, f64) {
     let sum = first.add(second);
     let (value, rest) = two_sum(sum.0, sum.1);
     let size = first.0.abs() + second.0.abs();
-    let bound = (u.abs() + w.abs()) * turn.reach + size * 2f64.powi(-101) + 2f64.powi(-1060);
+    let bound = (u.abs() + w.abs()) * turn.reach + size * 2f64.powi(-101) + power_of_two(-1060);
     (value, rest, bound)
 }
 

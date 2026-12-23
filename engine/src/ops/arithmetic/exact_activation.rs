@@ -248,16 +248,22 @@ pub(crate) fn activation_values_f32(input: &[f64], kind: Activation) -> Vec<f32>
 /// the float32 nearest the exact value: that float64's float32 but where it
 /// lies halfway between two float32s, and there the whole numbers' rounding
 /// to float32 itself.
-pub(crate) fn narrowed_values(input: &[f64], wide: &[f64], kind: Activation) -> Vec<f32> {
+fn narrowed_values(input: &[f64], wide: &[f64], kind: Activation) -> Vec<f32> {
     (wide.iter().zip(input))
         .map(|(&value, &x)| {
             if halfway_f32(value) {
-                exact(x, kind, nearest_f32) as f32
+                exact_f32(x, kind)
             } else {
                 value as f32
             }
         })
         .collect()
+}
+
+/// `kind` of `x`, the float32 nearest the exact value, by the whole numbers:
+/// for where the float64 nearest it lies halfway between two float32s.
+pub(crate) fn exact_f32(x: f64, kind: Activation) -> f32 {
+    exact(x, kind, nearest_f32) as f32
 }
 
 /// `g f'(x)` of two float32s, the float32 nearest the exact product: the
@@ -631,8 +637,14 @@ fn pow_slope_fma(b: f64, e: f64, g: f64, of_exponent: bool) -> f64 {
 /// float32 rounding a tie; in magnitudes, where the next float32 up and down
 /// are one step of the bits either way. The step past the largest float32 is
 /// to `2^128`, halfway to which rounding overflows.
+#[inline]
 pub(crate) fn halfway_f32(v: f64) -> bool {
     let m = v.abs();
+    // A normal float32 keeps all but the last 29 bits, and halfway to the
+    // next those are a one before zeros: what one compare says of most.
+    if v.to_bits() << 35 != 1 << 63 && m >= f64::from(f32::MIN_POSITIVE) {
+        return false;
+    }
     if !m.is_finite() || m == 0.0 {
         return false;
     }
@@ -1552,7 +1564,9 @@ mod power;
 use power::{
     exact_pow, pow_settled, pow_special, rational_power_wide, slope_exact_f32, slope_settled,
 };
-pub(super) use power::{log_wide, pow_rational, pow_term, pow_wide, share_pair, share_power};
+pub(super) use power::{
+    log_wide, pow_depth, pow_rational, pow_term, pow_wide, share_depth, share_pair,
+};
 pub(crate) use power::{logaddexp_of, share_slope, xlogy_of};
 
 /// `2 / √π` as a pair, within 2^-108 of itself.
@@ -1933,8 +1947,9 @@ fn ratio(numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)], round: Quot
 /// of what `u` to as many limbs as it takes may lack, the exact value lying
 /// between them; those add a logarithm to an exact part, at both ends of
 /// what it may lack. Past 2980, where `u` is below 2^-4299, 2^-4300 stands
-/// in for it, which moves the value the same way. `x` is not zero, and
-/// finite but for `elu`'s.
+/// in for it, which moves the value the same way; and so it does for what
+/// `softplus`, `logsigmoid` and the GELUs lack that far out of the float they
+/// come to. `x` is not zero, and finite but for `elu`'s.
 #[cold]
 #[inline(never)]
 fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
@@ -1953,6 +1968,11 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             return at(&[(1.0, -4300)]);
         }
         settled(&|l| exp_wide((y, 0.0), l), at)
+    };
+    // `limit`, moved to `side` by less than any halfway point lies from it.
+    let beside = |limit: f64, side: f64| {
+        let parts = [([limit, 1.0, 1.0, 1.0], 0), ([side, 1.0, 1.0, 1.0], -4300)];
+        ratio(&parts, &[one], round)
     };
     match kind {
         Activation::Sigmoid => of_u(m, &|parts| {
@@ -1976,9 +1996,16 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             over_one_plus(numerator, parts)
         }),
-        Activation::Softplus { beta, .. } => {
-            // `max(s, 0) + log1p(e^-|s|)` over `β`, `s = β x` exactly.
+        Activation::Softplus { beta, threshold } => {
+            // `max(s, 0) + log1p(e^-|s|)` over `β`, `s = β x` exactly, and
+            // past the threshold `x` itself.
             let s = beta * x;
+            if s > threshold {
+                return beside(x, 0.0);
+            }
+            if s.abs() > 2980.0 {
+                return beside(x.max(0.0), 1.0);
+            }
             let rising = if s > 0.0 {
                 vec![([beta, x, 1.0, 1.0], 0)]
             } else {
@@ -1991,6 +2018,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(&rising, (&[], &[]), &wides, beta, round)
         }
+        Activation::LogSigmoid if m > 2980.0 => beside(x.min(0.0), -1.0),
         Activation::LogSigmoid => {
             let falling = if x < 0.0 {
                 vec![([x, 1.0, 1.0, 1.0], 0)]
@@ -2108,6 +2136,8 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             settled_total(ones, (&[], &[]), &wides, 1.0, round)
         }
+        // `x` less `x Φ(-x)`, or `x Φ(x)` below zero, under 2^-1150 of it.
+        Activation::Gelu | Activation::GeluTanh if m > 40.0 => beside(x.max(0.0), -1.0),
         // `x / 2 + x² R`, as wide as the cancellation below zero takes; `x²`
         // exactly, of `x` taken 2^600 up below 2^-500, where it would leave
         // the range.
@@ -3675,6 +3705,96 @@ mod tests {
         ] {
             assert_eq!(halfway_f32(v), halfway, "{v:e}");
             assert_eq!(halfway_f32(-v), halfway, "{:e}", -v);
+        }
+        // At every exponent, a value is halfway where it is an odd number of
+        // halves of the last place a float32 has there.
+        for exponent in -152..=128 {
+            let half = two((exponent - 23).max(-149) - 1);
+            for upper in [0u64, 1, 2, (1 << 23) - 1] {
+                for lower in [
+                    0u64,
+                    1,
+                    1 << 27,
+                    (1 << 28) - 1,
+                    1 << 28,
+                    (1 << 28) + 1,
+                    3 << 27,
+                ] {
+                    let mantissa = (upper << 29) | lower;
+                    let v = two(exponent) * f64::from_bits(1f64.to_bits() | mantissa);
+                    let halves = v / half;
+                    let halfway = halves % 2.0 == 1.0 && exponent < 128;
+                    assert_eq!(halfway_f32(v), halfway, "{v:e}");
+                    assert_eq!(halfway_f32(-v), halfway, "{:e}", -v);
+                }
+            }
+        }
+    }
+
+    /// Halfway points between two float32s, integers past 2^24, each with the
+    /// float32s below and above it: the even one below, then above.
+    const HALFWAY: [(f64, f32, f32); 4] = [
+        (16_777_217.0, 16_777_216.0, 16_777_218.0),
+        (16_777_219.0, 16_777_218.0, 16_777_220.0),
+        (1_073_741_888.0, 1_073_741_824.0, 1_073_741_952.0),
+        (1_073_742_016.0, 1_073_741_952.0, 1_073_742_080.0),
+    ];
+
+    /// Far out an activation comes to its argument and next to nothing more
+    /// or less, however large that is: the float32 on that side.
+    #[test]
+    fn values_far_out_keep_their_side_of_a_halfway_point() {
+        let at = |x: f64, kind: Activation| {
+            narrowed_values(&[x], &activation_values(&[x], kind), kind)[0]
+        };
+        let plain = f64::INFINITY;
+        for (x, below, above) in HALFWAY {
+            for beta in [1.0, 0.1, 30.0] {
+                let kind = Activation::Softplus {
+                    beta,
+                    threshold: plain,
+                };
+                assert_eq!(at(x, kind), above, "softplus({x}), beta {beta}");
+                assert_eq!(at(-x, kind).to_bits(), 0, "softplus(-{x}), beta {beta}");
+                // Past its threshold it is the argument: a tie.
+                let kind = Activation::Softplus {
+                    beta,
+                    threshold: 20.0,
+                };
+                assert_eq!(at(x, kind), x as f32, "softplus({x}) past 20, beta {beta}");
+            }
+            assert_eq!(at(-x, Activation::LogSigmoid), -above, "logsigmoid(-{x})");
+            assert!(at(x, Activation::LogSigmoid).to_bits() == (-0f32).to_bits());
+            for kind in [
+                Activation::Gelu,
+                Activation::GeluTanh,
+                Activation::Silu,
+                Activation::Mish,
+            ] {
+                assert_eq!(at(x, kind), below, "{kind:?} of {x}");
+                assert!(at(-x, kind).to_bits() == (-0f32).to_bits(), "{kind:?}");
+            }
+            let shrunk = at(x + 1.0, Activation::Tanhshrink);
+            assert_eq!(shrunk, above, "tanhshrink({x} + 1)");
+        }
+    }
+
+    /// `logaddexp` lies above its larger operand however far the other is
+    /// below it.
+    #[test]
+    fn logaddexp_beside_a_far_operand_lies_above_the_other() {
+        for natural in [true, false] {
+            for (x, below, above) in HALFWAY {
+                for apart in [1001.0, 2201.0, 5000.0, 1e9, 1e300, f64::MAX] {
+                    let single = |a: f64, b: f64| logaddexp_of::<f32>(a, b, natural);
+                    assert_eq!(single(x, x - apart), above, "{x}, {apart} apart");
+                    assert_eq!(single(-x - apart, -x), -below, "-{x}, {apart} apart");
+                    assert_eq!(logaddexp_of::<f64>(x, x - apart, natural), x);
+                }
+            }
+            let zero = logaddexp_of::<f64>(-0.0, -5000.0, natural);
+            assert_eq!(zero.to_bits(), 0, "a sum above zero");
+            assert_eq!(logaddexp_of::<f64>(-0.0, f64::NEG_INFINITY, natural), 0.0);
         }
     }
 

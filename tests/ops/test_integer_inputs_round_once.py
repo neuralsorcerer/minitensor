@@ -12,7 +12,9 @@ twice: where the float64 lands exactly halfway between two float32s, having
 rounded onto that point from one side, the cast takes the even neighbour,
 which need not be the nearer. Of the seven int32s whose sine or cosine has a
 float64 on a float32 halfway point, three came out a float32 ulp out. Those
-points are now settled from the exact value.
+points are now settled from the exact value -- and an int32 past 2^24 that
+lies halfway itself, for the functions that come to it, by what is left of
+them that far out, however little that is.
 """
 
 from __future__ import annotations
@@ -169,3 +171,58 @@ def test_float32_leaky_relu_takes_its_slope_exactly():
             assert value.view(np.uint32) == want.view(np.uint32), (float(v), slope)
             want = _nearest_f32(Fraction(float(np.float32(-1.7))) * Fraction(slope))
             assert d.view(np.uint32) == want.view(np.uint32), (float(v), slope)
+
+
+# Halfway points between two float32s that are int32s: the odd float32 below
+# the point, then above it, at the least such integers, between, and the most.
+_WHOLE = [2**24 + 1, 2**24 + 3, 2**27 + 8, 2**30 + 64, 2**30 + 192, 2**31 - 64]
+
+
+def _beside(n):
+    """The float32s below and above a halfway point."""
+    at = np.float32(n)
+    other = np.nextafter(at, np.float32(np.inf if float(at) < n else -np.inf))
+    below, above = sorted([float(at), float(other)])
+    assert Fraction(below) + Fraction(above) == 2 * n
+    return below, above
+
+
+def _int32(values):
+    return mt.tensor(values, dtype="int32")
+
+
+def _exactly(got, want):
+    assert got.dtype == "float32"
+    got = got.tolist()
+    signs = [math.copysign(1.0, value) for value in got]
+    assert got == want and signs == [math.copysign(1.0, value) for value in want]
+
+
+@pytest.mark.parametrize("n", _WHOLE)
+def test_activations_far_out_keep_their_side_of_a_halfway_point(n):
+    below, above = _beside(n)
+    both = _int32([n, -n])
+    plain = float("inf")
+    # `x + log(1 + e^-x)` is above `x`, but past its threshold it is `x`.
+    for beta in (1.0, 0.1, 30.0):
+        _exactly(mt.softplus(both, beta, plain), [above, 0.0])
+        _exactly(mt.softplus(both, beta, 20.0), [float(np.float32(n)), 0.0])
+    _exactly(mt.logsigmoid(both), [-0.0, -above])
+    # `x` less what a gate that far out still holds back.
+    _exactly(mt.gelu(both), [below, -0.0])
+    _exactly(mt.gelu(both, approximate="tanh"), [below, -0.0])
+    _exactly(mt.silu(both), [below, -0.0])
+    _exactly(mt.mish(both), [below, -0.0])
+    if n < 2**31 - 1:
+        # `x - tanh(x)`, just past `x - 1`.
+        _exactly(mt.tanhshrink(_int32([n + 1, -n - 1])), [above, -above])
+
+
+@pytest.mark.parametrize("lambd", [2.0**-40, 2.0**-60, 1e-12, 1e-300, 0.0])
+def test_softshrink_of_an_int32_takes_the_threshold_exactly(lambd):
+    whole = _WHOLE + [-n for n in _WHOLE] + [5, -7, 0]
+    want = [
+        float(_nearest_f32(abs(n) - Fraction(lambd))) * (1.0 if n > 0 else -1.0)
+        for n in whole[:-1]
+    ]
+    _exactly(mt.softshrink(_int32(whole), lambd), want + [0.0])

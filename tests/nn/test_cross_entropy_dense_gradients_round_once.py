@@ -214,6 +214,25 @@ def test_spreads_far_past_the_exponential(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_a_class_past_the_exponential_without_a_target(dtype):
+    # `T p_c` alone, below every float: a zero signed as `T g`, however little
+    # of the targets' sum is left, and an exact zero where nothing is.
+    z = [[0.0, -1.0, 2.0, -30.0, -2.5e4, -3000.0]] * 6
+    few = 2.0**-40
+    t = [
+        [0.5, 0.25, 0.0, 0.0, 0.0, 0.0],
+        [-0.5, 0.25, 0.0, 0.0, 0.0, 0.0],
+        [1e20, -1e20, few, 0.0, 0.0, 0.0],
+        [1e20, -1e20, -few, 0.0, 0.0, 0.0],
+        [1.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        [1e20, 1.0, -1e20, -1.0, 0.0, 0.0],
+    ]
+    top = 1e300 if dtype == "float64" else 1e37
+    for flow in (1.0, -1.5, top, -top, 1.0 / top):
+        _check(z, t, dtype, "none", g=np.full(6, flow))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_masked_entries_ties_and_equal_shares(dtype):
     _check(
         [[0.5, -inf, 2.0, -inf], [1.0, 1.0, 0.0, 0.0], [-inf, 3.0, -inf, -inf]],

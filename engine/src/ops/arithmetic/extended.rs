@@ -19,7 +19,7 @@
 //! fused multiply-add for a product's exact error; see [`fused`], which runs a
 //! caller's body on the faster form where the CPU has it.
 
-use super::rounded_once::{product_error, split_error, two_sum};
+use super::rounded_once::{power_of_two, product_error, split_error, two_sum};
 use std::f64::consts::FRAC_1_SQRT_2;
 
 /// A value as an unevaluated sum of two floats, the second at most half an
@@ -520,7 +520,7 @@ pub(crate) fn ln_pair(x: Pair, fma: bool) -> Pair {
         m *= 0.5;
         k += 1;
     }
-    let low = x.1 * 2f64.powi(-k);
+    let low = x.1 * power_of_two(-k);
     let w = Pair(m, low).add(Pair(-1.0, 0.0));
     let log = if fma {
         ln_1p_pair::<true>(w)

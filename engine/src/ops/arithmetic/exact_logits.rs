@@ -34,17 +34,16 @@
 
 use super::bce::scaled;
 use super::carried::{divided, in_range, rounded, times};
-use super::levels::{FARTHEST, Put, settled_total};
+use super::levels::{Put, decays, gathered, settled_total};
 use super::losses::{Term, settled_losses};
 use super::nearest::{Quotient, rounding};
 use super::wide::{Wide, exp_wide, log1p_wide, quotient, settled};
 use super::{
-    Carried, Element, Output, Total, binary_exponent, fold, power_of_two, product_error, two_sum,
+    Carried, Element, Output, binary_exponent, fold, power_of_two, product_error, two_sum,
 };
 use crate::ops::arithmetic::extended::{
     Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_lanes, ln_1p_pair,
 };
-use crate::ops::order::ranked;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -897,9 +896,8 @@ fn logit_term(x: f64, t: f64, w: f64, plain: bool, tail: impl FnOnce() -> Pair) 
 /// its weight.
 ///
 /// The `c` of the terms at one size of logit are added exactly, so that they
-/// may cancel. Past [`FARTHEST`] the nearest size stands at it and the
-/// others as far beyond, up to as far again: `c` of either sign, their total
-/// keeps its own.
+/// may cancel ([`gathered`]), and a size far out is taken as [`decays`] does:
+/// `c` of either sign, their total keeps its own.
 #[cold]
 #[inline(never)]
 fn exact_logit_losses(terms: &[(f64, f64, f64, f64)], divisor: f64, quotient: Quotient) -> f64 {
@@ -912,40 +910,22 @@ fn exact_logit_losses(terms: &[(f64, f64, f64, f64)], divisor: f64, quotient: Qu
             exact.push(([w, t, magnitude, v], 0));
         }
         fold(&mut exact);
-        tails.push((magnitude, ([v, 1.0, 1.0, 1.0], 0)));
+        let key = (magnitude, 0.0);
+        tails.push((key, ([v, 1.0, 1.0, 1.0], 0)));
         if w != 1.0 {
-            tails.push((magnitude, ([-t, v, 1.0, 1.0], 0)));
-            tails.push((magnitude, ([w, t, v, 1.0], 0)));
+            tails.push((key, ([-t, v, 1.0, 1.0], 0)));
+            tails.push((key, ([w, t, v, 1.0], 0)));
         }
     }
-    let size = |tail: usize| -> f64 { tails[tail].0 };
-    let order = ranked((0..tails.len()).collect(), &|a, b| {
-        size(a).total_cmp(&size(b))
-    });
-    let tails: Vec<_> = (order.chunk_by(|&a, &b| size(a) == size(b)))
-        .map(|level| {
-            let factors: Vec<_> = level.iter().map(|&tail| tails[tail].1).collect();
-            (size(level[0]), Total::of_scaled(&factors).pieces())
-        })
-        .filter(|(_, factors)| !factors.is_empty())
-        .collect();
-    let far = tails.iter().map(|tail| tail.0).find(|&m| m > FARTHEST);
+    let tails = gathered(&tails);
     let wides = |l: usize, put: &mut Put<'_>| {
-        for &(magnitude, ref factors) in &tails {
-            let y = match far {
-                // Exact: past twice the nearest, the difference is cut.
-                Some(nearest) if magnitude >= nearest => {
-                    two_sum(FARTHEST, (magnitude - nearest).min(FARTHEST))
-                }
-                _ => (magnitude, 0.0),
-            };
-            let u = if y.0 == 0.0 {
-                Wide::of(1.0)
-            } else {
-                exp_wide(y, l)
-            };
+        let depths = tails
+            .iter()
+            .map(|&((magnitude, _), _)| Some((Wide::of(magnitude), false)));
+        let decays = decays(depths.collect(), l + 1);
+        for ((_, factors), u) in tails.iter().zip(decays.iter().flatten()) {
             let sizes: Vec<_> = factors.iter().map(|&(part, at)| (part.abs(), at)).collect();
-            put(&log1p_wide(&u, l), factors, &sizes);
+            put(&log1p_wide(u, l), factors, &sizes);
         }
     };
     settled_total(&exact, (&[], &[]), &wides, divisor, quotient)

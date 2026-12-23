@@ -295,7 +295,7 @@ fn bounded_slopes(
                 let r = Pair(lead, 0.0).add(tail.neg());
                 let bound = scaled(off, power - at)
                     + (lead.abs() + tail.0.abs()) * 2f64.powi(-104)
-                    + 2f64.powi(-1060);
+                    + power_of_two(-1060);
                 let slope = r.mul::<false>(h);
                 let far = bound * h.0 * (1.0 + 2f64.powi(-50))
                     + slope.0.abs() * (relative + 2f64.powi(-102));

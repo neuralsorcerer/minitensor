@@ -111,7 +111,7 @@ fn scaled_quotient(v: f64, c: f64, n: f64, nearest: Nearest) -> f64 {
     if range.contains(&high.abs()) && range.contains(&q.abs()) {
         let rest = (v.mul_add(c, -high) + (-q).mul_add(n, high)) / n;
         let (value, low) = two_sum(q, rest);
-        let bound = rest.abs() * 2f64.powi(-51) + 2f64.powi(-1070);
+        let bound = rest.abs() * 2f64.powi(-51) + power_of_two(-1070);
         if let Some(value) = (nearest.settle)(value, low, bound) {
             return value;
         }
@@ -278,7 +278,7 @@ fn bounded_slopes(
     let size = q.0.abs() + q.1.abs();
     let off = (sd + size * ss) / (s1 * (1.0 - 2f64.powi(-50))) * (1.0 + 2f64.powi(-40))
         + size * 2f64.powi(-100)
-        + 2f64.powi(-1060);
+        + power_of_two(-1060);
     let length_bound = bn / n1 * (1.0 + 2f64.powi(-40)) + 2f64.powi(-100);
     // `m / A` as a pair, for the scale `m 2^power`.
     let power = binary_exponent(scale.abs());
@@ -311,7 +311,7 @@ fn bounded_slopes(
         } else {
             w.abs() * off
                 + (low.abs() + e.abs() + 2.0 * (q.1 * w).abs()) * 2f64.powi(-52)
-                + 2f64.powi(-1070)
+                + power_of_two(-1070)
         };
         let size = r1.abs() * (1.0 - 2f64.powi(-50));
         // An entry the scaling may have taken below the normal range, or a
@@ -339,7 +339,7 @@ fn bounded_slopes(
         // own products and quotient may leave.
         let far = (bound * reach * f1 * f2 + value.abs() * length_bound) * (1.0 + 2f64.powi(-38))
             + value.abs() * 2f64.powi(-98)
-            + 2f64.powi(-1070);
+            + power_of_two(-1070);
         let settled = fine.then(|| (nearest.settle)(value, rest, far)).flatten();
         match settled {
             Some(value) => out[k] = value,
