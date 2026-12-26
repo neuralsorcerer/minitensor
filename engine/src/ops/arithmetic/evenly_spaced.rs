@@ -72,7 +72,7 @@ impl Spacing {
     fn new(start: f64, end: f64, intervals: usize) -> Option<Self> {
         let ordinary = |value: f64| value == 0.0 || (TINY..=HUGE).contains(&value.abs());
         let fits = (2..1 << 52).contains(&(intervals as u64));
-        (fits && ordinary(start) && ordinary(end)).then(|| Self {
+        (fits && ordinary(start) && ordinary(end)).then_some(Self {
             start,
             end,
             count: intervals as f64,

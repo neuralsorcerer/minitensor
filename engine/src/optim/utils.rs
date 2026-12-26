@@ -212,7 +212,7 @@ impl LearningRateScheduler for LinearWarmupScheduler {
             return base_lr;
         }
         let warmed = exact_sum::warmed(base_lr, step as u64, self.warmup_steps as u64);
-        warmed.unwrap_or_else(|| base_lr * (step as f64 / self.warmup_steps as f64))
+        warmed.unwrap_or(base_lr * (step as f64 / self.warmup_steps as f64))
     }
 
     fn hyperparameters(&self) -> String {
