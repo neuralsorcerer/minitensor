@@ -11,11 +11,14 @@ use crate::{
     error::{MinitensorError, Result},
     ops::{
         map::{FOLD_PAR_BYTES, SIMD_PAR_CHUNK, par_out_chunks_mapped},
-        order::{Entry, bool_key, float_key32, float_key64, int_key32, int_key64},
+        order::{Entry, bool_key, fits32, float_key32, float_key64, int_key32, int_key64},
     },
     tensor::{DataType, Tensor},
 };
 use std::{mem::MaybeUninit, ops::Range};
+
+/// Elements of whole runs to a task that selects among them, or a little fewer.
+pub(super) const SELECTION_TASK: usize = 1 << 13;
 
 /// How many keys are read at a time.
 const BLOCK: usize = 256;
@@ -95,7 +98,7 @@ impl<'a> Keys<'a> {
     /// Whether an [`Entry`] of a slice of `len` elements fits a `u64`, its
     /// key and its place 32 bits each; a `u128` takes any.
     pub(super) fn fit_u64(self, len: usize) -> bool {
-        self.is_narrow() && u32::try_from(len).is_ok()
+        self.is_narrow() && fits32(len)
     }
 
     /// The key of every NaN, which no number has, where an element can be one.

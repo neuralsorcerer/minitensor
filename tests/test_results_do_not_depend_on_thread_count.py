@@ -9,8 +9,7 @@
 `par_out_chunks` states the rule the parallel kernels are built to: "Every
 output chunk is computed independently of the others, so the partition cannot
 affect the result... and unsafe to use where the partition decides how values
-are *grouped* into an accumulation (see `reduce_along_dim0`, which fixes its
-row bands to constants for exactly that reason)."
+are *grouped* into an accumulation."
 
 That is a real promise and an easy one to lose. Floating-point addition is not
 associative, so any reduction that splits its input by `current_num_threads()`
@@ -34,9 +33,9 @@ thread counts means the partitioning was controlled rather than the arithmetic
 being too benign to notice.
 
 This passes today, and is meant to. Every split that currently follows the
-thread count is one that cannot change an answer -- `reduce_along_dim0` bands
-*columns* by thread count, and each output still accumulates its rows in index
-order, which its comment says in as many words. The value here is that the
+thread count is one that cannot change an answer -- a slab is cut by *columns*
+that way, and each output still takes its rows in index order -- and a sum's
+answer is the exact one rounded, however it is cut. The value here is that the
 property is now checked rather than only argued, so a later change to those
 bands has something to fail.
 """

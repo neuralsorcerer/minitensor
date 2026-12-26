@@ -12,6 +12,7 @@ use crate::tensor::{comparison_pair_from_py, operands_from_py};
 use engine::Device;
 use engine::TensorIndex;
 use engine::ops::arithmetic::{mul, sub};
+use engine::ops::reduction::Dispersion;
 use engine::ops::shape_ops::concatenate as tensor_concatenate;
 use engine::tensor::shape::Shape;
 use pyo3::Bound;
@@ -472,87 +473,54 @@ fn nanmean(
     tensor.nanmean(axis, keepdims)
 }
 
-/// The variance with `ddof` degrees of freedom taken from the count.
-///
-/// The engine computes two of these itself -- `ddof` 0 and 1 are its biased
-/// and unbiased variances -- and any other is the population variance
-/// rescaled by `n / (n - ddof)`, so a `ddof` past 1 is no reason to refuse.
-/// A divisor of zero or less is treated as zero, so the answer is the
-/// infinity (or NaN, for a variance of zero) that dividing by it gives.
-fn variance_with_ddof(
-    tensor: &engine::Tensor,
-    axis: Option<isize>,
-    keepdims: bool,
-    ddof: usize,
-) -> PyResult<engine::Tensor> {
-    let dims = axis.map(|axis| vec![axis]);
-    if ddof <= 1 {
-        return tensor
-            .var(dims, keepdims, ddof == 1)
-            .map_err(_convert_error);
-    }
-    let count = match axis {
-        Some(axis) => {
-            let axis = engine::ops::normalize_dim(axis, tensor.ndim()).map_err(_convert_error)?;
-            tensor.shape().dims()[axis]
-        }
-        None => tensor.numel(),
-    };
-    let population = tensor.var(dims, keepdims, false).map_err(_convert_error)?;
-    let factor = count as f64 / count.saturating_sub(ddof) as f64;
-    let scale = engine::nn::init::init_constant(
-        Shape::new(vec![]),
-        factor,
-        population.dtype(),
-        population.device(),
-        false,
-    )
-    .map_err(_convert_error)?;
-    mul(&population, &scale).map_err(_convert_error)
+/// The dispersion of `tensor`, `kind` with `ddof` taken from the count, over
+/// the axes `axis` names or over every one. Any number may be taken: over
+/// nothing the squares of values that vary are infinite, and of equal ones NaN.
+fn dispersion(
+    tensor: &Bound<PyAny>,
+    axis: Option<&Bound<PyAny>>,
+    keepdims: Option<bool>,
+    ddof: Option<crate::Size>,
+    kind: fn(usize) -> Dispersion,
+) -> PyResult<PyTensor> {
+    let tensor = PyTensor::from_python_value(tensor)?;
+    let axes = normalize_optional_axes(axis)?;
+    kind(ddof.map_or(0, crate::Size::get))
+        .over(tensor.tensor(), axes, keepdims.unwrap_or(false))
+        .map(PyTensor::from_tensor)
+        .map_err(_convert_error)
 }
 
-/// Compute standard deviation along axis
+/// Compute the standard deviation along axis, or over several axes.
+///
+/// It is the root of `var`, rounded once; `ddof` is taken from the count as
+/// `var` takes it, and is 0 unless given.
 #[pyfunction]
 #[pyo3(signature = (tensor, axis=None, keepdims=None, ddof=None))]
 fn tensor_std(
     tensor: &Bound<PyAny>,
-    axis: Option<isize>,
+    axis: Option<&Bound<PyAny>>,
     keepdims: Option<bool>,
     ddof: Option<crate::Size>,
 ) -> PyResult<PyTensor> {
-    let ddof = ddof.map(crate::Size::get).unwrap_or(0);
-    let keepdims = keepdims.unwrap_or(false);
-    let tensor = PyTensor::from_python_value(tensor)?;
-    let result = if ddof <= 1 {
-        tensor
-            .tensor()
-            .std(axis.map(|axis| vec![axis]), keepdims, ddof == 1)
-            .map_err(_convert_error)?
-    } else {
-        variance_with_ddof(tensor.tensor(), axis, keepdims, ddof)?
-            .sqrt()
-            .map_err(_convert_error)?
-    };
-    Ok(PyTensor::from_tensor(result))
+    dispersion(tensor, axis, keepdims, ddof, Dispersion::standard_deviation)
 }
 
-/// Compute variance along axis
+/// Compute the variance along axis, or over several axes.
+///
+/// The sum of the squared deviations is divided by the count less `ddof`,
+/// which is 0 unless given: 0 gives the variance of a whole population, and 1
+/// the unbiased estimate from a sample. Where `ddof` leaves nothing to divide
+/// by, the variance is infinite, and NaN where every value is the same.
 #[pyfunction]
 #[pyo3(signature = (tensor, axis=None, keepdims=None, ddof=None))]
 fn var(
     tensor: &Bound<PyAny>,
-    axis: Option<isize>,
+    axis: Option<&Bound<PyAny>>,
     keepdims: Option<bool>,
     ddof: Option<crate::Size>,
 ) -> PyResult<PyTensor> {
-    let ddof = ddof.map(crate::Size::get).unwrap_or(0);
-    let tensor = PyTensor::from_python_value(tensor)?;
-    Ok(PyTensor::from_tensor(variance_with_ddof(
-        tensor.tensor(),
-        axis,
-        keepdims.unwrap_or(false),
-        ddof,
-    )?))
+    dispersion(tensor, axis, keepdims, ddof, Dispersion::variance)
 }
 
 /// Compute product along axis

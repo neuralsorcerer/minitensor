@@ -130,6 +130,12 @@ pub(crate) use self::clip::{Gradients, NormClip};
 mod schedule;
 pub(crate) use self::schedule::{annealed, decayed, polynomial, warmed};
 
+#[path = "exact_integers.rs"]
+mod integers;
+pub(crate) use self::integers::{
+    int32_means, int64_sum, int64_weighted_mean, integer_variance, whole_mean,
+};
+
 #[path = "exact_levels.rs"]
 mod levels;
 
@@ -168,7 +174,7 @@ pub(crate) use self::normalize_slopes::{
 
 #[path = "exact_pool.rs"]
 mod pool;
-pub(crate) use self::pool::{Tallies, sum_of_quotients, sum_over, weighted_quotient};
+pub(crate) use self::pool::{Tallies, over_count, sum_of_quotients, sum_over, weighted_quotient};
 
 #[path = "exact_poisson.rs"]
 mod poisson;
@@ -1133,7 +1139,7 @@ fn carried_with<I: Element>(values: &[I], parallel: bool) -> Carried {
 ///
 /// A NaN, or infinities of both signs, sum to NaN and an infinity of one sign
 /// to that infinity; finite values to the value nearest their exact sum, an
-/// infinity past the largest. A sum that cancels to zero is `+0`.
+/// infinity past the largest. An exact zero is `+0`, of zeros of either sign.
 pub(crate) fn sum_to<I: Element, T: Output>(values: &[I]) -> T {
     Reduction::Sum.of_values(values, true)
 }
@@ -1240,11 +1246,6 @@ pub(crate) fn mean_to<I: Element, T: Output>(values: &[I]) -> T {
     Reduction::Mean.of_values(values, true)
 }
 
-/// [`sum_to`] for float64.
-pub(crate) fn sum_f64(values: &[f64]) -> f64 {
-    sum_to(values)
-}
-
 /// What a reduction makes of its values' total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reduction {
@@ -1253,9 +1254,15 @@ pub(crate) enum Reduction {
 }
 
 impl Reduction {
+    /// The answer for a slice of `values`, an exact zero as [`signed_zero`]
+    /// has it.
+    pub(crate) fn of_slice<I: Element, T: Output>(self, values: &[I], parallel: bool) -> T {
+        signed_zero(self.of_values(values, parallel), values.iter().copied())
+    }
+
     /// The answer for `values`: from their plain float64 sum where its
     /// bound settles it, from their carried total where that does, and from
-    /// their exact sum otherwise.
+    /// their exact sum otherwise. An exact zero is `+0`.
     fn of_values<I: Element, T: Output>(self, values: &[I], parallel: bool) -> T {
         if T::PLAIN {
             let (sum, bound) = plain_with(values, parallel);
@@ -1316,6 +1323,25 @@ impl Reduction {
     }
 }
 
+/// `value`, the sum or the mean of `values`, with an exact zero as adding them
+/// one to another leaves it: `-0` where every one of them is, and `+0` where
+/// they cancel or there are none.
+#[inline]
+pub(crate) fn signed_zero<I: Element, T: Output>(
+    value: T,
+    mut values: impl Iterator<Item = I>,
+) -> T {
+    let negative_zero = |v: I| v.wide() == 0.0 && v.wide().is_sign_negative();
+    // The first is hardly ever one, of values that cancel least of all.
+    if value == T::narrow(0.0)
+        && values.next().is_some_and(negative_zero)
+        && values.all(negative_zero)
+    {
+        return T::narrow(-0.0);
+    }
+    value
+}
+
 /// Columns a task takes of a strided axis: rows of up to this many are read
 /// whole, one stream through memory, and a band's sums, errors and
 /// magnitudes stay in the first-level cache.
@@ -1327,10 +1353,10 @@ const COLUMNS: usize = 1024;
 const SPREAD: usize = 64;
 
 /// The sum or mean of `input`, laid out `[outer, len, inner]`, along its
-/// middle axis into `out` (`outer * inner`), each the float64 nearest the
-/// exact one.
+/// middle axis into `out` (`outer * inner`), each the value nearest the exact
+/// one, and an exact zero as [`signed_zero`] has it.
 ///
-/// A run along the axis that is contiguous is carried as [`sum_f64`] carries
+/// A run along the axis that is contiguous is carried as [`sum_to`] carries
 /// one. Strided, the values of a band of columns are added row by row into a
 /// sum, an error and a magnitude per column, a loop of independent columns;
 /// a long axis with few outputs is cut into parts merged afterwards, as
@@ -1360,13 +1386,13 @@ pub(crate) fn reduce_axis_exactly<I: Element, T: Output>(
         if out.len() < 4 {
             for (index, slot) in out.iter_mut().enumerate() {
                 let run = &input[index * len..(index + 1) * len];
-                *slot = reduction.of_values(run, true);
+                *slot = reduction.of_slice(run, true);
             }
             return;
         }
         let row = |index: usize| {
             let run = &input[index * len..(index + 1) * len];
-            reduction.of_values(run, false)
+            reduction.of_slice(run, false)
         };
         let per_task = (BLOCK / len).max(1);
         if parallel {
@@ -1393,21 +1419,20 @@ pub(crate) fn reduce_axis_exactly<I: Element, T: Output>(
     let output = |index: usize| {
         let (o, column) = (index / inner, index % inner);
         let (band, offset) = (column / COLUMNS, column % COLUMNS);
-        let gathered = || -> Vec<I> {
-            (0..len)
-                .map(|row| input[o * slab + row * inner + column])
-                .collect()
-        };
+        let values = (0..len).map(|row| input[o * slab + row * inner + column]);
+        let gathered = || values.clone().collect::<Vec<I>>();
         let total = merged[o * bands + band][offset];
-        if T::PLAIN {
+        let value = if T::PLAIN {
             let bound = plain_column_bound(total.slack, inner, band, parts, rows_per_part);
-            return reduction
+            reduction
                 .settled_plain(total.sum, bound, len)
-                .unwrap_or_else(|| reduction.of_values(&gathered(), false));
-        }
-        reduction
-            .settled(total, len)
-            .unwrap_or_else(|| reduction.exactly(&gathered()))
+                .unwrap_or_else(|| reduction.of_values(&gathered(), false))
+        } else {
+            reduction
+                .settled(total, len)
+                .unwrap_or_else(|| reduction.exactly(&gathered()))
+        };
+        signed_zero(value, values)
     };
     if parallel {
         crate::ops::map::par_out_chunks(out, crate::ops::map::PAR_CHUNK, &|first, chunk| {
@@ -2838,48 +2863,6 @@ pub(crate) fn weighted_deviations<T: Element + Output>(
     }
 }
 
-/// The value nearest `Σ values[i] · weights[i] / Σ weights[i]` for int64
-/// operands: each product exact in 128 bits, the totals in 128 bits while
-/// they fit and in whole limbs past that, and their quotient rounded once.
-pub(crate) fn weighted_mean_i64<T: Output>(values: &[i64], weights: &[i64]) -> T {
-    let total = |magnitude: i128| {
-        let mut total = Total::empty(0, 5);
-        let limbs = if magnitude < 0 {
-            &mut total.negative
-        } else {
-            &mut total.positive
-        };
-        add_shifted(limbs, magnitude.unsigned_abs(), 0);
-        total
-    };
-    // Below 2^63 a weight, and so below 2^127 for any count of them.
-    let denominator = weights.iter().map(|&w| i128::from(w)).sum::<i128>();
-    let products = values
-        .iter()
-        .zip(weights)
-        .map(|(&v, &w)| i128::from(v) * i128::from(w));
-    let numerator = products
-        .clone()
-        .try_fold(0i128, |sum, product| sum.checked_add(product))
-        .map_or_else(
-            || {
-                // Past 2^127: each product, below 2^126, into limbs.
-                let mut sum = Total::empty(0, 5);
-                for product in products {
-                    let limbs = if product < 0 {
-                        &mut sum.negative
-                    } else {
-                        &mut sum.positive
-                    };
-                    add_shifted(limbs, product.unsigned_abs(), 0);
-                }
-                sum
-            },
-            total,
-        );
-    numerator.quotient(total(denominator))
-}
-
 /// The value nearest `N / D` for the totals `numerator` and `denominator`
 /// carry, when the bound says which it is.
 ///
@@ -3390,6 +3373,7 @@ pub(crate) fn norm_f32(values: &[f32]) -> f32 {
     plain_root_f32(sum, plain_depth(len)).unwrap_or_else(|| {
         root_of(
             f32::carried_dot(values, values),
+            len,
             values.iter().map(|&value| f64::from(value)),
         )
     })
@@ -3565,10 +3549,10 @@ impl Squares for f64 {
     fn settled(
         merged: &Vec<Carried>,
         j: usize,
-        _len: usize,
+        len: usize,
         column: impl Iterator<Item = f64> + Clone,
     ) -> f64 {
-        root_of(merged[j], column)
+        root_of(merged[j], len, column)
     }
 }
 
@@ -3602,20 +3586,24 @@ fn add_column_squares_fma(lanes: &mut Columns, row: &[f64]) {
 
 /// The float64 nearest `sqrt(Σ values[i]²)`; see [`root_of`].
 pub(crate) fn norm_f64(values: &[f64]) -> f64 {
-    root_of(f64::carried_dot(values, values), values.iter().copied())
+    let carried = f64::carried_dot(values, values);
+    root_of(carried, values.len(), values.iter().copied())
 }
 
-/// The value nearest the root of the sum of the squares of `values` that
-/// `carried` carries.
+/// The value nearest the root of the sum of the squares of `values`, as many
+/// as `count`, that `carried` carries.
 ///
 /// With the allowance [`settled_dot`] makes for squares whose errors may have
 /// been rounded to subnormals, and without it where no square is that small;
 /// the exact sum of squares is rooted in whole numbers where neither settles
 /// it. A NaN gives NaN, and an infinity otherwise infinity.
-fn root_of<T: Output>(carried: Carried, values: impl Iterator<Item = f64> + Clone) -> T {
-    let count = values.clone().count() as f64;
+fn root_of<T: Output>(
+    carried: Carried,
+    count: usize,
+    values: impl Iterator<Item = f64> + Clone,
+) -> T {
     let allowing = Carried {
-        slack: carried.slack + count * f64::from_bits(1),
+        slack: carried.slack + count as f64 * f64::from_bits(1),
         ..carried
     };
     root_settled(allowing)
@@ -3707,8 +3695,8 @@ fn exact_root<T: Output>(values: impl Iterator<Item = f64> + Clone) -> T {
 
 /// The value nearest the variance of `values` over `count - ddof`, or with
 /// `root` the value nearest its square root: the exact
-/// `(N Σx² - (Σx)²) / (N (N - ddof))`, NaN for no more values than `ddof`
-/// and for any value that is not finite.
+/// `(N Σx² - (Σx)²) / (N (N - ddof))`, NaN for any value that is not finite;
+/// [`over_nothing`] for no more values than `ddof`.
 ///
 /// A float32 variance is first taken plainly in float64, by
 /// [`plain_variance`]. Otherwise, and where that cannot say, the sum is
@@ -3720,7 +3708,8 @@ fn exact_root<T: Output>(values: impl Iterator<Item = f64> + Clone) -> T {
 pub(crate) fn variance_of<I: Element, T: Output>(values: &[I], ddof: usize, root: bool) -> T {
     let count = values.len();
     if count <= ddof {
-        return T::narrow(f64::NAN);
+        let finite = values.iter().all(|value| value.wide().is_finite());
+        return over_nothing(finite && values.iter().any(|value| value.wide() != values[0].wide()));
     }
     if T::PLAIN
         && let Some(value) = plain_variance(values, ddof, root)
@@ -3746,6 +3735,13 @@ pub(crate) fn variance_of<I: Element, T: Output>(values: &[I], ddof: usize, root
     settled
         .flatten()
         .unwrap_or_else(|| unsettled_variance(values, ddof, root))
+}
+
+/// The variance, or its root, of no more values than are taken from their
+/// count, which leaves it nothing to divide by: an infinity where they
+/// `vary`, and otherwise nothing over nothing, NaN.
+fn over_nothing<T: Output>(vary: bool) -> T {
+    T::narrow(if vary { f64::INFINITY } else { f64::NAN })
 }
 
 /// The variance, or its root, of more than `ddof` values whose bounds did
@@ -3827,29 +3823,39 @@ fn centred_lane<T: Output, const FMA: bool>(
         error,
         slack: squares.slack + sliver_bound + error.abs() * 2f64.powi(-52) + allowance,
     };
-    let (value, settled) = if root {
-        // The quotient carried, for its root: `q = s / k`, its exact
-        // remainder, and the tail with the error added in, as `divided`
-        // forms it.
-        let quotient = centred.sum / divisor;
-        let product = quotient * divisor;
-        let rounding = if FMA {
-            quotient.mul_add(divisor, -product)
-        } else {
-            product_error(quotient, divisor, product)
-        };
-        let rest = (centred.sum - product) - rounding;
-        let tail = (rest + centred.error) / divisor;
-        root_lane::<T, FMA>(Carried {
-            sum: quotient,
-            error: tail,
-            slack: centred.slack / divisor * (1.0 + 2f64.powi(-50)) + tail.abs() * 2f64.powi(-50),
-        })
-    } else {
-        centred.divided_lane::<T, FMA>(divisor)
-    };
+    let (value, settled) = quotient_lane::<T, FMA>(centred, divisor, root);
     // A sum, or a centre, past the largest float64 leaves no sliver.
     (value, settled & sliver.is_finite())
+}
+
+/// The value nearest `total / divisor`, or with `root` nearest the root of
+/// that, and whether the bounds settle it, without branches: of a total that
+/// is not an exact zero, and carried with a slack.
+#[inline(always)]
+fn quotient_lane<T: Output, const FMA: bool>(
+    total: Carried,
+    divisor: f64,
+    root: bool,
+) -> (T, bool) {
+    if !root {
+        return total.divided_lane::<T, FMA>(divisor);
+    }
+    // The quotient carried, for its root: `q = s / k`, its exact remainder,
+    // and the tail with the error added in, as `divided` forms it.
+    let quotient = total.sum / divisor;
+    let product = quotient * divisor;
+    let rounding = if FMA {
+        quotient.mul_add(divisor, -product)
+    } else {
+        product_error(quotient, divisor, product)
+    };
+    let rest = (total.sum - product) - rounding;
+    let tail = (rest + total.error) / divisor;
+    root_lane::<T, FMA>(Carried {
+        sum: quotient,
+        error: tail,
+        slack: total.slack / divisor * (1.0 + 2f64.powi(-50)) + tail.abs() * 2f64.powi(-50),
+    })
 }
 
 /// A float32 variance, or its root, from plain float64 sums, when their
@@ -4081,10 +4087,13 @@ fn exact_variance<T: Output>(
     let mut numerator = Total::empty(squares_least, limbs);
     numerator.positive[..scaled.len()].copy_from_slice(&scaled);
     numerator.negative[..square.len()].copy_from_slice(&square);
-    let whole = (count as u128) * ((count - ddof) as u128);
-    let mut divisor = Total::empty(0, 3);
-    divisor.positive[0] = whole as u64;
-    divisor.positive[1] = (whole >> 64) as u64;
+    over_whole(numerator, count as u128 * (count - ddof) as u128, root)
+}
+
+/// The value nearest `numerator / divisor`, or with `root` nearest the root
+/// of that.
+fn over_whole<T: Output>(numerator: Total, divisor: u128, root: bool) -> T {
+    let divisor = Total::of_magnitude(vec![divisor as u64, (divisor >> 64) as u64], 0);
     if root {
         numerator.quotient_root(divisor)
     } else {
@@ -4174,22 +4183,20 @@ fn deviation_lanes<I: Element, const FMA: bool>(values: &[I], centre: f64) -> Ca
 /// column's sum, and, from the centre that gives, one for the squares about
 /// it, the parts merged pairwise. For float32 both are plain, settled as
 /// [`plain_variance`] settles them; otherwise carried, settled as
-/// [`variance_of`] settles them. A column neither settles is gathered and
-/// handed to [`variance_of`] -- with `skip_nan`, only its values that are
-/// not NaN, which a NaN among them always sends there.
+/// [`variance_of`] settles them. A column its bounds leave open is gathered,
+/// and taken on from there as [`variance_of`] takes a run. The columns are
+/// longer than `ddof`.
 pub(crate) fn column_variances<I: Element, T: Output>(
     values: &[I],
-    outer: usize,
-    len: usize,
-    inner: usize,
+    [outer, len, inner]: [usize; 3],
     ddof: usize,
     root: bool,
-    skip_nan: bool,
 ) -> Vec<T> {
     debug_assert_eq!(values.len(), outer * len * inner);
+    debug_assert!(len > ddof, "columns of {len} values less {ddof}");
     let outputs = outer * inner;
-    if len <= ddof || outputs == 0 {
-        return vec![T::narrow(f64::NAN); outputs];
+    if outputs == 0 {
+        return Vec::new();
     }
     let slab = len * inner;
     let bands = inner.div_ceil(COLUMNS);
@@ -4207,7 +4214,7 @@ pub(crate) fn column_variances<I: Element, T: Output>(
     let depth = (rows_per_part + parts.ilog2() as usize + 20) as f64;
     // The columns from output `start` on that their bounds left open,
     // gathered a group at a time, row by row, into one buffer, column `k` of
-    // a group at `k * len`, and handed to `variance_of`.
+    // a group at `k * len`.
     let reopen = |start: usize, slots: &mut [T], open: Vec<usize>| {
         let width = BAND.min(((1 << 20) / len).max(1));
         let mut gathered: Vec<I> = Vec::new();
@@ -4218,22 +4225,17 @@ pub(crate) fn column_variances<I: Element, T: Output>(
                 .collect();
             gathered.clear();
             gathered.resize(group.len() * len, values[firsts[0]]);
-            let mut lengths = vec![0; group.len()];
             for row in 0..len {
                 for (column, &first) in firsts.iter().enumerate() {
-                    let value = values[first + row * inner];
-                    if !(skip_nan && value.wide().is_nan()) {
-                        gathered[column * len + lengths[column]] = value;
-                        lengths[column] += 1;
-                    }
+                    gathered[column * len + row] = values[first + row * inner];
                 }
             }
-            for (column, &offset) in group.iter().enumerate() {
-                let kept = &gathered[column * len..][..lengths[column]];
-                slots[offset] = if T::PLAIN || skip_nan {
-                    variance_of(kept, ddof, root)
+            for (column, &offset) in gathered.chunks_exact(len).zip(group) {
+                // Its plain passes leave a float32 column the carried ones.
+                slots[offset] = if T::PLAIN {
+                    variance_of(column, ddof, root)
                 } else {
-                    unsettled_variance(kept, ddof, root)
+                    unsettled_variance(column, ddof, root)
                 };
             }
         }
@@ -7711,31 +7713,6 @@ fn add_column_products_fma(lanes: &mut Columns, rows: &[(f64, &[f64])]) {
     add_column_products(lanes, rows)
 }
 
-/// The float64 nearest the mean of `values`, from their exact sum in 128
-/// bits divided once; NaN for no values.
-///
-/// Summed in float64 an int64 past 2^53 was rounded before it was added, and
-/// the rounded sum rounded again when divided.
-pub(crate) fn mean_i64(values: &[i64]) -> f64 {
-    if values.is_empty() {
-        return f64::NAN;
-    }
-    // Fewer than 2^63 values of at most 2^63 each: below 2^126.
-    let total: i128 = values.iter().map(|&value| i128::from(value)).sum();
-    if total == 0 {
-        return 0.0;
-    }
-    let magnitude = total.unsigned_abs();
-    // Moved up to bit 126 the dividend leaves a quotient of at least 63 bits,
-    // with whether the division was exact marked far below where it rounds.
-    let shift = magnitude.leading_zeros() - 1;
-    let dividend = magnitude << shift;
-    let divisor = values.len() as u128;
-    let quotient = dividend / divisor;
-    let inexact = quotient * divisor != dividend;
-    rounded(total < 0, quotient | u128::from(inexact), -(shift as i32))
-}
-
 /// The exact sum of finite floats, in base-2^64 limbs from `2^-1074` up,
 /// the positive and the negative values apart.
 #[derive(Clone)]
@@ -8326,6 +8303,11 @@ mod tests {
             <f32 as Output>::settle(-0.0, 0.0, 0.0).map(f32::to_bits),
             Some(negative_zero)
         );
+    }
+
+    /// [`sum_to`] for float64.
+    fn sum_f64(values: &[f64]) -> f64 {
+        sum_to(values)
     }
 
     #[test]
@@ -9682,10 +9664,9 @@ mod tests {
                         .collect()
                 };
                 for (ddof, root) in [(0, false), (1, false), (0, true), (1, true)] {
-                    let wide: Vec<f64> =
-                        column_variances(&values, outer, len, inner, ddof, root, false);
-                    let thin: Vec<f32> =
-                        column_variances(&narrow, outer, len, inner, ddof, root, false);
+                    let shape = [outer, len, inner];
+                    let wide: Vec<f64> = column_variances(&values, shape, ddof, root);
+                    let thin: Vec<f32> = column_variances(&narrow, shape, ddof, root);
                     for slab in 0..outer {
                         for index in 0..inner {
                             let alone = column(slab, index);
@@ -9707,12 +9688,58 @@ mod tests {
                 }
             }
         }
-        // Too few values for the correction, and no values at all.
-        let none: Vec<f64> = column_variances(&[1.0, 2.0], 1, 1, 2, 1, false, false);
-        assert!(none.iter().all(|value| value.is_nan()));
-        let empty: Vec<f64> = column_variances::<f64, f64>(&[], 2, 0, 3, 0, true, false);
-        assert_eq!(empty.len(), 6);
-        assert!(empty.iter().all(|value| value.is_nan()));
+        assert!(column_variances::<f64, f64>(&[], [2, 3, 0], 0, true).is_empty());
+    }
+
+    /// With no degrees of freedom left a variance divides by zero.
+    #[test]
+    fn a_variance_over_nothing_is_infinite_where_the_values_vary() {
+        let nan = f64::NAN;
+        for (values, ddof, want) in [
+            (&[1.0, 2.0][..], 2, f64::INFINITY),
+            (&[1.0, 2.0], 5, f64::INFINITY),
+            (&[5e-324, 0.0], 2, f64::INFINITY),
+            (&[3.0, 3.0], 2, nan),
+            (&[3.0], 1, nan),
+            (&[], 0, nan),
+            (&[], 2, nan),
+            (&[1.0, nan, 2.0], 3, nan),
+            (&[1.0, f64::INFINITY], 2, nan),
+        ] {
+            for root in [false, true] {
+                let got: f64 = variance_of(values, ddof, root);
+                assert!(
+                    got == want || (got.is_nan() && want.is_nan()),
+                    "{values:?} less {ddof}: {got}"
+                );
+            }
+        }
+        let got: f32 = variance_of(&[1.0f32, 2.0], 2, true);
+        assert_eq!(got, f32::INFINITY);
+    }
+
+    /// An exact zero is what adding the values one to another leaves.
+    #[test]
+    fn a_zero_total_is_negative_only_of_negative_zeros() {
+        let negative = |value: f64| value == 0.0 && value.is_sign_negative();
+        for reduction in [Reduction::Sum, Reduction::Mean] {
+            let of = |values: &[f64]| -> f64 { reduction.of_slice(values, false) };
+            assert!(negative(of(&[-0.0; 5])) && negative(of(&[-0.0])));
+            for values in [&[-0.0, 0.0][..], &[0.0, -0.0], &[-0.0, 1.5, -1.5], &[0.0]] {
+                assert_eq!(of(values).to_bits(), 0, "{reduction:?} of {values:?}");
+            }
+            // Rows and columns, and an output of every kind in each.
+            let rows = [[-0.0, -0.0, 2.5], [-0.0, 0.0, -2.5], [-0.0, -0.0, 0.0]];
+            let mut out = [1.0f64; 3];
+            reduce_axis_exactly(rows.as_flattened(), &mut out, 3, 3, reduction);
+            assert!(negative(out[0]) && out[1].to_bits() == 0 && out[2].to_bits() == 0);
+            let turned: Vec<f32> = (0..9).map(|at| rows[at % 3][at / 3] as f32).collect();
+            let mut out = [1.0f32; 3];
+            reduce_axis_exactly(&turned, &mut out, 3, 1, reduction);
+            assert!(negative(out[0].into()) && out[1].to_bits() == 0 && out[2].to_bits() == 0);
+        }
+        let none: f64 = Reduction::Sum.of_slice::<f64, f64>(&[], false);
+        assert_eq!(none.to_bits(), 0);
     }
 
     #[test]

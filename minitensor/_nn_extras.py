@@ -1037,7 +1037,9 @@ def embedding_bag(
 
     if mode == "sum":
         if len(weighted) == 1:
-            return _F.scatter_add(target, 0, scattered, rows)
+            # The zeros take no part, so a bag's sum has the sign its own rows
+            # give it; an empty bag is never written to, and keeps the zero.
+            return _F.scatter_reduce(target, 0, scattered, rows, "sum", False)
         return _F.scatter_add(
             target, 0, _F.cat([scattered, scattered], 0), _F.cat(weighted, 0)
         )

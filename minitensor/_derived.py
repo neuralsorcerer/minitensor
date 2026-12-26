@@ -1037,7 +1037,8 @@ def percentile(
 
     `quantile` in the units people quote: among `n` elements in order it is at
     the position `q * (n - 1) / 100`, rounded once, so that a whole percent is
-    where it says. Its hundredth, a probability, may lie beside that.
+    where it says. The 29th percentile of 101 values is the 30th of them, where
+    0.29 of the way through lies just below it.
     """
 
     return _F._percentile(

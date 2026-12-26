@@ -1261,11 +1261,12 @@ pub(crate) fn standardized_slice<T: Output>(
 /// into `out`: each the value of `T` nearest its exact one, as
 /// [`standardized_slice`] finds a standardized value, `g` the weight.
 ///
-/// Values that are not all finite, or no more of them than `ddof`, have a
-/// variance of NaN and NaN gradients, as does a NaN `g`. Values all alike
-/// have no spread to move, and each gradient is `g · 0`, the corner's zero
-/// slope for a standard deviation. An infinite `g` gives an infinity of each
-/// deviation's sign, and NaN where the deviation is exactly zero.
+/// Values that are not all finite have a variance of NaN and NaN gradients, as
+/// does a NaN `g`. Values all alike have no spread to move, and each gradient
+/// is `g · 0`, the corner's zero slope for a standard deviation. An infinite
+/// `g` gives an infinity of each deviation's sign, and NaN where the deviation
+/// is exactly zero; so does any `g` over no more values than `ddof`, where a
+/// zero over nothing is NaN.
 pub(crate) fn spread_slopes<T: Output>(
     values: &[f64],
     g: f64,
@@ -1273,20 +1274,31 @@ pub(crate) fn spread_slopes<T: Output>(
     out: &mut [T],
 ) {
     let spread = (ddof, root);
-    if values.len() <= ddof || g.is_nan() || !values.iter().all(|value| value.is_finite()) {
+    let over_nothing = values.len() <= ddof;
+    let alike = values.iter().all(|&value| value == values[0]);
+    if g.is_nan()
+        || (over_nothing && (alike || g == 0.0))
+        || !values.iter().all(|value| value.is_finite())
+    {
         out.fill(T::narrow(f64::NAN));
         return;
     }
-    if values.iter().all(|&value| value == values[0]) {
+    if alike {
         out.fill(T::narrow(g * 0.0));
         return;
     }
-    if g.is_infinite() {
-        let exactly = Exactly::spread(values, spread);
+    if g.is_infinite() || over_nothing {
+        // Only which side of the mean a value lies on counts, whatever the
+        // squares are over.
+        let exactly = Exactly::spread(values, (0, false));
         for (slot, &x) in out.iter_mut().zip(values) {
             let (square, negative) = exactly.numerator(x);
-            let sign = if negative { -1.0 } else { 1.0 };
-            *slot = T::narrow(if square.is_zero() { f64::NAN } else { sign * g });
+            let side = if negative { -g } else { g };
+            *slot = T::narrow(if square.is_zero() {
+                f64::NAN
+            } else {
+                side / 0.0
+            });
         }
         return;
     }

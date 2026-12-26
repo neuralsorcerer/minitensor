@@ -12,12 +12,16 @@ int64 sum to float32 before dividing, a second rounding. The mean of `2^24 + 1`
 threes came out 3.0000002. A float32 mean summed in float32, a rounding per
 addition against a growing total, which put offset data tens of ulps out and
 the mean of a constant off the constant. It is now summed in float64 and the
-quotient rounded once: the float32 nearest the exact mean.
+quotient rounded once: the float32 nearest the exact mean. An int64 one is the
+float64 nearest the exact mean of its slice, over any axes.
 """
 
 from __future__ import annotations
 
+from fractions import Fraction
+
 import numpy as np
+import pytest
 
 import minitensor as mt
 
@@ -124,3 +128,46 @@ def test_every_layout_and_its_gradient():
             np.testing.assert_array_equal(
                 tensor.grad.numpy(), np.full(values.shape, np.float32(1 / count))
             )
+
+
+@pytest.mark.parametrize("dims", [0, 1, -1, (0, 2), (1, 2), (0, 1), (0, 1, 2), None])
+def test_an_int64_mean_over_any_axes_divides_its_exact_sums(dims):
+    """Taken in float64 a value past 2^53 rounds before it is added, and the
+    sum of those again before it is divided."""
+    rng = np.random.default_rng(60)
+    for top in (2**10, 2**53, 2**55, 2**63 - 1):
+        values = rng.integers(-top, top, (4, 5, 6), dtype=np.int64)
+        axes = range(3) if dims is None else np.atleast_1d(dims) % 3
+        kept = [axis for axis in range(3) if axis not in axes]
+        rows = np.transpose(values, [*kept, *axes])
+        rows = rows.reshape([values.shape[axis] for axis in kept] + [-1])
+        want = [
+            float(Fraction(sum(run), len(run)))
+            for run in rows.reshape(-1, rows.shape[-1]).tolist()
+        ]
+        tensor = mt.Tensor(values, dtype="int64")
+        for got in (tensor.mean(dims), tensor.nanmean(dims), mt.average(tensor, dims)):
+            assert got.dtype == "float64"
+            assert got.numpy().ravel().tolist() == want
+        assert tensor.mean(dims, keepdim=True).numpy().ravel().tolist() == want
+        assert tensor.mean(dims, keepdim=True).ndim() == 3
+
+
+def test_an_int32_mean_whose_sum_passes_2_to_the_53():
+    # Just below the point halfway between `2^31 - 128` and `2^31`, by less
+    # than the float64s there are apart.
+    values = np.full(2**23 + 1, 2**31 - 64, np.int32)
+    values[0] -= 1
+    tensor = mt.Tensor(values, dtype="int32")
+    assert tensor.mean().item() == 2.0**31 - 128
+    pair = mt.Tensor(np.stack([values, values + 1]), dtype="int32")
+    assert pair.mean(1).tolist() == [2.0**31 - 128, 2.0**31]
+
+
+@pytest.mark.parametrize("dtype, given", [("int32", "float32"), ("int64", "float64")])
+def test_a_mean_of_no_whole_numbers(dtype, given):
+    empty = mt.Tensor(np.zeros((3, 0), dtype), dtype=dtype)
+    over = empty.mean(1)
+    assert over.dtype == given and np.isnan(over.numpy()).all()
+    assert empty.mean(0).shape == (0,)
+    assert np.isnan(empty.mean().item())

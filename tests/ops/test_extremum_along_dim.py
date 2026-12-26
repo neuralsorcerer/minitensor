@@ -4,45 +4,26 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The value-only extremum along a dimension folds in lanes, and NaN survives it.
+"""The extremum along a dimension folds in lanes, and NaN survives it.
 
-`float_extremum_all!` already split the whole-tensor `max`/`min` across several
-independent accumulators, because a single one makes the compare-and-select a
-serial dependency chain that cannot vectorize. The along-a-dimension fold never
-got the same treatment: it walked its column one element at a time, testing each
-for NaN and breaking out of the loop on one -- a data-dependent branch. So on a
-4096x1024 f32 tensor:
-
-    max along the last axis    2.86 ms      sum along the same axis   0.21 ms
-
-for the same single pass. The wide-axis fold had it too, from the same closure:
-`max` along dimension 0 cost 3.60 ms against `sum`'s 0.41 ms. On this machine,
-after giving both the lane treatment:
-
-                                    before     after     sum, for scale
-    max along the last axis        2.863 ms   0.377 ms   0.244 ms
-    max along dimension 0          3.596 ms   0.727 ms   0.414 ms
-    max, middle axis of a 3-D      1.539 ms   0.742 ms
-
-`norm(inf, dim)` is exactly this reduction: 3.52 ms to 0.67 ms along the last
-axis, a 5.3x gain.
-
-The lane split is what these tests are really about. NaN is now tracked as a
-separate flag so the value loop can stay a bare comparison -- `v > best` is
-false for a NaN, so a NaN never displaces a real value and the flag decides the
-result at the end -- and a fold that gets that wrong loses NaN propagation
-entirely. So the lengths below straddle the lane counts (8 for f32, 4 for f64)
+A single running extremum makes the compare-and-select a serial dependency
+chain that cannot vectorize, and testing each element for NaN is a branch on
+the data. So the fold keeps several independent extrema and a flag for NaN
+beside each: `v > best` is false for a NaN, so a NaN never displaces a real
+value, and the flags decide the result at the end. A fold that gets that wrong
+loses NaN propagation entirely. So the lengths below straddle the lane counts
 and the special values are placed in a full block *and* in the ragged tail,
 which a separate remainder loop handles.
 
 Three layouts reach three different kernels, and the shapes below cover all of
-them: a contiguous column (`inner == 1`), a wide axis split into row bands and
-merged, and a wide axis with several slabs to hand out. The merge is the one
-place a NaN can be dropped after being found correctly, so a NaN has to land in
-every band position, not just the first.
+them: a contiguous run, a slab whose rows are cut into tiles and their extrema
+joined, and several slabs to hand out. The join is the one place a NaN can be
+dropped after being found correctly, so a NaN has to land in every tile, not
+just the first.
 
-Reached from Python through `norm(+/-inf, dim)`, which is `max|x|` and `min|x|`
-along the dim, and through `logsumexp`, which takes the column max for stability.
+Reached from Python through `max` and `min` along a dim, through
+`norm(+/-inf, dim)`, which is `max|x|` and `min|x|` along it, and through
+`logsumexp`, which takes the column max for stability.
 """
 
 from __future__ import annotations
@@ -54,7 +35,7 @@ import minitensor as mt
 
 DTYPES = ["float32", "float64"]
 
-# Straddles both lane counts and their remainders: 8 for f32, 4 for f64.
+# Straddles both lane counts and their remainders: 16 for f32, 8 for f64.
 LENGTHS = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 1000]
 
 # Chosen so that between them the dims reach all three kernels: a contiguous

@@ -14,22 +14,19 @@
 //! gathering at the positions gives, and so is their gradient.
 
 use super::{
-    elements_impl::{Elements, Keys},
+    elements_impl::{Elements, Keys, SELECTION_TASK},
     runs_impl::Runs,
 };
 use crate::{
     error::{MinitensorError, Result},
-    ops::{map::par_out_chunks, order::Entry, shape_ops::gather, util::normalize_dim},
-    tensor::{DataType, Shape, Tensor, TensorData},
+    ops::{order::Entry, shape_ops::gather, util::normalize_dim},
+    tensor::{Shape, Tensor},
 };
-use std::{collections::BinaryHeap, sync::Arc};
+use std::collections::BinaryHeap;
 
 /// The most bytes of entries a scan keeps: what the second level of cache of
 /// most machines holds.
 const HEAP: usize = 256 << 10;
-
-/// Elements a task takes at least.
-const TASK: usize = 1 << 13;
 
 /// The `k` largest elements of each slice of `tensor` along `dim`, the last
 /// axis for `None`, or its `k` smallest, and their positions in the slice.
@@ -79,13 +76,8 @@ pub fn topk(
             selection.places::<u128>(&mut places);
         }
     }
-    let places = Tensor::new(
-        Arc::new(TensorData::from_vec_i64(places, tensor.device())),
-        Shape::new(vec![runs.count, k]),
-        DataType::Int64,
-        tensor.device(),
-        false,
-    );
+    let rows = Shape::new(vec![runs.count, k]);
+    let places = Tensor::from_vec(places, rows, tensor.device());
     let mut dims = tensor.shape().dims().to_vec();
     dims[axis] = k;
     let indices = Runs::over(&Shape::new(dims), &[axis]).restored(&places)?;
@@ -111,19 +103,18 @@ impl Selection<'_> {
     fn places<E: Entry>(&self, out: &mut [i64]) {
         let Self { runs, k, .. } = *self;
         let scans = k * size_of::<E>() <= HEAP && k * 8 <= runs.len;
-        par_out_chunks(out, runs.per_task(TASK) * k, &|start, block| {
-            let mut entries: Vec<E> = Vec::with_capacity(if scans { k } else { runs.len });
-            for (run, places) in (start / k..).zip(block.chunks_mut(k)) {
-                if scans {
-                    self.scan(run * runs.len, &mut entries);
-                } else {
-                    self.select(run * runs.len, &mut entries);
-                }
-                for (place, entry) in places.iter_mut().zip(&entries) {
-                    *place = entry.position() as i64;
-                }
+        let entries = || Vec::with_capacity(if scans { k } else { runs.len });
+        let write = |run: usize, places: &mut [i64], entries: &mut Vec<E>| {
+            if scans {
+                self.scan(run * runs.len, entries);
+            } else {
+                self.select(run * runs.len, entries);
             }
-        });
+            for (place, entry) in places.iter_mut().zip(entries) {
+                *place = entry.position() as i64;
+            }
+        };
+        runs.share(out, SELECTION_TASK, entries, write);
     }
 
     /// The `k` least entries of the run that begins at `first`, in order,
@@ -167,13 +158,8 @@ impl Selection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Device;
+    use crate::test_support::{tensor_of, vector};
     use std::cmp::Ordering;
-
-    fn tensor(data: TensorData, dtype: DataType, dims: &[usize]) -> Tensor {
-        let shape = Shape::new(dims.to_vec());
-        Tensor::new(Arc::new(data), shape, dtype, Device::cpu(), false)
-    }
 
     /// The positions sorting `values` by `compare` and then by position puts
     /// first, the greatest first where `largest`.
@@ -231,32 +217,11 @@ mod tests {
             .collect();
         let long: Vec<i64> = whole.iter().map(|&v| i64::from(v) << 31 | 1).collect();
         let truth: Vec<bool> = whole.iter().map(|&v| v > 0).collect();
-        let cpu = Device::cpu();
-        let floats = tensor(
-            TensorData::from_vec_f32(narrow, cpu),
-            DataType::Float32,
-            &[700],
-        );
-        let doubles = tensor(
-            TensorData::from_vec_f64(wide.clone(), cpu),
-            DataType::Float64,
-            &[700],
-        );
-        let ints = tensor(
-            TensorData::from_vec_i32(whole.clone(), cpu),
-            DataType::Int32,
-            &[700],
-        );
-        let longs = tensor(
-            TensorData::from_vec_i64(long.clone(), cpu),
-            DataType::Int64,
-            &[700],
-        );
-        let bools = tensor(
-            TensorData::from_vec_bool(truth.clone(), cpu),
-            DataType::Bool,
-            &[700],
-        );
+        let floats = vector(narrow);
+        let doubles = vector(wide.clone());
+        let ints = vector(whole.clone());
+        let longs = vector(long.clone());
+        let bools = vector(truth.clone());
         for k in [1, 3, 87, 88, 300, 699, 700] {
             for largest in [false, true] {
                 let expected = first_of(&wide, k, largest, float_order);
@@ -300,8 +265,7 @@ mod tests {
             let values: Vec<f64> = (0..outer * len * inner)
                 .map(|i| ((i * 37) % 101) as f64)
                 .collect();
-            let data = TensorData::from_vec_f64(values.clone(), Device::cpu());
-            let all = tensor(data, DataType::Float64, &[outer, len, inner]);
+            let all = tensor_of(values.clone(), vec![outer, len, inner], false);
             for (k, sorted) in [(1, true), (5, true), (30, true), (5, false), (30, false)] {
                 let (taken, places) = topk(&all, k, Some(1), true, sorted).unwrap();
                 assert_eq!(taken.shape().dims(), [outer, k, inner]);
@@ -334,9 +298,7 @@ mod tests {
     /// and no slice gives more than it holds.
     #[test]
     fn a_slice_gives_no_more_than_it_holds() {
-        let cpu = Device::cpu();
-        let data = TensorData::from_vec_f64(vec![1.0, 3.0, 2.0, 4.0, -1.0, 5.0], cpu);
-        let all = tensor(data, DataType::Float64, &[2, 3]);
+        let all = tensor_of(vec![1.0, 3.0, 2.0, 4.0, -1.0, 5.0], vec![2, 3], false);
         let (taken, places) = topk(&all, 2, None, true, true).unwrap();
         assert_eq!(taken.data().as_f64_slice().unwrap(), [3.0, 2.0, 5.0, 4.0]);
         assert_eq!(places.data().as_i64_slice().unwrap(), [1, 2, 2, 0]);
@@ -346,11 +308,7 @@ mod tests {
             assert!(topk(&all, k, dim, true, true).is_err(), "{k} {dim:?}");
         }
 
-        let scalar = tensor(
-            TensorData::from_vec_f64(vec![7.0], cpu),
-            DataType::Float64,
-            &[],
-        );
+        let scalar = tensor_of(vec![7.0], vec![], false);
         for dim in [None, Some(0), Some(-1)] {
             for k in [0, 1] {
                 let (taken, places) = topk(&scalar, k, dim, false, true).unwrap();

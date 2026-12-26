@@ -91,7 +91,7 @@ def test_the_row_path_answers_as_the_walk_did(shape, dtype):
 
 
 # Along an axis that is not the last: narrow and wide slabs, one slab and many,
-# tall and short, so each way `slab_arg_extremum` cuts its work is exercised.
+# tall and short, so each way a slab is cut into tiles is exercised.
 SLAB_CASES = [
     ((1000, 2), 0),
     ((70_000, 2), 0),

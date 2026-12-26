@@ -14,7 +14,9 @@ standard deviations. Each is now the float nearest
 over every element, along rows, down columns, over several axes -- for float32
 and float64, and for integers, which are read exactly. `nanvar` and `nanstd`
 are the same of the values that are not NaN, where a float32 one had been
-rounded twice.
+rounded twice. `numpy_compat` takes any `ddof`: past one it had scaled the
+rounded population variance, and lost a deviation whose variance leaves the
+range.
 """
 
 from __future__ import annotations
@@ -78,7 +80,9 @@ def _root(value: Fraction) -> Fraction:
 def _expected(values, ddof: int, root: bool, dtype: str) -> float:
     values = list(values)
     if len(values) <= ddof:
-        return math.nan
+        # Over nothing: infinite where the values vary.
+        varies = any(value != values[0] for value in values)
+        return math.inf if varies else math.nan
     variance = _variance(values, ddof)
     return _rounded(_root(variance) if root else variance, dtype)
 
@@ -157,6 +161,35 @@ def test_several_axes_and_keepdim(dtype):
     assert [v[0] for v in got.tolist()[0]] == want
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int32", "int64"])
+def test_any_degrees_of_freedom_may_be_lost(dtype):
+    rng = np.random.default_rng(1049)
+    given = {"int32": "float32", "int64": "float64"}.get(dtype, dtype)
+    for shape in ((1, 4), (6, 9), (33, 40)):
+        values = _draw(rng, shape, dtype, "whole" if "int" in dtype else "spread")
+        values[:, 0] = values[0, 0]
+        tensor = mt.Tensor(values, dtype=dtype)
+        for ddof in (0, 1, 2, 3, 6, 9, 33):
+            for axis, runs in ((1, values), (0, values.T), (None, [values.ravel()])):
+                runs = [run.tolist() for run in runs]
+                for root, name in ((False, "var"), (True, "std")):
+                    reduce = getattr(mt.numpy_compat, name)
+                    got = reduce(tensor, axis, ddof=ddof)
+                    assert str(got.dtype) == given
+                    want = [_expected(run, ddof, root, given) for run in runs]
+                    got = np.ravel(got.numpy()).tolist()
+                    assert all(map(_same, got, want)), (shape, ddof, axis, name)
+
+
+def test_a_deviation_whose_variance_leaves_the_range():
+    values = [1e200, -1e200, 0.0]
+    tensor = mt.tensor(values, dtype="float64")
+    for ddof in (0, 1, 2):
+        assert mt.numpy_compat.var(tensor, ddof=ddof).item() == math.inf
+        deviation = mt.numpy_compat.std(tensor, ddof=ddof).item()
+        assert deviation == _expected(values, ddof, True, "float64") < math.inf
+
+
 def test_integers_are_read_exactly():
     # Past 2^53 an int64 is not a float64, and read as one would lose its
     # low bits.
@@ -176,6 +209,47 @@ def test_integers_are_read_exactly():
         _expected([int(v) for v in small[:, j]], 1, False, "float32") for j in range(33)
     ]
     assert got == want
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("bits", [3, 24, 30, 40, 52, 54, 58, 62, 63])
+def test_integers_may_spread_as_far_as_their_dtype(dtype, bits):
+    # Neither a value nor the step between two of them need be a float64, and
+    # the total of their squares may take 190 bits.
+    rng = np.random.default_rng(521)
+    top = 2 ** min(bits, 31 if dtype == "int32" else 63)
+    given = "float32" if dtype == "int32" else "float64"
+    for shape in ((5, 7), (1, 300), (300, 2)):
+        values = rng.integers(-top, top, shape, dtype=dtype)
+        tensor = mt.Tensor(values, dtype=dtype)
+        for root, unbiased in ((False, True), (True, False)):
+            reduce = tensor.std if root else tensor.var
+            for dim, runs in ((1, values), (0, values.T), (None, [values.ravel()])):
+                got = reduce(dim, unbiased=unbiased)
+                want = [
+                    _expected(run, int(unbiased), root, given)
+                    for run in map(np.ndarray.tolist, runs)
+                ]
+                assert str(got.dtype) == given
+                same = map(_same, got.numpy().ravel().tolist(), want)
+                assert all(same), (shape, dim, root)
+
+
+def test_the_ends_of_int64_vary_by_all_of_it():
+    low, high = -(2**63), 2**63 - 1
+    for values in ([low, high], [low, high, 0], [high, low, low, high], [low, low]):
+        tensor = mt.tensor(values, dtype="int64")
+        for unbiased in (True, False):
+            want = [
+                _expected(values, int(unbiased), root, "float64") for root in (0, 1)
+            ]
+            assert tensor.var(unbiased=unbiased).item() == want[0]
+            assert tensor.std(unbiased=unbiased).item() == want[1]
+    # No values, one, and a slice of each.
+    assert math.isnan(mt.tensor([], dtype="int64").var().item())
+    assert math.isnan(mt.tensor([high], dtype="int64").var().item())
+    column = mt.tensor([[high], [low]], dtype="int64")
+    assert column.std(1, unbiased=False).tolist() == [0.0, 0.0]
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

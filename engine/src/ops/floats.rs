@@ -4,12 +4,12 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Float tensors in float64 and back: what a kernel built once for both
-//! dtypes takes and gives.
+//! Float tensors by the type of their elements, and in float64 and back.
 //!
-//! Such a kernel reads its operands as the float64s that hold them, rounds
-//! each result to the dtype by the [`Nearest`] it is handed, and gives it as
-//! a float64 again.
+//! A kernel built for each float dtype is called for a tensor's own through
+//! [`with_float_type`]. One built once for both reads its operands as the
+//! float64s that hold them, rounds each result to the dtype by the [`Nearest`]
+//! it is handed, and gives it as a float64 again.
 
 use crate::{
     device::Device,
@@ -20,6 +20,34 @@ use crate::{
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Evaluates `$body`, a [`Result`], with `$ty` standing for the type of the
+/// elements a tensor of the float `$dtype` has: an internal error of any other
+/// dtype, which a caller has seen to by then.
+macro_rules! with_float_type {
+    ($dtype:expr, $ty:ident => $body:expr) => {
+        match $dtype {
+            $crate::tensor::DataType::Float32 => {
+                type $ty = f32;
+                $body
+            }
+            $crate::tensor::DataType::Float64 => {
+                type $ty = f64;
+                $body
+            }
+            other @ ($crate::tensor::DataType::Int32
+            | $crate::tensor::DataType::Int64
+            | $crate::tensor::DataType::Bool) => Err($crate::ops::floats::not_float(other)),
+        }
+    };
+}
+pub(crate) use with_float_type;
+
+/// The error of taking a tensor of `dtype` for one of floats.
+#[cold]
+pub(crate) fn not_float(dtype: DataType) -> MinitensorError {
+    MinitensorError::internal_error(format!("a float tensor was expected, got one of {dtype}"))
+}
 
 /// The values of a contiguous float tensor.
 #[derive(Clone, Copy)]
@@ -54,9 +82,18 @@ impl<'a> Floats<'a> {
     }
 }
 
+/// Whether a float `dtype` is the one narrower than float64. Any other counts
+/// as float64, whose elements a kernel built once for both reads and gives.
+fn is_narrow(dtype: DataType) -> bool {
+    match dtype {
+        DataType::Float32 => true,
+        DataType::Float64 | DataType::Int32 | DataType::Int64 | DataType::Bool => false,
+    }
+}
+
 /// How a kernel built once for both dtypes rounds to a float `dtype`.
 pub(crate) fn nearest_for(dtype: DataType) -> Nearest {
-    if dtype == DataType::Float32 {
+    if is_narrow(dtype) {
         Nearest::of::<f32>()
     } else {
         Nearest::of::<f64>()
@@ -65,7 +102,7 @@ pub(crate) fn nearest_for(dtype: DataType) -> Nearest {
 
 /// `value` as a float `dtype` holds it.
 pub(crate) fn held(value: f64, dtype: DataType) -> f64 {
-    if dtype == DataType::Float32 {
+    if is_narrow(dtype) {
         f64::from(value as f32)
     } else {
         value

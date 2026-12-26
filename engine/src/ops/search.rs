@@ -30,7 +30,6 @@
 use crate::{
     error::{MinitensorError, Result},
     ops::map::{par_all_chunk, par_any_chunk, par_fold_chunks, par_map_indexed, par_out_chunks},
-    ops::reduction::MINMAX_CHUNK,
     ops::util::pairwise_fold_vectors,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
@@ -40,6 +39,10 @@ use std::sync::Arc;
 #[path = "search/interp.rs"]
 mod interp_impl;
 pub use self::interp_impl::interp;
+
+/// How many values a task of the search for the two extremes takes: enough
+/// that what a task costs disappears, and few enough to keep every core fed.
+const EXTREMES_CHUNK: usize = 8 * 1024;
 
 /// Where `value` belongs in an already-sorted `sequence`.
 ///
@@ -866,8 +869,8 @@ trait Extremes: Copy + Send + Sync {
     /// that was over whatever budget makes the vectorizer try -- it emitted
     /// scalar `minss` and cost 0.30ns an element, against 0.12 for `f64`
     /// doing the same work on twice the bytes. Split into two loops, `f32`
-    /// takes the single-accumulator shape `min_all_f32` already proves
-    /// vectorizes, and the second read is nearly free because a chunk is 32KB
+    /// takes the single-accumulator shape, which does
+    /// vectorize, and the second read is nearly free because a chunk is 32KB
     /// and stays in cache: 0.11ns an element. `f64` splits the other way,
     /// 0.12 fused against 0.21 split, because its chunk is 64KB and the
     /// second read leaves cache. Each takes the one it measured faster.
@@ -1000,7 +1003,7 @@ fn finite_extremes(tensor: &Tensor) -> Result<(f64, f64)> {
     fn pass<T: Extremes, const SKIP: bool>(values: &[T]) -> (T, T) {
         par_fold_chunks(
             values,
-            MINMAX_CHUNK,
+            EXTREMES_CHUNK,
             (T::low_identity(), T::high_identity()),
             &|_, chunk| {
                 let lanes = T::LANES;
@@ -1121,8 +1124,8 @@ fn finite_extremes(tensor: &Tensor) -> Result<(f64, f64)> {
         // because eight one-byte lanes do not fill a register.
         DataType::Bool => {
             let values = data.as_bool_slice().ok_or_else(dtype_mismatch)?;
-            let any = par_any_chunk(values, MINMAX_CHUNK, &|chunk| chunk.contains(&true));
-            let all = par_all_chunk(values, MINMAX_CHUNK, &|chunk| !chunk.contains(&false));
+            let any = par_any_chunk(values, EXTREMES_CHUNK, &|chunk| chunk.contains(&true));
+            let all = par_all_chunk(values, EXTREMES_CHUNK, &|chunk| !chunk.contains(&false));
             // An empty tensor is `all` and not `any`, which comes out as the
             // empty range the callers already substitute for.
             (if all { 1.0 } else { 0.0 }, if any { 1.0 } else { 0.0 })

@@ -115,7 +115,8 @@ impl NormClip {
         let carried = single
             .chain(double)
             .fold(Carried::default(), Carried::merge);
-        let norm: f64 = root_of(carried, gradients.values());
+        let count = gradients.values().count();
+        let norm: f64 = root_of(carried, count, gradients.values());
         let mut clip = Self {
             norm,
             cap,

@@ -63,8 +63,9 @@ impl BinTotal {
     /// The value nearest the exact total, or nearest it over `mean_over`,
     /// where the bound says which that is.
     fn settled<T: Output>(&self, mean_over: Option<usize>) -> Option<T> {
-        if self.magnitude == 0.0 && mean_over.is_none() {
-            // No addition rounded, so the sum is the exact one.
+        if self.magnitude == 0.0 && (mean_over.is_none() || self.sum == 0.0) {
+            // No addition rounded, so the sum is the exact one, and a zero is
+            // its own mean, whatever its sign.
             return self.sum.is_finite().then(|| T::narrow(self.sum));
         }
         let carried = Carried {

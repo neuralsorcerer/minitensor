@@ -10,24 +10,30 @@
 //! | module          | covers                                                  |
 //! |-----------------|---------------------------------------------------------|
 //! | `activation`    | relu/gelu/silu/…, sigmoid, tanh, (masked) softmax       |
-//! | `arithmetic`    | +,-,*,/,pow, transcendentals, abs/clamp, cum*/sum/prod  |
+//! | `arithmetic`    | +,-,*,/,pow, transcendentals, abs/clamp                 |
 //! | `core`          | the graph itself, plus the ops it needs to run backward |
 //! | `linalg`        | dot, matmul, solve                                      |
 //! | `loss`          | MSE, MAE, Huber, cross-entropy, BCE, KL, focal          |
+//! | `normalization` | layer, group and RMS norms                              |
 //! | `pooling`       | conv2d, max/avg pool                                    |
-//! | `reduction`     | min/max, norm, mean, logsumexp, the normalizing layers  |
+//! | `reduction`     | sum, mean, prod, cum*, logsumexp, norm                  |
 //! | `shape`         | reshape, expand, concat, index/gather/scatter, repeat   |
 //!
 //! Each `Backward` type is declared in the same module as its
 //! [`GradientFunction`] impl. Everything public is re-exported up to
 //! `crate::autograd`, so callers keep using `crate::autograd::X` and the
 //! grouping stays free to change.
+//!
+//! A node that keeps what only its forward pass can read -- the runs of an
+//! extremum, the plan of a distance -- is private to the module of
+//! [`crate::ops`] that records it, beside the kernel that made it.
 
 mod activation;
 mod arithmetic;
 mod core;
 mod linalg;
 mod loss;
+mod normalization;
 mod pooling;
 mod reduction;
 mod shape;
@@ -39,6 +45,7 @@ pub use self::arithmetic::*;
 pub use self::core::*;
 pub use self::linalg::*;
 pub use self::loss::*;
+pub use self::normalization::*;
 pub use self::pooling::*;
 pub use self::reduction::*;
 pub use self::shape::*;

@@ -162,9 +162,8 @@ def broadcast_to(input: object, shape: object) -> Tensor:
 
     The input is converted with :func:`as_tensor`, and ``shape`` accepts the
     same validated shape-like values as :func:`broadcast_shapes`. The returned
-    tensor is the original tensor when it already has the requested shape, a
-    materialized contiguous broadcast otherwise, or a metadata-preserving
-    empty tensor for valid zero-sized broadcasts.
+    tensor is the original tensor when it already has the requested shape, and a
+    materialized contiguous broadcast otherwise.
     """
 
     tensor = _atleast_tensor(input)
@@ -193,40 +192,11 @@ def _broadcast_tensor_to(tensor: Tensor, target_shape: tuple[int, ...]) -> Tenso
     if current_shape == target_shape:
         return tensor
 
-    if _requires_zero_size_materialization(current_shape, target_shape):
-        return Tensor.empty(
-            target_shape,
-            dtype=tensor.dtype,
-            device=_C.Device(tensor.device),
-            requires_grad=tensor.requires_grad,
-        )
-
     rank_delta = len(target_shape) - len(current_shape)
     reshaped = tensor
     if rank_delta:
         reshaped = tensor.reshape((1,) * rank_delta + current_shape)
     return reshaped.expand(*target_shape)
-
-
-def _requires_zero_size_materialization(
-    current_shape: tuple[int, ...], target_shape: tuple[int, ...]
-) -> bool:
-    """Return whether broadcasting must create an empty tensor.
-
-    The Rust backend can expand existing zero-sized axes, but it cannot model
-    an axis that changes from length one to zero as a view because that shape
-    has no addressable elements. The Python helper returns a correctly shaped
-    empty tensor for that edge case.
-    """
-
-    if 0 not in target_shape:
-        return False
-
-    padded_shape = (1,) * (len(target_shape) - len(current_shape)) + current_shape
-    return any(
-        current_dim == 1 and target_dim == 0
-        for current_dim, target_dim in zip(padded_shape, target_shape)
-    )
 
 
 def _atleast_tensor(input: object) -> Tensor:

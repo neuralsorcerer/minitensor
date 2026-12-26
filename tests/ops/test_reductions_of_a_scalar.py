@@ -98,11 +98,18 @@ def test_a_median_along_a_scalars_axis_has_a_place(dim, dtype):
             call()
 
 
-def test_a_median_of_a_scalar_passes_its_gradient_on():
+def test_what_reads_a_scalar_in_order_passes_its_gradient_on():
     for read in (
         lambda x: mt.median(x),
         lambda x: mt.median(x, 0)[0],
         lambda x: x.median(-1, keepdim=True)[0],
+        lambda x: mt.sort(x)[0],
+        lambda x: x.sort(-1, descending=True)[0],
+        lambda x: mt.msort(x),
+        lambda x: mt.topk(x, 1)[0],
+        lambda x: mt.quantile(x, 0.25),
+        lambda x: mt.nanquantile(x, 0.25, 0),
+        lambda x: mt.percentile(x, 75.0),
     ):
         x = mt.tensor(3.0, dtype="float64", requires_grad=True)
         (read(x) * 5.0).backward()

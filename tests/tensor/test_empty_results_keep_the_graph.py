@@ -15,8 +15,8 @@ optimizer reads as "skip this parameter", not "step it by zero". Each now hands
 back a gradient of zeros (or an empty one, for an empty input).
 
 Separately, reducing over an explicitly empty list of dimensions --
-`x.sum([])`, `x.nansum([])`, `x.prod([])` -- is the tensor itself, but recorded
-a node whose output was its own input, and backward refused the cycle.
+`x.sum([])`, `x.nansum([])`, `x.prod([])` -- gives each element back, but
+recorded a node whose output was its own input, and backward refused the cycle.
 """
 
 import numpy as np
@@ -74,7 +74,7 @@ def test_an_empty_piece_of_a_cat_still_gets_its_share():
 
 
 @pytest.mark.parametrize("reduce", ["sum", "nansum", "prod"])
-def test_reducing_over_no_dimensions_is_the_tensor_itself(reduce):
+def test_reducing_over_no_dimensions_gives_each_element_back(reduce):
     x = mt.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
     y = x * 3.0
     out = getattr(y, reduce)([])

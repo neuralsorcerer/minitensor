@@ -15,30 +15,26 @@
 //! integer tensor taken exactly, and there the gradient goes back.
 
 use super::{
-    core_impl::{ensure_non_empty, sliced_axes},
-    elements_impl::{Elements, Keys},
+    core_impl::{ensure_non_empty, single_axis, sliced_axes, takes_numbers},
+    elements_impl::{Elements, Keys, SELECTION_TASK},
     runs_impl::Runs,
+    ties_impl::{elements_at, with_tied_grad},
 };
 use crate::{
-    autograd::{
-        GradientFunction, TensorId, accumulate_grad, distribute_selection_grad,
-        manual_backward_needed, with_grad_fn,
-    },
+    autograd::{GradientFunction, TensorId, manual_backward_needed, with_grad_fn},
+    device::Device,
     error::{MinitensorError, Result},
     ops::{
-        arithmetic::exact_sum::{Output, exact_dot_to, lerp_of, weighted_quotient},
-        floats::{Floats, float_tensor},
+        arithmetic::exact_sum::{Output, exact_dot_to, lerp_of, signed_zero, weighted_quotient},
+        floats::{Floats, float_tensor, with_float_type},
         map::par_out_chunks,
         order::{Entry, ranked, sorts_in_parallel},
-        shape_ops::gather,
+        shape_ops::gathered,
     },
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{DataType, Shape, Tensor},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-
-/// Elements a task takes at least.
-const TASK: usize = 1 << 13;
 
 /// The most ranks found by one selection after another; for more, the run is
 /// sorted. Over a million float32 a selection takes a tenth of a sort, and
@@ -61,15 +57,18 @@ pub enum QuantileInterpolation {
     Nearest,
 }
 
-/// How quantiles are asked for, and how one is read.
+/// How quantiles are asked for, and how one is read: made of the
+/// [`QuantileInterpolation`] it reads one by.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuantileRule {
     /// What a quantile between two elements is.
-    pub interpolation: QuantileInterpolation,
+    interpolation: QuantileInterpolation,
     /// Whether a NaN is passed over, or is every quantile of its slice.
-    pub skips_nan: bool,
-    /// Whether `q` is out of 100, or out of 1.
-    pub percent: bool,
+    skips_nan: bool,
+    /// Whether `q` runs from 0 to 100 rather than from 0 to 1. Errors then say
+    /// `percentile`.
+    percent: bool,
 }
 
 impl From<QuantileInterpolation> for QuantileRule {
@@ -84,11 +83,19 @@ impl From<QuantileInterpolation> for QuantileRule {
 }
 
 impl QuantileRule {
-    /// Quantiles out of 1 of the numbers, NaN passed over.
-    pub fn of_numbers(interpolation: QuantileInterpolation) -> Self {
+    /// These of the numbers, NaN passed over.
+    pub fn of_numbers(self) -> Self {
         Self {
             skips_nan: true,
-            ..interpolation.into()
+            ..self
+        }
+    }
+
+    /// These with `q` from 0 to 100: percentiles.
+    pub fn in_percent(self) -> Self {
+        Self {
+            percent: true,
+            ..self
         }
     }
 }
@@ -273,7 +280,7 @@ pub fn nanquantile(
     keepdim: bool,
     interpolation: QuantileInterpolation,
 ) -> Result<Tensor> {
-    let rule = QuantileRule::of_numbers(interpolation);
+    let rule = QuantileRule::from(interpolation).of_numbers();
     quantile(tensor, q, dim, keepdim, rule)
 }
 
@@ -285,7 +292,7 @@ pub fn nanquantiles(
     keepdim: bool,
     interpolation: QuantileInterpolation,
 ) -> Result<Tensor> {
-    let rule = QuantileRule::of_numbers(interpolation);
+    let rule = QuantileRule::from(interpolation).of_numbers();
     quantiles(tensor, qs, dim, keepdim, rule)
 }
 
@@ -312,17 +319,15 @@ impl Selection<'_> {
     }
 
     fn fill<E: Entry>(&self, readings: &mut [Reading]) {
-        let each = self.qs.len();
-        par_out_chunks(
+        let scratch = || {
+            let entries: Vec<E> = Vec::with_capacity(self.runs.len);
+            (entries, Ranked::new(self.qs, self.rule))
+        };
+        self.runs.share(
             readings,
-            self.runs.per_task(TASK) * each,
-            &|start, block| {
-                let mut entries: Vec<E> = Vec::with_capacity(self.runs.len);
-                let mut ranked = Ranked::new(self.qs, self.rule);
-                for (run, readings) in (start / each..).zip(block.chunks_mut(each)) {
-                    self.read(run, &mut entries, &mut ranked, readings);
-                }
-            },
+            SELECTION_TASK,
+            scratch,
+            |run, readings, (entries, ranked)| self.read(run, entries, ranked, readings),
         );
     }
 
@@ -432,11 +437,7 @@ impl QuantileRule {
         let dtype = match tensor.dtype() {
             DataType::Float32 | DataType::Int32 => DataType::Float32,
             DataType::Float64 | DataType::Int64 => DataType::Float64,
-            DataType::Bool => {
-                return Err(MinitensorError::invalid_operation(format!(
-                    "{name}() takes a tensor of numbers, got one of booleans"
-                )));
-            }
+            DataType::Bool => return Err(takes_numbers(name)),
         };
         let rows = runs.rows(tensor)?;
         let elements = Elements::of(&rows)?;
@@ -448,16 +449,14 @@ impl QuantileRule {
         }
         .readings();
         let device = tensor.device();
-        let values = if dtype == DataType::Float32 {
-            TensorData::from_vec_f32(values(&readings, elements, &runs), device)
-        } else {
-            TensorData::from_vec_f64(values(&readings, elements, &runs), device)
-        };
         let mut shape = runs.output_shape(keepdim);
         if stacked {
             shape = Shape::new([&[qs.len()], shape.dims()].concat());
         }
-        let values = Tensor::new(Arc::new(values), shape, dtype, device, false);
+        let values = with_float_type!(dtype, T => {
+            let values = values::<T>(&readings, elements, &runs);
+            Ok(Tensor::from_vec(values, shape, device))
+        })?;
         if !(tensor.dtype().is_float() && manual_backward_needed(&[tensor])) {
             return Ok(values);
         }
@@ -475,7 +474,7 @@ impl QuantileRule {
 fn values<T: Output>(readings: &[Reading], elements: Elements, runs: &Runs) -> Vec<T> {
     let each = readings.len() / runs.count.max(1);
     let mut values = vec![T::narrow(0.0); readings.len()];
-    par_out_chunks(&mut values, TASK, &|start, block| {
+    par_out_chunks(&mut values, SELECTION_TASK, &|start, block| {
         for (offset, value) in block.iter_mut().enumerate() {
             let (quantile, run) = ((start + offset) / runs.count, (start + offset) % runs.count);
             *value = readings[run * each + quantile].value(elements, run * runs.len);
@@ -496,17 +495,9 @@ struct QuantileBackward {
 impl GradientFunction for QuantileBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad = grad_output.contiguous()?;
-        let (flows, dtype, device) = (Floats::of(&grad)?.all(), grad.dtype(), grad.device());
-        let slopes = if dtype == DataType::Float32 {
-            TensorData::from_vec_f32(self.slopes(&flows), device)
-        } else {
-            TensorData::from_vec_f64(self.slopes(&flows), device)
-        };
-        let shape = Shape::new(vec![self.runs.count, self.runs.len]);
-        let rows = Tensor::new(Arc::new(slopes), shape, dtype, device, false);
-        let mut gradients = FxHashMap::default();
-        accumulate_grad(&mut gradients, self.input_id, self.runs.restored(&rows)?)?;
-        Ok(gradients)
+        let (flows, device) = (Floats::of(&grad)?.all(), grad.device());
+        let gradient = with_float_type!(grad.dtype(), T => self.slopes::<T>(&flows, device))?;
+        Ok(FxHashMap::from_iter([(self.input_id, gradient)]))
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -515,41 +506,33 @@ impl GradientFunction for QuantileBackward {
 }
 
 impl QuantileBackward {
-    /// The gradient of every element, run after run, at `flows`, the
+    /// The gradient of every element, in the input's shape, at `flows`, the
     /// quantiles' own.
-    fn slopes<T: Output>(&self, flows: &[f64]) -> Vec<T> {
+    fn slopes<T: Output + Default>(&self, flows: &[f64], device: Device) -> Result<Tensor> {
         let Self { readings, runs, .. } = self;
         let each = readings.len() / runs.count.max(1);
-        let mut slopes = vec![T::narrow(0.0); runs.count * runs.len];
-        par_out_chunks(
-            &mut slopes,
-            runs.per_task(TASK) * runs.len,
-            &|start, block| {
-                let mut shares = Vec::with_capacity(2 * each);
-                let mut order = Vec::with_capacity(2 * each);
-                for (offset, slopes) in block.chunks_mut(runs.len).enumerate() {
-                    let run = start / runs.len + offset;
-                    shares.clear();
-                    for (quantile, reading) in readings[run * each..][..each].iter().enumerate() {
-                        let flow = flows[quantile * runs.count + run];
-                        shares.extend(Share::both(reading, flow));
-                    }
-                    order.clear();
-                    order.extend(0..shares.len());
-                    // The two elements of one quantile are different ones.
-                    if each > 1 {
-                        order = ranked(order, &|a, b| shares[a].place.cmp(&shares[b].place));
-                    }
-                    for same in order.chunk_by(|&a, &b| shares[a].place == shares[b].place) {
-                        slopes[shares[same[0]].place] = match same {
-                            &[one] => shares[one].slope(),
-                            _ => Share::total(same.iter().map(|&share| shares[share])),
-                        };
-                    }
-                }
-            },
-        );
-        slopes
+        type Scratch = (Vec<Share>, Vec<usize>);
+        let write = |run: usize, slopes: &mut [T], (shares, order): &mut Scratch| {
+            shares.clear();
+            for (quantile, reading) in readings[run * each..][..each].iter().enumerate() {
+                let flow = flows[quantile * runs.count + run];
+                shares.extend(Share::both(reading, flow));
+            }
+            order.clear();
+            order.extend(0..shares.len());
+            // The two elements of one quantile are different ones.
+            if each > 1 {
+                let places = std::mem::take(order);
+                *order = ranked(places, &|a, b| shares[a].place.cmp(&shares[b].place));
+            }
+            for same in order.chunk_by(|&a, &b| shares[a].place == shares[b].place) {
+                slopes[shares[same[0]].place] = match same {
+                    &[one] => shares[one].slope(),
+                    _ => Share::total(same.iter().map(|&share| shares[share])),
+                };
+            }
+        };
+        runs.fill(SELECTION_TASK, device, write)
     }
 }
 
@@ -601,30 +584,25 @@ impl Share {
         }
     }
 
-    /// The sum of the shares, rounded once: a zero is negative where every
-    /// share is a negative zero.
+    /// The sum of the shares, rounded once: an exact zero as [`signed_zero`]
+    /// has it, a share of a zero being that zero.
     fn total<T: Output>(shares: impl Iterator<Item = Self> + Clone) -> T {
-        if shares
-            .clone()
-            .all(|s| s.flow == 0.0 && s.flow.is_sign_negative())
-        {
-            return T::narrow(-0.0);
-        }
-        exact_dot_to(shares.flat_map(|s| {
+        let total = exact_dot_to(shares.clone().flat_map(|s| {
             let part = if s.rest { -s.flow } else { s.flow };
             let whole = (s.rest || s.whole()).then_some((s.flow, 1.0));
             let part = (!s.whole()).then_some((part, s.share));
             whole.into_iter().chain(part)
-        }))
+        }));
+        signed_zero(total, shares.map(|s| s.flow))
     }
 }
 
-/// The place in its run of each run's median: a row for each, of one.
+/// The place in its run of each run's median.
 ///
 /// The median is the number of rank `(n - 1) / 2`, the lower of the middle
 /// two where there are two of them, so that it always is one of the
 /// elements, and has a place. Where there is none it is the first NaN's.
-fn median_places(rows: &Tensor, runs: &Runs, skips_nan: bool) -> Result<Tensor> {
+fn median_places(rows: &Tensor, runs: &Runs, skips_nan: bool) -> Result<Vec<i64>> {
     let readings = Selection {
         keys: Keys::of(Elements::of(rows)?),
         runs,
@@ -635,14 +613,8 @@ fn median_places(rows: &Tensor, runs: &Runs, skips_nan: bool) -> Result<Tensor> 
         },
     }
     .readings();
-    let places = readings
-        .iter()
-        .map(|reading| reading.lower as i64)
-        .collect();
-    let data = TensorData::from_vec_i64(places, rows.device());
-    let shape = Shape::new(vec![runs.count, 1]);
-    let (data, dtype) = (Arc::new(data), DataType::Int64);
-    Ok(Tensor::new(data, shape, dtype, rows.device(), false))
+    let places = readings.iter().map(|reading| reading.lower as i64);
+    Ok(places.collect())
 }
 
 /// The median of `tensor` over one axis, or over all of it.
@@ -663,24 +635,19 @@ pub fn median(
     dim: Option<isize>,
     keepdim: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let axes = sliced_axes(dim.map(|d| vec![d]), tensor.ndim())?;
+    let axes = sliced_axes(single_axis(dim), tensor.ndim())?;
     let runs = Runs::over(tensor.shape(), &axes);
     ensure_non_empty(runs.len, "median")?;
     if tensor.ndim() == 0 {
         let first = Tensor::zeros(Shape::scalar(), DataType::Int64, tensor.device(), false);
         return Ok((tensor.clone(), dim.map(|_| first)));
     }
-    let Some(dim) = dim else {
+    if dim.is_none() {
         return Ok((shared_median(tensor, runs, keepdim, false)?, None));
-    };
-    let shape = runs.output_shape(keepdim);
-    let places = median_places(&runs.rows(tensor)?, &runs, false)?;
-    let along = places.reshape(runs.output_shape(true))?;
-    let mut values = gather(tensor, dim, &along)?;
-    if !keepdim {
-        values = values.reshape(shape.clone())?;
     }
-    Ok((values, Some(places.reshape(shape)?)))
+    let places = median_places(&runs.rows(tensor)?, &runs, false)?;
+    let (values, places) = elements_at(tensor, &runs, places, keepdim)?;
+    Ok((values, Some(places)))
 }
 
 /// The median of the numbers of `tensor`, NaN passed over, over one axis,
@@ -709,64 +676,20 @@ fn shared_median(tensor: &Tensor, runs: Runs, keepdim: bool, skips_nan: bool) ->
         float_tensor(nans, shape, (tensor.dtype(), tensor.device()))?
     } else {
         let rows = runs.rows(tensor)?;
-        gather(&rows, 1, &median_places(&rows, &runs, skips_nan)?)?.reshape(shape)?
+        let places = median_places(&rows, &runs, skips_nan)?;
+        gathered(&rows, [runs.len, 1], &places, shape)?
     };
-    if !(tensor.dtype().is_float() && manual_backward_needed(&[tensor])) {
-        return Ok(values);
-    }
-    let backward = MedianBackward {
-        input_id: tensor.id(),
-        input: tensor.detach(),
-        medians: values.detach(),
-        runs,
-        skips_nan,
-    };
-    with_grad_fn(values.requires_grad_(true), Arc::new(backward))
-}
-
-/// The gradient of medians that name no element.
-struct MedianBackward {
-    input_id: TensorId,
-    input: Tensor,
-    medians: Tensor,
-    runs: Runs,
-    skips_nan: bool,
-}
-
-impl GradientFunction for MedianBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let Self { input, runs, .. } = self;
-        let gradient = if input.numel() == 0 {
-            Tensor::zeros(input.shape().clone(), input.dtype(), input.device(), false)
-        } else {
-            let each = Shape::new(vec![runs.count, 1]);
-            let medians = self.medians.reshape(each.clone())?;
-            let grad = grad_output.reshape(each)?;
-            let rows = runs.rows(input)?;
-            let slopes =
-                distribute_selection_grad(&rows, &medians, &grad, Some(1), self.skips_nan)?;
-            runs.restored(&slopes)?
-        };
-        let mut gradients = FxHashMap::default();
-        accumulate_grad(&mut gradients, self.input_id, gradient)?;
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
+    with_tied_grad(values, tensor, runs, skips_nan)
 }
 
 #[cfg(test)]
 mod tests {
     use super::QuantileInterpolation::*;
     use super::*;
-    use crate::device::Device;
+    use crate::test_support::{tensor_of, vector};
 
     fn floats(values: &[f64], dims: &[usize]) -> Tensor {
-        let data = Arc::new(TensorData::from_vec_f64(values.to_vec(), Device::cpu()));
-        let shape = Shape::new(dims.to_vec());
-        Tensor::new(data, shape, DataType::Float64, Device::cpu(), false)
+        tensor_of(values.to_vec(), dims.to_vec(), false)
     }
 
     fn read(tensor: &Tensor) -> Vec<f64> {
@@ -814,10 +737,7 @@ mod tests {
     /// and one numbers is one of them.
     #[test]
     fn a_percentile_lies_at_its_own_position() {
-        let percent = |interpolation: QuantileInterpolation| QuantileRule {
-            percent: true,
-            ..interpolation.into()
-        };
+        let percent = |interpolation| QuantileRule::from(interpolation).in_percent();
         for q in 0..=100u32 {
             for mode in [Linear, Lower, Higher, Midpoint, Nearest] {
                 let reading = Reading::of(q.into(), 101, percent(mode));
@@ -886,23 +806,13 @@ mod tests {
                 16 * i128::from(lower) + past * (i128::from(upper) - i128::from(lower))
             };
             let q = sixteenths as f64 / 16.0;
-            let quantile = |data, dtype| {
-                let shape = Shape::new(vec![len]);
-                let tensor = Tensor::new(Arc::new(data), shape, dtype, Device::cpu(), false);
-                quantile(&tensor, q, None, false, Linear).unwrap()
-            };
-            let wide = quantile(
-                TensorData::from_vec_i64(values.clone(), Device::cpu()),
-                DataType::Int64,
-            );
+            let quantile = |tensor| quantile(&tensor, q, None, false, Linear).unwrap();
+            let wide = quantile(vector(values.clone()));
             let expected = exact(&values) as f64 / 16.0;
             assert_eq!(read(&wide), [expected], "{values:?} at {q}");
             let wide = narrow.iter().map(|&v| v.into()).collect::<Vec<i64>>();
             let expected = exact(&wide) as f32 / 16.0;
-            let single = quantile(
-                TensorData::from_vec_i32(narrow, Device::cpu()),
-                DataType::Int32,
-            );
+            let single = quantile(vector(narrow));
             let single = single.data().as_f32_slice().unwrap();
             assert_eq!(single, [expected], "{wide:?} at {q}");
         }

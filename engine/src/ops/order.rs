@@ -129,8 +129,8 @@ pub(crate) trait Entry: Ord + Copy + Send + Sync {
     fn key(self) -> u64;
 
     /// `key` above `position`. Eight bytes hold 32 bits of each, a `u128` any
-    /// two: a `u64` is for the keys of four-byte elements and slices of no more
-    /// than `u32::MAX`.
+    /// two: a `u64` is for the keys of four-byte elements and a slice that
+    /// [`fits32`].
     fn pack(key: u64, position: usize) -> Self;
 }
 
@@ -169,9 +169,15 @@ impl Entry for u128 {
     }
 }
 
-/// Pack a four-byte key above a position, for a slice no longer than
-/// `u32::MAX`. Eight bytes an element where a `(position, value)` pair takes
-/// sixteen.
+/// Whether every position of a slice of `len` elements fits the half of a
+/// `u64` below a four-byte key: past that such keys take the wide entry too.
+#[inline(always)]
+pub(crate) fn fits32(len: usize) -> bool {
+    u32::try_from(len).is_ok()
+}
+
+/// Pack a four-byte key above a position, in a slice that [`fits32`]. Eight
+/// bytes an element where a `(position, value)` pair takes sixteen.
 #[inline(always)]
 pub(crate) fn pack32(key: u32, position: usize) -> u64 {
     Entry::pack(key.into(), position)

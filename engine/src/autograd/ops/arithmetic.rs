@@ -7,260 +7,16 @@
 use super::*;
 use crate::{
     error::{MinitensorError, Result},
+    ops::arithmetic,
     ops::arithmetic::exact_sum::{Activation, activation_slope_f32},
     ops::binary_math::float_binary_tensor,
     ops::map::{binary_map, outputs_per_task, par_out_chunks, ternary_map},
     ops::simd::narrowed_near,
-    ops::util::create_scalar_tensor,
-    ops::{arithmetic, reduction, shape_ops},
+    ops::util::{create_scalar_tensor, sign_of},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-
-pub(crate) fn expand_reduction_grad(
-    grad_output: &Tensor,
-    input_shape: &[usize],
-    dims: &Option<Vec<usize>>,
-    keepdim: bool,
-) -> Result<Tensor> {
-    if keepdim {
-        return Ok(grad_output.clone());
-    }
-
-    if let Some(dims) = dims {
-        let mut shape = grad_output.shape().dims().to_vec();
-        let mut sorted = dims.clone();
-        sorted.sort_unstable();
-        for &d in &sorted {
-            shape.insert(d, 1);
-        }
-        shape_ops::reshape(grad_output, Shape::new(shape))
-    } else {
-        shape_ops::reshape(grad_output, Shape::new(vec![1; input_shape.len()]))
-    }
-}
-
-impl GradientFunction for SumBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let grad = expand_reduction_grad(grad_output, &self.input_shape, &self.dims, self.keepdim)?;
-
-        // Every element of the input contributed once, so its gradient is the
-        // output's, repeated over the axes that were summed away. That is what
-        // `expand` says; multiplying by a tensor of ones said it by
-        // materialising the ones first and then reading them back -- three
-        // passes over the input's worth of memory where one does it.
-        let grad_input = if self.input_shape.contains(&0) {
-            // Nothing was summed, so there is nothing to repeat -- and the
-            // reduced gradient is a single element that `expand` will not
-            // stretch to a zero-length axis. Any tensor of the shape will do:
-            // it holds no elements.
-            Tensor::zeros(
-                Shape::new(self.input_shape.clone()),
-                grad_output.dtype(),
-                grad_output.device(),
-                false,
-            )
-        } else {
-            let dims: Vec<isize> = self.input_shape.iter().map(|&d| d as isize).collect();
-            grad.expand(dims)?.contiguous()?
-        };
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// Gradient function for NaN-aware sum reduction
-pub struct NanSumBackward {
-    pub input_id: TensorId,
-    pub input_shape: Vec<usize>,
-    pub dims: Option<Vec<usize>>,
-    pub keepdim: bool,
-    pub mask: Tensor,
-}
-
-impl GradientFunction for NanSumBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let grad = expand_reduction_grad(grad_output, &self.input_shape, &self.dims, self.keepdim)?;
-        let grad_input = kept_only(&self.mask, &grad)?;
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// Gradient function for NaN-aware mean reduction
-pub struct NanMeanBackward {
-    pub input_id: TensorId,
-    pub input_shape: Vec<usize>,
-    pub dims: Option<Vec<usize>>,
-    pub keepdim: bool,
-    pub mask: Tensor,
-    /// How many values of each slice are not NaN, as int64, in the shape of
-    /// the mean.
-    pub count: Tensor,
-}
-
-impl GradientFunction for NanMeanBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let shares = shares_over_counts(grad_output, &self.count)?;
-        let grad = expand_reduction_grad(&shares, &self.input_shape, &self.dims, self.keepdim)?;
-        let grad_input = kept_only(&self.mask, &grad)?;
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// `grad`, broadcast to the shape of `kept`, where `kept` holds, and zero
-/// where it does not: a NaN a reduction skipped takes nothing, an infinite
-/// or NaN gradient included. Multiplying by the mask made it `0 · inf`, NaN.
-fn kept_only(kept: &Tensor, grad: &Tensor) -> Result<Tensor> {
-    let zero = create_scalar_tensor(0.0, grad.dtype(), grad.device())?;
-    crate::ops::selection::where_op(kept, grad, &zero)
-}
-
-/// Each entry of `grad` over the int64 count beside it, the float nearest
-/// the exact quotient. A count past 2^24 is not a float32, and dividing by
-/// its rounding rounded twice. A count of zero, a slice of nothing but NaN,
-/// takes zero: none of its values is kept to receive it.
-fn shares_over_counts(grad: &Tensor, counts: &Tensor) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::{Element, Output, weighted_quotient};
-    fn share<T: Element + Output + Default>(g: T, count: i64) -> T {
-        match count {
-            ..=0 => T::default(),
-            1 => g,
-            _ => weighted_quotient(std::iter::once((1u64, g)), count as u64),
-        }
-    }
-    let (grad, counts) = (grad.contiguous()?, counts.contiguous()?);
-    let missing = || MinitensorError::internal_error("nanmean backward: mismatched operands");
-    let tally = counts.data().as_i64_slice().ok_or_else(missing)?;
-    let data = match grad.dtype() {
-        DataType::Float32 => {
-            let g = grad.data().as_f32_slice().ok_or_else(missing)?;
-            TensorData::from_vec_f32(binary_map(g, tally, share::<f32>), grad.device())
-        }
-        DataType::Float64 => {
-            let g = grad.data().as_f64_slice().ok_or_else(missing)?;
-            TensorData::from_vec_f64(binary_map(g, tally, share::<f64>), grad.device())
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "nanmean backward only supports floating point tensors",
-            ));
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        grad.shape().clone(),
-        grad.dtype(),
-        grad.device(),
-        false,
-    ))
-}
-
-/// Gradient function for product reduction: each element's slope is the
-/// product of the others in its slice, the float nearest the exact one (see
-/// `exact_product::products_of_others`), times the output's gradient.
-///
-/// It was the whole product, rounded, over the element, with zeros taken
-/// apart: two roundings, and where the whole product left the range the
-/// slopes went with it -- `prod([1e300, 1e300])` had slopes of infinity and
-/// `prod([1e-300, 1e-300])` of zero, where each is the other factor.
-pub struct ProdBackward {
-    pub input: Tensor,
-    pub input_id: TensorId,
-    pub dims: Option<Vec<usize>>,
-    pub keepdim: bool,
-}
-
-impl GradientFunction for ProdBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        let input_shape = self.input.shape().dims().to_vec();
-        let dims = self
-            .dims
-            .clone()
-            .unwrap_or_else(|| (0..input_shape.len()).collect());
-        // The incoming gradient, one value for each slice, is one more
-        // factor of each product of the others.
-        let grad = reduction::products_of_others(&self.input, &dims, grad_output)?;
-        gradients.insert(self.input_id, grad);
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// Gradient function for cumulative sum operation
-pub struct CumsumBackward {
-    pub input_id: TensorId,
-    pub dim: usize,
-}
-
-/// Gradient function for cumulative product operation
-pub struct CumprodBackward {
-    pub input_id: TensorId,
-    pub input: Tensor,
-    pub dim: usize,
-}
-
-impl GradientFunction for CumprodBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let grad_input = reduction::cumprod_backward(&self.input, grad_output, self.dim)?;
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-impl GradientFunction for CumsumBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-
-        let grad_input = reduction::cumsum_backward(grad_output, self.dim)?;
-        gradients.insert(self.input_id, grad_input);
-
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
 
 // Gradient functions for activation functions
 
@@ -780,13 +536,6 @@ impl GradientFunction for ErfBackward {
     }
 }
 
-/// Gradient function for sum reduction
-pub struct SumBackward {
-    pub input_id: TensorId,
-    pub input_shape: Vec<usize>,
-    pub dims: Option<Vec<usize>>,
-    pub keepdim: bool,
-}
 /// Gradient function for logaddexp: each slope the incoming gradient times
 /// the operand's share of the sum, `e^a / (e^a + e^b)`, the float nearest
 /// it -- see [`crate::ops::binary_math::LOGADDEXP_SLOPES`]. A sigmoid of the
@@ -805,6 +554,7 @@ pub struct LogAddExpBackward {
     /// evaluated.
     pub input_requires_grad: [bool; 2],
 }
+
 impl GradientFunction for LogAddExpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         use crate::ops::arithmetic::exact_sum::Summed;
@@ -974,6 +724,7 @@ pub struct NanToNumBackward {
     pub input_id: TensorId,
     pub finite_mask: Vec<bool>,
 }
+
 impl GradientFunction for NanToNumBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         if self.finite_mask.len() != grad_output.numel() {
@@ -1037,6 +788,7 @@ impl GradientFunction for NanToNumBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+
 #[inline(always)]
 fn apply_finite_mask<T>(grad: &[T], output: &mut [T], finite_mask: &[bool])
 where
@@ -1067,6 +819,7 @@ where
         });
     }
 }
+
 /// Gradient function for the element-wise absolute value.
 ///
 /// `d/dx |x| = sign(x)` with the sub-gradient at `x == 0` taken as `0`.
@@ -1076,6 +829,7 @@ pub struct AbsBackward {
     pub input_id: TensorId,
     pub input: Tensor,
 }
+
 impl GradientFunction for AbsBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
@@ -1122,6 +876,7 @@ impl GradientFunction for AbsBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+
 /// Gradient function for `clamp`/`clip`.
 ///
 /// The gradient is passed through where the input lies inside the (inclusive)
@@ -1133,6 +888,7 @@ pub struct ClampBackward {
     pub min: Option<f64>,
     pub max: Option<f64>,
 }
+
 impl GradientFunction for ClampBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
@@ -1184,6 +940,7 @@ impl GradientFunction for ClampBackward {
         std::slice::from_ref(&self.input_id)
     }
 }
+
 /// The slopes of `b ** e` times an incoming gradient `g`, at both widths:
 /// in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each the
 /// float nearest the exact product -- a float32's taken in float64 and
@@ -1244,61 +1001,5 @@ impl GradientFunction for PowBackward {
 
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
-    }
-}
-
-/// Gradient of [`crate::ops::reduction::cummax`] and `cummin`.
-///
-/// Each output took its value from exactly one input position, recorded during
-/// the forward pass, so its gradient goes there and nowhere else -- the rule
-/// `max` follows, applied once per prefix. An input position that won several
-/// prefixes collects all of their gradients, which is why this accumulates
-/// rather than assigns.
-pub struct CummaxBackward {
-    pub input_id: TensorId,
-    pub indices: Tensor,
-    pub dim: usize,
-}
-
-impl GradientFunction for CummaxBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-        gradients.insert(
-            self.input_id,
-            reduction::cumextreme_backward(&self.indices, grad_output, self.dim)?,
-        );
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// Gradient of [`crate::ops::reduction::logcumsumexp`].
-///
-/// `d(y_k)/d(x_i)` is `exp(x_i - y_k)` for every `k >= i`, so the gradient is a
-/// reverse scan. Both the input and the output are needed to form it, and both
-/// are already computed, so both are kept rather than recomputed.
-pub struct LogcumsumexpBackward {
-    pub input_id: TensorId,
-    pub input: Tensor,
-    pub dim: usize,
-}
-
-impl GradientFunction for LogcumsumexpBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(1);
-        gradients.insert(
-            self.input_id,
-            reduction::logcumsumexp_backward(&self.input, grad_output, self.dim)?,
-        );
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        std::slice::from_ref(&self.input_id)
     }
 }

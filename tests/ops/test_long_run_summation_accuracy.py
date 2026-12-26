@@ -310,24 +310,22 @@ def _ulps_from_exact(got, exact):
         ((1_000_000, 2), 0),  # a narrow matrix down its rows
     ],
 )
-def test_a_middle_axis_sum_stays_within_a_few_ulps(shape, dim):
+def test_a_middle_axis_sum_is_the_float_nearest_the_exact_one(shape, dim):
     """A rank-3 sum over its middle axis used to walk each output's terms one
     at a time, a rounding chain as long as the axis: 188 ulps from the exact
-    answer on `(4, 1000000, 1)`, where NumPy -- seeing a contiguous run --
-    lands 1, and 110 on `(16, 100000, 2)`. It now accumulates in blocks folded
-    pairwise, with narrow rows taken several at a time, so no accumulator runs
-    a chain longer than about 128 additions; the worst of a few hundred
-    thousand outputs then lands within a handful of ulps (NumPy: 18 to 334 on
-    these shapes)."""
+    answer on `(4, 1000000, 1)`, and 110 on `(16, 100000, 2)`. Every output is
+    the float32 nearest its exact sum now, as `nansum`'s is of the values that
+    are not NaN. Of values between a half and one and a half, multiples of
+    2^-24, a float64 holds the sum of a million exactly."""
     rng = np.random.default_rng(len(shape) * 1000 + shape[0])
     values = (rng.random(shape) + 0.5).astype(np.float32)
     exact = values.astype(np.float64).sum(axis=dim)
 
     got = mt.from_numpy(values).sum(dim).numpy()
-    assert _ulps_from_exact(got, exact) <= 8
+    assert _ulps_from_exact(got, exact) == 0
 
     holed = values.copy()
     holed.reshape(-1)[::13] = np.nan
     exact_holed = np.nansum(holed.astype(np.float64), axis=dim)
     got_holed = mt.from_numpy(holed).nansum(dim).numpy()
-    assert _ulps_from_exact(got_holed, exact_holed) <= 8
+    assert _ulps_from_exact(got_holed, exact_holed) == 0

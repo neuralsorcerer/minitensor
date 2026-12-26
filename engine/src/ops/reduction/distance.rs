@@ -21,8 +21,10 @@
 //! that sum is what is rounded: of an expanded operand each slope would be, and
 //! their float sum again ([`Rows::slope_sums`]).
 
-use super::norm_impl::{NormRows, TASK, norm_slope_tensor};
-use super::walk_impl::Walk;
+use super::{
+    norm_impl::{NormRows, norm_slope_tensor},
+    walk_impl::Walk,
+};
 use crate::{
     autograd::{GradientFunction, TensorId, accumulate_grad, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
@@ -32,7 +34,7 @@ use crate::{
             neg,
         },
         floats::{Floats, float_tensor, held, nearest_for},
-        map::par_out_chunks,
+        map::{outputs_per_task, par_out_chunks},
         norm_order::Order,
     },
     tensor::{DataType, Shape, Strides, Tensor, TensorData},
@@ -496,8 +498,7 @@ fn each_pair<T: Sync, U: Clone + Default + Send>(
     between: impl Fn(&[T], &[T]) -> U + Sync,
 ) -> Vec<U> {
     let mut out = vec![U::default(); count];
-    let per_task = (TASK / width.max(1)).max(1);
-    par_out_chunks(&mut out, per_task, &|start, block| {
+    par_out_chunks(&mut out, outputs_per_task(width), &|start, block| {
         let mut names = [[0; 2]; RUN];
         for (run, slots) in block.chunks_mut(RUN).enumerate() {
             let names = &mut names[..slots.len()];

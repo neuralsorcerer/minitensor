@@ -33,7 +33,7 @@
 //! back, so they detach.
 
 use crate::ops::order::{
-    Entry, bool_key, float_key32, float_key64, int_key32, int_key64, pack32, pack64,
+    Entry, bool_key, fits32, float_key32, float_key64, int_key32, int_key64, pack32, pack64,
     sorts_in_parallel,
 };
 use crate::{
@@ -334,7 +334,7 @@ impl Key for u32 {
     fn positioned(keys: &[u32], wanted: UniqueWanted) -> (Vec<usize>, Extras) {
         // Eight bytes an entry while every position fits below the key, as in
         // the tensor sort; sixteen past that.
-        if keys.len() <= u32::MAX as usize {
+        if fits32(keys.len()) {
             positioned_runs(
                 keys.iter()
                     .zip(0..)

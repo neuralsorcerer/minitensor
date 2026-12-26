@@ -52,8 +52,7 @@ CASES = [
     ("var", lambda: nc.var(T(A)), lambda: np.var(A)),
     ("tensor_std", lambda: nc.tensor_std(T(A)), lambda: np.std(A)),
     ("std", lambda: nc.std(T(A)), lambda: np.std(A)),
-    # Any `ddof` is the population variance rescaled by `n / (n - ddof)`; the
-    # engine's own flag covers only 0 and 1, and the rest used to be refused.
+    # Any `ddof`; past one they used to be refused.
     ("var-ddof2", lambda: nc.var(T(A), ddof=2), lambda: np.var(A, ddof=2)),
     (
         "var-ddof3-axis",
@@ -64,6 +63,12 @@ CASES = [
         "std-ddof2-axis",
         lambda: nc.std(T(A), 0, ddof=2),
         lambda: np.std(A, axis=0, ddof=2),
+    ),
+    ("var-axes", lambda: nc.var(T(A), (0, 1)), lambda: np.var(A, axis=(0, 1))),
+    (
+        "std-axes-keepdims-ddof1",
+        lambda: nc.std(T(A), (1, 0), True, 1),
+        lambda: np.std(A, axis=(1, 0), keepdims=True, ddof=1),
     ),
     ("nansum", lambda: nc.nansum(T(A)), lambda: np.nansum(A)),
     ("nanmean", lambda: nc.nanmean(T(A)), lambda: np.nanmean(A)),

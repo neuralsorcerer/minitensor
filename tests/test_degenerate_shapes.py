@@ -430,3 +430,46 @@ def test_ordinary_and_empty_shapes_are_unaffected():
     unit = mt.from_numpy(np.zeros((1, 1), dtype=np.float32))
     assert tuple(unit.expand([4, 5]).shape_vec()) == (4, 5)
     assert tuple(unit.expand([-1, 3]).shape_vec()) == (1, 3)
+
+
+# Shapes that broadcast together, an extent of one of either beside none.
+_BESIDE_NONE = [
+    ((1, 3), (0, 3)),
+    ((0, 1), (1, 0)),
+    ((3,), (0, 3)),
+    ((1, 1), (0, 1)),
+    ((), (0,)),
+    ((2, 1, 3), (0, 1)),
+]
+
+
+@pytest.mark.parametrize("small, large", _BESIDE_NONE, ids=str)
+def test_an_extent_of_one_broadcasts_to_none(small, large):
+    want = np.broadcast_shapes(small, large)
+    for spread in (
+        lambda x: x.expand(want),
+        lambda x: F.expand(x, *want),
+        lambda x: mt.broadcast_to(x, want),
+        lambda x: mt.broadcast_tensors(x, mt.zeros(want))[0],
+    ):
+        x = mt.ones(small, dtype="float64", requires_grad=True)
+        out = spread(x)
+        assert (tuple(out.shape), out.dtype) == (want, "float64")
+        out.sum().backward()
+        assert tuple(x.grad.shape) == small
+        assert not x.grad.numpy().any()
+
+
+@pytest.mark.parametrize("small, large", _BESIDE_NONE, ids=str)
+@pytest.mark.parametrize(
+    "name",
+    "add sub mul div pow maximum minimum hypot atan2 logaddexp xlogy fmod".split(),
+)
+def test_operands_that_broadcast_to_nothing_take_gradients_of_zero(name, small, large):
+    operands = [mt.ones(s, dtype="float64", requires_grad=True) for s in (small, large)]
+    out = getattr(mt, name)(*operands)
+    assert tuple(out.shape) == np.broadcast_shapes(small, large)
+    out.sum().backward()
+    for operand in operands:
+        assert tuple(operand.grad.shape) == tuple(operand.shape)
+        assert not operand.grad.numpy().any()

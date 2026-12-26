@@ -4,7 +4,10 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Element-map primitives that produce fully-initialized output buffers.
+//! Loops over elements, shared out across the pool: maps into new buffers,
+//! folds, compactions, and the thresholds that say when sharing pays.
+//!
+//! ## Maps that write each element once
 //!
 //! Every element-wise kernel used to fill a zero-initialized scratch buffer
 //! (`TensorData::uninitialized_on_device`, which `memset`s for soundness) and
@@ -20,7 +23,7 @@
 //! orders ([`build_vec_with`]) is an `unsafe fn` with an explicit contract.
 
 use smallvec::{SmallVec, smallvec};
-use std::mem::MaybeUninit;
+use std::{mem::MaybeUninit, ops::Range};
 
 /// Element count above which *cheap* unary kernels switch to parallel
 /// execution -- `relu`, `abs`, `sqrt`, `floor`, sign, casts, predicates.
@@ -59,6 +62,10 @@ pub(crate) const PAR_THRESHOLD: usize = 1 << 17; // 131072 elements
 ///  1048576    26114 us    7024 us    3.7x
 /// ```
 pub(crate) const EXPENSIVE_PAR_THRESHOLD: usize = 1 << 12; // 4096 elements
+
+/// Element count above which kernels of a few nanoseconds an element go to the
+/// pool: worth a thread at an eighth of what a plain map waits for.
+pub(crate) const MODERATE_PAR_THRESHOLD: usize = PAR_THRESHOLD / 8;
 
 /// Bytes above which [`par_fold_chunks`] hands its chunks to the pool.
 ///
@@ -366,6 +373,18 @@ fn splits(len: usize, chunk: usize) -> bool {
     chunk > 0 && len > chunk
 }
 
+/// Elements to a task where a few operations are done for each: enough to bury
+/// what handing out a task costs, and few enough that some thousands of
+/// outputs still fill every core.
+pub(crate) const TASK: usize = 1 << 14;
+
+/// How many items of `size` elements to hand a task that takes `elements`:
+/// whole ones, and one at the least.
+#[inline]
+pub(crate) fn items_per_task(elements: usize, size: usize) -> usize {
+    (elements / size.max(1)).max(1)
+}
+
 /// How many outputs to give one parallel task, when producing each output costs
 /// `width` element reads.
 ///
@@ -375,10 +394,7 @@ fn splits(len: usize, chunk: usize) -> bool {
 /// it to hold the *work* per task roughly constant instead.
 #[inline]
 pub(crate) fn outputs_per_task(width: usize) -> usize {
-    /// Element reads per task. Large enough to bury the split bookkeeping,
-    /// small enough that a few thousand outputs still fill every core.
-    const TARGET: usize = 1 << 14;
-    (TARGET / width.max(1)).max(1)
+    items_per_task(TASK, width)
 }
 
 /// Shortest run worth handing a task when compacting, and how many bands to
@@ -397,70 +413,86 @@ pub(crate) fn outputs_per_task(width: usize) -> usize {
 pub(crate) const COMPACT_MIN_BAND: usize = 1 << 17;
 pub(crate) const COMPACT_BANDS: usize = 64;
 
-/// How a compaction's output is divided: the band width, the number of bands,
-/// and where each band's output starts.
+/// A compaction counted before it is written: the bands its input is read in,
+/// and how many elements each of them keeps.
 ///
-/// A compaction cannot be cut up by its output, because where a band's values
-/// land depends on how many the bands before it kept. `count` is asked for each
-/// band's tally, and what comes back is the running total in front of each --
-/// one more entry than there are bands, so consecutive pairs bound every piece.
-pub(crate) fn compaction_bands(
+/// It cannot be cut up by its output, because where a band's values land
+/// depends on how many the bands before it kept.
+pub(crate) struct Compaction {
+    /// How many elements the input has, and how many a band of it.
     len: usize,
-    count: &(dyn Fn(usize, usize) -> usize + Sync),
-) -> (usize, Vec<usize>) {
-    let band = len.div_ceil(COMPACT_BANDS).max(COMPACT_MIN_BAND);
-    let bands = len.div_ceil(band).max(1);
-    let counts = if bands < 2 {
-        vec![count(0, len)]
-    } else {
-        par_map_indexed(bands, &|index| {
-            let first = index * band;
-            count(first, (first + band).min(len))
-        })
-    };
-    let mut starts = Vec::with_capacity(counts.len() + 1);
-    let mut running = 0usize;
-    for tally in counts {
-        starts.push(running);
-        running += tally;
-    }
-    starts.push(running);
-    (band, starts)
+    band: usize,
+    /// How many are kept in front of each band, and last how many there are:
+    /// one more entry than there are bands, so that two side by side bound a
+    /// band's part of the output. A short input has one band, and needs no
+    /// memory for it.
+    starts: SmallVec<[usize; 2]>,
 }
 
-/// Fill a compaction's output band by band, from what [`compaction_bands`]
-/// counted: `out` is cut where `starts` says, `width` elements per kept item,
-/// and `fill(band, piece)` writes band `band`'s run.
-///
-/// On the calling thread when there is one band, which is every compaction
-/// below two bands' worth of input. Handing a single band to rayon still sent
-/// it to the pool and back: `nonzero` of 16,384 elements took 68us, most of it
-/// that round trip.
-pub(crate) fn fill_compaction<T: Send>(
-    out: &mut [T],
-    starts: &[usize],
-    width: usize,
-    fill: &(dyn Fn(usize, &mut [T]) + Sync),
-) {
-    let bands = starts.len() - 1;
-    if bands < 2 {
+impl Compaction {
+    /// Of an input of `len` elements, `count` giving how many it keeps of those
+    /// at a range of places.
+    pub(crate) fn count(len: usize, count: &(dyn Fn(Range<usize>) -> usize + Sync)) -> Self {
+        let band = len.div_ceil(COMPACT_BANDS).max(COMPACT_MIN_BAND);
+        let bands = len.div_ceil(band).max(1);
+        let mut starts = smallvec![0];
         if bands == 1 {
-            fill(0, &mut out[..(starts[1] - starts[0]) * width]);
+            starts.push(count(0..len));
+        } else {
+            let mut kept = 0;
+            let of_band = |nth: usize| count(nth * band..((nth + 1) * band).min(len));
+            starts.extend(par_map_indexed(bands, &of_band).into_iter().map(|count| {
+                kept += count;
+                kept
+            }));
         }
-        return;
+        Self { len, band, starts }
     }
-    assert!((starts[bands] - starts[0]) * width <= out.len());
-    let base = crate::parallel::Parts::of(out);
-    crate::parallel::for_each_task(bands, &|band| {
-        let (from, to) = (
-            (starts[band] - starts[0]) * width,
-            (starts[band + 1] - starts[0]) * width,
-        );
-        // SAFETY: the bands' ranges are disjoint, ascending and inside `out`,
-        // which stays borrowed for the whole loop.
-        let piece = unsafe { std::slice::from_raw_parts_mut(base.start().add(from), to - from) };
-        fill(band, piece);
-    });
+
+    /// How many elements are kept.
+    pub(crate) fn total(&self) -> usize {
+        self.starts[self.starts.len() - 1]
+    }
+
+    /// How many elements a band has, the last maybe fewer.
+    pub(crate) fn band(&self) -> usize {
+        self.band
+    }
+
+    /// How many elements are kept in front of the band that begins at `place`.
+    pub(crate) fn before(&self, place: usize) -> usize {
+        self.starts[place / self.band]
+    }
+
+    /// Has `write` fill each band's part of `out`, which has room for `width`
+    /// elements for every one kept, given the places of the band.
+    ///
+    /// On the calling thread when there is one band, which is every compaction
+    /// below two bands' worth of input. Handing a single band to rayon still
+    /// sent it to the pool and back: `nonzero` of 16,384 elements took 68us,
+    /// most of it that round trip.
+    pub(crate) fn fill<T: Send>(
+        &self,
+        out: &mut [T],
+        width: usize,
+        write: &(dyn Fn(Range<usize>, &mut [T]) + Sync),
+    ) {
+        assert_eq!(out.len(), self.total() * width);
+        let bands = self.starts.len() - 1;
+        if bands == 1 {
+            return write(0..self.len, out);
+        }
+        let base = crate::parallel::Parts::of(out);
+        crate::parallel::for_each_task(bands, &|nth| {
+            let (from, to) = (self.starts[nth] * width, self.starts[nth + 1] * width);
+            // SAFETY: the bands' parts are disjoint, ascending and inside `out`,
+            // as long as all of them together, which stays borrowed for the
+            // whole loop.
+            let part = unsafe { std::slice::from_raw_parts_mut(base.start().add(from), to - from) };
+            let first = nth * self.band;
+            write(first..(first + self.band).min(self.len), part);
+        });
+    }
 }
 
 /// Write `value(i)` for every `i` below `len` where `keep(i)`, in order, into
@@ -496,37 +528,6 @@ pub(crate) fn compact_into<T: Copy>(
     }
 }
 
-/// The narrowest band of columns worth handing one task.
-///
-/// A band this thin stops giving the reduction enough contiguous work to be
-/// worth the split.
-pub(crate) const REDUCTION_MIN_BAND: usize = 64;
-
-/// How wide to cut the output of a reduction whose result is `outer` by
-/// `inner`.
-///
-/// One piece per outer position is the natural decomposition, and it is the
-/// wrong one when there is a single outer position: a reduction along the first
-/// axis has exactly one however large the tensor is, so the whole thing lands
-/// on one core with the rest of the pool watching. The columns of that one
-/// position are *contiguous in the output* even though they are a stride apart
-/// in the input, so they cut apart cleanly, and this says how wide to cut them.
-///
-/// Only when there is one. A band narrower than `inner` cuts the output every
-/// `band` elements from the start, so unless it divides `inner` exactly a chunk
-/// eventually spans the end of one outer position and the start of the next --
-/// and a caller reading `start / inner` and `start % inner` off that chunk gets
-/// the first element's position and then walks past the end of its block. With
-/// several outer positions there is already work to share out, so the case that
-/// would need the alignment is the case that does not need the band.
-pub(crate) fn reduction_band(outer: usize, inner: usize) -> usize {
-    if outer != 1 || inner == 0 {
-        return inner;
-    }
-    let threads = crate::parallel::current_num_threads().max(1);
-    inner.div_ceil(threads).max(REDUCTION_MIN_BAND).min(inner)
-}
-
 /// The type-erased body of an output-partitioned parallel loop: the index of
 /// the chunk's first output element, and the chunk itself.
 type OutWork<'a, T> = &'a (dyn Fn(usize, &mut [T]) + Sync);
@@ -554,9 +555,7 @@ type OutWork2<'a, T, U> = &'a (dyn Fn(usize, &mut [T], &mut [U]) + Sync);
 /// Every output chunk is computed independently of the others, so the partition
 /// cannot affect the result: this is safe to use in kernels that must stay
 /// bitwise stable across thread counts, and unsafe to use where the partition
-/// decides how values are *grouped* into an accumulation (see
-/// `reduce_along_dim0`, which fixes its row bands to constants for exactly that
-/// reason).
+/// decides how values are *grouped* into an accumulation.
 pub(crate) fn par_out_chunks<T: Send>(out: &mut [T], chunk: usize, work: OutWork<T>) {
     // No output means no chunks and so no calls, matching `par_chunks_mut`
     // exactly. This is load-bearing: several kernels have a `work` that assumes

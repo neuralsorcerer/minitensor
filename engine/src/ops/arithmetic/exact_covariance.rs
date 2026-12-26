@@ -154,7 +154,7 @@ pub(crate) fn covariances<T: Output>(
     };
     let tasks = tiles.len().div_ceil(per_task);
     let work = variables * variables * sample.observations / 2;
-    if work < crate::ops::map::PAR_THRESHOLD / 8 {
+    if work < crate::ops::map::MODERATE_PAR_THRESHOLD {
         (0..tasks).for_each(task);
     } else {
         crate::parallel::for_each_task(tasks, &task);
@@ -397,7 +397,7 @@ fn prepared_rows(sample: &Sample, weights: Option<&Weights>) -> Vec<Row> {
             ..Row::default()
         }
     };
-    if sample.variables * count < crate::ops::map::PAR_THRESHOLD / 8 {
+    if sample.variables * count < crate::ops::map::MODERATE_PAR_THRESHOLD {
         (0..sample.variables).map(prepare).collect()
     } else {
         crate::parallel::map_tasks(sample.variables, &prepare)

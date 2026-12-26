@@ -7,18 +7,18 @@
 //! The trapezoidal integral, each rounded once; see
 //! `arithmetic::exact_sum::trapezoid_of`.
 
-use std::sync::Arc;
-
+use super::runs_impl::slabs_of;
 use crate::{
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::{
-        Trapezoid, trapezoid_at, trapezoid_spaced, trapezoid_spaced_columns,
+    ops::{
+        arithmetic::exact_sum::{
+            Trapezoid, trapezoid_at, trapezoid_spaced, trapezoid_spaced_columns,
+        },
+        floats::with_float_type,
+        map::{MODERATE_PAR_THRESHOLD, outputs_per_task, par_out_chunks},
     },
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{DataType, Shape, Tensor},
 };
-
-/// Slices integrated by one task, about this many samples between them.
-const TASK: usize = 1 << 14;
 
 /// The trapezoidal integral of `values` along `axis`, at `positions` --
 /// shaped as `values`, or one a sample along `axis` -- or `step` apart
@@ -40,7 +40,7 @@ pub fn trapezoid_integral(
         )));
     }
     let dims = values.shape().dims();
-    let len = dims[axis];
+    let layout @ [len, _] = slabs_of(values, axis);
     if let Some(positions) = positions {
         let shared = positions.ndim() == 1 && positions.numel() == len;
         if positions.dtype() != dtype || !(shared || positions.shape() == values.shape()) {
@@ -56,36 +56,16 @@ pub fn trapezoid_integral(
     let positions = positions
         .map(|positions| positions.contiguous())
         .transpose()?;
-    let inner = dims[axis + 1..].iter().product::<usize>();
     let mut kept = dims.to_vec();
     kept.remove(axis);
-    let count = kept.iter().product::<usize>();
-    let missing = || MinitensorError::internal_error("trapezoid_integral: a float slice");
-    let mut data = TensorData::uninitialized_on_device(count, dtype, values.device());
-    if dtype == DataType::Float32 {
-        let y = values.data().as_f32_slice().ok_or_else(missing)?;
-        let x = positions
-            .as_ref()
-            .map(|x| x.data().as_f32_slice().ok_or_else(missing))
-            .transpose()?;
-        let out = data.as_f32_slice_mut().ok_or_else(missing)?;
-        integrate(y, x, step as f32, out, len, inner);
-    } else {
-        let y = values.data().as_f64_slice().ok_or_else(missing)?;
-        let x = positions
-            .as_ref()
-            .map(|x| x.data().as_f64_slice().ok_or_else(missing))
-            .transpose()?;
-        let out = data.as_f64_slice_mut().ok_or_else(missing)?;
-        integrate(y, x, step, out, len, inner);
-    }
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(kept),
-        dtype,
-        values.device(),
-        false,
-    ))
+    let kept = Shape::new(kept);
+    with_float_type!(dtype, T => {
+        let places = positions.as_ref().map(|places| places.values::<T>());
+        let (y, x) = (values.values::<T>()?, places.transpose()?);
+        let mut integrals = vec![T::default(); kept.numel()];
+        integrate(y, x, step as T, &mut integrals, layout);
+        Ok(Tensor::from_vec(integrals, kept, values.device()))
+    })
 }
 
 /// [`trapezoid_integral`] of `y` laid out `[outer, len, inner]` along the
@@ -101,8 +81,7 @@ fn integrate<T: Trapezoid>(
     x: Option<&[T]>,
     step: T,
     out: &mut [T],
-    len: usize,
-    inner: usize,
+    [len, inner]: [usize; 2],
 ) {
     if out.is_empty() {
         return;
@@ -139,52 +118,32 @@ fn integrate<T: Trapezoid>(
             }
         }
     };
-    let slices = out.len();
-    if slices < 4 || y.len() < crate::ops::map::PAR_THRESHOLD / 8 {
-        // Too little to share, or a few runs, each spread across the pool by
-        // the sums inside where it is long.
+    // One task of too little to share, and of a few runs, each spread across
+    // the pool by the sums inside where it is long.
+    let task = if out.len() < 4 || y.len() < MODERATE_PAR_THRESHOLD {
+        out.len()
+    } else {
+        outputs_per_task(len)
+    };
+    par_out_chunks(out, task, &|start, integrals| {
         let mut gathered = (Vec::new(), Vec::new());
-        for (slice, slot) in out.iter_mut().enumerate() {
+        for (slice, slot) in (start..).zip(integrals) {
             *slot = one(slice, &mut gathered);
         }
-        return;
-    }
-    let per_task = (TASK / len).max(1);
-    let parts = crate::parallel::Parts::of(out);
-    let task = |index: usize| {
-        let mut gathered = (Vec::new(), Vec::new());
-        for slice in index * per_task..((index + 1) * per_task).min(slices) {
-            let value = one(slice, &mut gathered);
-            // SAFETY: each slice's integral has its own place inside `out`.
-            unsafe { *parts.start().add(slice) = value };
-        }
-    };
-    crate::parallel::for_each_task(slices.div_ceil(per_task), &task);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Device;
+    use crate::test_support::tensor_of;
 
     fn tensor_f64(data: Vec<f64>, shape: Vec<usize>) -> Tensor {
-        Tensor::new(
-            Arc::new(TensorData::from_vec_f64(data, Device::cpu())),
-            Shape::new(shape),
-            DataType::Float64,
-            Device::cpu(),
-            false,
-        )
+        tensor_of(data, shape, false)
     }
 
     fn tensor_f32(data: Vec<f32>, shape: Vec<usize>) -> Tensor {
-        Tensor::new(
-            Arc::new(TensorData::from_vec_f32(data, Device::cpu())),
-            Shape::new(shape),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        )
+        tensor_of(data, shape, false)
     }
 
     fn values_f64(tensor: &Tensor) -> Vec<f64> {
@@ -272,13 +231,7 @@ mod tests {
         assert!(trapezoid_integral(&y, Some(&x), 1.0, 0).is_err());
         let x = tensor_f32(vec![0.0, 1.0, 2.0], vec![3]);
         assert!(trapezoid_integral(&y, Some(&x), 1.0, 0).is_err());
-        let ints = Tensor::new(
-            Arc::new(TensorData::from_vec_i64(vec![1, 2, 3], Device::cpu())),
-            Shape::new(vec![3]),
-            DataType::Int64,
-            Device::cpu(),
-            false,
-        );
+        let ints = tensor_of(vec![1i64, 2, 3], vec![3], false);
         assert!(trapezoid_integral(&ints, None, 1.0, 0).is_err());
     }
 }

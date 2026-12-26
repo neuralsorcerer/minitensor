@@ -228,17 +228,15 @@ tensor-like inputs. It converts non-`Tensor` inputs with `as_tensor`, computes
 the shared target shape once, prepends singleton dimensions when needed, and
 expands each input to the target shape, materializing the result with
 contiguous storage so every downstream operation behaves identically to a
-dense tensor. If a valid broadcast changes a length-one axis to a length-zero
-axis, MiniTensor returns a correctly shaped empty tensor preserving the source
-dtype, device, and `requires_grad` metadata because that result has no
-addressable elements. Inputs that already have the target shape are returned
-unchanged.
+dense tensor. A length-one axis fits a length of zero as it fits any other,
+here, in `expand` and wherever operands broadcast: the result is empty, and the
+gradient it sends back is zero. Inputs that already have the target shape are
+returned unchanged.
 
 `broadcast_to(input, shape)` is the single-input counterpart for cases where
 the target shape is already known. It uses the same validation and expansion
-path as `broadcast_tensors`, so it preserves dtype, device, and
-`requires_grad` metadata for zero-sized results and returns the original tensor
-unchanged when no broadcast is needed.
+path as `broadcast_tensors`, and returns the original tensor unchanged when no
+broadcast is needed.
 
 Validation and edge cases:
 
@@ -1246,8 +1244,12 @@ reducing axis by axis would split within each axis first and hand out a
 quarter, a quarter and a half. Naming every axis is the same request as leaving
 `dim` out, and a repeated axis is reduced once. An empty list is another
 request: it names no axis, and each element is then a slice of its own. `sum`,
-`mean`, `prod`, `amax`, `amin` and `logsumexp` give it back, `norm` its
-magnitude, and `var` and `std` what they give for a single value.
+`mean`, `prod`, `amax`, `amin` and `logsumexp` give it back, in the dtype they
+answer in -- the sum of an int32 is an int64 there too, and its mean a float32
+-- `norm` its magnitude, and `var` and `std` what they give for a single value;
+`nansum` gives zero for a NaN and `nanprod` one, as for any slice of nothing
+else. A negative zero stays one in all but `norm`, `var` and `std`, and
+`logsumexp`, whose `log(exp(-0))` is the logarithm of one, `+0`.
 
 A 0-d tensor has no axis to name, so naming one is refused; without a `dim`,
 and with an empty list, its one element is the slice. What reads a slice in
@@ -1343,8 +1345,8 @@ value when it takes part, and for a mean that sum over the count -- where the
 sum was rounded at each value and the mean divided it and rounded again. What
 is built on them follows: `index_add`, an accumulating `put`, `fold`, and
 `embedding_bag`'s `"sum"` and `"mean"`. A destination one value arrives at is
-one addition, as it always was, and a zero is negative only when every value
-added to it is a negative zero. Where each value is scaled first --
+one addition, as it always was, and one that comes to exactly zero is `-0` only
+where every value added to it is, as for `sum` and `mean`. Where each value is scaled first --
 `index_add`'s `alpha`, read at the tensor's width as a literal beside it is,
 and `embedding_bag`'s `per_sample_weights` -- the sum is of the exact
 products: each product's rounding is itself a float, and is scattered beside
@@ -2026,7 +2028,7 @@ True
 ### Reductions, statistics, and equality
 
 - `sum`, `mean`, `median`, `nanmedian`, `quantile`, `nanquantile`
-  (the `nan*` reductions return NaN for all-NaN slices)
+  (`nanmedian` and `nanquantile` give NaN for a slice of nothing but NaN)
 - `std(dim=None, unbiased=True, keepdim=False)`
 - `var(dim=None, unbiased=True, keepdim=False)`
 - `nansum`, `nanmean`, `nanmax`, `nanmin`, `nanprod`
@@ -2062,7 +2064,8 @@ axis rounded its partial sums before the next added them, where now each
 output's values are summed as one run. The result does not depend on the
 order of the additions, a sum whose running total overflows is
 still the exact one when that is in range -- `[max, max, -max]` sums to `max`
--- and an int64 `mean` divides the exact integer sum once.
+-- and the `mean` of integers, over any axes, divides their exact sum once: an
+int32 one is the float32 nearest it, and an int64 one the float64.
 
 `nansum` and `nanmean` are `sum` and `mean` of the values that are not NaN,
 float32 or float64, in every layout: each the float nearest the exact sum of
@@ -2072,12 +2075,20 @@ of the sums over every element came out an ulp or more off. They skip the
 input's own NaN entries; a NaN made of `inf + -inf` is the answer and stays,
 a slice of nothing but NaN sums to zero, and its mean is NaN.
 
+A sum of nothing but negative zeros is `-0`, over any axes and over none, and
+so are their mean and the NaN-skipping forms of both, as a running or a
+scattered sum of them is. Any other of these that is exactly zero is `+0`; a
+mean too small for its dtype keeps its sign, so that the float32
+`mean([-1e-45, 0, 0])` is `-0`. Matrix and dot products, weighted averages and
+average pools give `+0` for every exact zero.
+
 A `var` and a `std` -- over every element, along one axis or over several,
 float32 or float64 -- are the float nearest the exact variance,
-`(N Σx² - (Σx)²) / (N (N - ddof))`, and the float nearest its root. A mean
-rounded once, deviations rounded again and squares rounded and summed had put
-nearly half the float64 variances of short ordinary slices an ulp or more
-out, and a quarter of the standard deviations. Now the sum is carried with
+`(N Σx² - (Σx)²) / (N (N - ddof))`, where `ddof` is one when `unbiased` and
+zero otherwise, and the float nearest its root. A mean rounded once, deviations
+rounded again and squares rounded and summed had put nearly half the float64
+variances of short ordinary slices an ulp or more out, and a quarter of the
+standard deviations. Now the sum is carried with
 its exact error, `c`, the float64 nearest the mean it gives, taken as a
 centre, and the exact squares about it carried too; the squares about the
 exact mean are those less `N (μ - c)²`, which the carried sum measures well
@@ -2089,11 +2100,12 @@ band of them side by side. The squares cannot leave the range: the standard
 deviation of `[1e200, -1e200]` is `1.4e200` though its variance is past the
 largest float64, and that of the float32s `[1e20, -1e20]` is `1.4e20`.
 Constant data has a variance of exactly zero; a NaN or an infinity gives NaN,
-as does a slice with no more values than `ddof`, and a variance over no axes
-is zero, or NaN unbiased: each slice is one element. An integer variance is a
-float, float32 for int32 and float64 for int64, taken from each element less
-the first of its slice, exactly, so int64s past `2^53` keep the steps between
-them: `var([2^53, 2^53 + 1, 2^53 + 2])` is `1`.
+as does a slice of a single value when `unbiased`, or of none. A variance over
+no axes is so zero, or NaN unbiased: each slice is one element. An integer variance is a
+float, float32 for int32 and float64 for int64, taken from the exact sums of
+the elements and of their squares, so int64s past `2^53` keep the steps
+between them, however far apart they lie: `var([2^53, 2^53 + 1, 2^53 + 2])` is
+`1`, and `std([-2^63, 2^63 - 2], unbiased=False)` is `2^63 - 1` rounded once.
 
 The gradient of a variance is `2 g (x - mean) / (N - ddof)`, and a standard
 deviation's `g (x - mean) / sqrt((N - ddof) Σ (x - mean)²)`; each is the
@@ -2111,7 +2123,7 @@ carried as pairs with bounds, and a gradient the bound cannot settle formed
 in whole numbers -- in the input's dtype directly. A zero takes the sign of
 `g (x - mean)` with an exact deviation of `+0`, or of `x` itself where `x`
 and the mean are both zero. A slice whose variance is NaN -- a NaN or an
-infinity in it, or no more values than `ddof` -- has NaN for its gradient,
+infinity in it, or a single value when `unbiased` -- has NaN for its gradient,
 as does a NaN `g`; a slice whose values are all alike has `g · 0`, the
 corner's zero slope for a standard deviation; an infinite `g` gives an
 infinity of each deviation's sign, NaN at a zero one; and a NaN that
@@ -2140,7 +2152,8 @@ accumulate with something else:
   keeps the *earliest* position, and a `NaN` takes over the running extremum and
   holds it -- including its index, so a later `NaN` does not quietly move the
   index while leaving the value alone. The gradient goes to the winning
-  positions, and a value that wins several prefixes collects all of them.
+  positions, and a value that wins several prefixes takes the exact sum of
+  theirs, rounded once.
 - `logcumsumexp(input, dim=-1)` is the running `log(sum(exp(x)))`.
 
 Every running sum of a float `cumsum` -- `float32` or `float64`, along any
@@ -2266,8 +2279,9 @@ print(abs(round(float(mt.logcumsumexp(weights).numpy()[-1]), 12)))
 
 The rule turns on whether a reduction *accumulates*.
 
-`sum`, `nansum`, `prod`, `cumsum` and `cumprod` build a running total, so the
-result can leave the range of the input even when the input is unremarkable.
+`sum`, `nansum`, `prod`, `nanprod`, `cumsum` and `cumprod` build a running
+total, so the result can leave the range of the input even when the input is
+unremarkable.
 These widen a narrow integer to `int64`: `bool` and `int32` inputs come back as
 `int64`. Floats are unchanged — `float32` sums in `float32` — because
 promoting to `float64` would alter every existing result and double the memory
@@ -2278,23 +2292,24 @@ was already there: `max`, `min`, `amax`, `amin`, `sort`, `topk` and the
 medians. `argmax` and `argmin` return `int64` positions.
 
 `max(dim=...)` and `min(dim=...)` return `(values, indices)`. `amax`/`amin`
-return the values alone, and are considerably cheaper for it: carrying the
-winning position turns a vectorized compare-and-select into a fold that has to
-branch to update an index. Reducing a 2048x1024 `float32` matrix along its last
-axis measured 0.109ms for `amax` against 0.833ms for the pair, so
-`t.max(dim=1)[0]` — the obvious way to write "row maxima" — costs about 7.6
-times what it needs to. `nanamax`/`nanamin` are the NaN-skipping forms; `amax`
-and `amin` propagate NaN, as `max` and `min` do.
+return the values alone, and are cheaper for it: the place of an extremum takes
+a search of its own once the value is known. Reducing a 2048x1024 `float32`
+matrix along its last axis measured 0.09ms for `amax` against 0.14ms for the
+pair, so `t.max(dim=1)[0]` — the obvious way to write "row maxima" — costs
+about half as much again as it needs to. `nanamax`/`nanamin` are the
+NaN-skipping forms; `amax` and `amin` propagate NaN, as `max` and `min` do.
 
 #### The NaN-skipping statistics
 
-`nanmax`, `nanmin`, `nanamax` and `nanamin` each carry a kernel that walks
-the buffer once and tests as it goes. `nansum`, `nanmean`, `nanvar` and
-`nanstd` are `sum`, `mean`, `var` and `std` of the values that are not NaN,
-each rounded once from the exact answer. The rest of the family needs no
-kernel of its own, because each is an arrangement of operations that already
-exist:
+`nanmax`, `nanmin`, `nanamax`, `nanamin`, `nanargmax` and `nanargmin` are the
+reductions `max`, `min`, `amax`, `amin`, `argmax` and `argmin` are, told to pass
+over a NaN. `nansum`, `nanmean`, `nanvar` and `nanstd` are `sum`, `mean`, `var`
+and `std` of the values that are not NaN, each rounded once from the exact
+answer, and `nanprod` is `prod` with a NaN read as one. Where little or nothing
+is left of a slice:
 
+- `nanmax`, `nanmin`, `nanamax` and `nanamin` give NaN for a slice of nothing
+  but NaN; along a `dim`, `nanmax` and `nanmin` name position 0 for it.
 - `nanprod(input, dim=None, keepdim=False)` — the product with NaN read as the
   multiplicative identity, so an all-NaN slice gives `1`, exactly as a genuinely
   empty one does.
@@ -2308,11 +2323,10 @@ exist:
   raises: every index it could name points at a NaN, so there is no answer to
   give.
 
-Writing them this way is one definition rather than two, and it is what makes
-their gradients the gradients of the operations underneath. `nanvar`'s is
-`var`'s over the entries it keeps, `2 (x - mean) / (N - ddof)` with the mean
-and count of those entries, and exactly zero at a NaN it skipped, so no
-`0 * NaN` reaches the chain rule.
+Their gradients are those of the same reductions over the entries they keep.
+`nanvar`'s is `var`'s, `2 (x - mean) / (N - ddof)` with the mean and count of
+those entries, and exactly zero at a NaN it skipped, so no `0 * NaN` reaches
+the chain rule.
 
 `nanargmax` and `nanargmin` reduce one dimension at a time, because they
 report an index and an index names a position along one axis. `nanvar`,
@@ -2320,9 +2334,12 @@ report an index and an index names a position along one axis. `nanvar`,
 reductions they are built from.
 
 `mean` over an integer tensor returns a float: `float32` for `int32`,
-`float64` for `int64`. On a `bool` tensor `mean`, `var`, `std`, `norm` and
-`logsumexp` raise — what they should return for a mask is a design question
-rather than an obvious one.
+`float64` for `int64`. On a `bool` tensor `mean`, `var`, `std`, their
+NaN-skipping forms, `norm`, `logsumexp`, `logcumsumexp`, `cummax`, `cummin`,
+the quantiles and the percentiles raise a `ValueError` — what they should
+return for a mask is a design question rather than an obvious one. `sort`,
+`topk`, the medians and the extrema take one, `False` before `True`: what they
+return is one of its elements.
 
 The element-wise maths follows the same widening, decided by whether the
 answer is an integer:
@@ -5134,12 +5151,18 @@ one, and `hsplit` cuts a vector along the only axis it has.
 - `max`, `min`, `nanmax`, `nanmin`
 
 `numpy_compat.std(tensor, axis=None, keepdims=None, ddof=None)` and
-`numpy_compat.var(tensor, axis=None, keepdims=None, ddof=None)` accept a single
-integer axis or `None`. `ddof` is the number of degrees of freedom taken from
-the count: the variance divides the summed squared deviations by `n - ddof`,
-so `0` gives the population statistic and `1` the unbiased sample one. Any
-non-negative `ddof` is accepted; one that leaves no degrees of freedom divides
-by zero and gives infinity, or NaN where every value is the same.
+`numpy_compat.var(tensor, axis=None, keepdims=None, ddof=None)` take one axis,
+several, or `None` for all of them, as the others here do. `ddof` is the number
+of degrees of freedom taken from the count: the variance divides the summed
+squared deviations by `n - ddof`, so `0`, what it is unless given, gives the
+population statistic and `1` the unbiased sample one, which `mt.var` and
+`mt.std` give unless told otherwise. Any non-negative integer is accepted, and
+each result and gradient is the float nearest its exact value whatever it is,
+as for `var` and `std`: the standard deviation of `[1e200, -1e200, 0]` at a
+`ddof` of 2 is `1.4e200`, though its variance is past the largest float64. A
+`ddof` that leaves no degrees of freedom divides by zero: that gives infinity,
+and NaN where every value is the same. The slope there is infinite too, of the
+deviation's sign, and NaN at a value that is the mean.
 
 ```python
 from minitensor import numpy_compat as npc

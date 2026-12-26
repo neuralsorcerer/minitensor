@@ -119,30 +119,25 @@ fn index_select_backward_grad(
     ))
 }
 
-/// Scatter-add `grad_output` back to the input positions named by a full `index`
-/// tensor (`gather` backward, which `sort`'s along a dim is too). The
-/// `index` slice is laid out identically to `grad_output`; entry `index[..]` is
-/// the source coordinate along `dim`. A position several entries name receives
-/// the sum of their gradients, rounded once from the exact one.
+/// `grad_output` added to the places of the input it was read from, for
+/// [`GatherBackward`]: the input read as `[outer, len, inner]`, and an entry of
+/// `index` the place along its middle axis of the element of `grad_output` at
+/// the same position, whatever shape that has. A place that several entries
+/// name receives the sum of their gradients, rounded once from the exact one.
 fn gather_backward_grad(
     grad_output: &Tensor,
     input_shape: &[usize],
-    dim: usize,
+    [len, inner]: [usize; 2],
     index: &[i64],
 ) -> Result<Tensor> {
     let numel: usize = input_shape.iter().product();
     let mut grad_data =
         TensorData::zeros_on_device(numel, grad_output.dtype(), grad_output.device());
 
-    let dim_size = input_shape[dim];
-    let inner: usize = input_shape[dim + 1..].iter().product();
-    // The index tensor shares `grad_output`'s shape, so the output extent along
-    // `dim` is read directly from it.
-    let out_dim = grad_output.shape().dims()[dim];
-
-    if numel != 0 && !index.is_empty() && inner != 0 {
-        let in_chunk = dim_size * inner;
-        let out_chunk = out_dim * inner;
+    if numel != 0 && !index.is_empty() {
+        let in_chunk = len * inner;
+        let out_chunk = index.len() / (numel / in_chunk);
+        let out_dim = out_chunk / inner;
 
         macro_rules! fill {
             ($slice:ident, $mut_slice:ident) => {{
@@ -272,19 +267,22 @@ pub(crate) fn empty_result_of(input: &Tensor, shape: Shape) -> Result<Tensor> {
     )
 }
 
-/// Gradient function for `gather`, and for `sort`, whose values are those at
-/// its indices. `topk` and `median` along a dim gather theirs.
+/// Gradient function of the elements a tensor of places names: of `gather`, and
+/// of all that name the places of their values, along a dim -- `sort`, `topk`,
+/// `median`, the extrema and the running ones.
 pub struct GatherBackward {
     pub input_id: TensorId,
     pub input_shape: Vec<usize>,
-    pub dim: usize,
+    /// The extent of the axis gathered along, and how many elements the axes
+    /// after it hold.
+    pub layout: [usize; 2],
     pub index: Vec<i64>,
 }
 
 impl GradientFunction for GatherBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let grad_input =
-            gather_backward_grad(grad_output, &self.input_shape, self.dim, &self.index)?;
+            gather_backward_grad(grad_output, &self.input_shape, self.layout, &self.index)?;
         let mut gradients = FxHashMap::default();
         accumulate_grad(&mut gradients, self.input_id, grad_input)?;
         Ok(gradients)

@@ -399,6 +399,19 @@ pub(crate) fn weighted_quotient<T: Element + Output>(
     }
 }
 
+/// The value nearest `value / count`, an even share of it among `count`; over
+/// none of them what dividing by zero makes of it.
+#[inline]
+pub(crate) fn over_count<T: Element + Output>(value: T, count: u64) -> T {
+    if count <= 1 << 28 {
+        // Both are exact as float64s, and their quotient rounds once there. A
+        // float32's over so small a count misses any halfway point of float32
+        // it is not on by over 2^-53 of itself, and rounds to the same side.
+        return T::narrow(value.wide() / count as f64);
+    }
+    weighted_quotient(std::iter::once((1, value)), count)
+}
+
 /// `limbs *= factor`, a magnitude in little-endian 64-bit limbs.
 fn times(limbs: &mut Vec<u64>, factor: u64) {
     let mut carry = 0u128;
@@ -601,6 +614,44 @@ mod tests {
             f64::INFINITY
         );
         assert!(sum_over::<f64, f64>(&[f64::NAN, 1.0], 4).is_nan());
+    }
+
+    #[test]
+    fn a_share_is_rounded_once_whatever_the_count() {
+        // The float64 nearest 1 / 939_524_103 is halfway between two
+        // float32s, and the quotient itself lies above it.
+        let count = 939_524_103;
+        let place = 2f64.powi(-54);
+        assert_eq!(1.0 / count as f64, 19_173_961.0 * place);
+        assert_eq!(over_count(1.0f32, count), (19_173_962.0 * place) as f32);
+        assert_eq!(over_count(-1.0f32, count), (-19_173_962.0 * place) as f32);
+        // Below the counts divided plainly, near their end and past it.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..20_000u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = f32::from_bits((state >> 33) as u32);
+            let count = match round % 3 {
+                0 => 1 + state % 100,
+                1 => (1 << 28) - state % 1000,
+                _ => (1 << 28) + 1 + state % (1 << 40),
+            };
+            let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+            let terms = std::iter::once((1, value));
+            let (got, want) = (over_count(value, count), weighted_quotient(terms, count));
+            assert!(
+                same(got.into(), want.into()),
+                "{value:e} / {count}: {got:e}"
+            );
+            let value = f64::from(value) * (1.0 + 2f64.powi(-30));
+            let terms = std::iter::once((1, value));
+            let (got, want) = (over_count(value, count), weighted_quotient(terms, count));
+            assert!(same(got, want), "{value:e} / {count}: {got:e}");
+        }
+        assert_eq!(over_count(2.0f32, 0), f32::INFINITY);
+        assert!(over_count(0.0f64, 0).is_nan());
+        assert!(over_count(-0.0f32, 3).is_sign_negative());
     }
 
     #[test]

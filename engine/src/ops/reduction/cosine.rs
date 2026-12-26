@@ -7,20 +7,18 @@
 //! The cosine between slices of two tensors, the loss on it and its gradient,
 //! each rounded once.
 
-use super::core_impl::paired_slices;
-use super::norm_impl::TASK;
+use super::paired_impl::paired_slices;
 use crate::{
     error::{MinitensorError, Result},
     ops::{
         arithmetic::exact_sum::{
             Element, Embedding, Nearest, Output, cosine, cosine_row_slopes, embedding_losses,
         },
-        floats::{Floats, float_tensor, held, nearest_for},
-        map::{PAR_THRESHOLD, par_out_chunks_gated},
+        floats::{Floats, float_tensor, held, nearest_for, with_float_type},
+        map::{MODERATE_PAR_THRESHOLD, outputs_per_task, par_out_chunks, par_out_chunks_gated},
     },
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{Shape, Tensor, TensorElement},
 };
-use std::sync::Arc;
 
 /// The cosine of the angle between each pair of corresponding slices of `a`
 /// and `b` along `dim`, each norm floored at `eps` -- as the dtype holds it,
@@ -29,40 +27,12 @@ use std::sync::Arc;
 /// shape and a float dtype; the result drops `dim`. No gradient:
 /// `cosine_similarity` gives it.
 pub fn cosine_slices(a: &Tensor, b: &Tensor, dim: usize, eps: f64) -> Result<Tensor> {
-    let (a, b, len, inner, kept) = paired_slices(a, b, dim, "cosine_slices")?;
-    let count = kept.iter().product::<usize>();
-    let missing = || MinitensorError::internal_error("cosine_slices: a float slice");
-    let mut data = TensorData::uninitialized_on_device(count, a.dtype(), a.device());
-    if a.dtype() == DataType::Float32 {
-        let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
-        let out = data.as_f32_slice_mut().ok_or_else(missing)?;
-        over_pairs(
-            x.ok_or_else(missing)?,
-            y.ok_or_else(missing)?,
-            out,
-            len,
-            inner,
-            eps,
-        );
-    } else {
-        let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
-        let out = data.as_f64_slice_mut().ok_or_else(missing)?;
-        over_pairs(
-            x.ok_or_else(missing)?,
-            y.ok_or_else(missing)?,
-            out,
-            len,
-            inner,
-            eps,
-        );
-    }
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(kept),
-        a.dtype(),
-        a.device(),
-        false,
-    ))
+    let ([a, b], layout, kept) = paired_slices(a, b, dim, "cosine_slices")?;
+    with_float_type!(a.dtype(), T => {
+        let mut cosines = vec![T::default(); kept.numel()];
+        over_pairs::<T>([a.values()?, b.values()?], &mut cosines, layout, eps);
+        Ok(Tensor::from_vec(cosines, kept, a.device()))
+    })
 }
 
 /// Each pair's term of `cosine_embedding_loss` along `dim` -- or for a
@@ -82,8 +52,8 @@ pub(crate) fn cosine_embedding_slices(
     (eps, margin): (f64, f64),
     count: Option<u64>,
 ) -> Result<(Tensor, Vec<f64>)> {
-    let (a, b, len, inner, kept) = paired_slices(a, b, dim, "cosine_embedding_slices")?;
-    let pairs = kept.iter().product::<usize>();
+    let ([a, b], layout, kept) = paired_slices(a, b, dim, "cosine_embedding_slices")?;
+    let pairs = kept.numel();
     let target = target.contiguous()?;
     let target = Floats::of(&target)?.all();
     if target.len() != pairs {
@@ -92,19 +62,25 @@ pub(crate) fn cosine_embedding_slices(
         ));
     }
     let (x, y) = (Floats::of(&a)?.all(), Floats::of(&b)?.all());
-    let (x, y) = (rows_of(&x, (len, inner)), rows_of(&y, (len, inner)));
+    let (x, y) = (rows_of(&x, layout), rows_of(&y, layout));
     let floor = held(eps, a.dtype());
     let embedding = Embedding {
         margin,
         floor: if floor > 0.0 { floor } else { 0.0 },
     };
     let nearest = nearest_for(a.dtype());
-    let (values, weights) =
-        embedding_losses(embedding, (&x, &y), &target, (pairs, len), count, nearest);
+    let (values, weights) = embedding_losses(
+        embedding,
+        (&x, &y),
+        &target,
+        (pairs, layout[0]),
+        count,
+        nearest,
+    );
     let shape = if count.is_some() {
         Shape::scalar()
     } else {
-        Shape::new(kept)
+        kept
     };
     let terms = float_tensor(values, shape, (a.dtype(), a.device()))?;
     Ok((terms, weights))
@@ -112,7 +88,7 @@ pub(crate) fn cosine_embedding_slices(
 
 /// `values` laid out `[outer, len, inner]` as the rows along `len`, one
 /// after another, `[outer, inner, len]`.
-fn rows_of(values: &[f64], (len, inner): (usize, usize)) -> Vec<f64> {
+fn rows_of(values: &[f64], [len, inner]: [usize; 2]) -> Vec<f64> {
     if inner == 1 {
         return values.to_vec();
     }
@@ -144,42 +120,27 @@ pub(crate) fn cosine_gradient_slices(
     eps: f64,
     which: usize,
 ) -> Result<Tensor> {
-    let (a, b, len, inner, kept) = paired_slices(a, b, dim, "cosine_gradient_slices")?;
-    if grad.len() != kept.iter().product::<usize>() {
+    let ([a, b], layout, kept) = paired_slices(a, b, dim, "cosine_gradient_slices")?;
+    if grad.len() != kept.numel() {
         return Err(MinitensorError::internal_error(
             "cosine_gradient_slices: one incoming gradient a pair of slices",
         ));
     }
-    let missing = || MinitensorError::internal_error("cosine_gradient_slices: a float slice");
-    let mut data = TensorData::uninitialized_on_device(a.numel(), a.dtype(), a.device());
-    if a.dtype() == DataType::Float32 {
-        let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
-        let out = data.as_f32_slice_mut().ok_or_else(missing)?;
-        let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        gradient_pairs(x, y, (grad, count), out, (len, inner), eps, which);
-    } else {
-        let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
-        let out = data.as_f64_slice_mut().ok_or_else(missing)?;
-        let (x, y) = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        gradient_pairs(x, y, (grad, count), out, (len, inner), eps, which);
-    }
-    Ok(Tensor::new(
-        Arc::new(data),
-        a.shape().clone(),
-        a.dtype(),
-        a.device(),
-        false,
-    ))
+    with_float_type!(a.dtype(), T => {
+        let mut slopes = vec![T::default(); a.numel()];
+        let (pair, flows) = ([a.values()?, b.values()?], (grad, count));
+        gradient_pairs::<T>(pair, flows, &mut slopes, layout, eps, which);
+        Ok(Tensor::from_vec(slopes, a.shape().clone(), a.device()))
+    })
 }
 
 /// [`cosine_gradient_slices`] of `a` and `b` laid out `[outer, len, inner]`
 /// into `out`, laid out as they are, `grad` laid out `[outer, inner]`.
 fn gradient_pairs<T: Element + Output>(
-    a: &[T],
-    b: &[T],
+    [a, b]: [&[T]; 2],
     (grad, count): (&[f64], u64),
     out: &mut [T],
-    (len, inner): (usize, usize),
+    [len, inner]: [usize; 2],
     eps: f64,
     which: usize,
 ) {
@@ -191,8 +152,8 @@ fn gradient_pairs<T: Element + Output>(
         return;
     }
     // Whole `[len, inner]` blocks to a task, enough of them to be worth one.
-    let batch = (TASK / block).max(1);
-    par_out_chunks_gated(out, batch * block, PAR_THRESHOLD / 8, &|start, o| {
+    let task = outputs_per_task(block) * block;
+    par_out_chunks_gated(out, task, MODERATE_PAR_THRESHOLD, &|start, o| {
         let mut room = vec![0.0f64; 3 * len];
         let (x, rest) = room.split_at_mut(len);
         let (y, slope) = rest.split_at_mut(len);
@@ -217,32 +178,28 @@ fn gradient_pairs<T: Element + Output>(
 /// [`cosine_slices`] of `a` and `b` laid out `[outer, len, inner]`, along
 /// the middle axis, into `out`, laid out `[outer, inner]`: whole pairs of
 /// slices to a task, each gathered where it is not side by side.
-fn over_pairs<T: Element + Output>(
-    a: &[T],
-    b: &[T],
+fn over_pairs<T: Element + Output + TensorElement>(
+    [a, b]: [&[T]; 2],
     out: &mut [T],
-    len: usize,
-    inner: usize,
+    [len, inner]: [usize; 2],
     eps: f64,
 ) {
-    if out.is_empty() {
-        return;
-    }
-    let mut scratch = (Vec::new(), Vec::new());
     if len == 0 {
         // Empty slices, every cosine the same one.
-        out.fill(cosine::<T, T>(&[], &[], eps, &mut scratch));
+        out.fill(cosine::<T, T>(&[], &[], eps, &mut (Vec::new(), Vec::new())));
         return;
     }
-    let slices = out.len();
-    let per_task = (TASK / len).max(1);
-    let parts = crate::parallel::Parts::of(out);
-    let task = |index: usize| {
+    let task = if a.len() < MODERATE_PAR_THRESHOLD {
+        out.len()
+    } else {
+        outputs_per_task(len)
+    };
+    par_out_chunks(out, task, &|start, cosines| {
         let mut scratch = (Vec::new(), Vec::new());
         let (mut left, mut right) = (Vec::new(), Vec::new());
-        for slice in index * per_task..((index + 1) * per_task).min(slices) {
+        for (slice, slot) in (start..).zip(cosines) {
             let base = slice / inner * len * inner + slice % inner;
-            let value = if inner == 1 {
+            *slot = if inner == 1 {
                 let span = base..base + len;
                 cosine(&a[span.clone()], &b[span], eps, &mut scratch)
             } else {
@@ -252,16 +209,6 @@ fn over_pairs<T: Element + Output>(
                 right.extend((0..len).map(|k| b[base + k * inner]));
                 cosine(&left, &right, eps, &mut scratch)
             };
-            // SAFETY: each slice's cosine has its own place inside `out`.
-            unsafe { *parts.start().add(slice) = value };
         }
-    };
-    let tasks = slices.div_ceil(per_task);
-    // A few nanoseconds an element: worth a thread at an eighth of what a
-    // plain map waits for.
-    if a.len() < crate::ops::map::PAR_THRESHOLD / 8 {
-        (0..tasks).for_each(task);
-    } else {
-        crate::parallel::for_each_task(tasks, &task);
-    }
+    });
 }

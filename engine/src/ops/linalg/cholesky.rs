@@ -69,7 +69,7 @@ pub(crate) trait Factorable: Float + Send + Sync + 'static {
     fn widen(self) -> Self::Acc;
     fn narrow(value: Self::Acc) -> Self;
 
-    /// A dot product over at most [`crate::ops::util::RUN_SUM_CHUNK`] elements,
+    /// A dot product over at most [`crate::ops::util::PAIRWISE_BLOCK`] elements,
     /// lane-split so the error divides across the lanes.
     fn chunk_dot(a: &[Self], b: &[Self]) -> Self::Acc;
 

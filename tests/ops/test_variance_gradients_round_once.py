@@ -171,6 +171,34 @@ def test_values_a_few_units_apart(dtype, root):
         assert all(map(_same, got.tolist(), want)), (g, got.tolist(), want)
 
 
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("root", [False, True], ids=["var", "std"])
+def test_any_degrees_of_freedom_may_be_lost(dtype, root):
+    # `numpy_compat` takes any number of them.
+    def backward(values, g, ddof):
+        x = mt.Tensor(np.asarray(values), dtype=dtype, requires_grad=True)
+        reduce = mt.numpy_compat.std if root else mt.numpy_compat.var
+        reduce(x, 1, ddof=ddof).backward(mt.Tensor(np.asarray(g), dtype=dtype))
+        return x.grad.numpy().tolist()
+
+    rng = np.random.default_rng(41 + root)
+    for ddof in (0, 1, 2, 3, 6):
+        values = _draw(rng, (9, 7), dtype, "ordinary" if ddof % 2 else "offset")
+        g = rng.standard_normal(9).astype(dtype)
+        got = backward(values, g, ddof)
+        for row, w, slopes in zip(values.tolist(), g.tolist(), got):
+            want = _slopes(row, w, ddof, root, dtype)
+            assert all(map(_same, slopes, want)), (ddof, row, w, slopes, want)
+    # Over nothing the slope is infinite, of the sign of `g` times the
+    # deviation, and NaN where one of them is zero.
+    nan = math.nan
+    rows = [[1.0, 2.0, 3.0], [1.0, 2.0, 6.0], [1.0, 2.0, 3.0], [2.0, 2.0, 2.0]]
+    want = [[-_INF, nan, _INF], [_INF, _INF, -_INF], [nan] * 3, [nan] * 3]
+    for ddof in (3, 4):
+        for row, wanted in zip(backward(rows, [1.0, -2.0, 0.0, 1.0], ddof), want):
+            assert all(map(_same, row, wanted)), (ddof, row, wanted)
+
+
 def test_the_ends_of_the_float64_range():
     values = [1e300, -1e300, 5e299]
     got = _backward(values, np.array(1e10), False, True, "float64")

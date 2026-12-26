@@ -11,7 +11,6 @@ use crate::{
     ops::{arithmetic, linalg, minmax, reduction, selection},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
-use num_traits::Float;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -110,17 +109,6 @@ pub(crate) fn manual_backward_needed(inputs: &[&Tensor]) -> bool {
     is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
 }
 
-/// What a magnitude moves by with its number `v`: one, minus one, zero at a
-/// zero of either sign, its corner, and NaN at a NaN.
-#[inline(always)]
-pub(super) fn sign_of<T: Float>(v: T) -> T {
-    if v == T::zero() {
-        T::zero()
-    } else {
-        v.signum()
-    }
-}
-
 /// Enable or disable autograd recording on this thread, returning the
 /// previous state. Building block for user-facing `no_grad()` /
 /// `enable_grad()` context managers.
@@ -179,9 +167,7 @@ pub fn add_to_graph(tensor: &Tensor, grad_fn: Option<Arc<dyn GradientFunction>>)
 /// have to agree, and doing only the first is not a compile error. It produces
 /// a tensor that reports `requires_grad` with nothing behind it, which a
 /// backward pass then walks straight past: the parameter simply receives no
-/// gradient, and an optimizer skips it in silence. `ops::reduction`'s unbiased
-/// single-sample variance carries a comment about exactly that failure, found
-/// after it had shipped.
+/// gradient, and an optimizer skips it in silence.
 ///
 /// Taking the output by value is what makes the pair inseparable — there is no
 /// half-attached tensor to hold.

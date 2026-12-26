@@ -20,8 +20,8 @@ impl PyTensor {
     }
 
     /// An extremum along the one axis `dim`, its places with it, or over
-    /// every axis without. `names` are its own and that of the function that
-    /// takes several axes.
+    /// every axis without. `name` is what it was asked for by, and
+    /// `over_several` the function that takes several axes.
     fn extremum(
         &self,
         dim: Option<&Bound<PyAny>>,
@@ -172,7 +172,8 @@ impl PyTensor {
         ))
     }
 
-    /// How many elements are non-zero (or true), over `dim` or the whole tensor.
+    /// How many elements are non-zero (or true), over `dim` or the whole tensor,
+    /// as int64.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn count_nonzero(
         &self,
@@ -218,19 +219,18 @@ impl PyTensor {
         ))
     }
 
-    /// Largest element over `dim`, values only.
+    /// Largest element over `dim`, values only, over as many axes as it is
+    /// given.
     ///
-    /// `max(dim=...)` also reports where the maximum was, and tracking that
-    /// index is most of the work: it defeats the vectorized fold that the plain
-    /// comparison compiles to. On a 2048x1024 float32 matrix the values-only
-    /// reduction takes 0.121ms against 0.895ms for the pair, so a caller who
-    /// discards the indices pays 7.4x for them.
+    /// `max(dim=...)` also searches for where along its one axis each stands,
+    /// once it has the value: work a caller who discards the indices is spared
+    /// here.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn amax(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Self> {
         self.max_values(normalize_optional_axes(dim)?, keepdim.unwrap_or(false))
     }
 
-    /// Smallest element over `dim`, values only. See [`Self::amax`].
+    /// Smallest element over `dim`, values only. See `amax`.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn amin(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Self> {
         self.min_values(normalize_optional_axes(dim)?, keepdim.unwrap_or(false))
@@ -256,6 +256,8 @@ impl PyTensor {
     }
 
     /// Like `max`, ignoring NaN.
+    ///
+    /// A slice of nothing but NaN gives NaN, and along a `dim` the index 0.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn nanmax(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
         let (along, over) = (Tensor::nanmax_with_indices, Tensor::nanamax);
@@ -270,6 +272,8 @@ impl PyTensor {
     }
 
     /// Like `min`, ignoring NaN.
+    ///
+    /// A slice of nothing but NaN gives NaN, and along a `dim` the index 0.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn nanmin(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Selected> {
         let (along, over) = (Tensor::nanmin_with_indices, Tensor::nanamin);
@@ -324,8 +328,8 @@ impl PyTensor {
         keepdim: Option<bool>,
         interpolation: Option<&str>,
     ) -> PyResult<Self> {
-        let rule = QuantileRule::of_numbers(parse_quantile_interpolation(interpolation)?);
-        self.quantiles_by(q, dim, keepdim.unwrap_or(false), rule)
+        let rule = QuantileRule::from(parse_quantile_interpolation(interpolation)?);
+        self.quantiles_by(q, dim, keepdim.unwrap_or(false), rule.of_numbers())
     }
 
     /// Index of the largest element over `dim`. Ties go to the first occurrence.

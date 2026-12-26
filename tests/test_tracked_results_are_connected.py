@@ -43,38 +43,37 @@ import pytest
 
 import minitensor as mt
 
-RNG = np.random.default_rng(20260920)
-# Positive and away from zero, so `log`, `sqrt`, `acosh`-style domains and the
-# reciprocals are all defined and none of the gradients is an exact zero that
-# could hide a missing edge.
-BASE = np.abs(RNG.standard_normal((4, 4))) + 0.5
+
+def _operand(seed, shape=(4, 4)):
+    # Positive and away from zero, so `log`, `sqrt`, `acosh`-style domains and
+    # the reciprocals are all defined and none of the gradients is an exact
+    # zero that could hide a missing edge.
+    values = np.abs(np.random.default_rng(seed).standard_normal(shape)) + 0.5
+    return mt.Tensor(np.asarray(values), dtype="float64")
 
 
-def _leaf():
-    return mt.Tensor(BASE.tolist(), dtype="float64", requires_grad=True)
+def _leaf(shape=(4, 4)):
+    return _operand(20260920, shape).requires_grad_(True)
 
 
-def _operand(seed):
-    values = np.abs(np.random.default_rng(seed).standard_normal((4, 4))) + 0.5
-    return mt.Tensor(values.tolist(), dtype="float64")
-
-
-# A new leaf shaped like its argument, whose values do not come from it.
-_CONSTRUCTORS = (
-    "empty_like",
-    "ones_like",
-    "zeros_like",
-    "rand_like",
-    "randn_like",
-    "uniform_like",
-    "he_normal_like",
-    "he_uniform_like",
-    "lecun_normal_like",
-    "lecun_uniform_like",
-    "truncated_normal_like",
-    "xavier_normal_like",
-    "xavier_uniform_like",
-)
+# A new leaf shaped like its argument, whose values do not come from it, and
+# what else each takes.
+_CONSTRUCTORS = {
+    "empty_like": (),
+    "full_like": (2.0,),
+    "ones_like": (),
+    "zeros_like": (),
+    "rand_like": (),
+    "randn_like": (),
+    "uniform_like": (),
+    "he_normal_like": (),
+    "he_uniform_like": (),
+    "lecun_normal_like": (),
+    "lecun_uniform_like": (),
+    "truncated_normal_like": (),
+    "xavier_normal_like": (),
+    "xavier_uniform_like": (),
+}
 
 # Hands back what it was given when there is nothing to do.
 _IDENTITIES = ("as_tensor", "block", "conj", "real")
@@ -115,18 +114,21 @@ def _tensors_in(result):
     return []
 
 
-def test_a_result_that_claims_to_be_tracked_sends_a_gradient_back():
+@pytest.mark.parametrize(
+    "shape", [(4, 4), (), (1,), (2, 3, 4), (0,), (0, 4), (4, 0)], ids=str
+)
+def test_a_result_that_claims_to_be_tracked_sends_a_gradient_back(shape):
     mt.manual_seed(20260920)
-    unreached, reached, uncallable = [], 0, 0
+    unreached, reached = [], 0
 
     for name, (function, arity) in _callable_ops().items():
         if name.split(".")[-1] in _CONSTRUCTORS:
             continue
-        leaf = _leaf()
+        leaf = _leaf(shape)
         try:
-            result = function(leaf, *[_operand(arity) for _ in range(arity - 1)])
+            others = [_operand(arity, shape) for _ in range(arity - 1)]
+            result = function(leaf, *others)
         except Exception:  # noqa: BLE001 - not every op takes this shape
-            uncallable += 1
             continue
 
         tracked = [
@@ -151,22 +153,24 @@ def test_a_result_that_claims_to_be_tracked_sends_a_gradient_back():
             unreached.append(
                 f"{name}: result claims requires_grad, input got no gradient"
             )
+        elif tuple(leaf.grad.shape) != shape:
+            unreached.append(f"{name}: a gradient of shape {leaf.grad.shape}")
         else:
             reached += 1
 
     assert not unreached, "\n".join(unreached)
-    assert reached > 300, f"only {reached} ops reached -- the sweep broke"
+    assert reached > 250, f"only {reached} ops reached -- the sweep broke"
 
 
 def test_a_constructor_shaped_like_its_argument_is_a_leaf():
     """The exception, stated rather than skipped: these inherit the flag and
     owe no gradient, because none of their values came from the input."""
-    for name in _CONSTRUCTORS:
+    for name, others in _CONSTRUCTORS.items():
         function = getattr(mt, name, None)
         if function is None:
             continue
         leaf = _leaf()
-        built = function(leaf)
+        built = function(leaf, *others)
 
         assert built.requires_grad, f"{name} dropped the flag it inherits"
         built.sum().backward()

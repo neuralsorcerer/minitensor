@@ -5,7 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::autograd::with_grad_fn;
-use crate::ops::map::{compact_into, compaction_bands, fill_compaction, par_out_chunks};
+use crate::ops::map::{Compaction, compact_into, par_out_chunks};
 use crate::{
     autograd::WhereBackward,
     device::Device,
@@ -208,13 +208,11 @@ pub fn masked_index(input: &Tensor, mask: &Tensor) -> Result<Tensor> {
     // describing -- `x[mask]` over a million elements took 9.6 ms, almost all
     // of it the `Vec<usize>` and a one-element `copy_from_slice` per selected
     // value.
-    let len = mask_slice.len();
-    let (band, starts) = compaction_bands(len, &|first, last| {
-        mask_slice[first..last].iter().filter(|&&m| m).count()
+    let selected = Compaction::count(mask_slice.len(), &|places| {
+        mask_slice[places].iter().filter(|&&m| m).count()
     });
-    let kept_total = starts[starts.len() - 1];
 
-    let mut out_dims = vec![kept_total];
+    let mut out_dims = vec![selected.total()];
     out_dims.extend_from_slice(&in_dims[m_dims.len()..]);
     let out_shape = Shape::new(out_dims);
 
@@ -238,20 +236,18 @@ pub fn masked_index(input: &Tensor, mask: &Tensor) -> Result<Tensor> {
                     " slice for output"
                 ))
             })?;
-            // The counts say exactly how long each band's piece of the output
-            // is, so cutting it there hands every band a disjoint run to fill.
-            fill_compaction(dst, &starts, inner, &|index, piece: &mut [$ty]| {
-                let first = index * band;
-                let last = (first + band).min(len);
+            selected.fill(dst, inner, &|places, piece: &mut [$ty]| {
+                let first = places.start;
+                let flags = &mask_slice[places.clone()];
                 let mut kept = 0usize;
                 if inner == 1 {
                     // One element per block, where the other branch would
                     // call `memcpy` to move a single value.
-                    let (flags, values) = (&mask_slice[first..last], &src[first..last]);
+                    let values = &src[places];
                     compact_into(piece, flags.len(), |i| flags[i], |i| values[i]);
                     return;
                 }
-                for (offset, &on) in mask_slice[first..last].iter().enumerate() {
+                for (offset, &on) in flags.iter().enumerate() {
                     if on {
                         let block = first + offset;
                         piece[kept * inner..(kept + 1) * inner]
@@ -337,10 +333,10 @@ pub fn masked_index_assign(input: &mut Tensor, mask: &Tensor, values: &Tensor) -
         .ok_or_else(|| MinitensorError::internal_error("Failed to get bool slice from mask"))?;
     // Each band's tally, counted in parallel; the running totals tell a band
     // where in the values its first kept block reads from.
-    let (band, starts) = compaction_bands(mask_slice.len(), &|first, end| {
-        mask_slice[first..end].iter().map(|&m| usize::from(m)).sum()
+    let selected = Compaction::count(mask_slice.len(), &|places| {
+        mask_slice[places].iter().map(|&m| usize::from(m)).sum()
     });
-    let count = starts[starts.len() - 1];
+    let count = selected.total();
 
     let mut sel_dims = vec![count];
     sel_dims.extend_from_slice(&in_dims[m_dims.len()..]);
@@ -432,9 +428,9 @@ pub fn masked_index_assign(input: &mut Tensor, mask: &Tensor, values: &Tensor) -
                 // where the bands before left off.
                 (false, 1) => {
                     let last = src.len() - 1;
-                    par_out_chunks(dst, band, &|start, block| {
+                    par_out_chunks(dst, selected.band(), &|start, block| {
                         let keep = &mask_slice[start..start + block.len()];
-                        let mut k = starts[start / band];
+                        let mut k = selected.before(start);
                         for (slot, &keep) in block.iter_mut().zip(keep) {
                             let candidate = src[k.min(last)];
                             *slot = std::hint::select_unpredictable(keep, candidate, *slot);

@@ -7,11 +7,11 @@
 use crate::error::_convert_error;
 use crate::tensor::PyTensor;
 use crate::tensor::borrow_wrapped_tensor;
+use crate::tensor::normalize_indexed_axis;
 use crate::tensor::{
     Selected, comparison_pair_from_py, operands_from_py, parse_norm_order,
     parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
 };
-use crate::tensor::{normalize_indexed_axis, normalize_optional_axes};
 use engine::ops::reduction::QuantileRule;
 use engine::tensor::{Shape, TensorData};
 use engine::{DataType, Device, Tensor};
@@ -1356,24 +1356,23 @@ pub fn masked_select(input: &Bound<PyAny>, mask: &Bound<PyAny>) -> PyResult<PyTe
     borrow_tensor(input)?.masked_select(mask)
 }
 
-/// Largest element over `dim`, values only.
+/// Largest element over `dim`, values only, over as many axes as it is given.
 ///
-/// `max(dim=...)` reports the index alongside, and finding it is most of the
-/// cost; see `Tensor.amax`.
+/// `max(dim=...)` also searches for where along its one axis each stands.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn amax(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<PyTensor> {
-    borrow_tensor(input)?.max_values(normalize_optional_axes(dim)?, keepdim)
+    borrow_tensor(input)?.amax(dim, Some(keepdim))
 }
 
-/// Smallest element over `dim`, values only. See [`amax`].
+/// Smallest element over `dim`, values only. See `amax`.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn amin(input: &Bound<PyAny>, dim: Option<&Bound<PyAny>>, keepdim: bool) -> PyResult<PyTensor> {
-    borrow_tensor(input)?.min_values(normalize_optional_axes(dim)?, keepdim)
+    borrow_tensor(input)?.amin(dim, Some(keepdim))
 }
 
-/// Like `amax`, ignoring NaN.
+/// Like `amax`, ignoring NaN. A slice that is all NaN reduces to NaN.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn nanamax(
@@ -1381,10 +1380,10 @@ pub fn nanamax(
     dim: Option<&Bound<PyAny>>,
     keepdim: bool,
 ) -> PyResult<PyTensor> {
-    borrow_tensor(input)?.nanmax_values(normalize_optional_axes(dim)?, keepdim)
+    borrow_tensor(input)?.nanamax(dim, Some(keepdim))
 }
 
-/// Like `amin`, ignoring NaN.
+/// Like `amin`, ignoring NaN. A slice that is all NaN reduces to NaN.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn nanamin(
@@ -1392,7 +1391,7 @@ pub fn nanamin(
     dim: Option<&Bound<PyAny>>,
     keepdim: bool,
 ) -> PyResult<PyTensor> {
-    borrow_tensor(input)?.nanmin_values(normalize_optional_axes(dim)?, keepdim)
+    borrow_tensor(input)?.nanamin(dim, Some(keepdim))
 }
 
 /// Largest element over `dim`; with a `dim` it returns the values and their indices.
@@ -1670,6 +1669,8 @@ pub fn nanargmin(
 }
 
 /// Like `max`, ignoring NaN.
+///
+/// A slice of nothing but NaN gives NaN, and along a `dim` the index 0.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn nanmax(
@@ -1681,6 +1682,8 @@ pub fn nanmax(
 }
 
 /// Like `min`, ignoring NaN.
+///
+/// A slice of nothing but NaN gives NaN, and along a `dim` the index 0.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn nanmin(
@@ -2378,11 +2381,8 @@ pub fn percentile_rounded(
     interpolation: &str,
     skips_nan: bool,
 ) -> PyResult<PyTensor> {
-    let rule = QuantileRule {
-        interpolation: parse_quantile_interpolation(Some(interpolation))?,
-        skips_nan,
-        percent: true,
-    };
+    let rule = QuantileRule::from(parse_quantile_interpolation(Some(interpolation))?).in_percent();
+    let rule = if skips_nan { rule.of_numbers() } else { rule };
     borrow_tensor(input)?.quantiles_by(q, dim, keepdim, rule)
 }
 

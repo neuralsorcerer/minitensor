@@ -174,7 +174,7 @@ fn differences<T: Element + Output>(
         rows_stencil::<T, false>(slab, inner, grid, edge_order, positions, answers);
     };
     let tasks = outer * pieces;
-    if f.len() < crate::ops::map::PAR_THRESHOLD / 8 {
+    if f.len() < crate::ops::map::MODERATE_PAR_THRESHOLD {
         (0..tasks).for_each(task);
     } else {
         crate::parallel::for_each_task(tasks, &task);

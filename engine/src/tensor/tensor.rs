@@ -469,6 +469,14 @@ impl Tensor {
         }
     }
 
+    /// A tensor of `values` in `shape`, outside the graph.
+    #[inline(always)]
+    pub(crate) fn from_vec<T: TensorElement>(values: Vec<T>, shape: Shape, device: Device) -> Self {
+        debug_assert_eq!(values.len(), shape.numel(), "values for {shape:?}");
+        let data = TensorData::from_vec(values, T::DTYPE, device);
+        Self::new(Arc::new(data), shape, T::DTYPE, device, false)
+    }
+
     /// Create a tensor with uninitialized data
     #[inline(always)]
     pub fn empty(shape: Shape, dtype: DataType, device: Device, requires_grad: bool) -> Self {
@@ -558,6 +566,30 @@ impl Tensor {
     #[inline(always)]
     pub fn data(&self) -> &Arc<TensorData> {
         &self.data
+    }
+
+    /// The elements of a contiguous tensor of `T`, in row-major order: what a
+    /// kernel reads once its caller has seen to the dtype and the layout, and
+    /// an internal error where it has not.
+    #[inline(always)]
+    pub(crate) fn values<T: TensorElement>(&self) -> Result<&[T]> {
+        (self.data.as_slice())
+            .filter(|_| self.is_contiguous())
+            .ok_or_else(|| self.misread(T::DTYPE))
+    }
+
+    /// The error of reading a tensor as a contiguous one of `wanted`.
+    #[cold]
+    fn misread(&self, wanted: DataType) -> MinitensorError {
+        let layout = if self.is_contiguous() {
+            "contiguous"
+        } else {
+            "strided"
+        };
+        MinitensorError::internal_error(format!(
+            "a contiguous {wanted} tensor in the CPU's memory was expected, got a {layout} {} one on {}",
+            self.dtype, self.device
+        ))
     }
 
     /// Get mutable access to the tensor data.
@@ -1370,14 +1402,18 @@ impl Tensor {
         ge(self, other)
     }
 
-    /// Standard deviation
+    /// Standard deviation, `unbiased` taking one from the count it divides by;
+    /// see [`Dispersion`](crate::ops::reduction::Dispersion) to take another
+    /// number.
     #[inline(always)]
     pub fn std(&self, dim: Option<Vec<isize>>, keepdim: bool, unbiased: bool) -> Result<Self> {
         use crate::ops::reduction::std;
         std(self, dim, keepdim, unbiased)
     }
 
-    /// Variance
+    /// Variance, `unbiased` taking one from the count it divides by; see
+    /// [`Dispersion`](crate::ops::reduction::Dispersion) to take another
+    /// number.
     #[inline(always)]
     pub fn var(&self, dim: Option<Vec<isize>>, keepdim: bool, unbiased: bool) -> Result<Self> {
         use crate::ops::reduction::var;
@@ -1849,7 +1885,8 @@ impl Tensor {
         self.reshape(new_shape)
     }
 
-    /// Expand size-1 (and new leading) dimensions to the requested sizes.
+    /// Expand size-1 (and new leading) dimensions to the requested sizes, none
+    /// among them.
     ///
     /// Broadcast axes are **materialised**: every kernel in the engine reads
     /// tensor storage in contiguous logical order, so handing back a stride-0
@@ -1899,7 +1936,7 @@ impl Tensor {
                 if target == orig_dim {
                     new_dims[n_new - 1 - i] = target;
                     new_strides[n_new - 1 - i] = orig_stride;
-                } else if orig_dim == 1 && target > 0 {
+                } else if orig_dim == 1 {
                     new_dims[n_new - 1 - i] = target;
                     new_strides[n_new - 1 - i] = 0;
                 } else {
@@ -3755,6 +3792,7 @@ impl std::fmt::Debug for Tensor {
 mod tests {
     use super::*;
     use crate::tensor::storage::TensorData;
+    use crate::test_support::tensor_of;
 
     #[test]
     fn test_tensor_creation() {
@@ -4028,6 +4066,28 @@ mod tests {
             flat.data().as_f32_slice().unwrap(),
             &[1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
         );
+    }
+
+    #[test]
+    fn an_extent_of_one_expands_to_none() {
+        let row = tensor_of(vec![1.0f32, 2.0, 3.0], vec![1, 3], true);
+        for (dims, want) in [
+            (vec![0, 3], vec![0, 3]),
+            (vec![0, -1], vec![0, 3]),
+            (vec![2, 0, 3], vec![2, 0, 3]),
+            (vec![0, 1, 3], vec![0, 1, 3]),
+        ] {
+            let none = row.expand(dims).unwrap();
+            assert_eq!(none.shape().dims(), &want[..]);
+            assert_eq!(none.data().numel(), 0);
+            let grads = crate::autograd::backward_collect(&none, Some(none.detach())).unwrap();
+            let grad = grads.get(&row.id()).expect("the row's gradient");
+            assert_eq!(grad.shape().dims(), &[1, 3]);
+            // Gradients add up on a leaf, and these are all of nothing.
+            assert_eq!(grad.data().as_f32_slice().unwrap(), &[0.0; 3]);
+        }
+        // An extent that is not one is no other, none included.
+        assert!(row.expand(vec![1, 0]).is_err());
     }
 
     #[test]

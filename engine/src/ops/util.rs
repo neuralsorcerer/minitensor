@@ -90,14 +90,14 @@ pub fn normalize_dim_named(dim: isize, ndim: usize, argument: &'static str) -> R
 
 /// The dtype an *accumulating* reduction reports.
 ///
-/// `sum`, `nansum`, `prod`, `cumsum` and `cumprod` build a running total, so
-/// the output can leave the range of the input long before the input itself is
-/// remarkable: summing three billion-ish `int32` values overflows, and the
-/// answer that came back was `1705032704` rather than `6000000000`. Narrow
-/// integers therefore widen to 64 bits for exactly these operations.
+/// `sum`, `nansum`, `prod`, `nanprod`, `cumsum` and `cumprod` build a running
+/// total, so the output can leave the range of the input long before the input
+/// itself is remarkable: summing three billion-ish `int32` values overflows,
+/// and the answer that came back was `1705032704` rather than `6000000000`.
+/// Narrow integers therefore widen to 64 bits for exactly these operations.
 ///
-/// It is only the accumulating reductions. `max`, `min`, `argmax` and the
-/// quantiles report a value that was already in the input, so widening them
+/// It is only the accumulating reductions. The extrema, `sort`, `topk` and the
+/// medians report a value that was already in the input, so widening them
 /// would be noise.
 ///
 /// Floats are unchanged. Promoting `f32` to `f64` would silently alter every
@@ -116,76 +116,45 @@ pub(crate) fn accumulating_dtype(dtype: DataType) -> DataType {
     }
 }
 
-/// How a reduction or scan accumulates, per dtype.
+/// How a kernel generic over the dtype adds up the parts of a sum: a float by
+/// the ordinary operator, an integer by the wrapping one.
 ///
-/// Integer accumulation wraps; float accumulation is the ordinary operator.
-/// The distinction has to live somewhere, because the kernels that do the
-/// accumulating -- `sum_along_dim`, `prod_along_dim`, the cumulative scans, the
-/// lane folds -- are written once and instantiated for every dtype, so a bare
-/// `+` in one of them means two different things depending on which type it
-/// lands on and which profile it was built under.
-///
-/// Rust's `+`, `-` and `*` on integers panic on overflow when overflow checks
-/// are on and wrap when they are not, so `sum` of an int32 tensor that
-/// overflows aborted under `cargo test` and returned a wrapped value from the
-/// released wheel. Naming the wrap makes every build agree on the answer the
-/// release build was already giving, which is also what an integer tensor is
-/// expected to do.
-///
-/// The float impls are `self + other` and `self * other` exactly, so no
-/// summation order and no rounding changes anywhere -- which matters, because
-/// the order these kernels accumulate in is pinned by `tests/determinism.rs`.
+/// Rust's `+` on integers panics on overflow when overflow checks are on and
+/// wraps when they are not, so an int32 sum that overflows would abort under
+/// `cargo test` and wrap in the released wheel. Naming the wrap makes every
+/// build give the answer an integer tensor is expected to.
 pub(crate) trait Accumulate: Copy {
     /// `self + other`, wrapping for integers.
     fn acc_add(self, other: Self) -> Self;
-    /// `self * other`, wrapping for integers.
-    fn acc_mul(self, other: Self) -> Self;
 }
 
-macro_rules! impl_accumulate_float {
-    ($ty:ty) => {
+macro_rules! impl_accumulate {
+    ($($ty:ty: $add:expr;)*) => {$(
         impl Accumulate for $ty {
             #[inline(always)]
             fn acc_add(self, other: Self) -> Self {
-                self + other
-            }
-            #[inline(always)]
-            fn acc_mul(self, other: Self) -> Self {
-                self * other
+                $add(self, other)
             }
         }
-    };
+    )*};
 }
 
-macro_rules! impl_accumulate_int {
-    ($ty:ty) => {
-        impl Accumulate for $ty {
-            #[inline(always)]
-            fn acc_add(self, other: Self) -> Self {
-                self.wrapping_add(other)
-            }
-            #[inline(always)]
-            fn acc_mul(self, other: Self) -> Self {
-                self.wrapping_mul(other)
-            }
-        }
-    };
+impl_accumulate! {
+    f32: std::ops::Add::add;
+    f64: std::ops::Add::add;
+    i32: i32::wrapping_add;
+    i64: i64::wrapping_add;
 }
-
-impl_accumulate_float!(f32);
-impl_accumulate_float!(f64);
-impl_accumulate_int!(i32);
-impl_accumulate_int!(i64);
 
 /// Sum `count` terms produced by `term(k)`, blocked and folded pairwise.
 ///
-/// [`accurate_run_sum`] for sequences that are not a slice: a strided walk down
-/// a column, a masked subset, or terms computed on the fly. It also takes the
-/// zero explicitly rather than through `Default`, which is what lets the
-/// softmax kernels use it -- they are generic over `num_traits::Float`, and
-/// `Float` does not imply `Default`.
+/// For sequences that are not a slice: a strided walk down a column, a masked
+/// subset, or terms computed on the fly. It takes the zero explicitly rather
+/// than through `Default`, which is what lets the softmax kernels use it --
+/// they are generic over `num_traits::Float`, and `Float` does not imply
+/// `Default`.
 ///
-/// Its blocks are `RUN_SUM_CHUNK / 8`, because it can afford them: the partials
+/// Its blocks are `PAIRWISE_BLOCK / 8`, because it can afford them: the partials
 /// here are single values, so a million terms leave 976 of them rather than 976
 /// *vectors*, which is what made a small block ruinous for the slab form this
 /// once had.
@@ -227,7 +196,7 @@ where
         acc
     }
 
-    const BLOCK: usize = RUN_SUM_CHUNK / 8;
+    const BLOCK: usize = PAIRWISE_BLOCK / 8;
     if count <= BLOCK {
         return run(0, count, zero, &mut term);
     }
@@ -270,58 +239,62 @@ pub(crate) fn pairwise_fold_vectors<A: Copy>(
     partials.swap_remove(0)
 }
 
-/// Combine `values` with a fixed binary tree rather than a running total.
-///
-/// The obvious way to finish a chunked sum is a sequential fold over the
-/// partials, and it is deterministic -- but it is also a chain of one rounding
-/// error per chunk, so error grows with the number of chunks instead of with
-/// its logarithm: relative error on a 10^7-element `f32` sum measured 8.1e-07
-/// that way against 1.2e-08 through a tree. A fixed tree keeps that accuracy
-/// and makes the result depend on the length alone, never on how the work was
-/// scheduled.
-///
-/// `combine` is passed explicitly because not every accumulator is `Add`:
-/// `nanmean` carries `(sum, count)` pairs through the same fold.
-/// Chunk length for [`accurate_run_sum`] and [`accurate_pair_sum`].
-pub(crate) const RUN_SUM_CHUNK: usize = 8192;
+/// How many terms a block of a long sum takes, whose blocks are then folded
+/// pairwise: [`accurate_pair_sum`]'s, a log-sum-exp's and a matrix product's.
+pub(crate) const PAIRWISE_BLOCK: usize = 8192;
 
-/// Sum one contiguous run with the accuracy a whole-tensor reduction gets.
-///
-/// The run is cut into `RUN_SUM_CHUNK` blocks, each reduced by `sum_run`, and
-/// the block results folded pairwise, so the error grows like `log n`. A single
-/// `simd_sum` over the whole run leaves its eight accumulator lanes growing
-/// like `n`: summing 4M positive float32 values that way was **613 times** less
-/// accurate on identical data (4.4e-6 against 7.1e-9), and a single long row
-/// inside a 2-D reduction had the same problem.
-///
-/// There is no parallelism here, because the caller is already inside a
-/// parallel loop over rows: the partials are pinned to chunk order and folded
-/// pairwise, so the result depends only on the run length. Short runs go straight to `sum_run`, which is every row of a
-/// normal matrix -- the extra allocation only appears once a single run is long
-/// enough to need it, where it is amortized over at least 8192 elements.
-#[inline]
-pub(crate) fn accurate_run_sum<T, U, F>(data: &[T], sum_run: F) -> U
-where
-    U: Copy + Default + std::ops::Add<Output = U>,
-    F: Fn(&[T]) -> U,
-{
-    if data.len() <= RUN_SUM_CHUNK {
-        return sum_run(data);
+/// What a magnitude moves by with its number `v`: one, minus one, zero at a
+/// zero of either sign, its corner, and NaN at a NaN.
+#[inline(always)]
+pub(crate) fn sign_of<T: num_traits::Float>(v: T) -> T {
+    if v == T::zero() {
+        T::zero()
+    } else {
+        v.signum()
     }
-    let partials: Vec<U> = data.chunks(RUN_SUM_CHUNK).map(&sum_run).collect();
-    pairwise_fold(partials, U::default(), |a, b| a + b)
 }
 
-/// [`accurate_run_sum`] over two slices walked together, parallel when it is
-/// worth it.
+/// The place of the first element of `run` that `is` it.
 ///
-/// A dot product is a sum like any other and needs the same accumulation, but
-/// it reads two runs at once, so it cannot go through the single-slice form.
+/// A block at a time, every element of it asked without a branch, and only the
+/// block that holds one searched in order: an element at a time none of it
+/// vectorizes. A long block is wider than the lanes a comparison takes, one
+/// flag being all it keeps in a register; what is left after the last goes by
+/// short ones, as a run of a few dozen elements does.
+#[inline(always)]
+pub(crate) fn first_place<T: Copy>(run: &[T], is: impl Fn(T) -> bool) -> Option<usize> {
+    #[inline(always)]
+    fn in_blocks<T: Copy, const BLOCK: usize>(
+        run: &[T],
+        is: &impl Fn(T) -> bool,
+    ) -> std::result::Result<usize, usize> {
+        let (blocks, rest) = run.as_chunks::<BLOCK>();
+        for (nth, block) in blocks.iter().enumerate() {
+            if block.iter().fold(false, |any, &value| any | is(value)) {
+                let place = block.iter().position(|&value| is(value));
+                return Ok(nth * BLOCK + place.unwrap_or(0));
+            }
+        }
+        Err(run.len() - rest.len())
+    }
+    let mut searched = 0;
+    for blocks in [in_blocks::<T, 64>, in_blocks::<T, 16>] {
+        match blocks(&run[searched..], &is) {
+            Ok(place) => return Some(searched + place),
+            Err(more) => searched += more,
+        }
+    }
+    let place = run[searched..].iter().position(|&value| is(value));
+    place.map(|place| searched + place)
+}
+
+/// The sum over two slices walked together, parallel when it is worth it.
+///
 /// `run(a_block, b_block)` reduces one aligned pair of blocks -- `simd_dot_f32`
 /// and friends -- and the block results are folded pairwise, which makes the
 /// answer depend on the length alone and not on how rayon split the work.
 ///
-/// The blocks are `RUN_SUM_CHUNK` in both the serial and the parallel case, so
+/// The blocks are `PAIRWISE_BLOCK` in both the serial and the parallel case, so
 /// crossing the parallel threshold does not change the answer. Partials combine
 /// through [`Accumulate`], which is what lets an integer dot product take this
 /// path too: its accumulation wraps, and `+` on `i32` panics rather than
@@ -333,24 +306,36 @@ where
     F: Fn(&[T], &[T]) -> U + Send + Sync,
 {
     debug_assert_eq!(a.len(), b.len());
-    if a.len() <= RUN_SUM_CHUNK {
+    if a.len() <= PAIRWISE_BLOCK {
         return run(a, b);
     }
     let partials: Vec<U> = if a.len() >= crate::ops::map::PAR_THRESHOLD {
         let len = a.len();
-        crate::parallel::map_tasks(len.div_ceil(RUN_SUM_CHUNK), &|nth| {
-            let span = nth * RUN_SUM_CHUNK..(nth * RUN_SUM_CHUNK + RUN_SUM_CHUNK).min(len);
+        crate::parallel::map_tasks(len.div_ceil(PAIRWISE_BLOCK), &|nth| {
+            let span = nth * PAIRWISE_BLOCK..(nth * PAIRWISE_BLOCK + PAIRWISE_BLOCK).min(len);
             run(&a[span.clone()], &b[span])
         })
     } else {
-        a.chunks(RUN_SUM_CHUNK)
-            .zip(b.chunks(RUN_SUM_CHUNK))
+        a.chunks(PAIRWISE_BLOCK)
+            .zip(b.chunks(PAIRWISE_BLOCK))
             .map(|(x, y)| run(x, y))
             .collect()
     };
     pairwise_fold(partials, zero, |p, q| p.acc_add(q))
 }
 
+/// Combine `values` with a fixed binary tree rather than a running total.
+///
+/// The obvious way to finish a chunked sum is a sequential fold over the
+/// partials, and it is deterministic -- but it is also a chain of one rounding
+/// error per chunk, so error grows with the number of chunks instead of with
+/// its logarithm: relative error on a 10^7-element `f32` sum measured 8.1e-07
+/// that way against 1.2e-08 through a tree. A fixed tree keeps that accuracy
+/// and makes the result depend on the length alone, never on how the work was
+/// scheduled.
+///
+/// `combine` is passed explicitly because not every accumulator is `Add`:
+/// an integer's wraps, and some are pairs.
 pub(crate) fn pairwise_fold<U, F>(mut values: Vec<U>, identity: U, combine: F) -> U
 where
     U: Copy,

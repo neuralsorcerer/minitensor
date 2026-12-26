@@ -14,12 +14,11 @@ same thing by the same selection: the difference was entirely that one of them
 ran on one core.
 
 The columns of that one position are contiguous in the output even though they
-are a stride apart in the input, so they cut apart cleanly. That is what
-`reduction_band` decides, and it is deliberately narrow: with several outer
-positions there is already work to share out, and a band that does not divide
-the row exactly would then span the end of one position and the start of the
-next -- which is the bug these shapes are chosen to catch. Awkward widths, one
-column, one row, and sizes that no band count divides evenly.
+are a stride apart in the input, so they cut apart cleanly. With several outer
+positions there is already work to share out, and a band of columns that does
+not divide the row exactly would then span the end of one position and the
+start of the next -- which is the bug these shapes are chosen to catch. Awkward
+widths, one column, one row, and sizes that no band count divides evenly.
 
 Each column still accumulates its own steps in its own order, so the cut cannot
 move an answer; `test_reduction_determinism.py` runs these at several thread
@@ -53,37 +52,38 @@ def _data(shape, seed):
     return (rng.standard_normal(shape) * 3).astype(np.float32)
 
 
+def _assert_nearest(got, reference):
+    """Each float32 of `got` is the one nearest `reference`, a float64 within
+    some 1e-12 of itself of the exact value: within half a unit in the last
+    place, and what the reference's own error can add to that."""
+
+    half = 0.5 * np.spacing(np.abs(got)).astype(np.float64)
+    assert (np.abs(got.astype(np.float64) - reference) <= half * (1 + 1e-4)).all()
+
+
 @pytest.mark.parametrize("shape", SHAPES)
-def test_variance_and_deviation_match_numpy_along_every_axis(shape):
+def test_each_variance_and_deviation_is_the_nearest_along_every_axis(shape):
     values = _data(shape, 41)
     wide = values.astype(np.float64)
     t = mt.from_numpy(values)
     for dim in range(len(shape)):
         if shape[dim] == 1:
-            # One sample has no unbiased variance; NumPy warns rather than
-            # answering, so the agreement is checked separately below.
+            # One sample has no unbiased variance.
             assert np.isnan(mt.var(t, dim).numpy()).all()
             assert np.isnan(mt.std(t, dim).numpy()).all()
             continue
-        # The library's default is the unbiased estimator, NumPy's is not.
-        np.testing.assert_allclose(
-            mt.var(t, dim).numpy(), np.var(wide, dim, ddof=1), rtol=3e-4, atol=3e-5
-        )
-        np.testing.assert_allclose(
-            mt.std(t, dim).numpy(), np.std(wide, dim, ddof=1), rtol=3e-4, atol=3e-5
-        )
+        _assert_nearest(mt.var(t, dim).numpy(), np.var(wide, dim, ddof=1))
+        _assert_nearest(mt.std(t, dim).numpy(), np.std(wide, dim, ddof=1))
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_the_product_matches_numpy_along_every_axis(shape):
+def test_each_product_is_the_nearest_along_every_axis(shape):
     # Scaled to stay inside float32 over a 4096-long axis.
     values = (_data(shape, 43) * 0.01 + 1.0).astype(np.float32)
     t = mt.from_numpy(values)
     for dim in range(len(shape)):
-        np.testing.assert_allclose(
-            mt.prod(t, dim).numpy(),
-            np.prod(values.astype(np.float64), dim),
-            rtol=2e-4,
+        _assert_nearest(
+            mt.prod(t, dim).numpy(), np.prod(values.astype(np.float64), dim)
         )
 
 

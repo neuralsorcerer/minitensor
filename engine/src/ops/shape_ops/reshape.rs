@@ -4,15 +4,15 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use crate::autograd::with_grad_fn;
 use crate::{
     autograd::{
         ConcatBackward, GatherBackward, IndexSelectBackward, RepeatBackward, ReshapeBackward,
+        manual_backward_needed, with_grad_fn,
     },
     device::Device,
     error::{MinitensorError, Result},
     ops::map::{PAR_THRESHOLD, build_vec, outputs_per_task, par_out_chunks, par_out_chunks_sized},
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{DataType, Shape, Tensor, TensorData, TensorElement},
 };
 use smallvec::{SmallVec, smallvec};
 use std::sync::Arc;
@@ -1004,124 +1004,138 @@ pub fn gather(tensor: &Tensor, dim: isize, index: &Tensor) -> Result<Tensor> {
         ));
     }
 
-    let inner: usize = input_dims[dim + 1..].iter().product();
-    let idx_dim = index_dims[dim];
+    let inner = input_dims[dim + 1..].iter().product();
+    gathered(
+        tensor,
+        [dim_size, inner],
+        idx_slice,
+        Shape::new(index_dims.to_vec()),
+    )
+}
 
-    let dtype = tensor.dtype();
-    let device = tensor.device();
-    let requires_grad = tensor.requires_grad();
-    let output_shape_obj = Shape::new(index_dims.to_vec());
-    let output_numel = idx_slice.len();
-
-    if output_numel == 0 {
-        return crate::autograd::empty_result_of(tensor, output_shape_obj);
+/// The elements of `tensor` at the places `index` along one of its axes. The
+/// `layout` is the extent of that axis and how many elements the axes after it
+/// hold; `index` is laid out as the tensor is but along that axis, each of it
+/// below the extent. They come in `shape`, which holds as many, and the
+/// gradient of each goes back to where it was read.
+pub(crate) fn gathered(
+    tensor: &Tensor,
+    layout: [usize; 2],
+    index: &[i64],
+    shape: Shape,
+) -> Result<Tensor> {
+    if index.is_empty() {
+        return crate::autograd::empty_result_of(tensor, shape);
     }
-
-    macro_rules! gather_impl {
-        ($ty:ty, $slice:ident, $from_vec:ident) => {{
-            let src = tensor.data().$slice().ok_or_else(|| {
-                MinitensorError::invalid_operation("Tensor data access failed for gather")
-            })?;
-            let idx = idx_slice;
-            let chunk_size = idx_dim * inner;
-            if output_numel % chunk_size != 0 {
-                return Err(MinitensorError::internal_error(format!(
-                    "gather output length ({output_numel}) is not divisible by chunk size ({chunk_size})"
-                )));
-            }
-            // SAFETY: the chunks tile the output and the body writes every
-            // element of the one it is given.
-            //
-            // Cut wherever the split falls, not one *outer* position per task:
-            // a gather along the first axis has one of those however large the
-            // tensor is, so `gather` of a million elements out of four million
-            // ran on a single core. Every output position carries its own
-            // source -- the index at the same flat position, and the column it
-            // sits in -- so any cut works.
-            let out = unsafe {
-                build_vec::<$ty, _>(output_numel, |spare| {
-                    let bytes = std::mem::size_of_val(spare);
-                    par_out_chunks_sized(spare, MOVE_CHUNK, bytes, &|start, out_chunk| {
-                        // Where the chunk starts, found once: its outer block and
-                        // its column within a row. The walk then steps them, a
-                        // run at a time, where dividing them out of the position
-                        // for every element cost two integer divisions each.
-                        let block = dim_size * inner;
-                        let mut outer = start / chunk_size;
-                        let mut at = start;
-                        let end = start + out_chunk.len();
-                        if inner == 1 {
-                            // Along the last axis -- the usual
-                            // `take_along_axis(x, i, -1)` -- a run is the rest of
-                            // one outer row: a zip of the output against the
-                            // indices, reading that row of the source.
-                            while at < end {
-                                let stop = ((outer + 1) * chunk_size).min(end);
-                                let from = &src[outer * block..(outer + 1) * block];
-                                for (slot, &row) in out_chunk[at - start..stop - start]
-                                    .iter_mut()
-                                    .zip(&idx[at..stop])
-                                {
-                                    slot.write(from[row as usize]);
-                                }
-                                at = stop;
-                                outer += 1;
-                            }
-                            return;
-                        }
-                        let mut column = at % inner;
-                        while at < end {
-                            // The rest of one row of `inner` columns, all in the
-                            // same outer block.
-                            let stop = (at + inner - column).min(end);
-                            let base = outer * block + column;
-                            for (k, (slot, &row)) in out_chunk[at - start..stop - start]
-                                .iter_mut()
-                                .zip(&idx[at..stop])
-                                .enumerate()
-                            {
-                                slot.write(src[base + row as usize * inner + k]);
-                            }
-                            at = stop;
-                            column = 0;
-                            if at % chunk_size == 0 {
-                                outer += 1;
-                            }
-                        }
-                    });
-                })
-            };
-            TensorData::$from_vec(out, device)
-        }};
-    }
-
-    let data = match dtype {
-        DataType::Float32 => gather_impl!(f32, as_f32_slice, from_vec_f32),
-        DataType::Float64 => gather_impl!(f64, as_f64_slice, from_vec_f64),
-        DataType::Int32 => gather_impl!(i32, as_i32_slice, from_vec_i32),
-        DataType::Int64 => gather_impl!(i64, as_i64_slice, from_vec_i64),
-        DataType::Bool => gather_impl!(bool, as_bool_slice, from_vec_bool),
-    };
-
-    let output = Tensor::new(
-        Arc::new(data),
-        output_shape_obj,
-        dtype,
-        device,
-        requires_grad,
+    debug_assert!(
+        index.iter().all(|&place| (place as usize) < layout[0]),
+        "a place past the end of its axis is one of the next slab's"
     );
+    let output = match tensor.dtype() {
+        DataType::Float32 => gathered_values::<f32>(tensor, layout, index, shape),
+        DataType::Float64 => gathered_values::<f64>(tensor, layout, index, shape),
+        DataType::Int32 => gathered_values::<i32>(tensor, layout, index, shape),
+        DataType::Int64 => gathered_values::<i64>(tensor, layout, index, shape),
+        DataType::Bool => gathered_values::<bool>(tensor, layout, index, shape),
+    }?;
+    with_gathered_grad(output, tensor, layout, index)
+}
 
-    if requires_grad && dtype.is_float() {
-        let grad_fn = Arc::new(GatherBackward {
-            input_id: tensor.id(),
-            input_shape: input_dims.to_vec(),
-            dim,
-            index: idx_slice.to_vec(),
-        });
-        return with_grad_fn(output, grad_fn);
+/// `values`, the elements of `tensor` that [`gathered`] reads for the same
+/// `layout` and `index`, with the gradient of that.
+pub(crate) fn with_gathered_grad(
+    values: Tensor,
+    tensor: &Tensor,
+    layout: [usize; 2],
+    index: &[i64],
+) -> Result<Tensor> {
+    if !(tensor.dtype().is_float() && manual_backward_needed(&[tensor])) {
+        return Ok(values);
     }
+    let grad_fn = Arc::new(GatherBackward {
+        input_id: tensor.id(),
+        input_shape: tensor.shape().dims().to_vec(),
+        layout,
+        index: index.to_vec(),
+    });
+    with_grad_fn(values.requires_grad_(true), grad_fn)
+}
 
-    Ok(output)
+/// [`gathered`] of one element or more of the tensor's own dtype, `T`,
+/// outside the graph.
+fn gathered_values<T: TensorElement>(
+    tensor: &Tensor,
+    [len, inner]: [usize; 2],
+    index: &[i64],
+    shape: Shape,
+) -> Result<Tensor> {
+    let src = tensor.values::<T>()?;
+    // What each of the `outer` blocks holds, and what it gives.
+    let block = len * inner;
+    let chunk_size = index.len() / (src.len() / block);
+    // Cut wherever the split falls, not one *outer* position per task: a
+    // gather along the first axis has one of those however large the tensor
+    // is, so `gather` of a million elements out of four million ran on a
+    // single core. Every output position carries its own source -- the index at
+    // the same flat position, and the column it sits in -- so any cut works.
+    //
+    // SAFETY: the chunks tile the output and the body writes every element of
+    // the one it is given.
+    let out = unsafe {
+        build_vec::<T, _>(index.len(), |spare| {
+            // The places may lie anywhere: what they cost to read goes by what
+            // they are read from.
+            let bytes = std::mem::size_of_val(src);
+            par_out_chunks_sized(spare, MOVE_CHUNK, bytes, &|start, out_chunk| {
+                // Where the chunk starts, found once: its outer block and its
+                // column within a row. The walk then steps them, a run at a
+                // time, where dividing them out of the position for every
+                // element cost two integer divisions each.
+                let mut outer = start / chunk_size;
+                let mut at = start;
+                let end = start + out_chunk.len();
+                if inner == 1 {
+                    // Along the last axis -- the usual
+                    // `take_along_axis(x, i, -1)` -- a run is the rest of one
+                    // outer row: a zip of the output against the indices,
+                    // reading that row of the source.
+                    while at < end {
+                        let stop = ((outer + 1) * chunk_size).min(end);
+                        let from = &src[outer * block..(outer + 1) * block];
+                        for (slot, &row) in out_chunk[at - start..stop - start]
+                            .iter_mut()
+                            .zip(&index[at..stop])
+                        {
+                            slot.write(from[row as usize]);
+                        }
+                        at = stop;
+                        outer += 1;
+                    }
+                    return;
+                }
+                let mut column = at % inner;
+                while at < end {
+                    // The rest of one row of `inner` columns, all in the same
+                    // outer block.
+                    let stop = (at + inner - column).min(end);
+                    let base = outer * block + column;
+                    for (k, (slot, &row)) in out_chunk[at - start..stop - start]
+                        .iter_mut()
+                        .zip(&index[at..stop])
+                        .enumerate()
+                    {
+                        slot.write(src[base + row as usize * inner + k]);
+                    }
+                    at = stop;
+                    column = 0;
+                    if at % chunk_size == 0 {
+                        outer += 1;
+                    }
+                }
+            });
+        })
+    };
+    Ok(Tensor::from_vec(out, shape, tensor.device()))
 }
 
 /// How much of a slice's or a gather's output one task moves.

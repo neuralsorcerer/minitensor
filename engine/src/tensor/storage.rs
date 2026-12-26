@@ -9,7 +9,7 @@ use crate::{
     error::{MinitensorError, Result},
     memory::global_allocate,
     memory::global_deallocate,
-    tensor::dtype::DataType,
+    tensor::dtype::{DataType, TensorElement},
 };
 use std::cell::UnsafeCell;
 
@@ -348,7 +348,7 @@ pub struct MemoryLayout {
 }
 
 /// Generates the typed slice accessors for one dtype:
-/// - `$shared(&self)`: shared read view;
+/// - `$shared(&self)`: shared read view, [`TensorData::as_slice`] for it;
 /// - `$exclusive(&mut self)`: exclusive write view;
 /// - `$unchecked(&self)`: write view through a shared reference, used only by
 ///   [`DataMut`] for in-place parameter updates (see its safety contract).
@@ -360,37 +360,12 @@ macro_rules! typed_slice_accessors {
     ($ty:ty, $variant:ident, $shared:ident, $exclusive:ident, $unchecked:ident) => {
         #[inline(always)]
         pub fn $shared(&self) -> Option<&[$ty]> {
-            if self.layout.dtype != DataType::$variant || !self.layout.device.is_cpu() {
-                return None;
-            }
-            let ptr = if self.layout.numel == 0 {
-                std::ptr::NonNull::<$ty>::dangling().as_ptr()
-            } else {
-                self.as_ptr() as *const $ty
-            };
-            debug_assert!(
-                ptr.is_aligned(),
-                concat!(
-                    "tensor storage is not aligned for ",
-                    stringify!($ty),
-                    "; see OwnedBytes on how the buffer is allocated"
-                )
-            );
-            Some(unsafe { std::slice::from_raw_parts(ptr, self.layout.numel) })
+            self.as_slice::<$ty>()
         }
 
         #[inline(always)]
         pub fn $exclusive(&mut self) -> Option<&mut [$ty]> {
-            if self.layout.dtype != DataType::$variant || !self.layout.device.is_cpu() {
-                return None;
-            }
-            let ptr = if self.layout.numel == 0 {
-                std::ptr::NonNull::<$ty>::dangling().as_ptr()
-            } else {
-                self.as_mut_ptr() as *mut $ty
-            };
-            debug_assert!(ptr.is_aligned(), "tensor storage is misaligned");
-            Some(unsafe { std::slice::from_raw_parts_mut(ptr, self.layout.numel) })
+            self.as_slice_mut::<$ty>()
         }
 
         /// # Safety
@@ -1239,6 +1214,44 @@ impl TensorData {
             buffer: UnsafeCell::new(new_buffer),
             layout: self.layout.clone(),
         }
+    }
+
+    /// The elements, where they are of type `T` and in the CPU's memory: a
+    /// shared read view, empty and well aligned for a tensor of none.
+    #[inline(always)]
+    pub(crate) fn as_slice<T: TensorElement>(&self) -> Option<&[T]> {
+        if self.layout.dtype != T::DTYPE || !self.layout.device.is_cpu() {
+            return None;
+        }
+        let ptr = if self.layout.numel == 0 {
+            std::ptr::NonNull::<T>::dangling().as_ptr()
+        } else {
+            self.as_ptr() as *const T
+        };
+        debug_assert!(
+            ptr.is_aligned(),
+            "tensor storage is not aligned for {}; see OwnedBytes on how the buffer is allocated",
+            T::DTYPE
+        );
+        // SAFETY: the buffer holds `numel` initialized elements of the layout's
+        // dtype, which is `T`'s, and nothing writes them while they are lent.
+        Some(unsafe { std::slice::from_raw_parts(ptr, self.layout.numel) })
+    }
+
+    /// [`TensorData::as_slice`], to write.
+    #[inline(always)]
+    pub(crate) fn as_slice_mut<T: TensorElement>(&mut self) -> Option<&mut [T]> {
+        if self.layout.dtype != T::DTYPE || !self.layout.device.is_cpu() {
+            return None;
+        }
+        let ptr = if self.layout.numel == 0 {
+            std::ptr::NonNull::<T>::dangling().as_ptr()
+        } else {
+            self.as_mut_ptr() as *mut T
+        };
+        debug_assert!(ptr.is_aligned(), "tensor storage is misaligned");
+        // SAFETY: as for `as_slice`, and `&mut self` makes the access exclusive.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, self.layout.numel) })
     }
 
     typed_slice_accessors!(

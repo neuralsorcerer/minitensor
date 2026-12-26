@@ -4,72 +4,48 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The NaN-skipping reductions that are arrangements of the others.
+//! Reductions of the numbers of each slice, its NaNs passed over: sums and
+//! means, variances and products.
 //!
-//! `nansum`, `nanmean`, `nanmax` and the rest each carry a kernel that walks
-//! the buffer once, testing as it goes. These need little of their own: a
-//! variance with NaN skipped is `var` of the values kept, and a product with
-//! NaN skipped is a product with NaN replaced by the identity. Writing them
-//! as those arrangements is one definition rather than two, and it is what
-//! makes their gradients the gradients of the ops underneath.
-//!
-//! `nanargmax` and `nanargmin` used to be here on the same grounds -- an index
-//! of the largest non-NaN read as an index of the largest once NaN had been
-//! pushed to the bottom -- and they are the counter-example. The substitution
-//! was six passes of setup around a one-pass reduction, and it could not tell
-//! a NaN pushed to `-inf` from an `-inf` that was there all along. They now
-//! ask the NaN-skipping extremum directly, which is both the faster and the
-//! only correct way to spell it.
+//! Each is the reduction of the values kept, rounded once as that one is. The
+//! extrema of the numbers are with the others, and their medians and quantiles
+//! with those.
 
+use super::{
+    core_impl::{reduced_axes, takes_numbers},
+    mean_impl::mean,
+    numbers_impl::{holds_nan, number_mask, numbers},
+    product_impl::prod,
+    runs_impl::{Runs, TASK},
+    sum_impl::{WholeSum, exact_reduction, sum},
+    variance_impl::Dispersion,
+    whole_impl::WholeFold,
+};
 use crate::{
-    error::{MinitensorError, Result},
+    autograd::{NanMeanBackward, NanSumBackward, manual_backward_needed, with_grad_fn},
+    error::Result,
     ops::{
-        comparison::eq,
-        reduction::{
-            any, argmax, argmin, checked_reduction_dim, count_nonzero, nanargmax_all,
-            nanargmin_all, nanmax_along_dim_with_indices, nanmin_along_dim_with_indices, prod,
-        },
+        arithmetic::exact_sum::{Element, Output, Reduction},
+        floats::with_float_type,
         selection::where_op,
         util::create_scalar_tensor,
     },
     tensor::{DataType, Shape, Tensor},
 };
+use std::sync::Arc;
 
-/// How many entries along `dim` are not NaN, as the int64 `count_nonzero`
-/// gives it, every count exact: it counts the mask, which is what `nanmean`
-/// divides by too.
-pub(crate) fn non_nan_counts(
-    tensor: &Tensor,
-    dim: Option<Vec<isize>>,
-    keepdim: bool,
-) -> Result<Tensor> {
-    let finite = eq(&tensor.isnan()?, &boolean_false(tensor)?)?;
-    count_nonzero(&finite, dim, keepdim)
-}
-
-/// A `false` to compare a NaN mask against, so "is not NaN" needs no operator
-/// of its own.
-fn boolean_false(like: &Tensor) -> Result<Tensor> {
-    Ok(Tensor::zeros(
-        Shape::scalar(),
-        DataType::Bool,
-        like.device(),
-        false,
-    ))
-}
-
-/// Variance over the non-NaN entries along `dim`: each the float nearest the
-/// exact variance of its slice's values that are not NaN; see `var`. A slice
-/// with no more of them than the correction takes away has none to report,
-/// and is NaN, as is one holding an infinity. The gradient is `var`'s over
-/// the values kept, and zero at a NaN skipped.
+/// Variance over the non-NaN entries along `dim`: [`var`](super::var) of each
+/// slice's values that are not NaN, NaN of a single one when `unbiased` and of
+/// none always. A boolean is refused. The gradient is `var`'s over the values
+/// kept, and zero at a NaN skipped.
 pub fn nanvar(
     tensor: &Tensor,
     dim: Option<Vec<isize>>,
     keepdim: bool,
     unbiased: bool,
 ) -> Result<Tensor> {
-    super::sort_impl::spread(tensor, dim, keepdim, unbiased, false, true)
+    let variance = Dispersion::variance(usize::from(unbiased));
+    variance.of_numbers().over(tensor, dim, keepdim)
 }
 
 /// Standard deviation over the non-NaN entries: each the float nearest the
@@ -80,7 +56,93 @@ pub fn nanstd(
     keepdim: bool,
     unbiased: bool,
 ) -> Result<Tensor> {
-    super::sort_impl::spread(tensor, dim, keepdim, unbiased, true, true)
+    let deviation = Dispersion::standard_deviation(usize::from(unbiased));
+    deviation.of_numbers().over(tensor, dim, keepdim)
+}
+
+/// The sum of the values of `tensor` over `dim` that are not NaN: each the
+/// float nearest the exact sum of its slice's.
+///
+/// A slice of nothing but NaN sums to zero; one holding infinities of both
+/// signs sums to NaN, a NaN that is the answer rather than one to skip. A zero
+/// has the sign [`sum`] gives it. The gradient is one at each value kept and
+/// zero at each NaN skipped.
+pub fn nansum(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
+    if !tensor.dtype().is_float() {
+        return sum(tensor, dim, keepdim);
+    }
+    let axes = reduced_axes(dim, tensor.ndim())?;
+    let runs = Runs::over(tensor.shape(), &axes);
+    let total = reduction_of_numbers(tensor, &runs, keepdim, Reduction::Sum)?;
+    if !manual_backward_needed(&[tensor]) {
+        return Ok(total);
+    }
+    let grad_fn = Arc::new(NanSumBackward {
+        input_id: tensor.id(),
+        input_shape: tensor.shape().dims().to_vec(),
+        dims: axes.into_vec(),
+        kept: number_mask(tensor)?,
+    });
+    with_grad_fn(total.requires_grad_(true), grad_fn)
+}
+
+/// The mean of the values of `tensor` over `dim` that are not NaN: each the
+/// float nearest the exact mean of its slice's, NaN for a slice of nothing
+/// but NaN; a boolean is refused. The gradient is one over that count at each
+/// value kept and zero at each NaN skipped.
+pub fn nanmean(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
+    if tensor.dtype() == DataType::Bool {
+        return Err(takes_numbers("nanmean"));
+    }
+    if !tensor.dtype().is_float() {
+        return mean(tensor, dim, keepdim);
+    }
+    let axes = reduced_axes(dim, tensor.ndim())?;
+    let runs = Runs::over(tensor.shape(), &axes);
+    let value = reduction_of_numbers(tensor, &runs, keepdim, Reduction::Mean)?;
+    if !manual_backward_needed(&[tensor]) {
+        return Ok(value);
+    }
+    let kept = number_mask(tensor)?;
+    let grad_fn = Arc::new(NanMeanBackward {
+        input_id: tensor.id(),
+        input_shape: tensor.shape().dims().to_vec(),
+        dims: axes.into_vec(),
+        count: WholeSum::over(&kept, &runs, keepdim)?,
+        kept,
+    });
+    with_grad_fn(value.requires_grad_(true), grad_fn)
+}
+
+/// The sum or the mean of the values of each of `runs` of a float `tensor`
+/// that are not NaN, the exact one rounded once; no gradient.
+///
+/// With no NaN at all it is [`exact_reduction`]; otherwise each run holding
+/// one is gathered without it. A run with nothing left sums to zero and has a
+/// mean of NaN, and one holding infinities of both signs sums to NaN.
+fn reduction_of_numbers(
+    tensor: &Tensor,
+    runs: &Runs,
+    keepdim: bool,
+    reduction: Reduction,
+) -> Result<Tensor> {
+    fn of_rows<T: Element + Output + Default>(
+        rows: &Tensor,
+        runs: &Runs,
+        shape: Shape,
+        reduction: Reduction,
+    ) -> Result<Tensor> {
+        let values = rows.values::<T>()?;
+        let out: Vec<T> = runs.map(TASK, |run, kept: &mut Vec<T>| {
+            reduction.of_slice(numbers(&values[runs.span(run)], kept), true)
+        });
+        Ok(Tensor::from_vec(out, shape, rows.device()))
+    }
+    if !holds_nan(tensor) {
+        return exact_reduction(tensor, runs, keepdim, reduction);
+    }
+    let (rows, shape) = (runs.rows(tensor)?, runs.output_shape(keepdim));
+    with_float_type!(tensor.dtype(), T => of_rows::<T>(&rows, runs, shape, reduction))
 }
 
 /// Product over the non-NaN entries, taking an all-NaN slice as 1.
@@ -106,103 +168,20 @@ fn without_nan_replaced_by(tensor: &Tensor, replacement: f64) -> Result<Tensor> 
     where_op(&tensor.isnan()?, &filler, tensor)
 }
 
-/// Rejects a reduction that would have to name an index among NaN alone.
-///
-/// `values` is what the NaN-skipping extremum reported for each slice, which
-/// is NaN exactly when the slice held nothing else -- the reduction has
-/// already looked, so this only has to read its answer. That answer is
-/// `dim_size` times smaller than the input a separate count would re-walk.
-fn reject_all_nan_slices(values: &Tensor, name: &str) -> Result<()> {
-    let empty = any(&values.isnan()?, None, false)?;
-    let is_empty = empty
-        .data()
-        .as_bool_slice()
-        .and_then(|slice| slice.first().copied())
-        .unwrap_or(false);
-    if is_empty {
-        return Err(MinitensorError::invalid_operation(format!(
-            "{name}: a slice of all-NaN values has no index to report"
-        )));
-    }
-    Ok(())
-}
-
-/// Index of the largest non-NaN entry along `dim`.
-///
-/// Both halves ask a NaN-skipping extremum that was already there. Over the
-/// whole tensor the lane fold skips NaN by itself -- no comparison against one
-/// is true -- and along a `dim` the indexed reduction seeds with NaN and only
-/// moves off it for a real value, which is the same rule.
-///
-/// This was `argmax(where(isnan(x), -inf, x))` behind an all-NaN check built
-/// from a second full-size count: seven passes and two full-size temporaries
-/// where the reduction itself is one pass. It also answered differently. The
-/// substitution cannot tell a NaN that became `-inf` from an `-inf` that was
-/// always there, so `nanargmax([nan, -inf])` named index 0 -- a NaN, from the
-/// reduction whose whole job is to skip them. Skipping instead of
-/// substituting answers 1, and is the
-/// only one of the two that honours the name.
-pub fn nanargmax(tensor: &Tensor, dim: Option<isize>, keepdim: bool) -> Result<Tensor> {
-    if !tensor.dtype().is_float() {
-        return argmax(tensor, dim, keepdim);
-    }
-    match checked_reduction_dim(tensor, dim, "nanargmax")? {
-        None => nanargmax_all(tensor, keepdim),
-        Some(d) => {
-            let (values, indices) = nanmax_along_dim_with_indices(tensor, d, keepdim)?;
-            reject_all_nan_slices(&values, "nanargmax")?;
-            Ok(indices)
-        }
-    }
-}
-
-/// Index of the smallest non-NaN entry along `dim`. See [`nanargmax`].
-pub fn nanargmin(tensor: &Tensor, dim: Option<isize>, keepdim: bool) -> Result<Tensor> {
-    if !tensor.dtype().is_float() {
-        return argmin(tensor, dim, keepdim);
-    }
-    match checked_reduction_dim(tensor, dim, "nanargmin")? {
-        None => nanargmin_all(tensor, keepdim),
-        Some(d) => {
-            let (values, indices) = nanmin_along_dim_with_indices(tensor, d, keepdim)?;
-            reject_all_nan_slices(&values, "nanargmin")?;
-            Ok(indices)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{autograd::backward_collect, device::Device, tensor::Shape, tensor::TensorData};
-    use std::sync::Arc;
+    use crate::{
+        autograd::backward_collect,
+        test_support::{tensor_of, vector},
+    };
 
     fn tensor(data: Vec<f64>, shape: Vec<usize>) -> Tensor {
-        Tensor::new(
-            Arc::new(TensorData::from_vec_f64(data, Device::cpu())),
-            Shape::new(shape),
-            DataType::Float64,
-            Device::cpu(),
-            false,
-        )
+        tensor_of(data, shape, false)
     }
 
     fn wide(t: &Tensor) -> Vec<f64> {
-        t.contiguous()
-            .unwrap()
-            .data()
-            .as_f64_slice()
-            .unwrap()
-            .to_vec()
-    }
-
-    fn indices(t: &Tensor) -> Vec<i64> {
-        t.contiguous()
-            .unwrap()
-            .data()
-            .as_i64_slice()
-            .unwrap()
-            .to_vec()
+        t.values().unwrap().to_vec()
     }
 
     const NAN: f64 = f64::NAN;
@@ -277,86 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn nanargmax_and_nanargmin_skip_nan() {
-        // The extreme sits next to a NaN in both directions, so a reduction
-        // that let NaN win or lose would be visible.
-        let t = tensor(vec![1.0, NAN, 9.0, NAN, -4.0], vec![5]);
-        assert_eq!(indices(&nanargmax(&t, None, false).unwrap()), vec![2]);
-        assert_eq!(indices(&nanargmin(&t, None, false).unwrap()), vec![4]);
-
-        let rows = tensor(vec![NAN, 1.0, 2.0, 7.0, NAN, 3.0], vec![2, 3]);
-        assert_eq!(
-            indices(&nanargmax(&rows, Some(1), false).unwrap()),
-            vec![2, 0]
-        );
-        assert_eq!(
-            indices(&nanargmin(&rows, Some(1), false).unwrap()),
-            vec![1, 2]
-        );
-    }
-
-    #[test]
-    fn nanargmax_still_reports_an_infinity_that_was_really_there() {
-        // NaN is pushed to negative infinity to get it out of the way, so an
-        // actual -inf in the data must still be findable.
-        let t = tensor(vec![f64::NEG_INFINITY, NAN], vec![2]);
-        assert_eq!(indices(&nanargmax(&t, None, false).unwrap()), vec![0]);
-
-        let t = tensor(vec![f64::INFINITY, 1.0, NAN], vec![3]);
-        assert_eq!(indices(&nanargmax(&t, None, false).unwrap()), vec![0]);
-        assert_eq!(indices(&nanargmin(&t, None, false).unwrap()), vec![1]);
-    }
-
-    #[test]
-    fn a_nan_is_never_the_index_reported() {
-        // The substitution this used to do pushed NaN to -inf, which made it
-        // indistinguishable from an -inf that was there: `nanargmax` then
-        // named index 0, a NaN. Skipping answers 1, the first index that
-        // holds a number.
-        let t = tensor(
-            vec![NAN, f64::NEG_INFINITY, NAN, f64::NEG_INFINITY],
-            vec![4],
-        );
-        assert_eq!(indices(&nanargmax(&t, None, false).unwrap()), vec![1]);
-
-        let t = tensor(vec![NAN, f64::INFINITY, NAN, f64::INFINITY], vec![4]);
-        assert_eq!(indices(&nanargmin(&t, None, false).unwrap()), vec![1]);
-
-        // The same data reduced along a dim has to agree with it: one library
-        // giving two answers for one question is worse than either answer.
-        let rows = tensor(
-            vec![NAN, f64::NEG_INFINITY, NAN, f64::NEG_INFINITY],
-            vec![2, 2],
-        );
-        assert_eq!(
-            indices(&nanargmax(&rows, Some(1), false).unwrap()),
-            vec![1, 1]
-        );
-        let rows = tensor(vec![NAN, f64::INFINITY, NAN, f64::INFINITY], vec![2, 2]);
-        assert_eq!(
-            indices(&nanargmin(&rows, Some(1), false).unwrap()),
-            vec![1, 1]
-        );
-    }
-
-    #[test]
-    fn an_index_among_nothing_but_nan_is_refused() {
-        let all_nan = tensor(vec![NAN, NAN], vec![2]);
-        assert!(nanargmax(&all_nan, None, false).is_err());
-        assert!(nanargmin(&all_nan, None, false).is_err());
-
-        // One all-NaN row among good ones is enough to refuse.
-        let rows = tensor(vec![1.0, 2.0, NAN, NAN], vec![2, 2]);
-        assert!(nanargmax(&rows, Some(1), false).is_err());
-        // ...but the same data reduced the other way has a finite entry in
-        // every slice, so it answers.
-        assert_eq!(
-            indices(&nanargmax(&rows, Some(0), false).unwrap()),
-            vec![0, 0]
-        );
-    }
-
-    #[test]
     fn gradients_reach_the_finite_entries_and_stop_at_the_nan() {
         let values = vec![1.0, NAN, 3.0, 5.0];
         let t = tensor(values, vec![4]).requires_grad_(true);
@@ -401,16 +300,8 @@ mod tests {
 
     #[test]
     fn integer_tensors_fall_through_to_the_plain_reductions() {
-        let ints = Tensor::new(
-            Arc::new(TensorData::from_vec_i64(vec![2, 5, 3], Device::cpu())),
-            Shape::new(vec![3]),
-            DataType::Int64,
-            Device::cpu(),
-            false,
-        );
+        let ints = vector(vec![2i64, 5, 3]);
         // An integer cannot be NaN, so there is nothing to skip.
-        assert_eq!(indices(&nanargmax(&ints, None, false).unwrap()), vec![1]);
-        assert_eq!(indices(&nanargmin(&ints, None, false).unwrap()), vec![0]);
         assert_eq!(
             nanprod(&ints, None, false)
                 .unwrap()

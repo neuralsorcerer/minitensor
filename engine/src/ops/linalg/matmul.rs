@@ -834,7 +834,7 @@ unsafe fn gemv<T: GemvElement>(
     c: *mut T,
     rsc: usize,
 ) -> bool {
-    use crate::ops::util::{RUN_SUM_CHUNK, pairwise_fold};
+    use crate::ops::util::{PAIRWISE_BLOCK, pairwise_fold};
     if (m != 1 && n != 1) || k == 0 {
         return false;
     }
@@ -862,7 +862,7 @@ unsafe fn gemv<T: GemvElement>(
         // so the totals are the same however the tasks ran.
         const TILE: usize = 256;
         let lanes = DOT_LANES;
-        let blocks = k.div_ceil(RUN_SUM_CHUNK);
+        let blocks = k.div_ceil(PAIRWISE_BLOCK);
         let (a_address, b_address) = (a as usize, b as usize);
         // One block of one tile: each column's total over the block and the
         // sum of the products' magnitudes beside it, which bounds that
@@ -872,8 +872,8 @@ unsafe fn gemv<T: GemvElement>(
             let (first, block) = (task / blocks * TILE, task % blocks);
             let width = TILE.min(n - first);
             let (lo, hi) = (
-                block * RUN_SUM_CHUNK,
-                (block * RUN_SUM_CHUNK + RUN_SUM_CHUNK).min(k),
+                block * PAIRWISE_BLOCK,
+                (block * PAIRWISE_BLOCK + PAIRWISE_BLOCK).min(k),
             );
             let whole = lo + (hi - lo) / lanes * lanes;
             let mut acc = vec![T::Wide::default(); lanes * width];
@@ -954,7 +954,7 @@ unsafe fn gemv<T: GemvElement>(
                 };
                 // A product passes through its lane's steps in a block, the
                 // tail, the lanes' merge and the blocks'.
-                let depth = RUN_SUM_CHUNK / lanes + 80;
+                let depth = PAIRWISE_BLOCK / lanes + 80;
                 let value = T::settle(fold(false), fold(true), depth).unwrap_or_else(|| {
                     // SAFETY: as above, for row `0` of `a` and column
                     // `first + j` of `b`.
@@ -971,7 +971,7 @@ unsafe fn gemv<T: GemvElement>(
         // A matrix times a vector: the vector gathered once and the rows'
         // dots spread across the pool, a band of rows a task.
         let column = run(b, rsb);
-        let rows_per_task = (RUN_SUM_CHUNK / k).max(1);
+        let rows_per_task = (PAIRWISE_BLOCK / k).max(1);
         let a_address = a as usize;
         let bands = crate::parallel::map_tasks(m.div_ceil(rows_per_task), &|task| {
             let rows = task * rows_per_task..((task + 1) * rows_per_task).min(m);
@@ -2357,7 +2357,7 @@ mod split_gemm_tests {
     /// fold is; `n` runs past one tile of columns.
     #[test]
     fn a_vector_shaped_product_is_the_dot_in_every_layout() {
-        let long = 2 * crate::ops::util::RUN_SUM_CHUNK + 37;
+        let long = 2 * crate::ops::util::PAIRWISE_BLOCK + 37;
         for (m, k, n) in [
             (1, 37, 1),
             (1, 37, 9),

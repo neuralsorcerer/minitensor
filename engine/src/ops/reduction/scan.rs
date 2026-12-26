@@ -4,17 +4,12 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Running totals that are not sums.
+//! Running reductions: sums, the greatest or the least so far with its place,
+//! and log-sum-exps, by which probabilities are added up along a long axis
+//! without leaving the range. Running products are with the products.
 //!
-//! `cumsum` and `cumprod` already exist, built on `scan_along_dim` with `+`
-//! and `*` as the step. These are the other three worth having: the running
-//! maximum and minimum, which also report *where* they came from, and the
-//! running log-sum-exp, which is the only way to accumulate probabilities over
-//! a long axis without underflowing.
-//!
-//! None of them composes. A scan is a recurrence -- each step needs the
-//! previous step's result -- and no arrangement of the elementwise, reduction
-//! and contraction operations in this library runs one.
+//! Each is a recurrence, a step taking what the last one left, down the rows
+//! of a slab for every column of it at once.
 //!
 //! ## Why `logcumsumexp` is not `cumsum` of `exp`
 //!
@@ -24,257 +19,231 @@
 //! the running total beside its largest value -- as `Σ exp(x - max)`, a pair of
 //! floats, see `rounded_prefixes` -- keeps every step representable, which is
 //! the whole point of the operation existing separately.
-//!
-//! ## Why the extremum scan is not `scan_along_dim`
-//!
-//! It writes two outputs rather than one, and the second is a position.
-//! `scan_along_dim` seeds with `out[i] = widen(inp[i])` -- a closure that never
-//! sees the index it is seeding -- so a position cannot be introduced. Same
-//! walk, different shape, which is a different computation rather than a
-//! duplicated one.
 
+use super::{
+    core_impl::takes_numbers,
+    greatest_impl::{Extremum, Ordered},
+    runs_impl::{HEAVY_TASK, Runs, slabs_of},
+};
 use crate::{
-    autograd::{CummaxBackward, LogcumsumexpBackward, with_grad_fn},
+    autograd::{CumsumBackward, LogcumsumexpBackward, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
         arithmetic::{
             exact_product::{NAN_KIND, kind_of, kind_times, sum_of_kinds},
-            exact_sum::Output,
+            exact_sum::{Element, Output, running_sums},
             extended::{self, Pair},
             rounded_once::two_sum,
         },
-        map::{par_out_chunks, par_out_chunks2},
-        util::normalize_dim,
+        floats::with_float_type,
+        map::{items_per_task, outputs_per_task, par_out_chunks},
+        shape_ops::with_gathered_grad,
+        util::{check_dim, narrowed, normalize_dim, widen_integer_input},
     },
-    tensor::{DataType, Tensor, TensorData},
+    tensor::{DataType, Tensor, TensorElement},
 };
 use std::sync::Arc;
 
-/// How a tensor is laid out for a scan along one axis: `outer` slabs, each of
-/// `dim_size` rows of `inner` contiguous elements.
-fn slab_of(tensor: &Tensor, dim: usize) -> (usize, usize) {
-    let dims = tensor.shape().dims();
-    let inner: usize = dims[dim + 1..].iter().product();
-    (dims[dim], inner)
+/// A tensor of what `scan` makes of the elements of `tensor`, which are `T`s,
+/// along `axis`, given room for as many and the layout of its slabs.
+pub(super) fn scanned<T: TensorElement + Default>(
+    tensor: &Tensor,
+    axis: usize,
+    scan: impl FnOnce(&[T], &mut [T], [usize; 2]),
+) -> Result<Tensor> {
+    let mut out = vec![T::default(); tensor.numel()];
+    scan(tensor.values()?, &mut out, slabs_of(tensor, axis));
+    Ok(Tensor::from_vec(
+        out,
+        tensor.shape().clone(),
+        tensor.device(),
+    ))
 }
 
-/// The running extremum along one axis, and the position it came from.
-///
-/// `better(candidate, running)` decides whether the candidate replaces what is
-/// there. It must be strict, so that a tie leaves the earlier position standing.
-fn scan_extreme<T, F>(
-    values: &mut [T],
-    indices: &mut [i64],
-    input: &[T],
-    dim_size: usize,
-    inner: usize,
-    better: F,
-) where
-    T: Copy + Send + Sync,
-    F: Fn(T, T) -> bool + Send + Sync,
-{
-    let slab = dim_size * inner;
-    if slab == 0 {
-        return;
+/// The running sums of `tensor` along `dim`: a float's each the float nearest
+/// the exact sum of the values so far, and an integer's or a boolean's in
+/// int64.
+pub fn cumsum(tensor: &Tensor, dim: isize) -> Result<Tensor> {
+    let axis = normalize_dim(dim, tensor.ndim())?;
+    if !tensor.dtype().is_float() {
+        return whole_scan(tensor, axis, i64::wrapping_add);
     }
-    par_out_chunks2(values, indices, slab, &|start, value_slab, index_slab| {
-        let source = &input[start..start + value_slab.len()];
-        if inner == 1 {
-            // The scanned axis is the last one, so a slab is one running
-            // extremum and one position. Carrying both in registers is the
-            // difference between a scan and what the general form below
-            // degenerates to here: two `split_at_mut` calls and two
-            // one-iteration loops *per element*.
-            let mut best = source[0];
-            let mut at = 0i64;
-            value_slab[0] = best;
-            index_slab[0] = 0;
-            for d in 1..dim_size {
-                let candidate = source[d];
-                if better(candidate, best) {
-                    best = candidate;
-                    at = d as i64;
+    let value = exact_running_sums(tensor, axis, false)?;
+    if !manual_backward_needed(&[tensor]) {
+        return Ok(value);
+    }
+    let grad_fn = Arc::new(CumsumBackward {
+        input_id: tensor.id(),
+        dim: axis,
+    });
+    with_grad_fn(value.requires_grad_(true), grad_fn)
+}
+
+/// The gradient of `cumsum` along `dim`: the running sums of the output's,
+/// `grad`, from the end.
+pub fn cumsum_backward(grad: &Tensor, dim: usize) -> Result<Tensor> {
+    check_dim(dim, grad.ndim())?;
+    if !grad.dtype().is_float() {
+        return Err(MinitensorError::invalid_operation(
+            "Cumsum backward only supported for floating point tensors",
+        ));
+    }
+    exact_running_sums(grad, dim, true)
+}
+
+/// The running sums of a float `tensor` along `axis`, from its end where
+/// `reverse`, each the float nearest the exact one; see
+/// `arithmetic::exact_sum::running_sums`. A running total rounded at every
+/// step drifts from the exact one, and a float32 one carried in float64 is
+/// rounded again on the way back.
+fn exact_running_sums(tensor: &Tensor, axis: usize, reverse: bool) -> Result<Tensor> {
+    with_float_type!(tensor.dtype(), T => {
+        scanned::<T>(tensor, axis, |values, sums, [len, inner]| {
+            running_sums(sums, values, len, inner, reverse);
+        })
+    })
+}
+
+/// The running totals, by `combine`, of an integer or a boolean `tensor` along
+/// `axis`, in int64, where its sums and products wrap.
+pub(super) fn whole_scan(
+    tensor: &Tensor,
+    axis: usize,
+    combine: impl Fn(i64, i64) -> i64 + Copy + Send + Sync,
+) -> Result<Tensor> {
+    let layout = slabs_of(tensor, axis);
+    let totals = match tensor.dtype() {
+        DataType::Int32 => scan_whole::<i32>(tensor.values()?, layout, combine),
+        DataType::Int64 => scan_whole::<i64>(tensor.values()?, layout, combine),
+        DataType::Bool => scan_whole::<bool>(tensor.values()?, layout, combine),
+        dtype @ (DataType::Float32 | DataType::Float64) => {
+            return Err(MinitensorError::internal_error(format!(
+                "a scan in int64 of a tensor of {dtype}"
+            )));
+        }
+    };
+    Ok(Tensor::from_vec(
+        totals,
+        tensor.shape().clone(),
+        tensor.device(),
+    ))
+}
+
+/// The running totals of `input`, slabs of `len` rows of `inner` elements,
+/// down the rows of each slab, whole slabs to a task.
+///
+/// Along the last axis a slab is one running total, kept in a register;
+/// otherwise each step takes a row of `inner` elements into the row before.
+fn scan_whole<I: Copy + Send + Sync + Into<i64>>(
+    input: &[I],
+    [len, inner]: [usize; 2],
+    combine: impl Fn(i64, i64) -> i64 + Copy + Send + Sync,
+) -> Vec<i64> {
+    let mut out = vec![0; input.len()];
+    let slab = len * inner;
+    par_out_chunks(&mut out, outputs_per_task(slab) * slab, &|start, totals| {
+        let slabs = input[start..][..totals.len()].chunks_exact(slab);
+        for (slab, totals) in slabs.zip(totals.chunks_exact_mut(slab)) {
+            if inner == 1 {
+                let mut total = slab[0].into();
+                totals[0] = total;
+                for (slot, &value) in totals[1..].iter_mut().zip(&slab[1..]) {
+                    total = combine(total, value.into());
+                    *slot = total;
                 }
-                value_slab[d] = best;
-                index_slab[d] = at;
+                continue;
             }
-            return;
-        }
-        for i in 0..inner {
-            value_slab[i] = source[i];
-            index_slab[i] = 0;
-        }
-        for d in 1..dim_size {
-            let (previous, current) =
-                value_slab[(d - 1) * inner..(d + 1) * inner].split_at_mut(inner);
-            let (before, now) = index_slab[(d - 1) * inner..(d + 1) * inner].split_at_mut(inner);
-            for i in 0..inner {
-                let candidate = source[d * inner + i];
-                if better(candidate, previous[i]) {
-                    current[i] = candidate;
-                    now[i] = d as i64;
-                } else {
-                    current[i] = previous[i];
-                    now[i] = before[i];
+            for (slot, &value) in totals.iter_mut().zip(&slab[..inner]) {
+                *slot = value.into();
+            }
+            for step in 1..len {
+                let (before, row) = totals[(step - 1) * inner..][..2 * inner].split_at_mut(inner);
+                let values = &slab[step * inner..][..inner];
+                for ((slot, &total), &value) in row.iter_mut().zip(&*before).zip(values) {
+                    *slot = combine(total, value.into());
                 }
             }
         }
     });
+    out
 }
 
-/// Both extremum scans, which differ only in which way the comparison runs.
-fn cumextreme(tensor: &Tensor, dim: isize, greater: bool) -> Result<(Tensor, Tensor)> {
-    let dim = normalize_dim(dim, tensor.ndim())?;
-    if tensor.dtype() == DataType::Bool {
-        return Err(MinitensorError::invalid_operation(
-            "cummax and cummin are not supported for boolean tensors",
-        ));
+/// The extremum `sought` of the elements up to each of `tensor`'s along `dim`,
+/// and its place: the element there, to which its gradient goes. An error of
+/// `name`'s for booleans.
+fn cumextreme(
+    tensor: &Tensor,
+    dim: isize,
+    sought: Extremum,
+    name: &str,
+) -> Result<(Tensor, Tensor)> {
+    fn running<T: Ordered>(
+        tensor: &Tensor,
+        layout: [usize; 2],
+        sought: Extremum,
+    ) -> Result<(Tensor, Tensor)> {
+        let (values, places) = sought.running(tensor.values::<T>()?, layout);
+        let (shape, device) = (tensor.shape(), tensor.device());
+        Ok((
+            Tensor::from_vec(values, shape.clone(), device),
+            Tensor::from_vec(places, shape.clone(), device),
+        ))
     }
-    let contiguous = tensor.contiguous()?;
-    let (dim_size, inner) = slab_of(tensor, dim);
-    let numel = tensor.numel();
-    let device = tensor.device();
-
-    let mut value_data = TensorData::zeros_on_device(numel, tensor.dtype(), device);
-    let mut index_data = TensorData::zeros_on_device(numel, DataType::Int64, device);
-    let positions = index_data
-        .as_i64_slice_mut()
-        .ok_or_else(|| MinitensorError::internal_error("cummax: indices are not int64"))?;
-
-    macro_rules! run {
-        ($accessor:ident, $accessor_mut:ident, $ty:ty, $nan:expr) => {{
-            let source = contiguous.data().$accessor().ok_or_else(|| {
-                MinitensorError::internal_error("cummax: dtype does not match the input")
-            })?;
-            let out = value_data.$accessor_mut().ok_or_else(|| {
-                MinitensorError::internal_error("cummax: dtype does not match the output")
-            })?;
-            // A NaN swallows the running extremum and keeps it -- the first one
-            // wins, and nothing after it displaces it. Without the guard on
-            // `running` a later NaN would move the index while changing nothing
-            // about the value.
-            let unordered: fn($ty) -> bool = $nan;
-            let better = move |candidate: $ty, running: $ty| {
-                !unordered(running)
-                    && (unordered(candidate)
-                        || if greater {
-                            candidate > running
-                        } else {
-                            candidate < running
-                        })
-            };
-            scan_extreme(out, positions, source, dim_size, inner, better);
-        }};
-    }
-
-    match tensor.dtype() {
-        DataType::Float32 => run!(as_f32_slice, as_f32_slice_mut, f32, |v| v.is_nan()),
-        DataType::Float64 => run!(as_f64_slice, as_f64_slice_mut, f64, |v| v.is_nan()),
-        DataType::Int32 => run!(as_i32_slice, as_i32_slice_mut, i32, |_| false),
-        DataType::Int64 => run!(as_i64_slice, as_i64_slice_mut, i64, |_| false),
-        DataType::Bool => unreachable!("rejected above"),
-    }
-
-    let shape = tensor.shape().clone();
-    let indices = Tensor::new(
-        Arc::new(index_data),
-        shape.clone(),
-        DataType::Int64,
-        device,
-        false,
-    );
-    let mut values = Tensor::new(
-        Arc::new(value_data),
-        shape,
-        tensor.dtype(),
-        device,
-        tensor.requires_grad() && tensor.dtype().is_float(),
-    );
-
-    if values.requires_grad() {
-        // Each output took its value from exactly one input position, so the
-        // gradient goes there and nowhere else -- the same rule `max` follows,
-        // applied once per prefix.
-        let grad_fn = Arc::new(CummaxBackward {
-            input_id: tensor.id(),
-            indices: indices.detach(),
-            dim,
-        });
-        values = with_grad_fn(values, grad_fn)?;
-    }
-    Ok((values, indices))
+    let layout = slabs_of(tensor, normalize_dim(dim, tensor.ndim())?);
+    let (values, places) = match tensor.dtype() {
+        DataType::Float32 => running::<f32>(tensor, layout, sought),
+        DataType::Float64 => running::<f64>(tensor, layout, sought),
+        DataType::Int32 => running::<i32>(tensor, layout, sought),
+        DataType::Int64 => running::<i64>(tensor, layout, sought),
+        DataType::Bool => Err(takes_numbers(name)),
+    }?;
+    let values = with_gathered_grad(values, tensor, layout, places.values()?)?;
+    Ok((values, places))
 }
 
-/// The running maximum along `dim`, and where each one came from.
-///
-/// Ties go to the earliest position holding the value, which is a choice rather
-/// than a consequence -- and the same one `mode` makes here. A `NaN` takes over
-/// the running maximum and keeps it, as it does for `max`.
+/// The largest element so far along `dim`, and the place of each: the first
+/// where several are equal, and a NaN from the first of them on, as for `max`
+/// of the elements up to there. A boolean is refused. The gradient goes to the
+/// elements named.
 pub fn cummax(tensor: &Tensor, dim: isize) -> Result<(Tensor, Tensor)> {
-    cumextreme(tensor, dim, true)
+    cumextreme(tensor, dim, Extremum::MAX, "cummax")
 }
 
-/// The running minimum along `dim`, and where each one came from.
+/// The smallest element so far along `dim`, and the place of each. See
+/// [`cummax`].
 pub fn cummin(tensor: &Tensor, dim: isize) -> Result<(Tensor, Tensor)> {
-    cumextreme(tensor, dim, false)
+    cumextreme(tensor, dim, Extremum::MIN, "cummin")
 }
 
-/// `log(sum(exp(x)))` accumulated along `dim`.
-///
-/// The running total of probabilities held as logarithms. Written as `cumsum`
-/// of `exp` it underflows to zero after a few hundred steps and reports `-inf`
-/// for everything after; combining in the log domain keeps every step
-/// representable, which is why it exists as its own operation. Each prefix is
-/// rounded once; see [`rounded_prefixes`].
+/// `log(sum(exp(x)))` accumulated along `dim`: the running total of
+/// probabilities held as logarithms, each rounded once; see
+/// [`rounded_prefixes`]. Integers are taken as the real numbers they are, and a
+/// boolean is refused.
 pub fn logcumsumexp(tensor: &Tensor, dim: isize) -> Result<Tensor> {
-    // An integer argument widens rather than being refused, the rule `mean`
-    // already follows: a variance, a norm and a log-sum-exp of integers are
-    // all real numbers. See `ops::util::widen_integer_input`.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, logcumsumexp(&widened, dim));
+    if let Some(widened) = widen_integer_input(tensor)? {
+        return narrowed(tensor, logcumsumexp(&widened, dim));
     }
-    let dim = normalize_dim(dim, tensor.ndim())?;
+    let axis = normalize_dim(dim, tensor.ndim())?;
     if !tensor.dtype().is_float() {
-        return Err(MinitensorError::invalid_operation(
-            "logcumsumexp is only supported for floating point tensors",
-        ));
+        return Err(takes_numbers("logcumsumexp"));
     }
-    let contiguous = tensor.contiguous()?;
-    let (dim_size, inner) = slab_of(tensor, dim);
-    let numel = tensor.numel();
-    let device = tensor.device();
-    let mut data = TensorData::zeros_on_device(numel, tensor.dtype(), device);
-    let mismatch = || MinitensorError::internal_error("logcumsumexp: dtype does not match");
-    if tensor.dtype() == DataType::Float32 {
-        let source = contiguous.data().as_f32_slice().ok_or_else(mismatch)?;
-        let out = data.as_f32_slice_mut().ok_or_else(mismatch)?;
-        rounded_prefixes(out, &|at| f64::from(source[at]), dim_size, inner);
-    } else {
-        let source = contiguous.data().as_f64_slice().ok_or_else(mismatch)?;
-        let out = data.as_f64_slice_mut().ok_or_else(mismatch)?;
-        rounded_prefixes(out, &|at| source[at], dim_size, inner);
+    let result = with_float_type!(tensor.dtype(), T => {
+        scanned::<T>(tensor, axis, |values, prefixes, layout| {
+            rounded_prefixes(prefixes, &|at| values[at].wide(), layout);
+        })
+    })?;
+    if !manual_backward_needed(&[tensor]) {
+        return Ok(result);
     }
-
-    let mut result = Tensor::new(
-        Arc::new(data),
-        tensor.shape().clone(),
-        tensor.dtype(),
-        device,
-        tensor.requires_grad(),
-    );
-
-    if result.requires_grad() {
-        let grad_fn = Arc::new(LogcumsumexpBackward {
-            input_id: tensor.id(),
-            input: tensor.detach(),
-            dim,
-        });
-        result = with_grad_fn(result, grad_fn)?;
-    }
-    Ok(result)
+    let grad_fn = Arc::new(LogcumsumexpBackward {
+        input_id: tensor.id(),
+        input: tensor.detach(),
+        dim: axis,
+    });
+    with_grad_fn(result.requires_grad_(true), grad_fn)
 }
 
-/// Each prefix's `log(Σ exp(x))` along the runs of slabs of `dim_size` rows of
+/// Each prefix's `log(Σ exp(x))` along the runs of slabs of `len` rows of
 /// `inner`, `read` giving the input by index: the float nearest the value its
 /// [`Prefix`] carries, which is within about `2^-100` of the exact one.
 ///
@@ -285,14 +254,14 @@ pub fn logcumsumexp(tensor: &Tensor, dim: isize) -> Result<Tensor> {
 fn rounded_prefixes<T: Output>(
     out: &mut [T],
     read: &(dyn Fn(usize) -> f64 + Sync),
-    dim_size: usize,
-    inner: usize,
+    [len, inner]: [usize; 2],
 ) {
-    let slab = dim_size * inner;
+    let slab = len * inner;
     if slab == 0 {
         return;
     }
-    par_out_chunks(out, slab, &|start, chunk| {
+    let task = items_per_task(HEAVY_TASK, slab) * slab;
+    par_out_chunks(out, task, &|start, chunk| {
         for (first, slab) in (start..).step_by(slab).zip(chunk.chunks_mut(slab)) {
             let read: &dyn Fn(usize) -> f64 = &|at| read(first + at);
             let emit: &mut dyn FnMut(usize, f64, f64) = &mut |at, value, rest| {
@@ -300,7 +269,7 @@ fn rounded_prefixes<T: Output>(
             };
             extended::fused!(
                 prefixes(
-                    dim_size: usize,
+                    len: usize,
                     inner: usize,
                     read: &dyn Fn(usize) -> f64,
                     emit: &mut dyn FnMut(usize, f64, f64),
@@ -454,16 +423,16 @@ impl Prefix {
     }
 }
 
-/// The prefixes of one slab's runs, `dim_size` long and `inner` side by side,
+/// The prefixes of one slab's runs, `len` long and `inner` side by side,
 /// each given to `emit` with its index as a float64 and what it left.
 fn prefixes<const FMA: bool>(
-    dim_size: usize,
+    len: usize,
     inner: usize,
     read: &dyn Fn(usize) -> f64,
     emit: &mut dyn FnMut(usize, f64, f64),
 ) {
     let mut runs = vec![Prefix::NONE; inner];
-    for step in 0..dim_size {
+    for step in 0..len {
         for (lane, prefix) in runs.iter_mut().enumerate() {
             let at = step * inner + lane;
             *prefix = prefix.then::<FMA>(read(at));
@@ -471,65 +440,6 @@ fn prefixes<const FMA: bool>(
             emit(at, value, rest);
         }
     }
-}
-
-/// Route each output's gradient back to the input position that supplied it.
-pub(crate) fn cumextreme_backward(
-    indices: &Tensor,
-    grad_output: &Tensor,
-    dim: usize,
-) -> Result<Tensor> {
-    let positions = indices.contiguous()?;
-    let seeds = grad_output.contiguous()?;
-    let (dim_size, inner) = slab_of(indices, dim);
-    let numel = indices.numel();
-    let device = grad_output.device();
-    let mut data = TensorData::zeros_on_device(numel, grad_output.dtype(), device);
-    let source = positions
-        .data()
-        .as_i64_slice()
-        .ok_or_else(|| MinitensorError::internal_error("cummax backward: indices are not int64"))?;
-
-    macro_rules! route {
-        ($accessor:ident, $accessor_mut:ident) => {{
-            let grad = seeds.data().$accessor().ok_or_else(|| {
-                MinitensorError::internal_error("cummax backward: dtype does not match")
-            })?;
-            let out = data.$accessor_mut().ok_or_else(|| {
-                MinitensorError::internal_error("cummax backward: dtype does not match")
-            })?;
-            let slab = dim_size * inner;
-            if slab > 0 {
-                // Serial within a slab: several prefixes can name the same input
-                // position, and they accumulate there. Slabs are disjoint, so
-                // the outer walk could be parallel -- it is not, because the
-                // scatter is a handful of adds per element and the parallel
-                // split would cost more than it saved.
-                for slab_start in (0..numel).step_by(slab) {
-                    for d in 0..dim_size {
-                        for i in 0..inner {
-                            let at = slab_start + d * inner + i;
-                            let target = slab_start + source[at] as usize * inner + i;
-                            out[target] += grad[at];
-                        }
-                    }
-                }
-            }
-        }};
-    }
-
-    match grad_output.dtype() {
-        DataType::Float32 => route!(as_f32_slice, as_f32_slice_mut),
-        _ => route!(as_f64_slice, as_f64_slice_mut),
-    }
-
-    Ok(Tensor::new(
-        Arc::new(data),
-        indices.shape().clone(),
-        grad_output.dtype(),
-        device,
-        false,
-    ))
 }
 
 /// The gradient of [`logcumsumexp`]: `x[i]`'s slope `Σ_{k ≥ i} g[k] s_k(i)`,
@@ -542,87 +452,30 @@ pub(crate) fn cumextreme_backward(
 /// taken from each other at the end: every step's rounding went into the
 /// exponent, float64 slopes were tens to thousands of ulps out, and where the
 /// two parts cancelled a float32 slope thousands.
-pub(crate) fn logcumsumexp_backward(
-    input: &Tensor,
-    grad_output: &Tensor,
-    dim: usize,
-) -> Result<Tensor> {
-    // The runs last, each contiguous.
-    let order: Vec<isize> = (0..input.ndim())
-        .filter(|&axis| axis != dim)
-        .chain([dim])
-        .map(|axis| axis as isize)
-        .collect();
-    let x = input.detach().permute(order.clone())?.contiguous()?;
-    let g = grad_output
-        .detach()
-        .astype(input.dtype())?
-        .permute(order.clone())?
-        .contiguous()?;
-    let len = input.shape().dims()[dim];
-    let chunk = len * (4096 / len.max(1)).max(1);
-    let mismatch = || MinitensorError::internal_error("logcumsumexp backward: dtype");
-    let data = if input.dtype() == DataType::Float32 {
-        let (x, g) = (
-            x.data().as_f32_slice().ok_or_else(mismatch)?,
-            g.data().as_f32_slice().ok_or_else(mismatch)?,
-        );
-        let mut out = vec![0.0f32; x.len()];
-        par_out_chunks(&mut out, chunk, &|start, runs| {
-            slopes_into(
-                &|at| f64::from(x[start + at]),
-                &|at| f64::from(g[start + at]),
-                len,
-                runs,
-            )
-        });
-        TensorData::from_vec_f32(out, input.device())
-    } else {
-        let (x, g) = (
-            x.data().as_f64_slice().ok_or_else(mismatch)?,
-            g.data().as_f64_slice().ok_or_else(mismatch)?,
-        );
-        let mut out = vec![0.0f64; x.len()];
-        par_out_chunks(&mut out, chunk, &|start, runs| {
-            slopes_into(&|at| x[start + at], &|at| g[start + at], len, runs)
-        });
-        TensorData::from_vec_f64(out, input.device())
-    };
-    let mut inverse = vec![0isize; order.len()];
-    for (at, &axis) in order.iter().enumerate() {
-        inverse[axis as usize] = at as isize;
+pub(crate) fn logcumsumexp_backward(input: &Tensor, grad: &Tensor, dim: usize) -> Result<Tensor> {
+    fn slopes<T: Element + Output + Default>(
+        x: &Tensor,
+        g: &Tensor,
+        runs: &Runs,
+    ) -> Result<Tensor> {
+        let device = x.device();
+        let (x, g) = (x.values::<T>()?, g.values::<T>()?);
+        runs.fill(HEAVY_TASK, device, |run, out: &mut [T], states| {
+            let (x, g) = (&x[runs.span(run)], &g[runs.span(run)]);
+            // One build, without the fused multiply-add: the size of a second
+            // is worth more than the fifth of the time it would save.
+            run_slopes::<false>(
+                out.len(),
+                &|at| x[at].wide(),
+                &|at| g[at].wide(),
+                states,
+                &mut |at, slope| out[at] = nearest_scaled(slope),
+            );
+        })
     }
-    Tensor::new(
-        Arc::new(data),
-        x.shape().clone(),
-        input.dtype(),
-        input.device(),
-        false,
-    )
-    .permute(inverse)?
-    .contiguous()
-}
-
-/// The slopes of `runs`, contiguous runs of `len`, into `out`: each slope a
-/// special value or a scaled pair from [`run_slopes`], rounded once.
-fn slopes_into<T: Output>(
-    x: &dyn Fn(usize) -> f64,
-    g: &dyn Fn(usize) -> f64,
-    len: usize,
-    out: &mut [T],
-) {
-    let mut states = Vec::with_capacity(len);
-    for (first, run) in (0..).step_by(len.max(1)).zip(out.chunks_mut(len.max(1))) {
-        let x: &dyn Fn(usize) -> f64 = &|at| x(first + at);
-        let g: &dyn Fn(usize) -> f64 = &|at| g(first + at);
-        let states = &mut states;
-        let emit: &mut dyn FnMut(usize, Scaled) = &mut |at, slope| {
-            run[at] = nearest_scaled(slope);
-        };
-        // One build, without the fused multiply-add: the size of a second
-        // is worth more than the fifth of the time it would save.
-        run_slopes::<false>(len, x, g, states, emit)
-    }
+    let runs = Runs::over(input.shape(), &[dim]);
+    let (x, g) = (runs.rows(input)?, runs.rows(&grad.astype(input.dtype())?)?);
+    with_float_type!(input.dtype(), T => slopes::<T>(&x, &g, &runs))
 }
 
 /// A value `(hi + lo) · 2^exponent + crumb`, `|hi|` in `[1, 2)` or both

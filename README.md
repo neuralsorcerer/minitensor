@@ -168,8 +168,8 @@ mean_val = x.mean()                        # Reduction operations
 nan_median = mt.nanmedian(mt.Tensor([1.0, np.nan, 5.0]))
 std_by_row = w.astype("float32").std(dim=1, unbiased=False)
 var_all = w.astype("float32").var(dim=(0, 1), unbiased=False)
-max_val = x.max()                          # -inf for empty or all-NaN tensors
-min_vals, min_idx = x.min(dim=1)           # Returns values & indices; empty dims yield (inf, 0)
+max_val = x.max()                          # NaN if any element is; an empty tensor raises
+min_vals, min_idx = x.min(dim=1)           # Returns values & indices; an empty dim raises
 close_mask = mt.isclose([[1.0, 2.0]], [1.0 + 1e-6, 3.0])
 close = mt.allclose([0.0, float("inf")], [-0.0, float("inf")])
 exact = mt.array_equal([1, 2], mt.tensor([1.0, 2.0], dtype="float32"))

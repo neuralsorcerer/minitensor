@@ -9,7 +9,9 @@ use crate::error::MinitensorError;
 use crate::error::Result;
 use crate::ops::arithmetic::rounded_once::power_of_two;
 use crate::ops::map::par_out_chunks_gated;
-use crate::ops::util::{accurate_indexed_sum, broadcast_mask_index, pairwise_fold_vectors};
+use crate::ops::util::{
+    accurate_indexed_sum, broadcast_mask_index, first_place, pairwise_fold_vectors,
+};
 use crate::tensor::DataType;
 use crate::tensor::Shape;
 use crate::tensor::Strides;
@@ -557,24 +559,6 @@ impl<T: Float> ExpTotal<T> {
     }
 }
 
-/// The first position of `target` in `values`, found a block at a time: each
-/// block is tested whole, which vectorizes, and only the one that holds it is
-/// searched. Element by element, the early exit kept the test scalar, and on
-/// rows of 64 it cost a fifth of a `logsumexp`.
-#[inline]
-pub(crate) fn first_position<T: Float>(values: &[T], target: T) -> Option<usize> {
-    const BLOCK: usize = 16;
-    for (index, block) in values.chunks(BLOCK).enumerate() {
-        if block.iter().fold(false, |found, &v| found | (v == target)) {
-            return block
-                .iter()
-                .position(|&v| v == target)
-                .map(|at| index * BLOCK + at);
-        }
-    }
-    None
-}
-
 /// `log(1 + rest)`, through `log1p` where that keeps digits -- a `rest` below
 /// one, where `1 + rest` rounds part of it away -- and as the logarithm of the
 /// sum above, where the sum is at least two and a logarithm of it is at least
@@ -1072,7 +1056,7 @@ fn certified_row(row: &[f32], out: &mut [f32], top: f32, terms: &mut [f64], log:
     if log {
         // `(v - m) - log1p(R)`, `R` the others' sum, as a two-sum's pair:
         // all but `log1p(R)` exact.
-        let at = first_position(row, top);
+        let at = first_place(row, |v| v == top);
         let lead = at.map_or(0.0, |c| std::mem::take(&mut terms[c]));
         let offset = carried_sum(terms).ln_1p();
         if let Some(c) = at {

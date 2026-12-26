@@ -7,8 +7,7 @@
 //! Slices of a tensor over their norms, and that quotient's gradient, each
 //! rounded once: what `normalize` and `renorm` are made of.
 
-use super::core_impl::paired_slices;
-use super::norm_impl::TASK;
+use super::paired_impl::paired_slices;
 use crate::{
     error::{MinitensorError, Result},
     ops::{
@@ -17,7 +16,7 @@ use crate::{
             extreme_normalized_slopes, lp_normalized, lp_normalized_slopes, normalized,
             normalized_slopes, order_norm,
         },
-        map::{PAR_THRESHOLD, par_out_chunks_gated},
+        map::{MODERATE_PAR_THRESHOLD, outputs_per_task, par_out_chunks_gated},
         norm_order::Order,
     },
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -110,7 +109,7 @@ fn over_norms<T: Element + Output>(
     }
     let slab = len * inner;
     let slices = values.len() / len;
-    let per_task = (TASK / len).max(1);
+    let per_task = outputs_per_task(len);
     let (parts, flags) = (
         crate::parallel::Parts::of(out),
         crate::parallel::Parts::of(over),
@@ -175,7 +174,7 @@ fn over_norms<T: Element + Output>(
     let tasks = slices.div_ceil(per_task);
     // A few nanoseconds an element: worth a thread at an eighth of what a
     // plain map waits for.
-    if values.len() < crate::ops::map::PAR_THRESHOLD / 8 {
+    if values.len() < MODERATE_PAR_THRESHOLD {
         (0..tasks).for_each(task);
     } else {
         crate::parallel::for_each_task(tasks, &task);
@@ -218,13 +217,14 @@ pub fn normalized_gradient_slices(
     (scale, under): (f64, f64),
 ) -> Result<Tensor> {
     let order = Order::of(p)?;
-    let (x, grad, len, inner, kept) = paired_slices(x, grad, dim, "normalized_gradient_slices")?;
+    let name = "normalized_gradient_slices";
+    let ([x, grad], [len, inner], kept) = paired_slices(x, grad, dim, name)?;
     let over = over.contiguous()?;
     let flags = over.data().as_bool_slice();
     let missing =
         || MinitensorError::internal_error("normalized_gradient_slices: one flag a slice");
     let flags = flags
-        .filter(|f| f.len() == kept.iter().product::<usize>())
+        .filter(|f| f.len() == kept.numel())
         .ok_or_else(missing)?;
     let mut data = TensorData::uninitialized_on_device(x.numel(), x.dtype(), x.device());
     let setting = (len, inner, order, scale, under);
@@ -275,8 +275,8 @@ fn normalized_gradient_pairs<T: Element + Output>(
         return;
     }
     // Whole `[len, inner]` blocks to a task, enough of them to be worth one.
-    let batch = (TASK / block).max(1);
-    par_out_chunks_gated(out, batch * block, PAR_THRESHOLD / 8, &|start, o| {
+    let task = outputs_per_task(block) * block;
+    par_out_chunks_gated(out, task, MODERATE_PAR_THRESHOLD, &|start, o| {
         let mut room = vec![0.0f64; 3 * len];
         let (xs, rest) = room.split_at_mut(len);
         let (gs, slope) = rest.split_at_mut(len);

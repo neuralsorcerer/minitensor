@@ -13,7 +13,8 @@ accumulating `put`, `fold` and `embedding_bag` is now the float nearest the
 exact sum of everything addressed to it -- its own value among them where it
 counts -- and so is each gradient that is a sum of the entries that read one
 position: `gather`'s, `index_select`'s and an embedding's, a repeated
-element's, and a value broadcast into an assignment. Where each value is scaled
+element's, a running extremum's, and a value broadcast into an assignment.
+Where each value is scaled
 first -- `index_add`'s `alpha`, `embedding_bag`'s `per_sample_weights` -- the
 sum is of the exact products, where rounding each product before the sum
 rounded again had put a third of the destinations an ulp or more out.
@@ -104,6 +105,31 @@ def test_scatter_add(dtype, shape, dim, rows):
     )
     assert str(got.dtype) == dtype
     assert got.tolist() == _scattered(base, index, source, dim, dtype)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", ["cummax", "cummin"])
+def test_the_gradient_of_a_running_extremum(name, dtype):
+    """An element takes the gradients of all the prefixes it is the extremum
+    of: added one at a time, `[3, 1, 2]` took zero of `[1e16, 1, -1e16]`."""
+
+    sign = 1.0 if name == "cummax" else -1.0
+    x = mt.tensor([sign * v for v in (3.0, 1.0, 2.0)], dtype=dtype, requires_grad=True)
+    getattr(mt, name)(x, 0)[0].backward(mt.tensor([1e16, 1.0, -1e16], dtype=dtype))
+    assert x.grad.tolist() == [1.0, 0.0, 0.0]
+
+    rng = np.random.default_rng(1039)
+    for shape in ((40, 7), (3, 300, 5), (2, 9, 4000)):
+        values = rng.integers(0, 12, shape).astype(dtype)
+        flows = _draw(rng, shape, dtype)
+        for dim in range(len(shape)):
+            x = mt.Tensor(values, dtype=dtype, requires_grad=True)
+            extrema, places = getattr(mt, name)(x, dim)
+            extrema.backward(mt.Tensor(flows, dtype=dtype))
+            want = np.zeros(shape)
+            for place, given in _arrivals(places.numpy(), flows, dim).items():
+                want[place] = _nearest(given, dtype)
+            assert x.grad.tolist() == want.tolist(), (shape, dim)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
