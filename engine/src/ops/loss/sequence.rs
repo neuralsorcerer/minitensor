@@ -64,8 +64,12 @@
 use crate::{
     autograd::{CtcLossBackward, NoGradGuard, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::{Batch, Rounding, ctc_losses, ctc_slopes},
-    ops::util::log_add_exp,
+    ops::arithmetic::{
+        exact_sum::{Batch, ctc_losses, ctc_slopes},
+        extended::{self, Pair},
+        rounded_once::two_sum,
+    },
+    ops::floats::nearest_for,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -408,7 +412,7 @@ pub fn ctc_loss(
         &exact,
         reduction != "none",
         zero_infinity,
-        &rounding_of(dtype),
+        &nearest_for(dtype),
     );
     let shape = if reduction == "none" {
         Shape::new(vec![batch])
@@ -469,17 +473,9 @@ pub(crate) fn ctc_slopes_of(node: &CtcLossBackward, grad_output: &Tensor) -> Res
         fallback: align,
     };
     let dtype = log_probs.dtype();
-    let wide = Rounding::of::<f64>();
-    let slopes = ctc_slopes(&exact, &node.live, &up, &rounding_of(dtype), &wide);
+    let [nearest, wide] = [dtype, DataType::Float64].map(nearest_for);
+    let slopes = ctc_slopes(&exact, &node.live, &up, &nearest, &wide);
     tensor_of(&slopes, Shape::new(dims), dtype, log_probs.device())
-}
-
-/// The rounding to a float dtype.
-fn rounding_of(dtype: DataType) -> Rounding {
-    match dtype {
-        DataType::Float32 => Rounding::of::<f32>(),
-        _ => Rounding::of::<f64>(),
-    }
 }
 
 /// The log probabilities as `batch` contiguous `(steps, classes)` planes of
@@ -547,6 +543,84 @@ fn transpose_planes<T: Copy, F: Fn(T) -> f64>(
             }
         }
     }
+}
+
+/// `log(exp(a) + exp(b))`, without forming either exponential, in float64
+/// arithmetic within an ulp or two: the recursions' step. The elementwise
+/// `logaddexp` rounds each value once instead; see
+/// `arithmetic::exact_sum::logaddexp_of`.
+///
+/// `ln_1p` rather than `ln` of the sum is the whole point. Writing it as
+/// `max + ln(exp(a - max) + exp(b - max))` adds a number near 1 to a tiny one
+/// and then takes the logarithm, so the tiny one is rounded away entirely:
+/// `logaddexp(1e-20, -39)` came back as `1e-20` where the answer is `1.15e-17`,
+/// three orders out. `ln(1 + x)` evaluated as `ln_1p(x)` keeps it.
+///
+/// The infinite guard is not decoration either. Without it `+inf` against
+/// `+inf` reaches `inf - inf`, which is NaN, and a sum of two certainties comes
+/// back as no answer at all.
+///
+/// The exponent is the exact difference, a two-sum's pair, where rounding it
+/// put its error into the power. And where `e^a + e^b` is near one the sum
+/// `high + log1p(...)` cancels to a number many times smaller than its terms,
+/// which a float64 `log1p` leaves with an ulp of the larger: `logaddexp` at
+/// `(-0.7, -0.69)` was some 270 ulps out, and of equal operands near `-log 2`
+/// thousands. Those few are formed again with the terms carried as pairs; see
+/// [`extended`].
+#[inline]
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    let (high, low) = if a > b { (a, b) } else { (b, a) };
+    if high.is_infinite() {
+        // `+inf` swallows anything; `-inf` here means both were `-inf`, and
+        // the log of nothing at all is still `-inf`.
+        return high;
+    }
+    let rest = exp_difference(low, high).ln_1p();
+    let value = high + rest;
+    if value.abs() < rest {
+        cancelled_log_add_exp(high, low).unwrap_or(value)
+    } else {
+        value
+    }
+}
+
+/// `exp(v - m)` of the exact difference: the difference as a two-sum's pair
+/// `d + e`, and `exp(d)` moved by the tail, `exp(d) e`. Rounded first, the
+/// difference took its error into the exponent, and that is `|v - m|` ulps of
+/// the answer. Where the difference is not finite there is no tail to add, and
+/// the exponential is the answer.
+#[inline(always)]
+fn exp_difference(v: f64, m: f64) -> f64 {
+    let (d, e) = two_sum(v, -m);
+    let x = d.exp();
+    if e.is_finite() && x.is_finite() {
+        x + x * e
+    } else {
+        x
+    }
+}
+
+/// [`log_add_exp`] where its sum cancelled: `high + log1p(exp(low - high))`
+/// with the difference, the power and the logarithm carried as pairs, and the
+/// sum rounded once. `None` past where the pairs reach, a difference below
+/// -700, whose power no float64 sum can hold beside a `high` it cancels.
+#[cold]
+fn cancelled_log_add_exp(high: f64, low: f64) -> Option<f64> {
+    #[inline(always)]
+    fn body<const FMA: bool>(high: f64, low: f64) -> f64 {
+        let (d, e) = two_sum(low, -high);
+        let rest = extended::ln_1p::<FMA>(extended::exp::<FMA>(Pair(d, e)));
+        let (sum, error) = two_sum(high, rest.0);
+        sum + (error + rest.1)
+    }
+    let d = low - high;
+    if d.is_nan() || d < -700.0 {
+        return None;
+    }
+    Some(extended::fused!(body(high: f64, low: f64) -> f64))
 }
 
 #[cfg(test)]

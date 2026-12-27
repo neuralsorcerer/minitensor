@@ -313,7 +313,7 @@ fn exact_losses(pairs: &[(f64, f64)], poisson: Poisson, divisor: f64, quotient: 
             match *piece {
                 Piece::Exp(x) => put(&exp_of(x, l), &[(1.0, 0)], &[(1.0, 0)]),
                 Piece::Log(ref limbs, least, factors) => {
-                    let u = Wide::cut(limbs.clone(), least, l + 1);
+                    let u = Wide::cut(limbs, least, l + 1);
                     let log = log1p_wide(&u, l);
                     let signed: Vec<_> = factors.iter().map(|&(signed, _)| (signed, 0)).collect();
                     let sizes: Vec<_> = factors.iter().map(|&(_, size)| (size, 0)).collect();
@@ -618,7 +618,7 @@ fn exact_slope(
             put(&exp_of(x, l), &[(g, 0)], &[(g.abs(), 0)]);
         }
         for (limbs, least, factors) in &logs {
-            let u = Wide::cut(limbs.clone(), *least, l + 1);
+            let u = Wide::cut(limbs, *least, l + 1);
             let sizes: Vec<_> = factors.iter().map(|&(part, at)| (part.abs(), at)).collect();
             put(&log1p_wide(&u, l), factors, &sizes);
         }

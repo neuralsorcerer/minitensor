@@ -30,7 +30,7 @@ const ONE: [([f64; 4], i32); 1] = [([1.0; 4], 0)];
 
 /// A whole number, exactly.
 fn wide_of(n: u64) -> Wide {
-    Wide::cut(vec![n], 0, 1)
+    Wide::cut(&[n], 0, 1)
 }
 
 /// A whole number as two float64s that hold it exactly between them.
@@ -78,7 +78,7 @@ pub(crate) fn decayed(base: f64, gamma: f64, n: u64) -> Option<f64> {
 fn cos_pi(n: u64, d: u64, l: usize) -> Wide {
     let sine = u128::from(n) * 4 > u128::from(d);
     let (top, half) = if sine { (d - 2 * n, -1) } else { (n, 0) };
-    let x = pi_wide(l + 1).times(&Wide::cut(vec![top], half, 1).over(d, l + 1), l + 1);
+    let x = pi_wide(l + 1).times(&Wide::cut(&[top], half, 1).over(d, l + 1), l + 1);
     let square = x.times(&x, l + 1);
     if sine {
         alternating(x, &square, |k| 2 * k * (2 * k + 1), l)
@@ -201,7 +201,7 @@ pub(crate) fn polynomial(base: f64, end: f64, t: u64, steps: u64, power: f64) ->
     let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 3;
         let y = log_ratio(a, b, l).times(&Wide::of(power), l);
-        put(&exp_neg(&y, approx, l), &factors, &sizes);
+        put(&exp_neg(&y, l), &factors, &sizes);
     };
     // `η + (b - η) c^e / d^e` over `d^e`, in whole numbers.
     let decide = |_: (f64, f64), _: bool| {

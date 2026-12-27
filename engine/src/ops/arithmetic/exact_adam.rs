@@ -151,15 +151,11 @@ pub(crate) fn rectified(beta: f64, step: f64) -> bool {
         if exact {
             return above.exceeds(&below);
         }
-        let (larger, smaller) = if above.exceeds(&below) {
-            (&above, &below)
-        } else {
-            (&below, &above)
-        };
-        let gap = larger.plus(smaller, true, at);
+        let gap = above.apart(&below, at).0;
+        let lost = above.top().max(below.top()) + 10 - 64 * (l as i64 - 1);
         // Past 2^12 limbs, which no float `β` near its crossing needs, the
         // sides as they stand.
-        if gap.top() > larger.top() + 10 - 64 * (l as i64 - 1) || l >= 1 << 12 {
+        if gap.top() > lost || l >= 1 << 12 {
             return above.exceeds(&below);
         }
         l *= 2;
@@ -269,7 +265,7 @@ impl Scale {
             }
             Scale::Ratio(u, v, eps) => {
                 let (above, below) = (sum_of(u, eps, l), sum_of(v, eps, l));
-                if empty(&above) {
+                if above.is_zero() {
                     above
                 } else {
                     root_wide(&above.times(&reciprocal(&below, l), l), l)
@@ -473,7 +469,7 @@ fn degenerate<T: Output>(
         return T::narrow(f64::NAN);
     }
     let (negative, numerator) = signed(&[([n, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], 1);
-    let zero = numerator.top() < i64::MIN / 8 || step.factor == 0.0;
+    let zero = numerator.is_zero() || step.factor == 0.0;
     let sign = if negative != (step.factor < 0.0) {
         -1.0
     } else {
@@ -605,7 +601,7 @@ fn squared_step_exact<T: Output>(
 /// limbs.
 fn signed(products: &[([f64; 4], i32)], l: usize) -> (bool, Wide) {
     let (negative, limbs, least) = Total::of_scaled(products).difference();
-    (negative, Wide::cut(limbs, i64::from(least), l))
+    (negative, Wide::cut(&limbs, i64::from(least), l))
 }
 
 /// [`adaptive`] in whole numbers, rounded by `round` to float32 where
@@ -623,7 +619,7 @@ fn exact_step(
     (round, single): (Quotient, bool),
 ) -> f64 {
     let (below_zero, inside) = signed(&[([d, 1.0, 1.0, 1.0], 0), ([-e, e, 1.0, 1.0], 0)], 1);
-    let empty = inside.top() < i64::MIN / 8;
+    let empty = inside.is_zero();
     if below_zero || (empty && step.eps == 0.0) {
         return degenerate::<f64>(terms, (n, w, x), step, below_zero);
     }
@@ -632,7 +628,7 @@ fn exact_step(
     let wides = |l: usize, put: &mut Put<'_>| {
         let l = l + 2;
         let (negative, numerator) = signed(&[([n, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], l);
-        if step.factor == 0.0 || numerator.top() < i64::MIN / 8 {
+        if step.factor == 0.0 || numerator.is_zero() {
             return;
         }
         let (_, inside) = signed(&[([d, 1.0, 1.0, 1.0], 0), ([-e, e, 1.0, 1.0], 0)], l);
@@ -730,8 +726,8 @@ impl Exactly {
             (false, false) => Ordering::Greater,
         };
         let (apart, step) = (
-            sign(empty(&gap), below_zero),
-            sign(empty(&self.size), self.negative),
+            sign(gap.is_zero(), below_zero),
+            sign(self.size.is_zero(), self.negative),
         );
         if apart != step || step == Ordering::Equal {
             return if apart == Ordering::Equal {
@@ -844,11 +840,6 @@ impl Exactly {
     }
 }
 
-/// Whether a number is zero.
-fn empty(wide: &Wide) -> bool {
-    wide.top() < i64::MIN / 8
-}
-
 /// How two numbers compare.
 fn compare(a: &Wide, b: &Wide) -> Ordering {
     if a.exceeds(b) {
@@ -934,7 +925,7 @@ fn schedule_power(k: f64, decay: f64, l: usize) -> Wide {
     }
     let (log, _) = log_wide(SCHEDULE, l);
     let y = log.times(&Wide::of(k), l).times(&Wide::of(decay), l);
-    exp_neg(&y, approx, l)
+    exp_neg(&y, l)
 }
 
 /// NAdam's running product of its momentum schedule after step `t`: the
@@ -1229,7 +1220,7 @@ fn nesterov_exact(
 ) -> f64 {
     let (_, second) = step.scales;
     let g = signed(&[([d, 1.0, 1.0, 1.0], 0), ([w, x, 1.0, 1.0], 0)], 1).1;
-    let (gradient, moment) = (!empty(&g), m != 0.0);
+    let (gradient, moment) = (!g.is_zero(), m != 0.0);
     let known = OnceCell::new();
     let exact = || {
         known.get_or_init(|| {
@@ -1241,11 +1232,11 @@ fn nesterov_exact(
     };
     if v == 0.0 && step.eps == 0.0 {
         let (negative, zero) = match exact() {
-            Some((negative, size, _)) => (*negative, empty(size)),
+            Some((negative, size, _)) => (*negative, size.is_zero()),
             None => {
                 let (a, b) = schedule.wide(4);
                 let (negative, size, _) = nesterov_numerator((&a, &b), (d, w, x, m), 4);
-                (negative, empty(&size))
+                (negative, size.is_zero())
             }
         };
         let sign = if negative != (step.factor < 0.0) {

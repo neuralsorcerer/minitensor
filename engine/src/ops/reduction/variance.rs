@@ -8,7 +8,7 @@
 //! are not NaN, and their gradient.
 
 use super::{
-    core_impl::{reduced_axes, takes_numbers},
+    core_impl::reduced_axes,
     numbers_impl::{holds_nan, numbers},
     runs_impl::{Runs, TASK},
 };
@@ -19,7 +19,7 @@ use crate::{
         arithmetic::exact_sum::{
             Element, Output, column_variances, integer_variance, spread_slopes, variance_of,
         },
-        floats::with_float_type,
+        floats::{takes_numbers, with_float_type},
     },
     tensor::{DataType, Shape, Tensor, TensorElement},
 };

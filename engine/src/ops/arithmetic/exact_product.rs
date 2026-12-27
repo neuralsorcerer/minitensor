@@ -29,7 +29,7 @@
 //! advanced together in vector registers, a running product settled by its
 //! bound, or past either end of the range by its exponent, without a branch.
 
-use super::exact_sum::{Element, Output, fused, product_of};
+use super::exact_sum::{Element, Output, bit_length, fused, product_of};
 use super::rounded_once::{product_error, rounded, two_sum};
 use crate::parallel::Parts;
 use std::sync::OnceLock;
@@ -1542,15 +1542,6 @@ impl Wide {
             }
         }
     }
-}
-
-/// The number of bits up to the highest one set in `limbs`, nonzero.
-fn bit_length(limbs: &[u64]) -> usize {
-    let top = limbs
-        .iter()
-        .rposition(|&limb| limb != 0)
-        .expect("a nonzero product");
-    64 * top + 64 - limbs[top].leading_zeros() as usize
 }
 
 /// The 64 bits of `limbs` from bit `bit` of limb `word` up, zeros past the

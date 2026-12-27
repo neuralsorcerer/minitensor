@@ -9,7 +9,7 @@
 //!
 //! | module          | covers                                                  |
 //! |-----------------|---------------------------------------------------------|
-//! | `activation`    | relu/gelu/silu/…, sigmoid, tanh, (masked) softmax       |
+//! | `activation`    | relu/gelu/silu/…, sigmoid, tanh                         |
 //! | `arithmetic`    | +,-,*,/,pow, transcendentals, abs/clamp                 |
 //! | `core`          | the graph itself, plus the ops it needs to run backward |
 //! | `linalg`        | dot, matmul, solve                                      |

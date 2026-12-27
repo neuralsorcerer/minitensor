@@ -315,7 +315,7 @@ fn soft_decay(x: f64, y: f64, l: usize) -> Wide {
     if x * y > FARTHEST {
         return exp_wide((FARTHEST, 0.0), l);
     }
-    exp_neg(&Wide::of(y).times(&Wide::of(x), l + 1), x * y, l)
+    exp_neg(&Wide::of(y).times(&Wide::of(x), l + 1), l)
 }
 
 /// [`soft_margin_losses`]'s total of `pairs` over `divisor` in whole numbers

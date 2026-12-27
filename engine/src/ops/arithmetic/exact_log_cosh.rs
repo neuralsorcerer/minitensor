@@ -296,7 +296,7 @@ fn exact_slope((head, tail): (f64, f64), g: f64, count: f64, nudge: f64, round: 
         let u = if size <= 0.25 {
             alternating(x.clone(), &x, |n| n + 1, l)
         } else {
-            Wide::of(1.0).plus(&exp_neg(&x, 2.0 * size, l), true, l)
+            Wide::of(1.0).plus(&exp_neg(&x, l), true, l)
         };
         let tanh = u.times(&reciprocal(&Wide::of(2.0).plus(&u, true, l), l), l);
         put(&tanh, &[(sign * g, 0)], &[(g.abs(), 0)]);
@@ -412,7 +412,7 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
     /// 1)`, or `log1p(e^(-2|d|))`, for `|d|` exactly.
     enum Piece {
         Cosh(Vec<u64>, i64),
-        Exp(Vec<u64>, i64, f64),
+        Exp(Vec<u64>, i64),
     }
     let (mut exact, mut multiple, mut size, mut pieces) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -436,9 +436,9 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
         multiple.push(([-1.0, 1.0, 1.0, 1.0], 0));
         size.push(([1.0, 1.0, 1.0, 1.0], 0));
         pieces.push(if 2.0 * approx > FARTHEST {
-            Piece::Exp(vec![FARTHEST as u64], 0, FARTHEST)
+            Piece::Exp(vec![FARTHEST as u64], 0)
         } else {
-            Piece::Exp(limbs, i64::from(least) + 1, 2.0 * approx)
+            Piece::Exp(limbs, i64::from(least) + 1)
         });
         for terms in [&mut exact, &mut multiple, &mut size] {
             fold(terms);
@@ -449,7 +449,7 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
             match piece {
                 Piece::Cosh(limbs, least) => {
                     // `cosh(d) - 1`, every term of its series positive.
-                    let d = Wide::cut(limbs.clone(), *least, l + 1);
+                    let d = Wide::cut(limbs, *least, l + 1);
                     let square = d.times(&d, l);
                     let mut term = square.over(2, l);
                     let mut sum = term.clone();
@@ -462,13 +462,9 @@ fn exact_losses(terms: &[(f64, (f64, f64))], divisor: f64, quotient: Quotient) -
                     }
                     put(&log1p_wide(&sum, l), &[(1.0, 0)], &[(1.0, 0)]);
                 }
-                Piece::Exp(limbs, least, approx) => {
-                    let y = Wide::cut(limbs.clone(), *least, l + 1);
-                    put(
-                        &log1p_wide(&exp_neg(&y, *approx, l), l),
-                        &[(1.0, 0)],
-                        &[(1.0, 0)],
-                    );
+                Piece::Exp(limbs, least) => {
+                    let y = Wide::cut(limbs, *least, l + 1);
+                    put(&log1p_wide(&exp_neg(&y, l), l), &[(1.0, 0)], &[(1.0, 0)]);
                 }
             }
         }

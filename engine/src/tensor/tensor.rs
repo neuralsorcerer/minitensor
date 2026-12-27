@@ -1808,14 +1808,16 @@ impl Tensor {
         log_softmax(self, dim)
     }
 
-    /// Masked Softmax activation
+    /// `softmax` over the entries where `mask` is false: one where it is true is
+    /// left out, and comes out 0.
     #[inline(always)]
     pub fn masked_softmax(&self, mask: &Tensor, dim: Option<usize>) -> Result<Self> {
         use crate::ops::activation::masked_softmax;
         masked_softmax(self, mask, dim)
     }
 
-    /// Masked Log-Softmax activation
+    /// `log_softmax` over the entries where `mask` is false: one where it is true
+    /// is left out, and comes out `-inf`.
     #[inline(always)]
     pub fn masked_log_softmax(&self, mask: &Tensor, dim: Option<usize>) -> Result<Self> {
         use crate::ops::activation::masked_log_softmax;

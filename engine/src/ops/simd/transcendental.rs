@@ -350,10 +350,12 @@
 //! high branch's `erfc` itself, never `1 - erf`, and that branch's
 //! exponential to float64's own accuracy.
 
-use crate::ops::activation::slope_zeros;
-use crate::ops::arithmetic::exact_sum::{
-    Activation, activation_slope_f32, activation_value_f32, atan2_value_f32, pow_rounded_f32,
-    pow_value_f32,
+use crate::ops::arithmetic::{
+    exact_sum::{
+        Activation, activation_slope_f32, activation_value_f32, atan2_value_f32, pow_rounded_f32,
+        pow_value_f32,
+    },
+    slope_zeros,
 };
 use std::mem::MaybeUninit;
 
@@ -860,11 +862,11 @@ fn exp_wide<const FMA: bool>(x: f32) -> f64 {
 ///
 /// The shift is what keeps `exp` from overflowing on a large input, so it can
 /// never be folded away; taking it as a parameter is what lets the vectorized
-/// kernel do the subtraction too. The difference is taken in float64, where a
-/// float32 and a shift that is itself a float32 differ exactly, and the
-/// exponential is left in float64: a softmax that rounded its terms to
-/// float32 rounded its quotients twice, and a quarter of its probabilities
-/// came out an ulp from the nearest float32.
+/// kernel do the subtraction too. The difference is rounded to float64, and
+/// what that leaves of it is the caller's to put back. The exponential is left
+/// in float64: a softmax that rounded its terms to float32 rounded its
+/// quotients twice, and a quarter of its probabilities came out an ulp from
+/// the nearest float32.
 #[inline(always)]
 fn exp_shifted_wide_block<const FMA: bool>(input: &[f32], out: &mut [f64], shift: f64) {
     for (o, &x) in out.iter_mut().zip(input) {
@@ -877,7 +879,11 @@ fn exp_shifted_wide_block<const FMA: bool>(input: &[f32], out: &mut [f64], shift
 /// at least one, or the logarithm of one plus the others -- can tell it from
 /// anything smaller, however many of them are added: `exp_core`'s floor of
 /// `exp(-110)` could, past a thousand of them.
-const EXP_WIDE_FLOOR: f64 = -700.0;
+pub(crate) const EXP_WIDE_FLOOR: f64 = -700.0;
+
+/// Rows are batched until one call of [`F32Kernel::exp_shifted_wide`] or
+/// [`F32Kernel::exp_diff_wide`] covers at least this many elements.
+pub(crate) const EXP_GROUP: usize = 512;
 
 /// `exp` in float64 for the terms of a float32 softmax, which stay in float64
 /// until its result rounds: `exp_core` with its floor at [`EXP_WIDE_FLOOR`],

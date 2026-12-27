@@ -224,7 +224,11 @@ mod tests {
     /// The sums of each float's slopes, the floats as `spread` has them.
     fn spread_sums(x: &[f64], others: &[(&[f64], f64)], spread: &Spread, p: f64) -> Vec<f64> {
         let others: Vec<_> = (others.iter())
-            .map(|&(row, g)| Other { row, shift: 0.0, g })
+            .map(|&(row, g)| Other {
+                row: row.into(),
+                shift: 0.0,
+                g,
+            })
             .collect();
         let mut out = vec![f64::NAN; spread.floats()];
         let crossed = CrossedRow {

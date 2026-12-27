@@ -64,6 +64,10 @@ impl PyTensor {
     }
 
     /// Vector `p`-norm over `dim`, or over every element when `dim` is omitted.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+    /// refused.
     #[pyo3(signature = (p=None, dim=None, keepdim=false))]
     pub fn norm(
         &self,
@@ -82,6 +86,10 @@ impl PyTensor {
     }
 
     /// `log(sum(exp(x)))` over `dim`, shifted by the maximum so large values do not overflow.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+    /// refused.
     #[pyo3(signature = (dim=None, keepdim=false))]
     pub fn logsumexp(&self, dim: Option<&Bound<PyAny>>, keepdim: Option<bool>) -> PyResult<Self> {
         let keepdim = keepdim.unwrap_or(false);

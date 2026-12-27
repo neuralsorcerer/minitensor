@@ -4,13 +4,7 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Tests for the activation ops, which live in the sibling modules
-//! (`elementwise`, `power`, `softmax`, `trigonometry`, `hyperbolic`).
-//!
-//! This file used to carry one implementation as well -- `ceil_f64`, alone,
-//! while `ceil_f32` and the rest of the rounding family sat in `power.rs`. It
-//! has moved to join them, which is also what let the whole family become one
-//! multiversioned kernel.
+//! Tests that take the operations of several of the modules beside this one.
 
 use super::*;
 use crate::tensor::DataType;

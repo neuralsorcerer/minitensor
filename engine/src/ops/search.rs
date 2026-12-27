@@ -29,8 +29,8 @@
 
 use crate::{
     error::{MinitensorError, Result},
-    ops::map::{par_all_chunk, par_any_chunk, par_fold_chunks, par_map_indexed, par_out_chunks},
-    ops::util::pairwise_fold_vectors,
+    ops::map::{par_all_chunk, par_any_chunk, par_fold_chunks, par_out_chunks},
+    ops::util::tally_bands,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::hint::select_unpredictable;
@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 #[path = "search/interp.rs"]
 mod interp_impl;
+
 pub use self::interp_impl::interp;
 
 /// How many values a task of the search for the two extremes takes: enough
@@ -493,66 +494,6 @@ fn doubles_to_tensor(values: Vec<f64>, device: crate::device::Device) -> Result<
     ))
 }
 
-/// The counts falling in each bin, and the edges that defined them.
-///
-/// The input is flattened first: a histogram is a question about a collection of
-/// numbers, not about their arrangement.
-///
-/// Values outside the outermost edges are dropped rather than clamped into the
-/// end bins, which is what makes a histogram over an explicit range mean what it
-/// says. The last bin is closed on the right, so a value exactly at the top edge
-/// lands in it rather than falling off -- an asymmetry every implementation of
-/// this shares, because the alternative loses the maximum of the data.
-///
-/// `density` divides each count by the total and by its bin's width, so the
-/// result integrates to one and is comparable across binnings.
-/// Bins beyond which a private tally per task costs more than the contention it
-/// saves: each task allocates one, and a wide one is a page fault per task.
-const TALLY_PRIVATE_BINS: usize = 1 << 16;
-
-/// The smallest run worth handing a task, and how many to aim for.
-///
-/// Both come from the value count alone -- never from the thread pool --
-/// because a weighted tally adds floats, and a sum whose grouping follows the
-/// pool answers differently on different machines.
-///
-/// 131,072 values, from 16,384: a band that short is tens of microseconds,
-/// less than the pool costs to wake from Python, and `bincount` of 65,536
-/// labels took 170-220us split four ways.
-const TALLY_MIN_BAND: usize = 1 << 17;
-const TALLY_BANDS: usize = 64;
-
-/// Add each value's contribution into `bins` slots: `fill(first, last,
-/// slots)` adds everything in `first..last` into `slots`.
-///
-/// Each band keeps a private tally and they merge pairwise afterwards, which is
-/// what makes this parallel at all: the slots a band touches are scattered, so
-/// bands cannot be given disjoint pieces of one output.
-pub(crate) fn tally_bands<T, F>(count: usize, bins: usize, zero: T, fill: F) -> Vec<T>
-where
-    T: Copy + Send + Sync + std::ops::Add<Output = T>,
-    F: Fn(usize, usize, &mut [T]) + Sync,
-{
-    if bins == 0 || count == 0 {
-        return vec![zero; bins];
-    }
-    let band = count.div_ceil(TALLY_BANDS).max(TALLY_MIN_BAND);
-    let bands = count.div_ceil(band);
-    if bands < 2 || bins > TALLY_PRIVATE_BINS {
-        let mut slots = vec![zero; bins];
-        fill(0, count, &mut slots);
-        return slots;
-    }
-    let partials = par_map_indexed(bands, &|index| {
-        let first = index * band;
-        let last = (first + band).min(count);
-        let mut slots = vec![zero; bins];
-        fill(first, last, &mut slots);
-        slots
-    });
-    pairwise_fold_vectors(partials, |a, b| a + b)
-}
-
 /// Count each of `labels` into `slots`, every label below `slots.len()`.
 fn count_labels<L: Copy>(labels: &[L], slots: &mut [i64], slot: impl Fn(L) -> usize) {
     let mut counters = Counters::new(slots.len());
@@ -967,8 +908,11 @@ macro_rules! float_extremes {
 }
 
 float_extremes!(f32, 8, true);
+
 float_extremes!(f64, 4, false);
+
 exact_extremes!(i32, i32::MIN, i32::MAX, 4, false);
+
 exact_extremes!(i64, i64::MIN, i64::MAX, 4, false);
 
 /// The finite minimum and maximum in one pass, in parallel.
@@ -1361,6 +1305,19 @@ fn bin_counts(input: &Tensor, finder: &BinFinder<'_>, weights: Option<&[f64]>) -
     })
 }
 
+/// The counts falling in each bin, and the edges that defined them.
+///
+/// The input is flattened first: a histogram is a question about a collection of
+/// numbers, not about their arrangement.
+///
+/// Values outside the outermost edges are dropped rather than clamped into the
+/// end bins, which is what makes a histogram over an explicit range mean what it
+/// says. The last bin is closed on the right, so a value exactly at the top edge
+/// lands in it rather than falling off -- an asymmetry every implementation of
+/// this shares, because the alternative loses the maximum of the data.
+///
+/// `density` divides each count by the total and by its bin's width, so the
+/// result integrates to one and is comparable across binnings.
 pub fn histogram(
     input: &Tensor,
     bins: Bins<'_>,

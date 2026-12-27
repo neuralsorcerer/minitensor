@@ -213,7 +213,7 @@ def test_an_integer_sample_is_widened():
 
 
 def test_a_boolean_sample_is_refused():
-    with pytest.raises(ValueError, match="floating point"):
+    with pytest.raises(ValueError, match="takes a tensor of numbers"):
         mt.histogramdd(mt.Tensor(np.zeros((4, 2), dtype=bool), dtype="bool"), 3)
 
 

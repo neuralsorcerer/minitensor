@@ -113,3 +113,4 @@ pub use self::sum_impl::sum;
 pub use self::topk_impl::topk;
 pub use self::variance_impl::{Dispersion, std, var};
 pub use self::weighted_impl::{weighted_deviations, weighted_mean, weighted_shares};
+pub use crate::ops::norm_order::Limit;

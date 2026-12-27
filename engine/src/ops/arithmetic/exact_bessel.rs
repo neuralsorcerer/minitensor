@@ -458,7 +458,7 @@ pub(super) fn exact_bessel(x: f64, order: usize, scaled: bool, round: Quotient) 
             sum
         };
         if scaled {
-            value = value.times(&exp_neg(&Wide::of(t), t, l + 1), l + 1);
+            value = value.times(&exp_neg(&Wide::of(t), l + 1), l + 1);
         }
         put(&value, &[(sign, 0)], &[(1.0, 0)]);
     };
@@ -501,7 +501,7 @@ pub(super) fn exact_bessel_slope(
             return;
         }
         let decay = if scaled {
-            exp_neg(&Wide::of(t), t, l + 1)
+            exp_neg(&Wide::of(t), l + 1)
         } else {
             Wide::of(1.0)
         };

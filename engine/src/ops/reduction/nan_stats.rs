@@ -12,7 +12,7 @@
 //! with those.
 
 use super::{
-    core_impl::{reduced_axes, takes_numbers},
+    core_impl::reduced_axes,
     mean_impl::mean,
     numbers_impl::{holds_nan, number_mask, numbers},
     product_impl::prod,
@@ -26,7 +26,7 @@ use crate::{
     error::Result,
     ops::{
         arithmetic::exact_sum::{Element, Output, Reduction},
-        floats::with_float_type,
+        floats::{takes_numbers, with_float_type},
         selection::where_op,
         util::create_scalar_tensor,
     },

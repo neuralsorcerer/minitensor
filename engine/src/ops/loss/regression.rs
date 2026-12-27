@@ -18,7 +18,7 @@ use crate::{
     ops::{
         activation::abs as activation_abs,
         arithmetic::sub,
-        floats::{Floats, float_tensor},
+        floats::{Floats, Numbers, float_tensor, nearest_for},
         reduction::{mean, sum},
     },
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -202,9 +202,7 @@ fn entropy_tensor(
     reduction: &str,
     total: (f64, f64),
 ) -> Result<Tensor> {
-    use crate::ops::activation::ShiftedExp;
-    use crate::ops::arithmetic::exact_sum::{Reduce, Rounding, Wides, entropy_losses};
-    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
+    use crate::ops::arithmetic::exact_sum::{Reduce, entropy_losses};
     let reduce = match reduction {
         "none" => Reduce::None,
         "sum" => Reduce::Sum,
@@ -212,47 +210,13 @@ fn entropy_tensor(
     };
     let z = predictions.contiguous()?;
     let (dtype, device) = (z.dtype(), z.device());
-    let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-    let data = if dtype == DataType::Float32 {
-        let logits = Wides::Single(z.data().as_f32_slice().ok_or_else(missing)?);
-        let values = entropy_losses(
-            logits,
-            classes,
-            mass,
-            reduce,
-            &Rounding::of::<f32>(),
-            shifted,
-        );
-        // Each value already a float32, so narrowing it is exact.
-        TensorData::from_vec(
-            values.into_iter().map(|v| v as f32).collect(),
-            dtype,
-            device,
-        )
-    } else {
-        let logits = Wides::Double(z.data().as_f64_slice().ok_or_else(missing)?);
-        let values = entropy_losses(
-            logits,
-            classes,
-            mass,
-            reduce,
-            &Rounding::of::<f64>(),
-            shifted,
-        );
-        TensorData::from_vec(values, dtype, device)
+    let nearest = nearest_for(dtype);
+    let values = entropy_losses(Floats::of(&z)?, classes, mass, reduce, &nearest);
+    let shape = match reduction {
+        "none" => vec![values.len()],
+        _ => Vec::new(),
     };
-    let shape = if reduction == "none" {
-        vec![data.len()]
-    } else {
-        Vec::new()
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(shape),
-        dtype,
-        device,
-        false,
-    ))
+    float_tensor(values, Shape::new(shape), (dtype, device))
 }
 
 /// Cross Entropy loss function for classification
@@ -1117,7 +1081,8 @@ pub(crate) fn kl_gradients(
     // The incoming gradient's values in float64, where the target's gradient
     // or another dtype needs them.
     let flows = if wanted[1] || !same {
-        widened(&upstream.astype(DataType::Float64)?)?
+        let wide = upstream.astype(DataType::Float64)?;
+        Floats::of(&wide)?.all().into_owned()
     } else {
         Vec::new()
     };
@@ -1492,13 +1457,9 @@ pub(crate) fn regression_gradients(
         // Otherwise in float64: an integer target as its parts, and an
         // incoming gradient of another dtype as its values.
         _ => {
-            let x = widened(&p)?;
-            let (highs, lows) = match t.dtype() {
-                DataType::Int32 | DataType::Int64 => integer_parts(&t)?,
-                _ => (widened(&t)?, None),
-            };
-            let g = widened(&upstream.astype(DataType::Float64)?)?;
-            let targets = (&highs[..], lows.as_deref());
+            let (x, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+            let upstream = upstream.astype(DataType::Float64)?;
+            let (targets, g) = (target.parts(), Floats::of(&upstream)?.all());
             if dtype == DataType::Float32 {
                 let out: Vec<f32> = regression_slopes(&x, targets, &g, slope, count);
                 TensorData::from_vec(out, dtype, device)
@@ -1561,13 +1522,8 @@ fn log_cosh_values(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
         _ => return Err(invalid_reduction(reduction, false)),
     };
     let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
-    let x = widened(&p)?;
-    let (highs, lows) = if t.dtype().is_float() {
-        (widened(&t)?, None)
-    } else {
-        integer_parts(&t)?
-    };
-    let target = (highs.as_slice(), lows.as_deref());
+    let (x, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+    let target = target.parts();
     let (dtype, device) = (p.dtype(), p.device());
     let data = if dtype == DataType::Float32 {
         TensorData::from_vec(log_cosh_losses::<f32>(&x, target, divisor), dtype, device)
@@ -1613,15 +1569,15 @@ fn exact_difference_loss(
             TensorData::from_vec(vec![value], DataType::Float64, p.device())
         }
         (DataType::Float32, DataType::Int32 | DataType::Int64) => {
-            let (wide, (highs, lows)) = (widened(&p)?, integer_parts(&t)?);
-            let value: f32 =
-                integer_difference_total(&wide, &highs, lows.as_deref(), taxicab, count);
+            let (wide, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+            let (highs, lows) = target.parts();
+            let value: f32 = integer_difference_total(&wide, highs, lows, taxicab, count);
             TensorData::from_vec(vec![value], DataType::Float32, p.device())
         }
         (DataType::Float64, DataType::Int32 | DataType::Int64) => {
-            let (wide, (highs, lows)) = (widened(&p)?, integer_parts(&t)?);
-            let value: f64 =
-                integer_difference_total(&wide, &highs, lows.as_deref(), taxicab, count);
+            let (wide, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+            let (highs, lows) = target.parts();
+            let value: f64 = integer_difference_total(&wide, highs, lows, taxicab, count);
             TensorData::from_vec(vec![value], DataType::Float64, p.device())
         }
         (prediction, target) => {
@@ -1661,13 +1617,15 @@ fn squared_differences(predictions: &Tensor, targets: &Tensor) -> Result<Tensor>
             TensorData::from_vec(out, DataType::Float64, p.device())
         }
         (DataType::Float32, DataType::Int32 | DataType::Int64) => {
-            let (wide, (highs, lows)) = (widened(&p)?, integer_parts(&t)?);
-            let out: Vec<f32> = integer_squared_differences(&wide, &highs, lows.as_deref());
+            let (wide, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+            let (highs, lows) = target.parts();
+            let out: Vec<f32> = integer_squared_differences(&wide, highs, lows);
             TensorData::from_vec(out, DataType::Float32, p.device())
         }
         (DataType::Float64, DataType::Int32 | DataType::Int64) => {
-            let (wide, (highs, lows)) = (widened(&p)?, integer_parts(&t)?);
-            let out: Vec<f64> = integer_squared_differences(&wide, &highs, lows.as_deref());
+            let (wide, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+            let (highs, lows) = target.parts();
+            let out: Vec<f64> = integer_squared_differences(&wide, highs, lows);
             TensorData::from_vec(out, DataType::Float64, p.device())
         }
         (prediction, target) => {
@@ -1715,23 +1673,9 @@ fn huber_values(
         return Err(invalid_reduction(reduction, false));
     }
     let (p, t) = (predictions.contiguous()?, targets.contiguous()?);
-    let missing = || MinitensorError::internal_error("loss: a typed slice");
-    let x: Cow<'_, [f64]> = match p.dtype() {
-        DataType::Float64 => Cow::Borrowed(p.data().as_f64_slice().ok_or_else(missing)?),
-        _ => Cow::Owned(widened(&p)?),
-    };
-    let (y, lows): (Cow<'_, [f64]>, Option<Vec<f64>>) = match t.dtype() {
-        DataType::Float64 => (
-            Cow::Borrowed(t.data().as_f64_slice().ok_or_else(missing)?),
-            None,
-        ),
-        DataType::Float32 => (Cow::Owned(widened(&t)?), None),
-        _ => {
-            let (highs, lows) = integer_parts(&t)?;
-            (Cow::Owned(highs), lows)
-        }
-    };
-    let operands = (&x[..], &y[..], lows.as_deref());
+    let (x, target) = (Floats::of(&p)?.all(), Numbers::of(&t)?.all());
+    let (y, lows) = target.parts();
+    let operands = (&x[..], y, lows);
     let data = if p.dtype() == DataType::Float32 {
         let delta = f64::from(delta as f32);
         let terms = values::<f32>(operands, Huber { delta, smooth }, reduction);
@@ -1752,47 +1696,6 @@ fn huber_values(
         p.device(),
         false,
     ))
-}
-
-/// A contiguous float tensor's values in float64, which holds each exactly.
-fn widened(tensor: &Tensor) -> Result<Vec<f64>> {
-    let missing = || MinitensorError::internal_error("loss: a float slice");
-    Ok(match tensor.dtype() {
-        DataType::Float32 => {
-            let values = tensor.data().as_f32_slice().ok_or_else(missing)?;
-            values.iter().map(|&value| f64::from(value)).collect()
-        }
-        _ => tensor.data().as_f64_slice().ok_or_else(missing)?.to_vec(),
-    })
-}
-
-/// A contiguous integer tensor's values as float64s whose sums they are
-/// exactly: each value's nearest float64, and what that leaves beside it
-/// where any value lies past 2^53.
-fn integer_parts(tensor: &Tensor) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
-    let missing = || MinitensorError::internal_error("loss: an integer slice");
-    if tensor.dtype() == DataType::Int32 {
-        let values = tensor.data().as_i32_slice().ok_or_else(missing)?;
-        return Ok((values.iter().map(|&value| f64::from(value)).collect(), None));
-    }
-    let values = tensor.data().as_i64_slice().ok_or_else(missing)?;
-    let highs: Vec<f64> = values.iter().map(|&value| value as f64).collect();
-    let limit = 1i64 << 53;
-    if values
-        .iter()
-        .all(|&value| (-limit..=limit).contains(&value))
-    {
-        return Ok((highs, None));
-    }
-    // The nearest float64 is within 2^10 of an int64, so the remainder is
-    // exact; and as a float64 it can reach 2^63, which no int64 holds, so
-    // the remainder is taken in 128 bits.
-    let lows = values
-        .iter()
-        .zip(&highs)
-        .map(|(&value, &high)| (i128::from(value) - high as i128) as f64)
-        .collect();
-    Ok((highs, Some(lows)))
 }
 
 /// Refuse a NaN or infinite loss hyperparameter.
@@ -1850,7 +1753,7 @@ pub(crate) fn focal_values(
     divisor: f64,
     what: Focal,
 ) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::{Rounding, Wides, focal_values as exact};
+    use crate::ops::arithmetic::exact_sum::focal_values as exact;
     let (logits, targets) = (logits.contiguous()?, targets.contiguous()?);
     let dims = logits.shape().dims();
     let (leading, classes) = dims.split_at(dims.len().saturating_sub(1));
@@ -1869,39 +1772,17 @@ pub(crate) fn focal_values(
         Focal::Total => Shape::new(Vec::new()),
         Focal::Logits | Focal::Targets => logits.shape().clone(),
     };
-    let missing = || MinitensorError::internal_error("focal_loss operands are not one dtype");
-    let shape_of = (samples, classes);
-    let data = match logits.dtype() {
-        DataType::Float32 => {
-            let z = logits.data().as_f32_slice().ok_or_else(missing)?;
-            let t = targets.data().as_f32_slice().ok_or_else(missing)?;
-            let wides = (Wides::Single(z), Wides::Single(t));
-            let rounding = Rounding::of::<f32>();
-            let out = exact(wides, shape_of, params, up, divisor, what, &rounding);
-            let out = out.into_iter().map(|value| value as f32).collect();
-            TensorData::from_vec::<f32>(out, logits.dtype(), logits.device())
-        }
-        DataType::Float64 => {
-            let z = logits.data().as_f64_slice().ok_or_else(missing)?;
-            let t = targets.data().as_f64_slice().ok_or_else(missing)?;
-            let wides = (Wides::Double(z), Wides::Double(t));
-            let rounding = Rounding::of::<f64>();
-            let out = exact(wides, shape_of, params, up, divisor, what, &rounding);
-            TensorData::from_vec::<f64>(out, logits.dtype(), logits.device())
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "focal_loss requires floating point tensors",
-            ));
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        shape,
-        logits.dtype(),
-        logits.device(),
-        false,
-    ))
+    let (dtype, device) = (logits.dtype(), logits.device());
+    if !dtype.is_float() {
+        return Err(MinitensorError::invalid_operation(
+            "focal_loss requires floating point tensors",
+        ));
+    }
+    let nearest = nearest_for(dtype);
+    let operands = (Floats::of(&logits)?, Floats::of(&targets)?);
+    let rows = (samples, classes);
+    let values = exact(operands, rows, params, up, divisor, what, &nearest);
+    float_tensor(values, shape, (dtype, device))
 }
 
 /// Refuse focal loss settings outside their range: `alpha` in `(0, 1]` and

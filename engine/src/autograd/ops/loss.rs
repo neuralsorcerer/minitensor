@@ -177,7 +177,6 @@ fn index_cross_entropy_slopes(
     reduction: &str,
     rows: Option<&RowWeights>,
 ) -> Result<Tensor> {
-    use crate::ops::activation::ShiftedExp;
     use crate::ops::arithmetic::exact_sum::entropy_slopes;
     let missing = || MinitensorError::internal_error("cross_entropy backward: bad operands");
     let classes = *shape.last().unwrap_or(&1);
@@ -243,31 +242,15 @@ fn index_cross_entropy_slopes(
     let data = match dtype {
         DataType::Float32 => {
             let z = z.data().as_f32_slice().ok_or_else(missing)?;
-            let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(
-                z,
-                classes,
-                &targets,
-                (flows, weights),
-                count,
-                shifted,
-                smoothing,
-            );
+            let mut values =
+                entropy_slopes(z, classes, &targets, (flows, weights), count, smoothing);
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }
         DataType::Float64 => {
             let z = z.data().as_f64_slice().ok_or_else(missing)?;
-            let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            let mut values = entropy_slopes(
-                z,
-                classes,
-                &targets,
-                (flows, weights),
-                count,
-                shifted,
-                smoothing,
-            );
+            let mut values =
+                entropy_slopes(z, classes, &targets, (flows, weights), count, smoothing);
             set_aside(&mut values, classes, rows, mean, incoming);
             TensorData::from_vec(values, dtype, device)
         }
@@ -324,7 +307,6 @@ fn dense_cross_entropy_slopes(
     wanted: [bool; 2],
     smoothing: f64,
 ) -> Result<[Option<Tensor>; 2]> {
-    use crate::ops::activation::ShiftedExp;
     use crate::ops::arithmetic::exact_sum::dense_entropy_slopes;
     let missing = || MinitensorError::internal_error("cross_entropy backward: bad operands");
     let classes = *shape.last().unwrap_or(&1);
@@ -347,8 +329,7 @@ fn dense_cross_entropy_slopes(
                 z.data().as_f32_slice().ok_or_else(missing)?,
                 t.data().as_f32_slice().ok_or_else(missing)?,
             );
-            let shifted = <f32 as ShiftedExp>::exp_shifted_into;
-            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted, smoothing)
+            dense_entropy_slopes(z, t, classes, flows, count, wanted, smoothing)
                 .map(|values| TensorData::from_vec(values, dtype, device))
         }
         DataType::Float64 => {
@@ -356,8 +337,7 @@ fn dense_cross_entropy_slopes(
                 z.data().as_f64_slice().ok_or_else(missing)?,
                 t.data().as_f64_slice().ok_or_else(missing)?,
             );
-            let shifted = <f64 as ShiftedExp>::exp_shifted_into;
-            dense_entropy_slopes(z, t, classes, flows, count, shifted, wanted, smoothing)
+            dense_entropy_slopes(z, t, classes, flows, count, wanted, smoothing)
                 .map(|values| TensorData::from_vec(values, dtype, device))
         }
         _ => {

@@ -236,11 +236,12 @@ fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
     let (log, below) = log_wide(x, l);
     let size = if y.0 < 0.0 { y.neg() } else { y };
     let t = log.times(&Wide::pair(size, 0, l), l);
-    let approx = (y.0 * x.ln()).abs();
-    if below != (y.0 < 0.0) {
-        return (exp_neg(&t, approx, l), log, below);
-    }
-    (exp_up(&t, approx, l), log, below)
+    let power = if below != (y.0 < 0.0) {
+        exp_neg(&t, l)
+    } else {
+        exp_up(&t, l)
+    };
+    (power, log, below)
 }
 
 /// `x ** (-n / d)` to `l` limbs for a positive, finite `x` other than one
@@ -252,11 +253,7 @@ fn power_wide(x: f64, y: Pair, l: usize) -> (Wide, Wide, bool) {
 pub(super) fn rational_power_wide(x: f64, (n, d): (u64, u64), l: usize) -> Wide {
     let (log, below) = log_wide(x, l);
     let t = log.times(&Wide::of(n as f64), l).over(d, l);
-    let approx = (n as f64 / d as f64 * x.ln()).abs();
-    if !below {
-        return exp_neg(&t, approx, l);
-    }
-    exp_up(&t, approx, l)
+    if below { exp_up(&t, l) } else { exp_neg(&t, l) }
 }
 
 /// `x log y` for a finite `x` other than zero and a positive finite `y`
@@ -503,8 +500,7 @@ pub(in crate::ops::arithmetic::exact_sum) fn share_depth(m: Pair, natural: bool,
 /// `u = b^-m` for `m` from zero to some thousands to `l` limbs, `b = e`
 /// where `natural` and two elsewhere.
 fn share_power(m: Pair, natural: bool, l: usize) -> Wide {
-    let y = share_depth(m, natural, l + 1);
-    exp_neg(&y, pair_of(&y, false).0, l)
+    exp_neg(&share_depth(m, natural, l + 1), l)
 }
 
 /// The limbs a number the size of `y`, or of `y` times a small one, may have

@@ -17,11 +17,10 @@
 //! underflows to zero after a few hundred steps, so the running total stops
 //! moving and the answer becomes `-inf` for every position past that. Carrying
 //! the running total beside its largest value -- as `Σ exp(x - max)`, a pair of
-//! floats, see `rounded_prefixes` -- keeps every step representable, which is
-//! the whole point of the operation existing separately.
+//! floats, see `exact_sum::running_log_sums` -- keeps every step representable,
+//! which is the whole point of the operation existing separately.
 
 use super::{
-    core_impl::takes_numbers,
     greatest_impl::{Extremum, Ordered},
     runs_impl::{HEAVY_TASK, Runs, slabs_of},
 };
@@ -31,14 +30,14 @@ use crate::{
     ops::{
         arithmetic::{
             exact_product::{NAN_KIND, kind_of, kind_times, sum_of_kinds},
-            exact_sum::{Element, Output, running_sums},
-            extended::{self, Pair},
-            rounded_once::two_sum,
+            exact_sum::{
+                Element, Output, Prefixes, running_log_sums, running_slopes, running_sums,
+            },
         },
-        floats::with_float_type,
+        floats::{Numbers, real_dtype, takes_numbers, with_float_type},
         map::{items_per_task, outputs_per_task, par_out_chunks},
         shape_ops::with_gathered_grad,
-        util::{check_dim, narrowed, normalize_dim, widen_integer_input},
+        util::{check_dim, normalize_dim},
     },
     tensor::{DataType, Tensor, TensorElement},
 };
@@ -216,21 +215,30 @@ pub fn cummin(tensor: &Tensor, dim: isize) -> Result<(Tensor, Tensor)> {
 }
 
 /// `log(sum(exp(x)))` accumulated along `dim`: the running total of
-/// probabilities held as logarithms, each rounded once; see
-/// [`rounded_prefixes`]. Integers are taken as the real numbers they are, and a
+/// probabilities held as logarithms, each the float nearest the exact one; see
+/// `exact_sum::running_log_sums`. Integers are the real numbers they are, the
+/// result float32 for an int32 tensor and float64 for an int64 one, and a
 /// boolean is refused.
+///
+/// Folding each value into the rounded running value, as `log_add_exp` does,
+/// put a rounding into every step that every later one kept: of a thousand
+/// float64 prefixes most were an ulp or more out, and of a hundred thousand
+/// some a hundred, where the float32 nearest a prefix could be missed too.
 pub fn logcumsumexp(tensor: &Tensor, dim: isize) -> Result<Tensor> {
-    if let Some(widened) = widen_integer_input(tensor)? {
-        return narrowed(tensor, logcumsumexp(&widened, dim));
-    }
     let axis = normalize_dim(dim, tensor.ndim())?;
-    if !tensor.dtype().is_float() {
-        return Err(takes_numbers("logcumsumexp"));
-    }
-    let result = with_float_type!(tensor.dtype(), T => {
-        scanned::<T>(tensor, axis, |values, prefixes, layout| {
-            rounded_prefixes(prefixes, &|at| values[at].wide(), layout);
-        })
+    let dtype = real_dtype("logcumsumexp", tensor.dtype())?;
+    let entries = Numbers::of(tensor)?;
+    let [len, inner] = slabs_of(tensor, axis);
+    let slab = (len * inner).max(1);
+    let task = items_per_task(HEAVY_TASK, slab) * slab;
+    let result = with_float_type!(dtype, T => {
+        let mut out = vec![T::default(); tensor.numel()];
+        par_out_chunks(&mut out, task, &|start, chunk| {
+            for (first, prefixes) in (start..).step_by(slab).zip(chunk.chunks_mut(slab)) {
+                running_log_sums(prefixes, &|at| entries.at(first + at), inner);
+            }
+        });
+        Ok(Tensor::from_vec(out, tensor.shape().clone(), tensor.device()))
     })?;
     if !manual_backward_needed(&[tensor]) {
         return Ok(result);
@@ -243,209 +251,10 @@ pub fn logcumsumexp(tensor: &Tensor, dim: isize) -> Result<Tensor> {
     with_grad_fn(result.requires_grad_(true), grad_fn)
 }
 
-/// Each prefix's `log(Σ exp(x))` along the runs of slabs of `len` rows of
-/// `inner`, `read` giving the input by index: the float nearest the value its
-/// [`Prefix`] carries, which is within about `2^-100` of the exact one.
-///
-/// Folding each value into the rounded running value, as `log_add_exp` does,
-/// put a rounding into every step that every later one kept: of a thousand
-/// float64 prefixes most were an ulp or more out, and of a hundred thousand
-/// some a hundred, where the float32 nearest a prefix could be missed too.
-fn rounded_prefixes<T: Output>(
-    out: &mut [T],
-    read: &(dyn Fn(usize) -> f64 + Sync),
-    [len, inner]: [usize; 2],
-) {
-    let slab = len * inner;
-    if slab == 0 {
-        return;
-    }
-    let task = items_per_task(HEAVY_TASK, slab) * slab;
-    par_out_chunks(out, task, &|start, chunk| {
-        for (first, slab) in (start..).step_by(slab).zip(chunk.chunks_mut(slab)) {
-            let read: &dyn Fn(usize) -> f64 = &|at| read(first + at);
-            let emit: &mut dyn FnMut(usize, f64, f64) = &mut |at, value, rest| {
-                slab[at] = T::settle(value, rest, 0.0).unwrap_or_else(|| T::narrow(value));
-            };
-            extended::fused!(
-                prefixes(
-                    len: usize,
-                    inner: usize,
-                    read: &dyn Fn(usize) -> f64,
-                    emit: &mut dyn FnMut(usize, f64, f64),
-                ) -> ()
-            )
-        }
-    });
-}
-
-/// A number far below the pairs it sits beside, `mantissa · 2^exponent` with
-/// `|mantissa|` in `[1, 2)` or zero and the exponent kept apart however far
-/// down it goes: the parts of a sum only a tie of it can show, kept to say
-/// which way the sum lies from the halfway point.
-#[derive(Clone, Copy)]
-struct Faint {
-    mantissa: f64,
-    exponent: i64,
-}
-
-impl Faint {
-    const ZERO: Self = Self {
-        mantissa: 0.0,
-        exponent: 0,
-    };
-
-    #[inline(never)]
-    fn of(value: f64, exponent: i64) -> Self {
-        let scaled = Scaled::of(Pair(value, 0.0), exponent);
-        Self {
-            mantissa: scaled.hi,
-            exponent: scaled.exponent,
-        }
-    }
-
-    /// The sum, the smaller brought to the larger's scale; one more than
-    /// 2^1000 below the other cannot move its sign.
-    #[inline(never)]
-    fn plus(self, other: Self) -> Self {
-        let (high, low) =
-            if other.mantissa == 0.0 || (self.mantissa != 0.0 && self.exponent >= other.exponent) {
-                (self, other)
-            } else {
-                (other, self)
-            };
-        let gap = high.exponent - low.exponent;
-        if low.mantissa == 0.0 || gap > 1000 {
-            return high;
-        }
-        Self::of(
-            high.mantissa + low.mantissa * f64::from_bits(((1023 - gap) as u64) << 52),
-            high.exponent,
-        )
-    }
-
-    #[inline(never)]
-    fn times(self, factor: f64, exponent: i64) -> Self {
-        Self::of(self.mantissa * factor, self.exponent + exponent)
-    }
-
-    /// The value in places of `2^exponent`, or the least subnormal of its
-    /// sign where that is too small to show.
-    #[inline(never)]
-    fn at(self, exponent: i64) -> f64 {
-        let k = (self.exponent - exponent).clamp(-1100, 1000);
-        let half = f64::from_bits(((1023 + k / 2) as u64) << 52);
-        shrunk(
-            shrunk(self.mantissa, half),
-            f64::from_bits(((1023 + k - k / 2) as u64) << 52),
-        )
-    }
-}
-
-/// A prefix of a run as [`prefixes`] carries it: the largest value so far,
-/// `top`, and the excess of `Σ exp(x - top)` over one, a pair of floats, so
-/// that a total near one keeps its small part. `top` is `-inf` before any
-/// value but `-inf` has come, and NaN or `+inf` once one has, which every
-/// later prefix then is.
-#[derive(Clone, Copy)]
-struct Prefix {
-    top: f64,
-    excess: Pair,
-    /// The terms below `exp(-708)` of the largest, which the pair cannot
-    /// hold beside one: nothing to the prefix's logarithm, but in a slope
-    /// they can break a tie.
-    faint: Faint,
-}
-
-impl Prefix {
-    const NONE: Self = Self {
-        top: f64::NEG_INFINITY,
-        excess: Pair(0.0, 0.0),
-        faint: Faint::ZERO,
-    };
-
-    /// The prefix with `value` taken in: its term `exp(value - top)` of the
-    /// exact difference, as a pair, or the total so far rescaled to a new
-    /// largest. A term under `exp(-708)` of the largest, or a total so far
-    /// that small beside a new one, is far below what the sum's logarithm
-    /// holds.
-    #[inline(always)]
-    fn then<const FMA: bool>(mut self, value: f64) -> Self {
-        if self.top.is_nan() || value.is_nan() {
-            self.top = f64::NAN;
-        } else if self.top == f64::INFINITY || value == f64::NEG_INFINITY {
-        } else if value == f64::INFINITY || self.top == f64::NEG_INFINITY {
-            self.top = value;
-        } else {
-            // The smaller of the two below the larger, whose own term is one.
-            let larger = value > self.top;
-            let (d, e) = if larger {
-                two_sum(self.top, -value)
-            } else {
-                two_sum(value, -self.top)
-            };
-            if d < -708.0 {
-                let far = Scaled::exp::<FMA>(Pair(d, e));
-                let far = Faint::of(far.hi, far.exponent);
-                self.faint = if larger {
-                    // The whole total so far, far below the new largest.
-                    let total = Faint::of(1.0 + self.excess.0, 0).plus(self.faint);
-                    self.excess = Pair(0.0, 0.0);
-                    total.times(far.mantissa, far.exponent)
-                } else {
-                    self.faint.plus(far)
-                };
-            } else {
-                let term = extended::exp_pair::<FMA>(Pair(d, e));
-                if larger {
-                    self.excess = self.excess.add(Pair(1.0, 0.0)).mul::<FMA>(term);
-                    self.faint = self.faint.times(term.0, 0);
-                } else {
-                    self.excess = self.excess.add(term);
-                }
-            }
-            if larger {
-                self.top = value;
-            }
-        }
-        self
-    }
-
-    /// `top + log1p(excess)` as the float64 nearest it and what that left.
-    #[inline(always)]
-    fn value<const FMA: bool>(self) -> (f64, f64) {
-        if !self.top.is_finite() {
-            return (self.top, 0.0);
-        }
-        let l = extended::ln_1p::<FMA>(self.excess);
-        let (sum, error) = two_sum(self.top, l.0);
-        two_sum(sum, error + l.1)
-    }
-}
-
-/// The prefixes of one slab's runs, `len` long and `inner` side by side,
-/// each given to `emit` with its index as a float64 and what it left.
-fn prefixes<const FMA: bool>(
-    len: usize,
-    inner: usize,
-    read: &dyn Fn(usize) -> f64,
-    emit: &mut dyn FnMut(usize, f64, f64),
-) {
-    let mut runs = vec![Prefix::NONE; inner];
-    for step in 0..len {
-        for (lane, prefix) in runs.iter_mut().enumerate() {
-            let at = step * inner + lane;
-            *prefix = prefix.then::<FMA>(read(at));
-            let (value, rest) = prefix.value::<FMA>();
-            emit(at, value, rest);
-        }
-    }
-}
-
 /// The gradient of [`logcumsumexp`]: `x[i]`'s slope `Σ_{k ≥ i} g[k] s_k(i)`,
 /// for `g` the output's gradient and `s_k` the softmax of the prefix to `k`
 /// -- the slope `logsumexp` gives each of a slice's entries -- the float
-/// nearest it as the prefixes' pairs carry it; see [`run_slopes`].
+/// nearest it; see [`run_slopes`].
 ///
 /// It was `exp(x[i] + log(Σ_{k ≥ i} g[k] exp(-y[k])))`, the sums run as
 /// logarithms over the rounded outputs, positive and negative `g` apart and
@@ -460,17 +269,8 @@ pub(crate) fn logcumsumexp_backward(input: &Tensor, grad: &Tensor, dim: usize) -
     ) -> Result<Tensor> {
         let device = x.device();
         let (x, g) = (x.values::<T>()?, g.values::<T>()?);
-        runs.fill(HEAVY_TASK, device, |run, out: &mut [T], states| {
-            let (x, g) = (&x[runs.span(run)], &g[runs.span(run)]);
-            // One build, without the fused multiply-add: the size of a second
-            // is worth more than the fifth of the time it would save.
-            run_slopes::<false>(
-                out.len(),
-                &|at| x[at].wide(),
-                &|at| g[at].wide(),
-                states,
-                &mut |at, slope| out[at] = nearest_scaled(slope),
-            );
+        runs.fill(HEAVY_TASK, device, |run, out: &mut [T], prefixes| {
+            run_slopes(&x[runs.span(run)], &g[runs.span(run)], out, prefixes);
         })
     }
     let runs = Runs::over(input.shape(), &[dim]);
@@ -478,211 +278,11 @@ pub(crate) fn logcumsumexp_backward(input: &Tensor, grad: &Tensor, dim: usize) -
     with_float_type!(input.dtype(), T => slopes::<T>(&x, &g, &runs))
 }
 
-/// A value `(hi + lo) · 2^exponent + crumb`, `|hi|` in `[1, 2)` or both
-/// zero: `crumb` what sums of the pair could not hold, found exactly and
-/// kept beside it at its own scale, so that where the rest of a slope sums
-/// exactly to a halfway point -- as shares of one and a half do -- the parts
-/// far below it still say which way it lies.
-#[derive(Clone, Copy)]
-struct Scaled {
-    hi: f64,
-    lo: f64,
-    exponent: i64,
-    crumb: Faint,
-}
-
-impl Scaled {
-    const ZERO: Self = Self {
-        hi: 0.0,
-        lo: 0.0,
-        exponent: 0,
-        crumb: Faint::ZERO,
-    };
-
-    /// `pair · 2^exponent`, normalized, its exponent kept within `±2^60`.
-    #[inline(always)]
-    fn of(mut pair: Pair, mut exponent: i64) -> Self {
-        if pair.0 == 0.0 || !pair.0.is_finite() {
-            return Self {
-                hi: pair.0,
-                exponent,
-                ..Self::ZERO
-            };
-        }
-        if pair.0.abs() < f64::MIN_POSITIVE {
-            // A subnormal leading part, brought up into the normal range.
-            pair = Pair(pair.0 * 2f64.powi(200), pair.1 * 2f64.powi(200));
-            exponent -= 200;
-        }
-        let shift = ((pair.0.to_bits() >> 52) & 0x7ff) as i64 - 1023;
-        let scale = f64::from_bits(((1023 - shift) as u64) << 52);
-        Self {
-            hi: pair.0 * scale,
-            lo: pair.1 * scale,
-            exponent: (exponent + shift).clamp(-(1 << 60), 1 << 60),
-            crumb: Faint::ZERO,
-        }
-    }
-
-    /// `exp(d)` for `d` at most zero, as a scaled pair: below `exp(-708)` the
-    /// whole powers of two taken out first, `d - m log 2` formed as pairs.
-    /// Past `-10^15` it is as small as anything here needs it to be.
-    #[inline(always)]
-    fn exp<const FMA: bool>(d: Pair) -> Self {
-        let d = if d.0 < -1e15 { Pair(-1e15, 0.0) } else { d };
-        let m = if d.0 >= -708.0 {
-            0.0
-        } else {
-            (d.0 * extended::LOG2_E.0).round()
-        };
-        let r = d.add(Pair(m, 0.0).mul::<FMA>(extended::LN_2).neg());
-        Self::of(extended::exp_pair::<FMA>(r), m as i64)
-    }
-
-    #[inline(always)]
-    fn times<const FMA: bool>(self, other: Self) -> Self {
-        Self {
-            crumb: self.crumb.times(other.hi, other.exponent),
-            ..Self::of(
-                Pair(self.hi, self.lo).mul::<FMA>(Pair(other.hi, other.lo)),
-                self.exponent + other.exponent,
-            )
-        }
-    }
-
-    /// The sum with a pair `term` not scaled and its own faint `tail`, the
-    /// smaller brought to the larger's scale: the leading parts' sum and the
-    /// trailing parts' exactly, the errors of adding what those leave into
-    /// the crumb, and a part past the pair's places into it whole.
-    #[inline(never)]
-    fn plus(self, term: Pair, tail: Faint) -> Self {
-        let term = Self::of(term, 0);
-        let crumb = self.crumb.plus(tail);
-        if term.hi == 0.0 || self.hi == 0.0 {
-            let whole = if term.hi == 0.0 { self } else { term };
-            return Self { crumb, ..whole };
-        }
-        let (high, low) = if self.exponent >= term.exponent {
-            (self, term)
-        } else {
-            (term, self)
-        };
-        let gap = high.exponent - low.exponent;
-        let mut crumb = crumb;
-        let mut part = |value: f64| {
-            let scaled = value * f64::from_bits(((1023 - gap.min(1000)) as u64) << 52);
-            if gap > 1000 || (scaled.abs() < f64::MIN_POSITIVE && value != 0.0) {
-                crumb = crumb.plus(Faint::of(value, low.exponent));
-                0.0
-            } else {
-                scaled
-            }
-        };
-        let (a, b) = (part(low.hi), part(low.lo));
-        let (sum, carried) = two_sum(high.hi, a);
-        let (rest, rest_error) = two_sum(high.lo, b);
-        let (tail, tail_error) = two_sum(carried, rest);
-        let (hi, lo) = two_sum(sum, tail);
-        Self {
-            crumb: crumb.plus(Faint::of(rest_error + tail_error, high.exponent)),
-            ..Self::of(Pair(hi, lo), high.exponent)
-        }
-    }
-}
-
-/// `value · scale`, a power of two at most one, or the least subnormal of
-/// its sign where that leaves nothing of a nonzero value.
-#[inline(always)]
-fn shrunk(value: f64, scale: f64) -> f64 {
-    let scaled = value * scale;
-    if scaled == 0.0 && value != 0.0 {
-        f64::from_bits(1).copysign(value)
-    } else {
-        scaled
-    }
-}
-
-/// The float nearest `slope`, ties to even: its pair need not be normalized,
-/// and its crumb, smaller, breaks a tie the pair sits on exactly. Each slope is rounded on the
-/// grid of its own last place, a subnormal's too, so that its parts are not
-/// rounded twice on the way.
-fn nearest_scaled<T: Output>(slope: Scaled) -> T {
-    if slope.hi == 0.0 && slope.lo == 0.0 && slope.crumb.mantissa != 0.0 {
-        // Nothing but the crumb, which is then the value, at its own scale.
-        let crumb = slope.crumb;
-        return nearest_scaled(Scaled::of(Pair(crumb.mantissa, 0.0), crumb.exponent));
-    }
-    let (hi, lo, exponent) = (slope.hi, slope.lo, slope.exponent);
-    let crumb = slope.crumb.at(exponent);
-    if lo == 0.0 && crumb == 0.0 && (hi == 0.0 || !hi.is_finite()) {
-        // A signed zero, an infinity or a NaN as it stands.
-        return T::narrow(hi);
-    }
-    let (lo, crumb) = two_sum(lo, crumb);
-    let (hi, lo) = two_sum(hi, lo);
-    if hi == 0.0 {
-        // Parts that cancel exactly come to a positive zero.
-        return T::narrow(0.0);
-    }
-    let lo = if crumb > 0.0 {
-        lo.next_up()
-    } else if crumb < 0.0 {
-        lo.next_down()
-    } else {
-        lo
-    };
-    let scaled = Scaled::of(Pair(hi, lo), exponent);
-    let (hi, lo) = two_sum(scaled.hi, scaled.lo);
-    let scaled = Scaled::of(Pair(hi, lo), scaled.exponent);
-    let (sign, m, l) = if scaled.hi < 0.0 {
-        (-1.0, -scaled.hi, -scaled.lo)
-    } else {
-        (1.0, scaled.hi, scaled.lo)
-    };
-    let e = scaled.exponent;
-    if e > i64::from(T::GREATEST) {
-        return T::narrow(sign * f64::INFINITY);
-    }
-    if e < i64::from(T::LEAST) - 2 {
-        return T::narrow(sign * 0.0);
-    }
-    // In places of the grid: `whole` exactly, below `2^digits`, and `rest`
-    // under half a place of it.
-    let grid = (e - i64::from(T::DIGITS - 1)).max(i64::from(T::LEAST));
-    let up = f64::from_bits(((1023 + e - grid) as u64) << 52);
-    let (whole, rest) = (m * up, l * up);
-    let floor = whole.floor();
-    let fraction = whole - floor;
-    let odd = floor % 2.0 == 1.0;
-    let count = if fraction == 0.0 {
-        // A float64 grid: `rest` is at most half a place, and only exactly
-        // half of one is a tie.
-        if rest == 0.5 && odd {
-            floor + 1.0
-        } else if rest == -0.5 && odd {
-            floor - 1.0
-        } else {
-            floor
-        }
-    } else if fraction > 0.5 || (fraction == 0.5 && (rest > 0.0 || (rest == 0.0 && odd))) {
-        floor + 1.0
-    } else {
-        floor
-    };
-    let unit = if grid < -1022 {
-        f64::from_bits(1 << (grid + 1074))
-    } else {
-        f64::from_bits(((grid + 1023) as u64) << 52)
-    };
-    T::narrow(sign * (count * unit))
-}
-
-/// The kind of the slope a prefix gives an entry finite, `-inf` and `+inf`
-/// (see `exact_product::kind_of`): softmax's -- a NaN prefix NaN for each, an
-/// infinite one a positive share to each `+inf` and nothing to the rest, and
-/// a finite one a positive share to each finite entry; entries no prefix of
-/// that kind holds are given nothing.
-#[inline(always)]
+/// The kind of the slope a prefix whose largest entry is `top` gives an entry
+/// finite, `-inf` and `+inf` (see `exact_product::kind_of`): softmax's -- a
+/// NaN prefix NaN for each, an infinite one a positive share to each `+inf`
+/// and nothing to the rest, and a finite one a positive share to each finite
+/// entry; entries no prefix of that kind holds are given nothing.
 fn slope_kinds(top: f64) -> [u8; 3] {
     if top.is_nan() {
         [NAN_KIND; 3]
@@ -695,89 +295,61 @@ fn slope_kinds(top: f64) -> [u8; 3] {
     }
 }
 
-/// The slopes of one run of `len`: the prefixes and their counts of `+inf`
-/// from the front, then from the end back, for a finite entry
-/// `exp(x[i] - top_i) R_i` with `R_i = Σ_{k ≥ i} g[k] exp(top_i - top_k) /
-/// (1 + excess_k)` over the finite prefixes -- `R_i = w_i + exp(top_i -
-/// top_{i + 1}) R_{i + 1}` -- carried as a scaled pair, and for a `+inf` one
-/// its shares `Σ g[k] / count_k` as a pair. The kinds of the terms, gathered
-/// for each kind of entry, settle every slope that holds a NaN, an infinity
-/// or only zeros; the rest are given to `emit` as scaled pairs.
-fn run_slopes<const FMA: bool>(
-    len: usize,
-    x: &dyn Fn(usize) -> f64,
-    g: &dyn Fn(usize) -> f64,
-    states: &mut Vec<(Prefix, u32)>,
-    emit: &mut dyn FnMut(usize, Scaled),
-) {
-    states.clear();
-    let (mut prefix, mut infinities) = (Prefix::NONE, 0u32);
-    for at in 0..len {
-        let value = x(at);
-        prefix = prefix.then::<FMA>(value);
-        infinities += u32::from(value == f64::INFINITY);
-        states.push((prefix, infinities));
+/// The slopes of the entries `x` of one run against `g`, into `out`: of the
+/// finite ones those `exact_sum::running_slopes` gives over the prefixes
+/// before the first `+inf`; and of the infinite ones those of as many zeros,
+/// which share each prefix equally as they do. The kinds of the terms,
+/// gathered for each kind of entry, settle every slope that holds a NaN, an
+/// infinity or only zeros, as those of the `-inf` do that the kernel leaves.
+fn run_slopes<T: Element + Output>(x: &[T], g: &[T], out: &mut [T], prefixes: &mut Prefixes) {
+    let x = |at: usize| x[at].wide();
+    let len = out.len();
+    let first = |is: &dyn Fn(f64) -> bool| (0..len).find(|&at| is(x(at))).unwrap_or(len);
+    let [entry, infinite, nan] = [
+        first(&|x| x != f64::NEG_INFINITY),
+        first(&|x| x == f64::INFINITY),
+        first(&f64::is_nan),
+    ];
+    // An infinite or a NaN gradient settles by its kind every slope it is in.
+    let weight = |at: usize| {
+        let g = g[at].wide();
+        if g.is_finite() { g } else { 0.0 }
+    };
+    if nan == len {
+        running_slopes(&mut out[..infinite], &x, &weight, prefixes);
+        if infinite < len {
+            let alike = |at: usize| {
+                if x(at) == f64::INFINITY {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            };
+            running_slopes(out, &alike, &weight, prefixes);
+        }
     }
     let mut kinds = [0u8; 3];
-    let (mut sum, mut shares) = (Scaled::ZERO, Pair(0.0, 0.0));
-    let mut later_top = f64::NAN;
     for at in (0..len).rev() {
-        let (prefix, count) = states[at];
-        let weight = g(at);
-        let term = kind_of(weight);
-        for (kind, slope) in kinds.iter_mut().zip(slope_kinds(prefix.top)) {
+        let top = if at >= nan {
+            f64::NAN
+        } else if at >= infinite {
+            f64::INFINITY
+        } else if at >= entry {
+            0.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let term = kind_of(g[at].wide());
+        for (kind, slope) in kinds.iter_mut().zip(slope_kinds(top)) {
             *kind |= 1 << kind_times(term, slope);
         }
-        if prefix.top.is_finite() {
-            // `w = g / (1 + excess)`, the second part from the first's
-            // remainder, and the later sum brought down to this top.
-            let total = prefix.excess.add(Pair(1.0, 0.0));
-            let q = weight / total.0;
-            let remainder = Pair(weight, 0.0).add(Pair(q, 0.0).mul::<FMA>(total).neg());
-            let (w, rest) = two_sum(q, remainder.0 / total.0);
-            // What the faint terms take from `w`, to first order: past
-            // anything a pair holds, so the rest is further still.
-            let tail = prefix.faint.times(-weight / (total.0 * total.0), 0);
-            if later_top.is_finite() && later_top != prefix.top {
-                let (d, e) = two_sum(prefix.top, -later_top);
-                sum = sum.times::<FMA>(Scaled::exp::<FMA>(Pair(d, e)));
-            }
-            sum = sum.plus(Pair(w, rest), tail);
-            later_top = prefix.top;
-        } else if prefix.top == f64::INFINITY && weight.is_finite() {
-            let c = f64::from(count);
-            let q = weight / c;
-            shares = shares.add(Pair(q, (-q).mul_add(c, weight) / c));
-        }
-        let value = x(at);
-        let entry = if value == f64::NEG_INFINITY {
-            1
-        } else if value == f64::INFINITY {
-            2
-        } else {
-            0
-        };
-        let plain = |value: f64| Scaled {
-            hi: value,
-            ..Scaled::ZERO
+        let entry = match x(at) {
+            f64::NEG_INFINITY => 1,
+            f64::INFINITY => 2,
+            _ => 0,
         };
         if let Some(special) = sum_of_kinds(kinds[entry]) {
-            emit(at, plain(special));
-        } else if entry == 2 {
-            emit(at, Scaled::of(shares, 0));
-        } else if value == prefix.top {
-            // The largest so far: its own factor is one, exactly.
-            emit(at, sum);
-        } else {
-            let (d, e) = two_sum(value, -prefix.top);
-            emit(
-                at,
-                if d < -3000.0 {
-                    plain(if sum.hi < 0.0 { -0.0 } else { 0.0 })
-                } else {
-                    Scaled::exp::<FMA>(Pair(d, e)).times::<FMA>(sum)
-                },
-            );
+            out[at] = T::narrow(special);
         }
     }
 }

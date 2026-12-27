@@ -87,13 +87,7 @@ impl Exponent {
 
     /// Its size, and whether it is below zero.
     fn parts(&self, l: usize) -> (Wide, bool) {
-        let below = self.up.exceeds(&self.down);
-        let (more, less) = if below {
-            (&self.up, &self.down)
-        } else {
-            (&self.down, &self.up)
-        };
-        (more.plus(less, true, l), below)
+        self.down.apart(&self.up, l)
     }
 
     /// The float64 near it.
@@ -106,7 +100,7 @@ impl Exponent {
     fn power(&self, l: usize) -> Wide {
         let (y, below) = self.parts(l);
         let power = if below { exp_up } else { exp_neg };
-        power(&y, near(&y), l)
+        power(&y, l)
     }
 }
 
@@ -116,7 +110,7 @@ fn grown(v: &Wide, l: usize) -> Wide {
     if v.top() <= 0 {
         expm1_series(v, l)
     } else {
-        exp_up(v, near(v), l).plus(&Wide::of(1.0), true, l)
+        exp_up(v, l).plus(&Wide::of(1.0), true, l)
     }
 }
 

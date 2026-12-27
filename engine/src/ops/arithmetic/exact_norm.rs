@@ -368,7 +368,7 @@ enum Factor {
 /// differences' squares carried as the distance carries them, rooted as
 /// [`root_parts`] roots them.
 fn factor(x: &[f64], other: &Other, count: u64) -> Factor {
-    let Other { row: y, shift, g } = *other;
+    let (y, Other { shift, g, .. }) = (other.floats(), *other);
     let part = distance_part(x, y, true, shift);
     let finite = part.finite;
     let carried = part.squares(x.len());
@@ -407,16 +407,16 @@ fn factor(x: &[f64], other: &Other, count: u64) -> Factor {
 /// The three floats whose exact sum is the difference of `x` from `other` at
 /// `k`.
 fn parts_at(x: &[f64], other: &Other<'_>, k: usize) -> [f64; 3] {
-    [x[k], -other.row[k], other.shift]
+    [x[k], -other.floats()[k], other.shift]
 }
 
 /// The sum of the differences of `x` from `other` at `places`, carried: exact
 /// but for a shifted difference's own 2^-103 of itself.
 #[inline(always)]
 fn moved(x: &[f64], other: &Other<'_>, places: &[usize]) -> Carried {
-    let mut sum = Carried::default();
+    let (mut sum, y) = (Carried::default(), other.floats());
     for &k in places {
-        let (d, rest) = difference(x[k], other.row[k], other.shift);
+        let (d, rest) = difference(x[k], y[k], other.shift);
         let one = Carried {
             sum: d,
             error: rest,
@@ -436,8 +436,8 @@ fn moved(x: &[f64], other: &Other<'_>, places: &[usize]) -> Carried {
 }
 
 /// Each float's `Σ_j g_j D_j / N_j` over `count` for a row `x` and the rows
-/// `y_j` it is crossed with, `d_j = x - y_j + shift_j` exactly, `N_j` its
-/// 2-norm and `D_j` the sum of `d_j` over the coordinates the float stands
+/// of floats `y_j` it is crossed with, `d_j = x - y_j + shift_j` exactly, `N_j`
+/// its 2-norm and `D_j` the sum of `d_j` over the coordinates the float stands
 /// at, into `out`, each the value nearest it.
 ///
 /// Each `g_j / (count N_j)` is a pair, each term its product with the exact
@@ -448,6 +448,10 @@ fn moved(x: &[f64], other: &Other<'_>, places: &[usize]) -> Carried {
 /// Where an operand or `g` is not finite, its terms are [`special`]'s, each
 /// zero, an infinity or NaN; a float with one that is not zero takes their
 /// sum, and any other the rest's exact sum.
+///
+/// # Panics
+///
+/// If a row holds a number that is no float: `lp_slope_sums` takes those.
 pub(super) fn euclidean_slope_sums(
     crossed: CrossedRow<'_>,
     count: u64,
@@ -578,7 +582,7 @@ impl Roots {
                 let Some((negative, limbs, least)) = difference else {
                     continue;
                 };
-                let magnitude = Wide::cut(limbs.clone(), i64::from(*least), l + 1);
+                let magnitude = Wide::cut(limbs, i64::from(*least), l + 1);
                 let term = (Wide::of(other.g.abs()).times(&magnitude, l + 1))
                     .times(&self.levels[level][j], l + 1);
                 if (other.g < 0.0) != *negative {

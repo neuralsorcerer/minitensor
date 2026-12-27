@@ -28,10 +28,10 @@
 //! values and a fifth of `digamma`'s were an ulp or more from the nearest
 //! float.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use super::super::wide::ByLimbs;
 use super::trig::alternating;
 use super::*;
 use crate::ops::arithmetic::extended::{PI, sin_cos_pi};
@@ -504,12 +504,9 @@ fn wide_terms(l: usize) -> usize {
 /// and kept, as [`log_2_wide`] is.
 fn bernoulli_wide(l: usize) -> Rc<Vec<Wide>> {
     thread_local! {
-        static KNOWN: RefCell<Vec<(usize, Rc<Vec<Wide>>)>> = const { RefCell::new(Vec::new()) };
+        static KNOWN: ByLimbs<Rc<Vec<Wide>>> = const { ByLimbs::new() };
     }
-    KNOWN.with(|known| {
-        if let Some((_, value)) = known.borrow().iter().find(|(limbs, _)| *limbs == l) {
-            return value.clone();
-        }
+    let taken = || {
         let (count, m) = (wide_terms(l), l + 1);
         let mut tangent = vec![Wide::of(1.0)];
         for k in 1..count {
@@ -539,10 +536,9 @@ fn bernoulli_wide(l: usize) -> Rc<Vec<Wide>> {
                 number
             })
             .collect();
-        let numbers = Rc::new(numbers);
-        known.borrow_mut().push((l, numbers.clone()));
-        numbers
-    })
+        Rc::new(numbers)
+    };
+    KNOWN.with(|known| known.at(l, taken))
 }
 
 /// `which`'s series in `1/w²` at `w` to `l` limbs, its terms of each sign

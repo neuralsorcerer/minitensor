@@ -4,6 +4,11 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+//! Exponentials and logarithms, the error functions, circular and hyperbolic
+//! functions and their inverses, `sigmoid` and `glu`: each takes a tensor's
+//! elements one by one through a kernel of `kernels`, an integer one's in a
+//! float dtype, and records its gradient.
+
 use super::*;
 use crate::autograd::with_grad_fn;
 

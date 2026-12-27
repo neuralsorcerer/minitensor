@@ -206,7 +206,7 @@ def test_settings_it_refuses():
     for limit in (-1.0, math.nan):
         with pytest.raises(ValueError, match="non-negative maxnorm"):
             mt.renorm(mt.Tensor([[1.0]], dtype="float64"), 2.0, 0, limit)
-    with pytest.raises(ValueError, match="floating point"):
+    with pytest.raises(ValueError, match="takes a tensor of numbers"):
         mt.renorm(mt.Tensor([[True, False]], dtype="bool"), 2.0, 0, 1.0)
 
 

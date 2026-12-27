@@ -1232,14 +1232,9 @@ mod tests {
                 0x0fed_cba9_8765_4321,
                 top,
             ];
-            let wide = Wide::cut(limbs, -200, 4);
+            let wide = Wide::cut(&limbs, -200, 4);
             let back = Wide::pair(pair_of(&wide, false), 0, 8);
-            let (larger, smaller) = if back.exceeds(&wide) {
-                (&back, &wide)
-            } else {
-                (&wide, &back)
-            };
-            let gap = larger.plus(smaller, true, 8);
+            let gap = back.apart(&wide, 8).0;
             assert!(
                 gap.top() <= wide.top() - 103,
                 "{top:#x}: {}",

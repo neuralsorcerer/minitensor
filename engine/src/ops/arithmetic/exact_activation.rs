@@ -1021,7 +1021,7 @@ fn exact_celu(x: f64, alpha: f64, g: Option<f64>, round: Quotient) -> f64 {
         d.e -= k;
         let mut q = Wide::of(x.abs()).times(&inverse_from(&d, Wide::of(0.75), l + 1), l + 1);
         q.e -= k;
-        exp_neg(&q, size, l)
+        exp_neg(&q, l)
     };
     let c = |p: f64, q: f64| vec![[p, q, 1.0]];
     let above = alpha < 0.0;
@@ -2013,7 +2013,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             };
             let y = Wide::of(beta.abs()).times(&Wide::of(m), 3);
             let wides = |l: usize, put: &mut Put<'_>| {
-                let tail = log1p_wide(&exp_neg(&y, s.abs(), l), l);
+                let tail = log1p_wide(&exp_neg(&y, l), l);
                 put(&tail, &[(1.0, 0)], &[(1.0, 0)]);
             };
             settled_total(&rising, (&[], &[]), &wides, beta, round)
@@ -2163,7 +2163,7 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         // `x / (1 + r)` and `x r / (1 + r)` for `r = e^-2|u|`, `2|u|` to as
         // many limbs as it takes.
         Activation::GeluTanh => settled(
-            &|l| exp_neg(&tanh_gelu_twice_wide(m, l), tanh_gelu_twice(m), l),
+            &|l| exp_neg(&tanh_gelu_twice_wide(m, l), l),
             &|parts: &[(f64, i32)]| {
                 let numerator = if x < 0.0 {
                     times(parts, x)
@@ -2275,7 +2275,7 @@ fn gauss_ratio_wide(m: f64, slope: bool, l: usize) -> Wide {
     }
     let mut two_pi = pi_wide(l + 1);
     two_pi.e += 1;
-    exp_neg(&half, 0.5 * m * m, l)
+    exp_neg(&half, l)
         .times(&sum, l)
         .times(&inverse_sqrt_wide(&two_pi, FRAC_1_SQRT_2PI.0, l), l)
 }
@@ -2289,13 +2289,13 @@ fn erf_wide(m: f64, l: usize) -> Wide {
 }
 
 /// [`erf_wide`] of a number `m` that need not be a float, near the float
-/// `near`, which places the exponential's reduction and where the series
-/// may stop: a halfway point between two floats, for `erfinv`.
+/// `near`, which places where the series may stop: a halfway point between
+/// two floats, for `erfinv`.
 fn erf_wide_at(m: &Wide, near: f64, l: usize) -> Wide {
     let square = m.times(m, l + 1);
     let mut twice = square.clone();
     twice.e += 1;
-    let mut value = exp_neg(&square, near * near, l)
+    let mut value = exp_neg(&square, l)
         .times(&gauss_sum_wide(&twice, 2.0 * near * near, l), l)
         .times(m, l)
         .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
@@ -2313,7 +2313,7 @@ fn exact_inverse_hyperbolic(m: f64, kind: Activation, round: Quotient) -> f64 {
     let square = Total::of_scaled(&[([m, m, 1.0, 1.0], 0), ([one, 1.0, 1.0, 1.0], 0)]);
     let wides = |l: usize, put: &mut Put<'_>| {
         let (_, limbs, least) = square.clone().difference();
-        let whole = Wide::cut(limbs, i64::from(least), l + 1);
+        let whole = Wide::cut(&limbs, i64::from(least), l + 1);
         let root = whole.times(&inverse_root(&square, l), l);
         let (k, u) = split_log(&Wide::of(m).plus(&root, false, l), l);
         put(&log_2_wide(l), &[(k as f64, 0)], &[((k as f64).abs(), 0)]);
@@ -2439,11 +2439,7 @@ fn exact_exp2(x: f64, round: Quotient) -> f64 {
     settled(
         &|l| {
             let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
-            exp_neg(
-                &rest.times(&log_2_wide(l + 1), l + 1),
-                (1.0 - f) * LN_2.0,
-                l,
-            )
+            exp_neg(&rest.times(&log_2_wide(l + 1), l + 1), l)
         },
         &|parts| {
             let terms: Vec<_> = (parts.iter())
@@ -3301,7 +3297,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::Softplus { beta, .. } => {
             let s = beta * x;
             let y = Wide::of(beta.abs()).times(&Wide::of(m), 3);
-            let at = |l: usize| exp_neg(&y, s.abs(), l);
+            let at = |l: usize| exp_neg(&y, l);
             let numerator = if s > 0.0 {
                 vec![c(g, 1.0)]
             } else {
@@ -3415,11 +3411,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
             let power = n as i32 + 1;
             let wides = |l: usize, put: &mut Put<'_>| {
                 let rest = Wide::of(1.0).plus(&Wide::of(f.abs()), f > 0.0, l + 2);
-                let u = exp_neg(
-                    &rest.times(&log_2_wide(l + 1), l + 1),
-                    (1.0 - f) * LN_2.0,
-                    l,
-                );
+                let u = exp_neg(&rest.times(&log_2_wide(l + 1), l + 1), l);
                 let slope = u.times(&log_2_wide(l), l);
                 put(&slope, &[(g, power)], &[(g.abs(), power + 2)]);
             };
@@ -3465,7 +3457,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
             let g = if kind == Activation::Erf { g } else { -g };
             let wides = |l: usize, put: &mut Put<'_>| {
                 let square = Wide::of(m).times(&Wide::of(m), l + 1);
-                let mut slope = exp_neg(&square, m * m, l)
+                let mut slope = exp_neg(&square, l)
                     .times(&inverse_sqrt_wide(&pi_wide(l + 1), FRAC_1_SQRT_PI.0, l), l);
                 slope.e += 1;
                 put(&slope, &[(g, 0)], &[(g.abs(), 2)]);
@@ -3487,7 +3479,7 @@ fn exact_slope(x: f64, g: f64, kind: Activation, round: Quotient) -> f64 {
         Activation::GeluTanh => {
             let twice = tanh_gelu_twice(m);
             let wides = |l: usize, put: &mut Put<'_>| {
-                let r = exp_neg(&tanh_gelu_twice_wide(m, l + 1), twice, l + 1);
+                let r = exp_neg(&tanh_gelu_twice_wide(m, l + 1), l + 1);
                 let divisor = Wide::of(1.0).plus(&r, false, l + 1);
                 let inverse = inverse_wide(&divisor, 1.0 / (1.0 + (-twice).exp()), l + 1);
                 let s = if x > 0.0 {
@@ -3631,7 +3623,7 @@ fn enclosed(
     let quotient = round;
     for (level, &l) in LIMBS.iter().enumerate() {
         let (low, high) = if y > 2980.0 {
-            (Wide::cut(vec![1], -4302, 1), Wide::cut(vec![1], -4299, 1))
+            (Wide::cut(&[1], -4302, 1), Wide::cut(&[1], -4299, 1))
         } else {
             let u = wide(l);
             let mut margin = u.clone();
@@ -3664,7 +3656,7 @@ fn enclosed(
         }
         if level + 1 == LIMBS.len() || y > 2980.0 {
             let u = if y > 2980.0 {
-                Wide::cut(vec![1], -4300, 1)
+                Wide::cut(&[1], -4300, 1)
             } else {
                 wide(l)
             };

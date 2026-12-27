@@ -494,12 +494,25 @@ impl Operand for i64 {
     }
     #[inline(always)]
     fn split(self) -> (f64, f64) {
-        // The nearest float64 is within 2^10 of any int64. It can be 2^63,
-        // which converts back as `i64::MAX`, one short.
-        let nearest = self as f64;
-        let short = if nearest >= 2f64.powi(63) { 1.0 } else { 0.0 };
-        (nearest, self.wrapping_sub(nearest as i64) as f64 - short)
+        split_int64(self)
     }
+}
+
+/// An int64 as the float64 nearest it and what that leaves of it, which is
+/// nothing up to 2^53 and a float64 too past it: the two add up to it exactly.
+#[inline(always)]
+pub(crate) fn split_int64(value: i64) -> (f64, f64) {
+    // The nearest float64 is within 2^10 of any int64. It can be 2^63, which
+    // converts back as `i64::MAX`, one short.
+    let nearest = value as f64;
+    let short = if nearest >= 2f64.powi(63) { 1.0 } else { 0.0 };
+    (nearest, value.wrapping_sub(nearest as i64) as f64 - short)
+}
+
+/// [`split_int64`] of a `u64`.
+pub(crate) fn split_uint64(value: u64) -> (f64, f64) {
+    let nearest = value as f64;
+    (nearest, (i128::from(value) - nearest as i128) as f64)
 }
 
 impl Operand for f32 {

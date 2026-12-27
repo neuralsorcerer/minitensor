@@ -98,7 +98,7 @@ def test_normalize_widens_an_integer_tensor(dtype, widened):
 
 
 def test_normalize_still_refuses_a_mask():
-    with pytest.raises(ValueError, match="floating point"):
+    with pytest.raises(ValueError, match="takes a tensor of numbers"):
         mt.normalize(mt.Tensor(np.zeros((2, 3), dtype=bool), dtype="bool"))
 
 

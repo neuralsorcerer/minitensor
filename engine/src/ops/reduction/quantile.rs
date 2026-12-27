@@ -15,7 +15,7 @@
 //! integer tensor taken exactly, and there the gradient goes back.
 
 use super::{
-    core_impl::{ensure_non_empty, single_axis, sliced_axes, takes_numbers},
+    core_impl::{ensure_non_empty, single_axis, sliced_axes},
     elements_impl::{Elements, Keys, SELECTION_TASK},
     runs_impl::Runs,
     ties_impl::{elements_at, with_tied_grad},
@@ -25,8 +25,11 @@ use crate::{
     device::Device,
     error::{MinitensorError, Result},
     ops::{
-        arithmetic::exact_sum::{Output, exact_dot_to, lerp_of, signed_zero, weighted_quotient},
-        floats::{Floats, float_tensor, with_float_type},
+        arithmetic::{
+            exact_sum::{Output, exact_dot_to, lerp_of, signed_zero, weighted_quotient},
+            extended::Pair,
+        },
+        floats::{Floats, Numbers, float_tensor, real_dtype, with_float_type},
         map::par_out_chunks,
         order::{Entry, ranked, sorts_in_parallel},
         shape_ops::gathered,
@@ -161,16 +164,16 @@ impl Reading {
         }
     }
 
-    /// The number read, `run` being where its elements' run begins.
-    fn value<T: Output>(self, elements: Elements, run: usize) -> T {
+    /// The number read, `run` being where that of `numbers` it reads begins.
+    fn value<T: Output>(self, numbers: Numbers, run: usize) -> T {
         if self.share.is_nan() {
             return T::narrow(f64::NAN);
         }
-        let (lower, lower_rest) = elements.exact(run + self.lower);
+        let Pair(lower, lower_rest) = numbers.at(run + self.lower);
         if self.share == 0.0 {
             return T::narrow(lower);
         }
-        let (upper, upper_rest) = elements.exact(run + self.upper);
+        let Pair(upper, upper_rest) = numbers.at(run + self.upper);
         if lower == upper && lower_rest == upper_rest {
             return T::narrow(lower);
         }
@@ -434,15 +437,10 @@ impl QuantileRule {
         let runs = Runs::over(tensor.shape(), &sliced_axes(dim, tensor.ndim())?);
         ensure_non_empty(runs.len, name)?;
         self.check(qs)?;
-        let dtype = match tensor.dtype() {
-            DataType::Float32 | DataType::Int32 => DataType::Float32,
-            DataType::Float64 | DataType::Int64 => DataType::Float64,
-            DataType::Bool => return Err(takes_numbers(name)),
-        };
+        let dtype = real_dtype(name, tensor.dtype())?;
         let rows = runs.rows(tensor)?;
-        let elements = Elements::of(&rows)?;
         let readings = Selection {
-            keys: Keys::of(elements),
+            keys: Keys::of(Elements::of(&rows)?),
             runs: &runs,
             qs,
             rule: self,
@@ -453,8 +451,9 @@ impl QuantileRule {
         if stacked {
             shape = Shape::new([&[qs.len()], shape.dims()].concat());
         }
+        let numbers = Numbers::of(&rows)?;
         let values = with_float_type!(dtype, T => {
-            let values = values::<T>(&readings, elements, &runs);
+            let values = values::<T>(&readings, numbers, &runs);
             Ok(Tensor::from_vec(values, shape, device))
         })?;
         if !(tensor.dtype().is_float() && manual_backward_needed(&[tensor])) {
@@ -469,15 +468,15 @@ impl QuantileRule {
     }
 }
 
-/// The number each of `readings` reads among `elements`, every run's first
+/// The number each of `readings` reads among `numbers`, every run's first
 /// quantile and then every run's next.
-fn values<T: Output>(readings: &[Reading], elements: Elements, runs: &Runs) -> Vec<T> {
+fn values<T: Output>(readings: &[Reading], numbers: Numbers, runs: &Runs) -> Vec<T> {
     let each = readings.len() / runs.count.max(1);
     let mut values = vec![T::narrow(0.0); readings.len()];
     par_out_chunks(&mut values, SELECTION_TASK, &|start, block| {
         for (offset, value) in block.iter_mut().enumerate() {
             let (quantile, run) = ((start + offset) / runs.count, (start + offset) % runs.count);
-            *value = readings[run * each + quantile].value(elements, run * runs.len);
+            *value = readings[run * each + quantile].value(numbers, run * runs.len);
         }
     });
     values

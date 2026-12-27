@@ -35,22 +35,24 @@
 //! not move with them where it has a slope at all: a slice over it moves by
 //! `c g / N` alone. That count, and the largest and the least magnitude, are
 //! exact, so each value `c x_k / N` and each such slope is one quotient
-//! rounded once ([`scaled_quotient`]).
+//! rounded once ([`Nearest::scaled_quotient`]).
 
-use super::entries::sign;
+use super::entries::{Entries, sign};
 use super::nearest::Nearest;
 use super::{
     Carried, Element, Total, binary_exponent, power_into, power_of_two, product_of, root_parts,
     trimmed, two_sum,
 };
 use crate::ops::arithmetic::extended::{Pair, error_of};
+use crate::ops::norm_order::Limit;
+use std::cmp::Ordering;
 
 /// The norm a slice is taken over, for its slopes: the 1-norm, the 2-norm,
 /// or a magnitude `n` that `count` entries reach -- the largest for the
 /// order of infinity, the least for minus infinity -- whose slope is split
 /// evenly among them, as `Extreme(count, n)`.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Norm {
+pub(super) enum Norm {
     Taxicab,
     Euclidean,
     Extreme(f64, f64),
@@ -74,7 +76,7 @@ impl Norm {
 /// value nearest the exact slope, `+0` for an exact zero, and for an
 /// infinite scale the slope's sign's infinity, NaN for an exact zero.
 /// `scratch` is room for the two slices scaled.
-pub(crate) fn normalized_slopes(
+pub(super) fn normalized_slopes(
     (x, g): (&[f64], &[f64]),
     norm: Norm,
     scale: f64,
@@ -97,65 +99,52 @@ pub(crate) fn normalized_slopes(
     }
 }
 
-/// The value nearest `v c / n`, for exact operands: where the product and
-/// the quotient lie well inside the range, the float64 quotient of the
-/// product beside what is left of it -- the product's error and the
-/// quotient's remainder, each exact, over `n` -- settled by the bound on
-/// that; where that cannot say, by long division of the exact product. A
-/// zero, an infinity, a NaN or a factor of zero takes what `v (c / n)`
-/// takes, which holds no rounding.
-#[inline(never)]
-fn scaled_quotient(v: f64, c: f64, n: f64, nearest: Nearest) -> f64 {
-    let (high, q) = (v * c, v * c / n);
-    let range = 2f64.powi(-968)..=2f64.powi(1000);
-    if range.contains(&high.abs()) && range.contains(&q.abs()) {
-        let rest = (v.mul_add(c, -high) + (-q).mul_add(n, high)) / n;
-        let (value, low) = two_sum(q, rest);
-        let bound = rest.abs() * 2f64.powi(-51) + power_of_two(-1070);
-        if let Some(value) = (nearest.settle)(value, low, bound) {
-            return value;
-        }
-    }
-    let finite = v.is_finite() && c.is_finite() && n.is_finite();
-    if v == 0.0 || !(finite && c > 0.0 && n > 0.0) {
-        return v * (c / n);
-    }
-    let exact = |a: f64, b: f64| Total::of_products([(a, b)]).expect("finite factors");
-    (nearest.quotient)(exact(v, c), exact(n, 1.0))
+/// Whether `limit` has a slice of the exact norm `n` taken over it
+/// ([`Limit::divides_by_norm`]): one of a NaN is.
+pub(super) fn divides_by_norm(n: Pair, limit: Limit) -> bool {
+    let order = match n.0.partial_cmp(&limit.number()) {
+        Some(Ordering::Equal) => n.1.partial_cmp(&0.0),
+        order => order,
+    };
+    order.is_none_or(|order| limit.divides_by_norm(order))
 }
 
-/// Each of `x` over the greater of its norm `n`, which is exact, and
-/// `floor`, into `out`, or with `capped` each times `floor` over `n` where
-/// `n` exceeds `floor` and as it is where it does not, the floor as the
-/// dtype holds it: the value nearest each. A norm equal to the floor is
-/// taken as over it, or for a cap as under it; a NaN norm makes NaN of each
-/// value. Whether the values were taken over `n`.
-pub(crate) fn exactly_normalized(
-    x: &[f64],
-    out: &mut [f64],
-    n: f64,
-    (floor, capped): (f64, bool),
-    nearest: Nearest,
-) -> bool {
-    let floor = (nearest.narrow)(floor);
-    // A NaN norm is under nothing.
-    let under = if capped { n <= floor } else { n < floor };
-    let c = if capped { floor } else { 1.0 };
-    for (slot, &v) in out.iter_mut().zip(x) {
-        *slot = match (!under, capped) {
-            (true, _) => (nearest.narrow)(scaled_quotient(v, c, n, nearest)),
-            (false, true) => (nearest.narrow)(v),
-            (false, false) => (nearest.over)(v, floor),
+/// Each entry of a slice `x` that is not taken over its norm, into `out`: over
+/// the floor `limit` is, the value nearest each, or under a cap as it is.
+pub(super) fn limited(x: Entries<'_>, out: &mut [f64], limit: Limit, nearest: Nearest) {
+    for (k, slot) in out.iter_mut().enumerate() {
+        *slot = match limit {
+            Limit::Floor(floor) => nearest.scaled_quotient(x.at(k), 1.0, Pair(floor, 0.0)),
+            Limit::Cap(_) => (nearest.narrow)(x.at(k).0),
         };
     }
-    !under
+}
+
+/// Each entry of the slice `x` over its norm `n`, which is exact, as `limit`
+/// has it, a number of the dtype, into `out`: the value nearest each. A NaN norm
+/// makes NaN of each value. Whether the values were taken over `n`.
+pub(super) fn exactly_normalized(
+    x: Entries<'_>,
+    out: &mut [f64],
+    n: Pair,
+    limit: Limit,
+    nearest: Nearest,
+) -> bool {
+    if !divides_by_norm(n, limit) {
+        limited(x, out, limit, nearest);
+        return false;
+    }
+    for (k, slot) in out.iter_mut().enumerate() {
+        *slot = nearest.scaled_quotient(x.at(k), limit.scale(), n);
+    }
+    true
 }
 
 /// Each slope of a slice over a count `n`, times `scale`, at an incoming
-/// gradient `g`, into `out`: `c g_k / n` alone ([`scaled_quotient`]), a count
-/// not moving with the slice, and `+0` for an exact zero. No count, or a NaN
-/// scale, makes NaN of every slope.
-pub(crate) fn count_normalized_slopes(
+/// gradient `g`, into `out`: `c g_k / n` alone, a count not moving with the
+/// slice, and `+0` for an exact zero. No count, or a NaN scale, makes NaN of
+/// every slope.
+pub(super) fn count_normalized_slopes(
     g: &[f64],
     n: f64,
     scale: f64,
@@ -168,7 +157,7 @@ pub(crate) fn count_normalized_slopes(
         } else if (w == 0.0 && scale.is_finite()) || (scale == 0.0 && w.is_finite()) {
             0.0
         } else {
-            scaled_quotient(w, scale, n, nearest)
+            nearest.scaled_quotient(Pair(w, 0.0), scale, Pair(n, 0.0))
         };
     }
 }
@@ -184,7 +173,7 @@ pub(crate) fn count_normalized_slopes(
 /// for a zero `c`. A norm that is zero, infinite or NaN, or a NaN scale,
 /// makes NaN of every slope.
 #[inline(never)]
-pub(crate) fn extreme_normalized_slopes(
+pub(super) fn extreme_normalized_slopes(
     (x, g): (&[f64], &[f64]),
     n: f64,
     scale: f64,
@@ -204,6 +193,64 @@ pub(crate) fn extreme_normalized_slopes(
     let dot: f64 = x.iter().zip(g).map(|(a, b)| a * b).sum();
     for (slot, &v) in out.iter_mut().zip(x).filter(|(_, v)| v.abs() == n) {
         *slot -= scale * sign(v) * dot;
+    }
+}
+
+/// Each slope of a slice `x` taken over its norm of any finite order above
+/// zero, times `scale`, at an incoming gradient `g`, into `out`, where `x` or
+/// `g` is not finite: NaN where either holds a NaN, `x` an infinity or the scale
+/// is zero, and otherwise -- `g` holding infinities -- each entry the sum of its
+/// row of the slope times `g` as float sums take it: an infinity where the
+/// infinite entries' terms share a sign, NaN where they do not or one meets a
+/// zero of the slope, which is `-sign(x_j) sign(x_k)` times a positive number
+/// off its diagonal, and positive on it while the slice holds an entry that is
+/// not zero beside `x_j`.
+#[inline(never)]
+pub(super) fn unbounded_slopes((x, g): (&[f64], &[f64]), scale: f64, out: &mut [f64]) {
+    let unknown = scale.is_nan() || scale <= 0.0;
+    if unknown || x.iter().any(|v| !v.is_finite()) || g.iter().any(|v| v.is_nan()) {
+        out.fill(f64::NAN);
+        return;
+    }
+    let sign = |v: f64| i32::from(v > 0.0) - i32::from(v < 0.0);
+    let nonzero = x.iter().filter(|&&v| v != 0.0).count();
+    // The infinite entries of `g` by the sign of `x` times theirs: against,
+    // beside a zero, along.
+    let mut infinite = [0usize; 3];
+    for (&v, &w) in x.iter().zip(g) {
+        if w.is_infinite() {
+            infinite[(sign(v) * sign(w) + 1) as usize] += 1;
+        }
+    }
+    for ((slot, &v), &w) in out.iter_mut().zip(x).zip(g) {
+        let s = sign(v);
+        let mut others = infinite;
+        if w.is_infinite() {
+            others[(s * sign(w) + 1) as usize] -= 1;
+        }
+        let [against, beside, along] = others;
+        // Each other infinite entry's term has the sign `-s` along `x` and
+        // `s` against it, and meets a zero beside a zero of `x`.
+        let mut nan = beside > 0 || (s == 0 && against + along > 0);
+        let (mut up, mut down) = (
+            (along > 0 && s < 0) || (against > 0 && s > 0),
+            (along > 0 && s > 0) || (against > 0 && s < 0),
+        );
+        if w.is_infinite() {
+            if nonzero > usize::from(v != 0.0) {
+                up |= w > 0.0;
+                down |= w < 0.0;
+            } else {
+                nan = true;
+            }
+        }
+        *slot = if nan || (up && down) {
+            f64::NAN
+        } else if up {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
     }
 }
 
@@ -764,6 +811,9 @@ mod tests {
     fn extreme_values_and_count_slopes_are_rounded_once() {
         let mut state = 5;
         let (round, round32) = (Nearest::of::<f64>(), Nearest::of::<f32>());
+        let scaled_quotient = |v: f64, c: f64, n: f64, nearest: Nearest| {
+            nearest.scaled_quotient(Pair(v, 0.0), c, Pair(n, 0.0))
+        };
         for _ in 0..4000 {
             let (v, c) = (draw(&mut state, (-300, 300)), draw(&mut state, (-300, 300)));
             let n = draw(&mut state, (-300, 300)).abs();

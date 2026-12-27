@@ -4,9 +4,11 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The order of a norm or of a distance, read once.
+//! The order of a norm or of a distance, read once, and what a slice over its
+//! norm is held to.
 
 use crate::error::{MinitensorError, Result};
+use std::cmp::Ordering;
 
 /// Which of a slice's magnitudes its norm of an infinite order is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +57,76 @@ impl Order {
     }
 }
 
+/// What a slice over its norm is held to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limit {
+    /// The least any slice is taken over: one whose norm is below it is taken
+    /// over this instead.
+    Floor(f64),
+    /// The most a slice's norm comes out as: one whose norm is above it is
+    /// scaled back to it, and any other left as it is.
+    Cap(f64),
+}
+
+impl Limit {
+    /// The limit with its number as `round` gives it.
+    pub(crate) fn rounded(self, round: impl Fn(f64) -> f64) -> Self {
+        match self {
+            Self::Floor(floor) => Self::Floor(round(floor)),
+            Self::Cap(cap) => Self::Cap(round(cap)),
+        }
+    }
+
+    /// The number a slice's norm is held against.
+    pub(crate) fn number(self) -> f64 {
+        match self {
+            Self::Floor(number) | Self::Cap(number) => number,
+        }
+    }
+
+    /// What a slice taken over its norm is taken times: the cap, or one.
+    pub(crate) fn scale(self) -> f64 {
+        match self {
+            Self::Floor(_) => 1.0,
+            Self::Cap(cap) => cap,
+        }
+    }
+
+    /// What any other slice is taken over: the floor, or one.
+    pub(crate) fn divisor(self) -> f64 {
+        match self {
+            Self::Floor(floor) => floor,
+            Self::Cap(_) => 1.0,
+        }
+    }
+
+    /// Whether a slice is taken over its norm where that stands to the limit's
+    /// number as `norm` says: above it, or for a floor at it.
+    pub(crate) fn divides_by_norm(self, norm: Ordering) -> bool {
+        norm.is_gt() || (norm.is_eq() && matches!(self, Self::Floor(_)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_norm_at_the_limit_is_over_a_floor_and_under_a_cap() {
+        let (floor, cap) = (Limit::Floor(2.0), Limit::Cap(2.0));
+        for (norm, over) in [
+            (Ordering::Less, [false, false]),
+            (Ordering::Equal, [true, false]),
+            (Ordering::Greater, [true, true]),
+        ] {
+            let taken = [floor, cap].map(|limit| limit.divides_by_norm(norm));
+            assert_eq!(taken, over, "{norm:?}");
+        }
+        assert_eq!([floor.scale(), floor.divisor()], [1.0, 2.0]);
+        assert_eq!([cap.scale(), cap.divisor()], [2.0, 1.0]);
+        let halved = [floor, cap].map(|limit| limit.rounded(|number| number / 2.0));
+        assert_eq!(halved, [Limit::Floor(1.0), Limit::Cap(1.0)]);
+    }
 
     #[test]
     fn each_number_names_one_order_or_none() {

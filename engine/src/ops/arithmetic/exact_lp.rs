@@ -58,7 +58,7 @@ const REACH: f64 = (1u64 << 35) as f64;
 #[derive(Clone, Copy)]
 pub(super) struct Base {
     pub(super) m: Pair,
-    split: (Pair, i32),
+    pub(super) split: (Pair, i32),
     log_m: Pair,
     inverse: Pair,
     inverse_root: Pair,
@@ -87,7 +87,7 @@ pub(super) struct Scaled<'a> {
 }
 
 /// A pair of a positive number as `s 2^k`, `s` a pair from one to two.
-fn split_pair(a: Pair) -> (Pair, i32) {
+pub(super) fn split_pair(a: Pair) -> (Pair, i32) {
     let (s, k) = split(a.0);
     (Pair(s, scaled(a.1, -k)), k)
 }
@@ -688,7 +688,7 @@ mod tests {
         use super::super::levels::LEVELLED;
         use super::super::lp_normalize::{lp_normalized, lp_normalized_slopes};
         use super::super::{Against, Crossing, Spread, order_slope_sums};
-        use crate::ops::norm_order::Order;
+        use crate::ops::norm_order::{Limit, Order};
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             state ^= state << 13;
@@ -710,13 +710,15 @@ mod tests {
                     let d = Entries::between(x, y, 1e-6);
                     lp_norm(d, p, nearest);
                     lp_slopes(d, g[0], p, nearest, &mut out);
-                    lp_normalized(x, &mut out, p, (1e-12, false), nearest);
+                    let own = Entries::of(x);
+                    let floor = Limit::Floor((nearest.narrow)(1e-12));
+                    lp_normalized(own, &mut out, p, floor, nearest);
                     let mut scratch = Default::default();
                     lp_normalized_slopes((x, g), p, 1.0, nearest, &mut scratch, &mut out);
                 }
                 let crossing = Crossing {
                     x: &x[..4 * width],
-                    y: &y,
+                    y: (&y).into(),
                     rows: 4,
                     width,
                     shift: 0.0,

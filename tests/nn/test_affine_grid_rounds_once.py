@@ -166,7 +166,7 @@ def test_an_integer_theta_widens():
         mt.Tensor(np.array([[[1, 0, 0], [0, 1, 0]]], dtype=np.int32)), (1, 1, 1, 2)
     )
     assert str(narrow.dtype) == "float32"
-    with pytest.raises(ValueError, match="floating point"):
+    with pytest.raises(ValueError, match="takes a tensor of numbers"):
         F.affine_grid(mt.Tensor(np.zeros((1, 2, 3), dtype=bool)), (1, 1, 2, 2))
 
 

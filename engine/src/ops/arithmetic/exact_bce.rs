@@ -313,7 +313,7 @@ fn exact_target_slope(p: f64, (g, w): (f64, f64), count: f64, quotient: Quotient
     let k = f64::from(k);
     let wides = |l: usize, put: &mut Put<'_>| {
         for (limbs, least, sign) in &logs {
-            let log = log1p_wide(&Wide::cut(limbs.clone(), *least, l + 1), l);
+            let log = log1p_wide(&Wide::cut(limbs, *least, l + 1), l);
             put(&log, &m.map(|m| (sign * m, e)), &m.map(|m| (m.abs(), e)));
         }
     };
@@ -526,7 +526,7 @@ fn exact_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> 
     }
     let wides = |l: usize, put: &mut Put<'_>| {
         for &(ref limbs, least, factors, power) in &logs {
-            let u = Wide::cut(limbs.clone(), least, l + 1);
+            let u = Wide::cut(limbs, least, l + 1);
             let log = log1p_wide(&u, l);
             let signed: Vec<_> = factors.iter().map(|&(signed, _)| (signed, power)).collect();
             let sizes: Vec<_> = factors.iter().map(|&(_, size)| (size, power)).collect();

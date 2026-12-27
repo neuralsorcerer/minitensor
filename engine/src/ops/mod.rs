@@ -4,6 +4,21 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+//! The operations on tensors, a module to each family of them, over what the
+//! families share:
+//!
+//! | modules | what they hold |
+//! |---|---|
+//! | `arithmetic` | sums, differences, products and quotients elementwise, and beside them the kernels whose results are rounded once |
+//! | `simd`, `kernels`, `gaussian` | loops built for wide registers, those written once for every dtype, and the normal distribution |
+//! | `map`, `order`, `norm_order` | how work is shared out, how values sort, and the order of a norm |
+//! | `floats`, `binary`, `util` | operands as floats, the dtype two of them meet in, and small helpers |
+//! | `provider` | the kernels of a faster library, where there is one |
+//!
+//! None of these takes anything from a family. The compiler holds nobody to
+//! that, two modules of one crate being free to take from each other:
+//! `tests/test_kernels_stand_below_the_operations.py` does.
+
 pub mod activation;
 pub mod affine_grid;
 pub mod arithmetic;

@@ -16,6 +16,11 @@
 //! order takes the norm's, `order_norm` there, handed each difference as the
 //! pair of floats it is rather than rounded.
 //!
+//! An integer is taken for the number it is, not for the float nearest it: rows
+//! that differ in the last place of a large one are a distance of one apart.
+//! Small ones are floats as they are, and take the float kernels
+//! ([`floats_where_exact`]); others take that of every order.
+//!
 //! The operands are broadcast where they are read and not before. One that is
 //! put to several places moves by the sum of the distances' slopes there, and
 //! that sum is what is rounded: of an expanded operand each slope would be, and
@@ -30,14 +35,20 @@ use crate::{
     error::{MinitensorError, Result},
     ops::{
         arithmetic::{
-            exact_sum::{self, Against, Crossing, Entries, Spread, order_norm, order_slope_sums},
+            exact_sum::{
+                self, Against, Crossing, Element, Entries, Output, Reals, Spread, order_norm,
+                order_slope_sums,
+            },
             neg,
         },
-        floats::{Floats, float_tensor, held, nearest_for},
+        floats::{
+            Floats, Numbers, float_tensor, floats_where_exact, in_dtype, nearest_for, real_dtype,
+            with_float_type,
+        },
         map::{outputs_per_task, par_out_chunks},
         norm_order::Order,
     },
-    tensor::{DataType, Shape, Strides, Tensor, TensorData},
+    tensor::{DataType, Shape, Strides, Tensor},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -45,23 +56,29 @@ use std::sync::Arc;
 /// Pairs of rows named at a time.
 const RUN: usize = 256;
 
-/// Refuses an operand of a distance that holds no floats.
-fn check_float(operand: &Tensor) -> Result<()> {
-    if operand.dtype().is_float() {
-        return Ok(());
+/// The dtype of the distances that `op` takes between rows of `operands`: the
+/// widest of those their real answers have, booleans being no numbers to have
+/// one.
+fn distance_dtype(op: &str, operands: &[&Tensor]) -> Result<DataType> {
+    let mut widest = DataType::Float32;
+    for operand in operands {
+        let dtype = real_dtype(op, operand.dtype())?;
+        if dtype == DataType::Float64 {
+            widest = dtype;
+        }
     }
-    Err(MinitensorError::invalid_operation(format!(
-        "a distance is taken between floating point tensors, got {:?}",
-        operand.dtype()
-    )))
+    Ok(widest)
 }
 
 /// Two operands broadcast against each other, a row of either being its last
 /// few axes: what a distance is taken between.
 struct Rows {
-    /// The operands, contiguous and of the wider dtype of the two, broadcast
-    /// along a row's axes and no others.
+    /// The operands, contiguous and broadcast along a row's axes and no
+    /// others: floats of the distances' dtype, or integers where one of them is
+    /// no such float.
     values: [Tensor; 2],
+    /// The distances' dtype.
+    dtype: DataType,
     /// Their own extents, of one rank with ones in front.
     own: [Vec<usize>; 2],
     /// How many rows each moves on by along each axis before a row's.
@@ -75,8 +92,7 @@ struct Rows {
 impl Rows {
     /// `a` and `b` as rows over their last `row_axes` axes.
     fn of(a: &Tensor, b: &Tensor, row_axes: usize) -> Result<Self> {
-        check_float(a)?;
-        check_float(b)?;
+        let dtype = distance_dtype("distance", &[a, b])?;
         if a.device() != b.device() {
             return Err(MinitensorError::device_mismatch(
                 format!("{:?}", a.device()),
@@ -89,11 +105,6 @@ impl Rows {
                 -(row_axes as isize),
                 rank,
             ));
-        };
-        let dtype = if a.dtype() == b.dtype() {
-            a.dtype()
-        } else {
-            DataType::Float64
         };
         let own = [a, b].map(|operand| {
             let mut extents = vec![1; rank - operand.ndim()];
@@ -119,20 +130,18 @@ impl Rows {
                 return Ok(Tensor::zeros(shape, dtype, operand.device(), false));
             }
             let dims = dims.into_iter().map(|extent| extent as isize).collect();
-            let operand = operand.detach().astype(dtype)?;
-            operand.expand(dims)?.contiguous()
+            floats_where_exact(operand, dtype)?
+                .expand(dims)?
+                .contiguous()
         };
         Ok(Self {
             values: [spread(a, &own[0])?, spread(b, &own[1])?],
+            dtype,
             own,
             steps,
             lead,
             row,
         })
-    }
-
-    fn dtype(&self) -> DataType {
-        self.values[0].dtype()
     }
 
     /// The rows of either operand that each distance is between.
@@ -151,7 +160,8 @@ impl Rows {
             }
         };
         let [a, b] = &self.values;
-        measured([a, b], self.row.numel(), (order, shift), &self.lead, &name)
+        let like = (&self.lead, self.dtype);
+        measured([a, b], self.row.numel(), (order, shift), like, &name)
     }
 
     /// Whether the operand `which` is broadcast along any axis.
@@ -220,9 +230,10 @@ impl Rows {
                 })
                 .collect()
         };
+        let others_rows = Numbers::of(&self.values[1 - which])?.all();
         let crossing = Crossing {
             x: &Floats::of(&self.values[which])?.all(),
-            y: &Floats::of(&self.values[1 - which])?.all(),
+            y: (&others_rows).into(),
             rows: rows.len(),
             width: self.row.numel(),
             shift: if which == 0 { shift } else { -shift },
@@ -238,10 +249,12 @@ impl Rows {
 }
 
 /// The distance of order `p`, any a norm has, between each pair of rows of
-/// float tensors `a` and `b`, every difference shifted by `shift`, which is
-/// read as the wider dtype holds it. A row is the last `row_axes` axes, or a
-/// single entry for none of them; the operands are broadcast against each
-/// other, and the result, of that dtype, has the axes before a row's.
+/// tensors `a` and `b`, floats or integers, every difference shifted by
+/// `shift`. Its dtype is the wider of the two operands', an int32 counting as
+/// float32 and an int64 as float64, and `shift` is read as it holds it. A row
+/// is the last `row_axes` axes, or a single entry for none of them; the
+/// operands are broadcast against each other, and the result has the axes
+/// before a row's.
 ///
 /// Each distance is the float nearest its exact value, and so is each entry
 /// of the gradient, in its operand's own dtype, over all the places the
@@ -251,7 +264,7 @@ impl Rows {
 pub fn distance(a: &Tensor, b: &Tensor, p: f64, shift: f64, row_axes: usize) -> Result<Tensor> {
     let order = Order::of(p)?;
     let rows = Rows::of(a, b, row_axes)?;
-    let shift = held(shift, rows.dtype());
+    let shift = in_dtype(shift, rows.dtype);
     let distances = rows.distances(order, shift)?;
     if order == Order::Count || !manual_backward_needed(&[a, b]) {
         return Ok(distances);
@@ -280,7 +293,7 @@ impl GradientFunction for DistanceBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let [a, b] = &self.operands;
         let rows = Rows::of(a, b, self.row_axes)?;
-        let grad = grad_output.astype(rows.dtype())?.contiguous()?;
+        let grad = grad_output.astype(rows.dtype)?.contiguous()?;
         let mut gradients = FxHashMap::default();
         // The slopes in the differences, which both operands may move by.
         let mut slopes: Option<Tensor> = None;
@@ -352,13 +365,14 @@ impl RowPairs {
 }
 
 /// The distance of order `p`, any a norm has, between each pair of rows of
-/// the float matrix `points`, laid out as [`RowPairs`] orders them.
+/// the matrix `points`, of floats or of integers, laid out as [`RowPairs`]
+/// orders them.
 ///
 /// Each distance is the float nearest its exact value, and so is each entry
 /// of the gradient, over all the pairs its row is in; as [`distance`] has it.
 pub fn pair_distances(points: &Tensor, p: f64) -> Result<Tensor> {
     let order = Order::of(p)?;
-    check_float(points)?;
+    let dtype = distance_dtype("pair_distances", &[points])?;
     let &[n, width] = points.shape().dims() else {
         return Err(MinitensorError::invalid_operation(format!(
             "pair_distances takes a matrix of rows, got {} dimensions",
@@ -367,9 +381,9 @@ pub fn pair_distances(points: &Tensor, p: f64) -> Result<Tensor> {
     };
     let pairs = RowPairs { n };
     let name = |place: usize, names: &mut [[usize; 2]]| pairs.name(place, names);
-    let rows = points.detach().contiguous()?;
+    let rows = floats_where_exact(points, dtype)?.contiguous()?;
     let shape = Shape::new(vec![pairs.count()]);
-    let distances = measured([&rows, &rows], width, (order, 0.0), &shape, &name)?;
+    let distances = measured([&rows; 2], width, (order, 0.0), (&shape, dtype), &name)?;
     if order == Order::Count || !manual_backward_needed(&[points]) {
         return Ok(distances);
     }
@@ -409,7 +423,7 @@ impl GradientFunction for PairDistanceBackward {
         };
         let crossing = Crossing {
             x: &values,
-            y: &values,
+            y: (&values).into(),
             rows: n,
             width,
             shift: 0.0,
@@ -437,65 +451,61 @@ impl GradientFunction for PairDistanceBackward {
 /// from the place of the first on.
 type Pairing<'a> = dyn Fn(usize, &mut [[usize; 2]]) + Sync + 'a;
 
-/// The distances of `order` between rows `width` long of contiguous `a` and
-/// `b`, tensors of one float dtype, every difference shifted by `shift`: laid
-/// out as `shape`, each between the rows `pairing` names.
+/// The distances of `order` between rows `width` long of two contiguous
+/// `operands`, every difference shifted by `shift`: laid out as `shape` in a
+/// float `dtype`, that of each operand but for one of integers that are not all
+/// such floats, and each between the rows `pairing` names.
 fn measured(
-    [a, b]: [&Tensor; 2],
+    operands: [&Tensor; 2],
     width: usize,
     (order, shift): (Order, f64),
-    shape: &Shape,
+    (shape, dtype): (&Shape, DataType),
     pairing: &Pairing<'_>,
 ) -> Result<Tensor> {
-    let (dtype, device) = (a.dtype(), a.device());
-    let layout = (shape.numel(), width);
-    let euclidean = match order {
-        Order::Taxicab => false,
-        Order::Euclidean => true,
-        _ => {
-            let (x, y, nearest) = (
-                Floats::of(a)?.all(),
-                Floats::of(b)?.all(),
-                nearest_for(dtype),
-            );
-            let distances = each_pair((&x, &y), layout, pairing, |x, y| {
-                order_norm(Entries::between(x, y, shift), order, nearest)
-            });
-            return float_tensor(distances, shape.clone(), (dtype, device));
+    let (layout, device) = ((shape.numel(), width), operands[0].device());
+    let row = |at: usize| at * width..(at + 1) * width;
+    let floats = operands.iter().all(|operand| operand.dtype() == dtype);
+    if floats && matches!(order, Order::Taxicab | Order::Euclidean) {
+        /// The 1- or the 2-distance of each pair of rows of floats.
+        fn of_floats<T: Element + Output + Default>(
+            operands: [&Tensor; 2],
+            layout: (usize, usize),
+            (order, shift): (Order, f64),
+            pairing: &Pairing<'_>,
+        ) -> Result<Vec<T>> {
+            let [x, y] = [operands[0].values::<T>()?, operands[1].values::<T>()?];
+            let (width, euclidean) = (layout.1, order == Order::Euclidean);
+            Ok(each_pair(layout, pairing, |[i, j]| {
+                let (x, y) = (&x[i * width..][..width], &y[j * width..][..width]);
+                exact_sum::distance::<T, T>(x, y, euclidean, shift)
+            }))
         }
-    };
-    let missing = || MinitensorError::internal_error("a distance operand without its float slice");
-    let data = if dtype == DataType::Float32 {
-        let (x, y) = (a.data().as_f32_slice(), b.data().as_f32_slice());
-        let operands = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        let distances = each_pair(operands, layout, pairing, |x, y| {
-            exact_sum::distance::<f32, f32>(x, y, euclidean, shift)
+        return with_float_type!(dtype, T => {
+            let distances = of_floats::<T>(operands, layout, (order, shift), pairing)?;
+            Ok(Tensor::from_vec(distances, shape.clone(), device))
         });
-        TensorData::from_vec_f32(distances, device)
-    } else {
-        let (x, y) = (a.data().as_f64_slice(), b.data().as_f64_slice());
-        let operands = (x.ok_or_else(missing)?, y.ok_or_else(missing)?);
-        let distances = each_pair(operands, layout, pairing, |x, y| {
-            exact_sum::distance::<f64, f64>(x, y, euclidean, shift)
-        });
-        TensorData::from_vec_f64(distances, device)
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        shape.clone(),
-        dtype,
-        device,
-        false,
-    ))
+    }
+    let [x, y] = [
+        Numbers::of(operands[0])?.all(),
+        Numbers::of(operands[1])?.all(),
+    ];
+    let (x, y, nearest) = (Reals::from(&x), Reals::from(&y), nearest_for(dtype));
+    let distances = each_pair(layout, pairing, |[i, j]| {
+        order_norm(
+            Entries::between(x.span(row(i)), y.span(row(j)), shift),
+            order,
+            nearest,
+        )
+    });
+    float_tensor(distances, shape.clone(), (dtype, device))
 }
 
-/// `count` values, each what `between` makes of the rows `width` long of `a`
-/// and `b` that `pairing` names.
-fn each_pair<T: Sync, U: Clone + Default + Send>(
-    (a, b): (&[T], &[T]),
+/// `count` values, each what `between` makes of the two rows `width` long that
+/// `pairing` names.
+fn each_pair<U: Clone + Default + Send>(
     (count, width): (usize, usize),
     pairing: &Pairing<'_>,
-    between: impl Fn(&[T], &[T]) -> U + Sync,
+    between: impl Fn([usize; 2]) -> U + Sync,
 ) -> Vec<U> {
     let mut out = vec![U::default(); count];
     par_out_chunks(&mut out, outputs_per_task(width), &|start, block| {
@@ -503,8 +513,8 @@ fn each_pair<T: Sync, U: Clone + Default + Send>(
         for (run, slots) in block.chunks_mut(RUN).enumerate() {
             let names = &mut names[..slots.len()];
             pairing(start + run * RUN, names);
-            for (slot, &mut [i, j]) in slots.iter_mut().zip(names) {
-                *slot = between(&a[i * width..][..width], &b[j * width..][..width]);
+            for (slot, &mut rows) in slots.iter_mut().zip(names) {
+                *slot = between(rows);
             }
         }
     });
@@ -514,7 +524,7 @@ fn each_pair<T: Sync, U: Clone + Default + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Device;
+    use crate::{ops::shape_ops::index_select, test_support::tensor_of};
 
     #[test]
     fn each_pair_of_rows_has_one_place() {
@@ -542,22 +552,41 @@ mod tests {
         }
     }
 
+    /// The distances of whole numbers are those of the numbers themselves, in
+    /// float32 for int32s and in float64 where an operand is of int64s, though
+    /// no float of that dtype holds them; and booleans are none.
     #[test]
-    fn a_distance_between_whole_numbers_is_refused_by_name() {
-        let whole = Tensor::new(
-            Arc::new(TensorData::from_vec_i64(vec![1, 2, 3, 4], Device::cpu())),
-            Shape::new(vec![2, 2]),
-            DataType::Int64,
-            Device::cpu(),
-            false,
-        );
-        let float = whole.astype(DataType::Float32).expect("a cast");
-        let refused = |taken: Result<Tensor>| taken.expect_err("no float").to_string();
-        for error in [
-            refused(pair_distances(&whole, 2.0)),
-            refused(distance(&float, &whole, 2.0, 0.0, 1)),
+    fn whole_numbers_are_taken_as_they_are() {
+        let (single, double) = (1i32 << 24, 1i64 << 53);
+        let narrow = tensor_of(vec![single + 1, single, 3, 4], vec![2, 2], false);
+        let wide = tensor_of(vec![double + 1, double, 3, 4], vec![2, 2], false);
+        let origin = tensor_of(vec![0i32, 0], vec![1, 2], false);
+        for (order, one, other) in [
+            (1.0, 1.0, 7.0),
+            (2.0, 1.0, 5.0),
+            (3.0, 1.0, 4.497_941_445_275_415),
         ] {
-            assert!(error.contains("between floating point tensors"), "{error}");
+            for (tensor, dtype) in [(&narrow, DataType::Float32), (&wide, DataType::Float64)] {
+                let base = index_select(tensor, 1, &[1, 1]).unwrap();
+                let apart = distance(tensor, &base, order, 0.0, 0).unwrap();
+                assert_eq!(apart.dtype(), dtype);
+                let read = |tensor: &Tensor| {
+                    let tensor = tensor.astype(DataType::Float64).unwrap();
+                    tensor.values::<f64>().unwrap().to_vec()
+                };
+                assert_eq!(read(&apart), [one, 0.0, 1.0, 0.0], "{order}");
+                let far = distance(tensor, &origin, order, 0.0, 1).unwrap();
+                assert_eq!(read(&far)[1], in_dtype(other, dtype), "{order}");
+            }
+        }
+        let refused = |taken: Result<Tensor>| taken.expect_err("no number").to_string();
+        let truths = tensor_of(vec![true, false], vec![1, 2], false);
+        for (op, error) in [
+            ("pair_distances", refused(pair_distances(&truths, 2.0))),
+            ("distance", refused(distance(&narrow, &truths, 2.0, 0.0, 1))),
+        ] {
+            let refusal = format!("{op}() takes a tensor of numbers, got one of booleans");
+            assert!(error.ends_with(&refusal), "{error}");
         }
     }
 }

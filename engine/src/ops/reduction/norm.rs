@@ -9,7 +9,7 @@
 
 use super::{
     boolean_impl::truth_counts,
-    core_impl::{reduced_axes, takes_numbers},
+    core_impl::reduced_axes,
     extrema_impl::extrema_of,
     greatest_impl::Extremum,
     runs_impl::{LIGHT_TASK, Runs, TASK},
@@ -27,11 +27,14 @@ use crate::{
             },
             neg,
         },
-        floats::{Floats, float_tensor, nearest_for, not_float, with_float_type},
+        floats::{
+            Floats, Numbers, float_tensor, floats_where_exact, nearest_for, not_float, real_dtype,
+            with_float_type,
+        },
         map::{outputs_per_task, par_out_chunks, ternary_map},
         minmax::maximum,
         norm_order::{Extreme, Order},
-        util::{narrowed, sign_of, widen_integer_input},
+        util::sign_of,
     },
     tensor::{DataType, Shape, Tensor},
 };
@@ -77,8 +80,8 @@ fn euclidean_norm(input: &Tensor, runs: &Runs) -> Result<Tensor> {
 }
 
 /// Rows whose norms a gradient is taken of: `width` entries of a contiguous
-/// float tensor `a` each, or their exact differences from `b`, which is one of
-/// the same dtype, plus `shift`.
+/// tensor `a` each, or their exact differences from `b`, plus `shift`. Either
+/// is of floats or of integers.
 pub(super) struct NormRows<'a> {
     pub(super) a: &'a Tensor,
     pub(super) b: Option<&'a Tensor>,
@@ -89,11 +92,11 @@ pub(super) struct NormRows<'a> {
 }
 
 /// The gradient of the norm of `order` of each of `rows` at `grad`, a value a
-/// norm, as a tensor of `shape` and a float `dtype`: each entry the value
-/// nearest its exact slope, and `+0` across a row of zeros, a corner of every
-/// norm; see `arithmetic::exact_sum::order_slopes`. The 2-norm's slopes in
-/// the operands' own dtype have a kernel of their own, `row_norm_slopes`
-/// there.
+/// norm in the norms' dtype and contiguous, as a tensor of `shape` and a float
+/// `dtype`: each entry the value nearest its exact slope, and `+0` across a row
+/// of zeros, a corner of every norm; see `arithmetic::exact_sum::order_slopes`.
+/// The 2-norm's slopes have a kernel of their own where everything is of that
+/// dtype, `row_norm_slopes` there.
 pub(super) fn norm_slope_tensor(
     rows: &NormRows<'_>,
     grad: &Tensor,
@@ -102,15 +105,15 @@ pub(super) fn norm_slope_tensor(
 ) -> Result<Tensor> {
     let NormRows { a, b, width, .. } = *rows;
     let device = a.device();
-    let grad = grad.astype(a.dtype())?.contiguous()?;
-    if order == Order::Euclidean && dtype == a.dtype() {
+    let alike = |tensor: &Tensor| tensor.dtype() == dtype;
+    if order == Order::Euclidean && alike(a) && b.is_none_or(alike) && alike(grad) {
         return with_float_type!(dtype, T => {
-            let slopes = euclidean_slopes::<T>(rows, &grad)?;
+            let slopes = euclidean_slopes::<T>(rows, grad)?;
             Ok(Tensor::from_vec(slopes, shape, device))
         });
     }
-    let (x, y) = (Floats::of(a)?, b.map(Floats::of).transpose()?);
-    let (flows, nearest) = (Floats::of(&grad)?.all(), nearest_for(dtype));
+    let (x, y) = (Numbers::of(a)?, b.map(Numbers::of).transpose()?);
+    let (flows, nearest) = (Floats::of(grad)?.all(), nearest_for(dtype));
     let mut slopes = vec![0.0; shape.numel()];
     par_out_chunks(
         &mut slopes,
@@ -132,7 +135,8 @@ pub(super) fn norm_slope_tensor(
     float_tensor(slopes, shape, (dtype, device))
 }
 
-/// [`norm_slope_tensor`] of the 2-norm in the operands' own dtype, `T`.
+/// [`norm_slope_tensor`] of the 2-norm where the operands, the gradient and
+/// the slopes are all of `T`.
 fn euclidean_slopes<T: Element + Output>(rows: &NormRows<'_>, grad: &Tensor) -> Result<Vec<T>> {
     let NormRows { a, b, width, .. } = *rows;
     let (x, y) = (a.values::<T>()?, b.map(|b| b.values::<T>()).transpose()?);
@@ -160,8 +164,9 @@ pub(crate) fn norm_gradient(
     dims: &[usize],
     order: Order,
 ) -> Result<Tensor> {
+    let grad = grad.astype(input.dtype())?.contiguous()?;
     if order == Order::Taxicab {
-        return taxicab_gradient(input, norm, grad);
+        return taxicab_gradient(input, norm, &grad);
     }
     let runs = Runs::over(input.shape(), dims);
     let source = runs.rows(input)?;
@@ -173,7 +178,7 @@ pub(crate) fn norm_gradient(
         at: &|row| [row; 2],
     };
     let like = (source.shape().clone(), source.dtype());
-    runs.restored(&norm_slope_tensor(&rows, grad, order, like)?)
+    runs.restored(&norm_slope_tensor(&rows, &grad, order, like)?)
 }
 
 /// The 1-norm's gradient, `g sign(x)`, and nothing across a slice whose norm
@@ -191,18 +196,42 @@ fn taxicab_gradient(input: &Tensor, norm: &Tensor, grad: &Tensor) -> Result<Tens
     })
 }
 
-/// The norm of `order` of each of the `runs` of a float tensor, each the
-/// float nearest the exact one; see `arithmetic::exact_sum::order_norm`. The
-/// slices are read from a copy with the reduced axes moved last where they
-/// are not already.
-fn order_norm_over(input: &Tensor, runs: &Runs, order: Order) -> Result<Tensor> {
+/// The norm of `order` of each of the `runs` of a tensor of numbers, each the
+/// float of `dtype` nearest the exact one; see
+/// `arithmetic::exact_sum::order_norm`. The slices are read from a copy with
+/// the reduced axes moved last where they are not already.
+fn order_norm_over(input: &Tensor, runs: &Runs, order: Order, dtype: DataType) -> Result<Tensor> {
     let source = runs.rows(input)?;
-    let (values, nearest) = (Floats::of(&source)?, nearest_for(input.dtype()));
+    let (values, nearest) = (Numbers::of(&source)?, nearest_for(dtype));
     let norms = runs.map(TASK, |run, _: &mut ()| {
         order_norm(Entries::of(&values.span(runs.span(run))), order, nearest)
     });
-    let like = (input.dtype(), input.device());
-    float_tensor(norms, runs.output_shape(true), like)
+    float_tensor(norms, runs.output_shape(true), (dtype, input.device()))
+}
+
+/// [`order_norm_over`] of a float tensor in its own dtype, by the kernel each
+/// order has for one.
+fn float_norm_over(input: &Tensor, runs: &Runs, order: Order) -> Result<Tensor> {
+    match order {
+        // The larger of the largest and of the least negated, both read from
+        // the input itself, where a maximum of `|x|` would need a copy of it.
+        // Of zeros alone either may be a negative one.
+        Order::Extreme(Extreme::Largest) => {
+            let highest = extrema_of(input, runs, true, Extremum::MAX)?;
+            let lowest = extrema_of(input, runs, true, Extremum::MIN)?;
+            abs(&maximum(&highest, &neg(&lowest)?)?)
+        }
+        // The *smallest* magnitude is not recoverable from the reductions of
+        // `x` alone -- a slice straddling zero has neither endpoint nearest it
+        // -- so this order still materialises `|x|`.
+        Order::Extreme(Extreme::Least) => extrema_of(&abs(input)?, runs, true, Extremum::MIN),
+        Order::Count => truth_counts(input, runs, true)?.astype(input.dtype()),
+        // The sum of the magnitudes *is* the answer, each of them exact, so
+        // there is no power to take and the sum rounds once.
+        Order::Taxicab => exact_reduction(&abs(input)?, runs, true, Reduction::Sum),
+        Order::Euclidean => euclidean_norm(input, runs),
+        Order::Power(_) => order_norm_over(input, runs, order, input.dtype()),
+    }
 }
 
 /// Vector p-norm over `dim`, or over the flattened tensor when `dim` is `None`.
@@ -219,53 +248,24 @@ fn order_norm_over(input: &Tensor, runs: &Runs, order: Order) -> Result<Tensor> 
 /// `m = max|x|`, so that no term leaves the range: raising first overflows
 /// once `|x|^p` passes it, and `norm` is what you call to *detect* a blow-up,
 /// so saturating right at that point would defeat the purpose. See
-/// [`order_norm_over`]. A boolean is refused.
+/// [`order_norm_over`].
+///
+/// The norm of integers is a real number, float32 for an int32 tensor and
+/// float64 for an int64 one, and the float nearest that of the integers
+/// themselves, however large they are. A boolean is refused.
 pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
-    // The norm of integers is a real number, taken of the floats they widen to;
-    // see `ops::util::widen_integer_input`.
-    if let Some(widened) = widen_integer_input(tensor)? {
-        return narrowed(tensor, norm(&widened, p, dim, keepdim));
-    }
-    if !tensor.dtype().is_float() {
-        return Err(takes_numbers("norm"));
-    }
+    let dtype = real_dtype("norm", tensor.dtype())?;
     let order = Order::of(p)?;
     let runs = Runs::over(tensor.shape(), &reduced_axes(dim, tensor.ndim())?);
-    let reduced_shape = runs.output_shape(true);
-
-    let input = tensor.detach();
-
-    // An empty reduction has nothing to accumulate, so every order gives 0.
+    // Integers that are floats of the answer's dtype take the floats' kernels.
+    let input = floats_where_exact(tensor, dtype)?;
     let value_kd = if tensor.numel() == 0 {
-        Tensor::zeros(
-            reduced_shape.clone(),
-            tensor.dtype(),
-            tensor.device(),
-            false,
-        )
+        // An empty reduction has nothing to accumulate, so every order gives 0.
+        Tensor::zeros(runs.output_shape(true), dtype, tensor.device(), false)
+    } else if input.dtype() == dtype {
+        float_norm_over(&input, &runs, order)?
     } else {
-        match order {
-            // The larger of the largest and of the least negated, both read
-            // from the input itself, where a maximum of `|x|` would need a
-            // copy of it. Of zeros alone either may be a negative one.
-            Order::Extreme(Extreme::Largest) => {
-                let highest = extrema_of(&input, &runs, true, Extremum::MAX)?;
-                let lowest = extrema_of(&input, &runs, true, Extremum::MIN)?;
-                abs(&maximum(&highest, &neg(&lowest)?)?)?
-            }
-            // The *smallest* magnitude is not recoverable from the reductions
-            // of `x` alone -- a slice straddling zero has neither endpoint
-            // nearest it -- so this order still materialises `|x|`.
-            Order::Extreme(Extreme::Least) => {
-                extrema_of(&abs(&input)?, &runs, true, Extremum::MIN)?
-            }
-            Order::Count => truth_counts(&input, &runs, true)?.astype(input.dtype())?,
-            // The sum of the magnitudes *is* the answer, each of them exact,
-            // so there is no power to take and the sum rounds once.
-            Order::Taxicab => exact_reduction(&abs(&input)?, &runs, true, Reduction::Sum)?,
-            Order::Euclidean => euclidean_norm(&input, &runs)?,
-            Order::Power(_) => order_norm_over(&input, &runs, order)?,
-        }
+        order_norm_over(&input, &runs, order, dtype)?
     };
 
     let output = if keepdim {
@@ -283,7 +283,7 @@ pub fn norm(tensor: &Tensor, p: f64, dim: Option<Vec<isize>>, keepdim: bool) -> 
             norm: value_kd,
             order,
             dims: runs.axes().to_vec(),
-            keepdim_shape: reduced_shape,
+            keepdim_shape: runs.output_shape(true),
         });
         let output = output.requires_grad_(true);
         with_grad_fn(output, grad_fn)
@@ -298,6 +298,7 @@ mod tests {
     use crate::device::Device;
     use crate::ops::{activation, arithmetic};
     use crate::tensor::TensorData;
+    use crate::test_support::tensor_of;
 
     fn tensor_f64(data: Vec<f64>, shape: Vec<usize>, requires_grad: bool) -> Tensor {
         Tensor::new(
@@ -535,18 +536,20 @@ mod tests {
         }
     }
 
-    /// Integers have a real norm, that of the floats they widen to.
+    /// Integers have a real norm, their own and not that of the floats nearest
+    /// them.
     #[test]
-    fn an_integer_tensor_widens_before_its_norm() {
-        let t = Tensor::new(
-            Arc::new(TensorData::from_vec_i64(vec![3, 4], Device::cpu())),
-            Shape::new(vec![2]),
-            DataType::Int64,
-            Device::cpu(),
-            false,
-        );
-        let got = norm(&t, 2.0, None, false).unwrap();
-        assert_eq!(got.data().as_f64_slice(), Some(&[5.0][..]));
+    fn integers_have_the_norm_of_the_numbers_they_are() {
+        let norm_of = |values: Vec<i64>, p| {
+            let of = tensor_of(values, vec![2], false);
+            norm(&of, p, None, false).unwrap().values::<f64>().unwrap()[0]
+        };
+        assert_eq!(norm_of(vec![3, 4], 2.0), 5.0);
+        // `2^53 + 1` is taken for `2^53` as a float.
+        let past = (1 << 53) + 1;
+        assert_eq!(norm_of(vec![past, 1], 1.0), 2f64.powi(53) + 2.0);
+        assert_eq!(norm_of(vec![past, 2], 1.0), 2f64.powi(53) + 4.0);
+        assert_eq!(norm_of(vec![-past, -2], 1.0), 2f64.powi(53) + 4.0);
     }
 
     /// Squares past the largest float64 are summed exactly, and the norm,

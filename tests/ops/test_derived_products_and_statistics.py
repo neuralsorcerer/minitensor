@@ -92,10 +92,10 @@ def test_dist_is_the_norm_of_the_difference(p):
     )
 
 
-def test_every_distance_takes_integers_by_widening_them():
-    """A distance between integer points is a real number, and `_require_float`
-    says these widen rather than refuse. `dist` was the one that did not: it
-    handed `norm` an integer difference and came back with "norm requires
+def test_every_distance_takes_integers_and_answers_in_floats():
+    """A distance between integer points is a real number, so each of them
+    takes integers rather than refusing them. `dist` was the one that did not:
+    it handed `norm` an integer difference and came back with "norm requires
     floating point tensors", while `cdist` -- the same distance, taken
     pairwise -- answered."""
     points = mt.from_numpy(np.array([[1, 2], [3, 4]]))
@@ -112,9 +112,9 @@ def test_every_distance_takes_integers_by_widening_them():
     ):
         assert str(call().dtype) == "float64"
 
-    # `bool` has no width to widen to, and is refused by all of them.
+    # A `bool` is no number, and is refused by all of them.
     flags = mt.Tensor([[True, False]], dtype="bool")
-    with pytest.raises(ValueError, match="floating point"):
+    with pytest.raises(ValueError, match="takes a tensor of numbers"):
         mt.dist(flags, flags)
 
 
@@ -407,5 +407,5 @@ def test_boolean_inputs_are_still_rejected_where_the_answer_would_be_a_float():
         lambda: mt.cov(mask),
         lambda: mt.trapezoid(mask),
     ):
-        with pytest.raises(ValueError, match="floating point"):
+        with pytest.raises(ValueError, match="takes a tensor of numbers"):
             call()

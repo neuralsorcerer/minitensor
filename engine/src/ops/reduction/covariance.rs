@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use crate::{
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::{Output, Refusal, Sample, covariances},
+    ops::{
+        arithmetic::exact_sum::{Output, Refusal, Sample, covariances},
+        floats::real_dtype,
+    },
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 
@@ -92,10 +95,7 @@ pub fn covariance_matrix(
         reliabilities: reliabilities.as_deref(),
         correction,
     };
-    let dtype = match input.dtype() {
-        DataType::Float32 | DataType::Int32 => DataType::Float32,
-        _ => DataType::Float64,
-    };
+    let dtype = real_dtype(name, input.dtype())?;
     let mut data =
         TensorData::uninitialized_on_device(variables * variables, dtype, input.device());
     let refused = if dtype == DataType::Float32 {

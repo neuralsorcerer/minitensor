@@ -24,7 +24,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 /// A value as an unevaluated sum of two floats, the second at most half an
 /// ulp of the first.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Pair(pub(crate) f64, pub(crate) f64);
 
 /// `log 2` and `log2(e)` as pairs.
@@ -550,6 +550,22 @@ pub(crate) fn exp_pair_any_cpu(x: Pair) -> Pair {
     }
 }
 
+/// [`ln_1p_pair`] as [`exp_pair_any_cpu`] is [`exp_pair`].
+pub(crate) fn ln_1p_pair_any_cpu(w: Pair) -> Pair {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::ops::simd::simd_capabilities().avx2_fma {
+            ln_1p_pair::<true>(w)
+        } else {
+            ln_1p_pair::<false>(w)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ln_1p_pair::<{ cfg!(target_arch = "aarch64") }>(w)
+    }
+}
+
 /// `exp(x) - 1` as a pair, for `x` from -708 to 708: the reduced `e` itself
 /// where the reduction took nothing out, which keeps a small result's digits.
 ///
@@ -708,12 +724,12 @@ macro_rules! fused {
     ($body:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {{
         #[cfg(target_arch = "x86_64")]
         {
-            #[target_feature(enable = "fma")]
+            #[target_feature(enable = "avx2,fma")]
             fn with_fma($($arg: $ty),*) -> $ret {
                 $body::<true>($($arg),*)
             }
             if crate::ops::simd::simd_capabilities().avx2_fma {
-                // SAFETY: fma was detected on this CPU.
+                // SAFETY: avx2 and fma were detected on this CPU.
                 unsafe { with_fma($($arg),*) }
             } else {
                 $body::<false>($($arg),*)

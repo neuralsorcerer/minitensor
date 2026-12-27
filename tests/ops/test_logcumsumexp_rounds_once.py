@@ -15,11 +15,12 @@ way, positive and negative `g` apart and subtracted at the end: float64
 slopes were tens to thousands of ulps out, and where the two parts cancelled
 float32 slopes thousands.
 
-A prefix is now carried as its largest value and the excess of
-`Σ exp(x - max)` over one as a pair of floats, and a slope as the softmax of
-each prefix summed from the end of the run back, scaled pairs with the parts
-their sums could not hold kept beside them: each is the float nearest a value
-within about `2^-100` of the exact one.
+A prefix is now carried as its largest value and the sum of the others'
+`exp(x - max)` as a pair of floats, and a slope as the softmax of each prefix
+summed from the end of the run back, both with a bound on what the pairs lost;
+where that leaves an answer in doubt -- a prefix whose logarithm cancels its
+largest value, a slope whose terms cancel -- it is formed again to as many bits
+as settle it.
 """
 
 from __future__ import annotations
@@ -154,13 +155,11 @@ def _softmax(prefix):
     ]
 
 
-def _exact_slopes(x, g, dtype, cancelled=None):
+def _exact_slopes(x, g, dtype):
     """`Σ_{k ≥ i} g[k] s_k(i)` with each term multiplied out as IEEE does:
     NaN for a NaN or an infinite `g` against a zero share, a zero signed as
     the product, and the sum NaN for both infinities, a zero negative only
-    where every term is, and otherwise the exact sum rounded once. Into
-    `cancelled`, where given, whether each sum is under `2^-100` of its
-    terms."""
+    where every term is, and otherwise the exact sum rounded once."""
 
     x, g = [float(v) for v in x], [float(v) for v in g]
     shares = [_softmax(x[: k + 1]) for k in range(len(x))]
@@ -185,15 +184,12 @@ def _exact_slopes(x, g, dtype, cancelled=None):
         elif all(t[0] == "zero" for t in terms):
             out.append(-0.0 if all(t[1] for t in terms) else 0.0)
         else:
-            finite = [t[1] for t in terms if t[0] == "pos"]
-            total = sum(finite, Decimal(0))
-            if cancelled is not None:
-                size = sum((abs(t) for t in finite), Decimal(0))
-                cancelled.append(abs(total) < size * Decimal(2) ** -100)
-            out.append(_rounded(total, dtype))
-            continue
-        if cancelled is not None:
-            cancelled.append(False)
+            total = sum((t[1] for t in terms if t[0] == "pos"), Decimal(0))
+            with decimal.localcontext() as context:
+                # Without the last digits, which hold the roundings of
+                # the shares: a halfway point is a halfway point.
+                context.prec -= 5
+                out.append(_rounded(+total, dtype))
     return out
 
 
@@ -252,19 +248,187 @@ def test_slopes_at_the_ends(dtype):
             )
             x = np.array(x, dtype=dtype).tolist()
             g = np.array(g, dtype=dtype).tolist()
-            cancelled = []
-            got = _slopes(x, g, dtype)
-            want = _exact_slopes(x, g, dtype, cancelled)
-            # Where the terms cancel past what pairs hold -- to 2^-1000 of
-            # themselves, as entries 700 above and below their neighbours
-            # make them -- the slope is within a few of its last places.
-            for a, b, far in zip(got, want, cancelled):
-                if far and a != b:
-                    assert abs(a - b) <= 4 * float(
-                        np.spacing(np.array(abs(b), dtype=dtype))
+            _same(_slopes(x, g, dtype), _exact_slopes(x, g, dtype))
+
+
+def test_a_logarithm_that_cancels_the_largest_value():
+    # Log-probabilities: their exponentials add up to one but for what
+    # rounding them left, and the last prefix's logarithm is that alone.
+    rng = np.random.default_rng(1747)
+    for dtype in ("float32", "float64"):
+        for _ in range(20):
+            x = rng.standard_normal(9) * 3
+            x = (x - np.log(np.exp(x).sum())).astype(dtype)
+            with decimal.localcontext(prec=80):
+                want = [_rounded(y, dtype) for y in _prefixes(x)]
+            assert F.logcumsumexp(mt.Tensor(x, dtype=dtype), 0).tolist() == want
+
+
+def test_a_logarithm_far_below_the_values():
+    # `log(1 + e^-800)` is no float64, but one of `e^-740` is; beside a value
+    # as small, it counts with it.
+    got = F.logcumsumexp(mt.Tensor([0.0, -740.0], dtype="float64"), 0).tolist()
+    assert got == [0.0, math.exp(-740.0)]
+    got = F.logcumsumexp(mt.Tensor([0.0, -800.0], dtype="float64"), 0).tolist()
+    assert got == [0.0, 0.0] and math.copysign(1.0, got[1]) == 1.0
+    tiny = 5e-324
+    got = F.logcumsumexp(mt.Tensor([-tiny, -744.0], dtype="float64"), 0).tolist()
+    with decimal.localcontext(prec=400):
+        assert got == [-tiny, _rounded(Decimal(-744).exp() - Decimal(tiny), "float64")]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_slopes_that_cancel_exactly_are_a_positive_zero(dtype):
+    # Of six equal entries the first is a third of the first three's sum and a
+    # sixth of all six's: `1/3 - 2/6`, neither of them a float.
+    _same(
+        _slopes([0.0] * 6, [0.0, 0.0, 1.0, 0.0, 0.0, -2.0], dtype),
+        [_rounded(Decimal(v), dtype) for v in (0, 0, 0)]
+        + [-_rounded(Decimal(1) / 3, dtype)] * 3,
+    )
+    # An entry of `-inf` leaves its prefix the one before it.
+    inf = math.inf
+    _same(
+        _slopes([0.0, -0.3, -inf, -inf], [0.0, 1.0, -3.0, 2.0], dtype),
+        [0.0, 0.0, 0.0, 0.0],
+    )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "x, g, at, sign",
+    [
+        # Half of the first two, less half of them all but for an entry of
+        # `e^-1100` of theirs, which the sums of either dtype cannot hold.
+        ([1100.0, 1100.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], 1, -1.0),
+        ([1100.0, 1100.0, 0.0, 1.0], [1.0, 1.0, 0.0, -1.0], 1, 1.0),
+        # Entries that a mask of a large negative number leaves.
+        ([0.0, 0.0, -1e9, -1e9], [0.0, 1.0, 0.0, -1.0], 0, 1.0),
+        ([0.0, 0.0, -1e9, -1e9], [0.0, -1.0, 2.0, -1.0], 0, -1.0),
+        ([0.3, 0.1, -1e30, -2e30], [0.0, 1.0, -2.0, 1.0], 1, 1.0),
+        # Where all that is left takes the products of two such entries.
+        (
+            [1.0, 1.0, 1.0, -1099.0, -2199.0, -2199.0, -2199.0],
+            [0.5, 0.5, 0.5, -1.0, 1.0, 1.0, -1.0],
+            3,
+            -1.0,
+        ),
+        (
+            [456.0, -540.7, -735.1, -231.6, 1061.79, -803.35, 4619.8, 124.9, 39.3],
+            [2.0, 0.5, 1.0, 2.0, -1.0, 1.0, 0.5, -1.0, 2.0],
+            4,
+            -1.0,
+        ),
+    ],
+)
+def test_a_slope_too_small_is_a_zero_of_its_own_sign(x, g, at, sign, dtype):
+    slope = _slopes(x, g, dtype)[at]
+    assert slope == 0.0 and math.copysign(1.0, slope) == sign
+
+
+def _expanded(x, g, at, orders=6):
+    """The slope of `x[at]` where every two entries are equal or far apart, as
+    `{d: c}` for the sum of `c e^d`: each prefix's reciprocal a series in the
+    exponentials of its gaps, the coefficients whole numbers' quotients."""
+
+    out = {}
+
+    def add(terms, d, c):
+        terms[d] = terms.get(d, 0) + c
+
+    for k in range(at, len(x)):
+        seen = [Fraction(v) for v in x[: k + 1] if v != -math.inf]
+        top = max(seen, default=Fraction(0))
+        like = sum(v == top for v in seen)
+        rest = {}
+        for v in seen:
+            if v != top:
+                add(rest, v - top, Fraction(-1, like))
+        terms = {Fraction(0): Fraction(g[k]) / max(like, 1)}
+        for _ in range(orders):
+            following = {}
+            for d, c in terms.items():
+                add(out, d + Fraction(x[at]) - top, c)
+                for a, b in rest.items():
+                    add(following, a + d, b * c)
+            terms = following
+    return {d: c for d, c in out.items() if c}
+
+
+def _nearest_beside(whole: Fraction, side: int, dtype: str) -> float:
+    """The float nearest `whole` and something far smaller of the sign `side`."""
+
+    digits, least, _ = _DIGITS[dtype]
+    size = abs(whole)
+    e = size.numerator.bit_length() - size.denominator.bit_length()
+    if Fraction(2) ** e > size:
+        e -= 1
+    unit = Fraction(2) ** max(e - (digits - 1), least)
+    low, rest = divmod(size / unit, 1)
+    up = rest > Fraction(1, 2)
+    if rest == Fraction(1, 2):
+        up = low % 2 == 1 if side == 0 else (side > 0) == (whole > 0)
+    out = float((low + up) * unit)
+    return -out if whole < 0 else out
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_masks_of_every_depth(dtype):
+    # Masked entries take what is left of a slope over whole numbers off a
+    # halfway point, or leave it a zero of one sign or the other, by as little
+    # as `e^-(3e38)` of it.
+    rng = np.random.default_rng(1759)
+    half = 2.0 ** (-24 if dtype == "float32" else -53)
+    depths = [75.0, 100.0, 300.0, 500.0, 720.0, 1e4, 3.5e4, 1e9, 2.5e9, 5e9, 1e30, 3e38]
+    halfway = zeros = 0
+    for trial in range(400):
+        n, count = int(rng.integers(2, 9)), int(rng.integers(1, 4))
+        masks = rng.choice(depths, count, replace=False)
+        x = rng.choice([0.0, *-masks], n, p=[0.55] + [0.45 / count] * count)
+        if trial % 5 == 0:
+            x[rng.random(n) < 0.2] = -math.inf
+        x = x.astype(dtype).tolist()
+        if trial % 2:
+            g = rng.integers(-3, 4, n)
+        else:
+            # Shares of whole numbers of half units in the last place, about
+            # one and a half: every second sum of them ends halfway.
+            g = rng.integers(-6, 7, n) * half
+            g[rng.integers(n)] = rng.choice([1.5, -1.5])
+            g *= np.maximum(np.cumsum(np.equal(x, 0.0)), 1)
+        g = g.astype(dtype)
+        got = _slopes(x, g, dtype)
+        for at in range(n):
+            if x[at] == -math.inf or not any(g[at:]):
+                want = -0.0 if (np.signbit(g[at:])).all() else 0.0
+                _same([got[at]], [want])
+                continue
+            terms = _expanded(x, g.tolist(), at)
+            whole = terms.pop(Fraction(0), Fraction(0))
+            lead = max(terms, default=None)
+            size = Decimal(0)
+            with decimal.localcontext(prec=80):
+                for d, c in terms.items():
+                    if d - lead > -200:
+                        gap = Decimal((d - lead).numerator) / (d - lead).denominator
+                        size += Decimal(c.numerator) / c.denominator * gap.exp()
+                side = int(size.compare(0))
+                if lead is not None and lead > -90:
+                    size *= (Decimal(lead.numerator) / lead.denominator).exp()
+                    want = _rounded(
+                        Decimal(whole.numerator) / whole.denominator + size, dtype
                     )
+                elif whole:
+                    want = _nearest_beside(whole, side, dtype)
+                elif side and lead > -2000:
+                    size *= (Decimal(lead.numerator) / lead.denominator).exp()
+                    want = math.copysign(_rounded(size, dtype), side)
                 else:
-                    _same([a], [b])
+                    want = math.copysign(0.0, side) if side else 0.0
+            _same([got[at]], [want])
+            zeros += whole == 0 and side != 0 and want == 0
+            halfway += bool(whole) and want != _nearest_beside(whole, 0, dtype)
+    assert halfway > 50 and zeros > 300
 
 
 def test_a_halfway_point_broken_by_entries_far_below():

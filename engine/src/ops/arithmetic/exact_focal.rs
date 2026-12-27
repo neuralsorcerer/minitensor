@@ -39,13 +39,15 @@
 //! but for `B`, so that its exact zeros come out as such.
 
 use super::carried::in_range;
-use super::entropy::{BEYOND, FAR, Rounding, Wides, chained, pair_rest, scan};
+use super::entries::Floats;
+use super::entropy::scan;
+use super::exponentials::{BEYOND, FAR, chained, left_out, pair_rest, plain_exponentials, without};
+use super::nearest::Nearest;
 use super::wide::{
     Bracket, LIMBS, Span, Wide, bracketed, exp_neg, exp_wide, log1p_wide_any, pair_of, reciprocal,
-    scaled_exp, widen, zero,
+    scaled_exp, widen,
 };
 use super::{Carried, Total, fold};
-use crate::ops::activation::ShiftedExp;
 use crate::ops::arithmetic::extended::{Pair, error_of, exp_pair, ln_1p_pair};
 use crate::ops::order::ranked;
 
@@ -76,13 +78,13 @@ pub(crate) enum Focal {
 /// An incoming gradient of zero, or one that is not finite, gives the
 /// product of the value at one, rounded to float64, with itself.
 pub(crate) fn focal_values(
-    (logits, targets): (Wides<'_>, Wides<'_>),
+    (logits, targets): (Floats<'_>, Floats<'_>),
     (rows, classes): (usize, usize),
     (alpha, gamma): (f64, f64),
     up: &[f64],
     divisor: f64,
     want: Focal,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> Vec<f64> {
     let width = match want {
         Focal::Rows => 1,
@@ -107,13 +109,13 @@ pub(crate) fn focal_values(
     };
     let per_task = (4096 / classes).max(1);
     if want == Focal::Total {
-        return vec![total(rows, &row, per_task, rounding)];
+        return vec![total(rows, &row, per_task, nearest)];
     }
     let mut out = vec![0.0; rows * width];
     crate::ops::map::par_out_chunks(&mut out, per_task * width, &|start, part| {
         let mut s = Scratch::default();
         for (k, cells) in part.chunks_mut(width).enumerate() {
-            row_values(&row(start / width + k), want, rounding, &mut s, cells);
+            row_values(&row(start / width + k), want, nearest, &mut s, cells);
         }
     });
     out
@@ -123,8 +125,8 @@ pub(crate) fn focal_values(
 /// its incoming gradient `g`, the loss's settings and the divisor.
 #[derive(Clone, Copy)]
 struct Row<'a> {
-    z: Wides<'a>,
-    t: Wides<'a>,
+    z: Floats<'a>,
+    t: Floats<'a>,
     n: usize,
     g: f64,
     alpha: f64,
@@ -183,8 +185,8 @@ fn read(row: &Row<'_>, s: &mut Scratch) -> Kind {
     s.t.clear();
     s.t.extend((0..row.n).map(|c| row.t.at(c)));
     let (m, nan, top) = match row.z {
-        Wides::Single(z) => scan(z, &mut s.d),
-        Wides::Double(z) => scan(z, &mut s.d),
+        Floats::Narrow(z) => scan(z, &mut s.d),
+        Floats::Wide(z) => scan(z, &mut s.d),
     };
     s.m = m;
     match top {
@@ -202,19 +204,19 @@ fn read(row: &Row<'_>, s: &mut Scratch) -> Kind {
 }
 
 /// One row's values into `out`: its loss, or a slope for each class.
-fn row_values(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, out: &mut [f64]) {
+fn row_values(row: &Row<'_>, want: Focal, nearest: &Nearest, s: &mut Scratch, out: &mut [f64]) {
     if !(row.g.is_finite() && row.g != 0.0) {
         // The values at one, rounded to float64, times the gradient.
         let one = Row { g: 1.0, ..*row };
-        row_values(&one, want, &Rounding::of::<f64>(), s, out);
+        row_values(&one, want, &Nearest::of::<f64>(), s, out);
         for cell in out.iter_mut() {
-            *cell = (rounding.narrow)(*cell * row.g);
+            *cell = (nearest.narrow)(*cell * row.g);
         }
         return;
     }
-    for &plain in tiers(row, rounding) {
+    for &plain in tiers(row, nearest) {
         s.plain = plain;
-        let part = tier(row, want, rounding, s, out);
+        let part = tier(row, want, nearest, s, out);
         if want != Focal::Rows {
             if s.pending.is_empty() {
                 return;
@@ -223,9 +225,9 @@ fn row_values(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, 
         }
         let settled = match part {
             Part::Outright(value) => {
-                Some((rounding.narrow)(row.alpha * value * row.g / row.divisor))
+                Some((nearest.narrow)(row.alpha * value * row.g / row.divisor))
             }
-            Part::Carried(total) => settle(total, row, 1.0, rounding),
+            Part::Carried(total) => settle(total, row, 1.0, nearest),
             Part::Exact => None,
         };
         if let Some(value) = settled {
@@ -233,30 +235,30 @@ fn row_values(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, 
             return;
         }
     }
-    exact_row(row, s, want, rounding, out);
+    exact_row(row, s, want, nearest, out);
 }
 
 /// The passes a row's values are tried in before the whole numbers: plain
 /// float64 first for float32, and pairs.
-fn tiers(row: &Row<'_>, rounding: &Rounding) -> &'static [bool] {
+fn tiers(row: &Row<'_>, nearest: &Nearest) -> &'static [bool] {
     match row.z {
-        Wides::Single(_) if rounding.plain.is_some() => &[true, false],
+        Floats::Narrow(_) if nearest.plain.is_some() => &[true, false],
         _ => &[false],
     }
 }
 
 /// [`pairs`] in the build the CPU allows, with fused multiply-adds where it
 /// has them.
-fn tier(row: &Row<'_>, want: Focal, rounding: &Rounding, s: &mut Scratch, out: &mut [f64]) -> Part {
+fn tier(row: &Row<'_>, want: Focal, nearest: &Nearest, s: &mut Scratch, out: &mut [f64]) -> Part {
     if super::splits_fused() {
         // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
         // multiply-add of its own.
         #[allow(unused_unsafe)]
         unsafe {
-            pairs_fma(row, want, rounding, s, out)
+            pairs_fma(row, want, nearest, s, out)
         }
     } else {
-        pairs::<false>(row, want, rounding, s, out)
+        pairs::<false>(row, want, nearest, s, out)
     }
 }
 
@@ -267,7 +269,7 @@ fn total<'a>(
     rows: usize,
     row: &(dyn Fn(usize) -> Row<'a> + Sync),
     per_task: usize,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> f64 {
     #[derive(Clone, Default)]
     struct Gathered {
@@ -284,7 +286,7 @@ fn total<'a>(
             };
             let gathered = &mut cell[0];
             for r in chunk * per_task..((chunk + 1) * per_task).min(rows) {
-                match tier(&row(r), Focal::Total, rounding, &mut s, &mut []) {
+                match tier(&row(r), Focal::Total, nearest, &mut s, &mut []) {
                     Part::Carried(part) => gathered.total = gathered.total.merge(part),
                     Part::Outright(value) => {
                         gathered.outright = Some(gathered.outright.unwrap_or(0.0) + value);
@@ -306,21 +308,21 @@ fn total<'a>(
     // One incoming gradient for every row, as the loss's total takes.
     let first = row(0);
     let mut gathered = Gathered::default();
-    for &plain in tiers(&first, rounding) {
+    for &plain in tiers(&first, nearest) {
         gathered = gather(plain);
         if let Some(value) = gathered.outright {
-            return (rounding.narrow)(first.alpha * value * first.g / first.divisor);
+            return (nearest.narrow)(first.alpha * value * first.g / first.divisor);
         }
         if gathered.exact.is_empty()
-            && let Some(value) = settle(gathered.total, &first, 1.0, rounding)
+            && let Some(value) = settle(gathered.total, &first, 1.0, nearest)
         {
             return value;
         }
     }
     let some: Vec<_> = gathered.exact.iter().map(|&r| row(r)).collect();
-    exact_total(&first, &some, gathered.total, rounding).unwrap_or_else(|| {
+    exact_total(&first, &some, gathered.total, nearest).unwrap_or_else(|| {
         let all: Vec<_> = (0..rows).map(row).collect();
-        let total = exact_total(&first, &all, Carried::default(), rounding);
+        let total = exact_total(&first, &all, Carried::default(), nearest);
         total.unwrap_or(f64::NAN)
     })
 }
@@ -330,11 +332,11 @@ fn total<'a>(
 fn pairs_fma(
     row: &Row<'_>,
     want: Focal,
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) -> Part {
-    pairs::<true>(row, want, rounding, s, out)
+    pairs::<true>(row, want, nearest, s, out)
 }
 
 /// A row's values from pairs of floats: for its loss, `Σ_c t_c A_c` carried
@@ -344,7 +346,7 @@ fn pairs_fma(
 fn pairs<const FMA: bool>(
     row: &Row<'_>,
     want: Focal,
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) -> Part {
@@ -352,8 +354,8 @@ fn pairs<const FMA: bool>(
     let kind = read(row, s);
     match want {
         Focal::Rows | Focal::Total => return loss::<FMA>(row, kind, s),
-        Focal::Targets => targets::<FMA>(row, kind, rounding, s, out),
-        Focal::Logits => logits::<FMA>(row, kind, rounding, s, out),
+        Focal::Targets => targets::<FMA>(row, kind, nearest, s, out),
+        Focal::Logits => logits::<FMA>(row, kind, nearest, s, out),
     }
     Part::Exact
 }
@@ -379,32 +381,23 @@ struct Context {
 }
 
 /// A row's [`Context`], each exponential into `s.e`: None where the others'
-/// sum is below 2^-500, where what lies past `FAR` may outweigh it. In
-/// float32's plain pass, the exponentials from the vectorized one `softmax`
-/// takes, each difference's trailing part put back to first order.
+/// sum is below 2^-500, where what lies past `FAR` may outweigh it.
 #[inline(always)]
 fn context<const FMA: bool>(row: &Row<'_>, top: usize, s: &mut Scratch) -> Option<Context> {
-    if let (true, Wides::Single(z)) = (s.plain, row.z) {
+    if let (true, Floats::Narrow(z)) = (s.plain, row.z) {
         let Scratch { d, e, exps, m, .. } = s;
-        exps.clear();
-        exps.resize(z.len(), 0.0);
-        <f32 as ShiftedExp>::exp_shifted_into(z, *m as f32, exps);
-        for (c, (value, &(high, low))) in exps.iter_mut().zip(d.iter()).enumerate() {
-            *value = if high < FAR || c == top {
-                0.0
-            } else {
-                *value * (1.0 + low)
-            };
+        plain_exponentials(z, *m, d, exps);
+        for (value, &(high, _)) in exps.iter_mut().zip(d.iter()) {
+            if high < FAR {
+                *value = 0.0;
+            }
         }
-        let (rest, relative) = chained(exps);
+        let (rest, relative) = without(exps, Some(top), chained);
         if rest.is_nan() || rest < 2f64.powi(-500) {
             return None;
         }
         e.clear();
-        e.extend(
-            (exps.iter().zip(d.iter()))
-                .map(|(&value, &d)| Pair(if d == (0.0, 0.0) { 1.0 } else { value }, 0.0)),
-        );
+        e.extend(exps.iter().map(|&value| Pair(value, 0.0)));
         let total = 1.0 + rest;
         return Some(Context {
             rest: Pair(rest, 0.0),
@@ -415,14 +408,9 @@ fn context<const FMA: bool>(row: &Row<'_>, top: usize, s: &mut Scratch) -> Optio
             plain: true,
         });
     }
-    let (rest, _) = pair_rest::<FMA>(&s.d, Some(top), &mut s.e, Pair(0.0, 0.0));
+    let rest = pair_rest(&s.d, Some(top), &mut s.e).sum;
     if rest.0.is_nan() || rest.0 < 2f64.powi(-500) {
         return None;
-    }
-    for (e, &d) in s.e.iter_mut().zip(&s.d) {
-        if d == (0.0, 0.0) {
-            *e = Pair(1.0, 0.0);
-        }
     }
     let total = rest.add(Pair(1.0, 0.0));
     Some(Context {
@@ -559,7 +547,7 @@ fn power_of<V: Copy>(mut base: V, mut k: u32, product: impl Fn(V, V) -> V, one: 
 
 /// `total α g / (parts divisor)`, rounded once where its bound settles it:
 /// `+0` times `g` for an exact zero.
-fn settle(total: Carried, row: &Row<'_>, parts: f64, rounding: &Rounding) -> Option<f64> {
+fn settle(total: Carried, row: &Row<'_>, parts: f64, nearest: &Nearest) -> Option<f64> {
     if (total.sum, total.error, total.slack) == (0.0, 0.0, 0.0) {
         return Some(0.0 * row.g);
     }
@@ -570,19 +558,19 @@ fn settle(total: Carried, row: &Row<'_>, parts: f64, rounding: &Rounding) -> Opt
         error: error_of::<false>(parts, row.divisor, product),
         slack: 0.0,
     };
-    (rounding.settled)(total, divisor, 0)
+    (nearest.settled)(total, divisor, 0)
 }
 
 /// `α g Σ x / (parts divisor)` for floats `x`, exactly, rounded once: `+0`
 /// times `g` where it is an exact zero.
-fn whole(x: impl Iterator<Item = f64>, row: &Row<'_>, parts: f64, rounding: &Rounding) -> f64 {
+fn whole(x: impl Iterator<Item = f64>, row: &Row<'_>, parts: f64, nearest: &Nearest) -> f64 {
     let terms: Vec<_> = x.map(|x| ([x, row.alpha, row.g, 1.0], 0)).collect();
     let numerator = Total::of_scaled(&terms);
     if numerator.positive == numerator.negative {
         return 0.0 * row.g;
     }
     let divisor = Total::of_scaled(&[([parts, row.divisor, 1.0, 1.0], 0)]);
-    (rounding.quotient)(numerator, divisor)
+    (nearest.quotient)(numerator, divisor)
 }
 
 /// A row's loss from pairs: see [`Part`].
@@ -644,7 +632,7 @@ fn loss<const FMA: bool>(row: &Row<'_>, kind: Kind, s: &mut Scratch) -> Part {
 fn targets<const FMA: bool>(
     row: &Row<'_>,
     kind: Kind,
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) {
@@ -660,7 +648,7 @@ fn targets<const FMA: bool>(
     for c in 0..s.d.len() {
         let d = s.d[c];
         if d.0 == f64::NEG_INFINITY {
-            out[c] = (rounding.narrow)(f64::INFINITY * row.g);
+            out[c] = (nearest.narrow)(f64::INFINITY * row.g);
             continue;
         }
         let Some(x) = x else {
@@ -676,7 +664,7 @@ fn targets<const FMA: bool>(
             // 2^-865: `A` is `-log p` that near.
             Some(x) if d.0 > f64::MIN => Some((
                 x.log.add(Pair(-d.0, -d.1)),
-                2.0 * x.rho + row.gamma * 2f64.powi(-863),
+                2.0 * x.rho + row.gamma * left_out(1),
             )),
             Some(_) => None,
         };
@@ -685,10 +673,10 @@ fn targets<const FMA: bool>(
             error: a.1,
             slack: a.0 * bound,
         };
-        let plain = x.filter(|x| x.plain).and(rounding.plain);
+        let plain = x.filter(|x| x.plain).and(nearest.plain);
         let value = a.and_then(|(a, bound)| match plain {
             Some(round) => scaled_plain(a.0 + a.1, bound, row, round),
-            None => settle(total((a, bound)), row, 1.0, rounding),
+            None => settle(total((a, bound)), row, 1.0, nearest),
         });
         match value {
             Some(value) => out[c] = value,
@@ -702,7 +690,7 @@ fn targets<const FMA: bool>(
 fn logits<const FMA: bool>(
     row: &Row<'_>,
     kind: Kind,
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) {
@@ -748,7 +736,7 @@ fn logits<const FMA: bool>(
                 [_, true, _] => f64::NEG_INFINITY,
                 _ => 0.0,
             };
-            out[j] = (rounding.narrow)((p * u - s.t[j] * b * q) * row.g);
+            out[j] = (nearest.narrow)((p * u - s.t[j] * b * q) * row.g);
         }
         return;
     }
@@ -759,14 +747,14 @@ fn logits<const FMA: bool>(
             let others = || (0..n).filter(|&c| absent(s, c)).map(|c| s.t[c]);
             for j in 0..n {
                 out[j] = if absent(s, j) {
-                    whole(std::iter::once(-s.t[j]), row, 1.0, rounding)
+                    whole(std::iter::once(-s.t[j]), row, 1.0, nearest)
                 } else {
-                    whole(others(), row, 1.0, rounding)
+                    whole(others(), row, 1.0, nearest)
                 };
             }
         }
-        Kind::Tied(k, top) => tied_logits::<FMA>(row, (k, top), rounding, s, out),
-        Kind::Apart(top) => apart_logits::<FMA>(row, top, rounding, s, out),
+        Kind::Tied(k, top) => tied_logits::<FMA>(row, (k, top), nearest, s, out),
+        Kind::Apart(top) => apart_logits::<FMA>(row, top, nearest, s, out),
     }
 }
 
@@ -790,10 +778,10 @@ fn negated(total: Carried) -> Carried {
 
 /// The present classes pending, and each other's slope `-α t_j g /
 /// divisor`, exact: none of the row's slopes is settled by pairs.
-fn unsettled(row: &Row<'_>, rounding: &Rounding, s: &mut Scratch, out: &mut [f64]) {
+fn unsettled(row: &Row<'_>, nearest: &Nearest, s: &mut Scratch, out: &mut [f64]) {
     for j in 0..s.d.len() {
         if s.d[j].0 == f64::NEG_INFINITY {
-            out[j] = whole(std::iter::once(-s.t[j]), row, 1.0, rounding);
+            out[j] = whole(std::iter::once(-s.t[j]), row, 1.0, nearest);
         } else {
             s.pending.push(j);
         }
@@ -808,12 +796,12 @@ fn unsettled(row: &Row<'_>, rounding: &Rounding, s: &mut Scratch, out: &mut [f64
 fn tied_logits<const FMA: bool>(
     row: &Row<'_>,
     (k, top): (usize, usize),
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) {
     let Some(x) = context::<FMA>(row, top, s) else {
-        return unsettled(row, rounding, s, out);
+        return unsettled(row, nearest, s, out);
     };
     let b = terms::<FMA>(&x, (0.0, 0.0), Pair(1.0, 0.0), row.gamma, &mut None);
     let Scratch { t, d, pending, .. } = s;
@@ -833,11 +821,11 @@ fn tied_logits<const FMA: bool>(
     let k = k as f64;
     for j in 0..t.len() {
         if absent(j) {
-            out[j] = whole(std::iter::once(-t[j]), row, 1.0, rounding);
+            out[j] = whole(std::iter::once(-t[j]), row, 1.0, nearest);
             continue;
         }
         if difference(&sum, k, t[j]).is_none() {
-            out[j] = whole(off.iter().copied(), row, k, rounding);
+            out[j] = whole(off.iter().copied(), row, k, nearest);
             continue;
         }
         let value = b.and_then(|(_, b, bound)| {
@@ -846,7 +834,7 @@ fn tied_logits<const FMA: bool>(
                 factor.product(carried(b, bound))?.merge(off_total),
                 row,
                 k,
-                rounding,
+                nearest,
             )
         });
         match value {
@@ -867,13 +855,13 @@ fn tied_logits<const FMA: bool>(
 fn apart_logits<const FMA: bool>(
     row: &Row<'_>,
     top: usize,
-    rounding: &Rounding,
+    nearest: &Nearest,
     s: &mut Scratch,
     out: &mut [f64],
 ) {
     let n = s.d.len();
     let Some(x) = context::<FMA>(row, top, s) else {
-        return unsettled(row, rounding, s, out);
+        return unsettled(row, nearest, s, out);
     };
     s.shares.clear();
     let mut tied = None;
@@ -891,7 +879,7 @@ fn apart_logits<const FMA: bool>(
             Some((share, bound)) if in_range(share.0) => {
                 s.shares.push((c, share, bound + 2f64.powi(-102)));
             }
-            _ => return unsettled(row, rounding, s, out),
+            _ => return unsettled(row, nearest, s, out),
         }
     }
     let size = |i: usize| s.shares[i].1.0.abs();
@@ -909,7 +897,7 @@ fn apart_logits<const FMA: bool>(
     for j in 0..n {
         let d = s.d[j];
         if d.0 == f64::NEG_INFINITY {
-            out[j] = whole(std::iter::once(-s.t[j]), row, 1.0, rounding);
+            out[j] = whole(std::iter::once(-s.t[j]), row, 1.0, nearest);
             at += usize::from(s.t[j] != 0.0);
             continue;
         }
@@ -923,12 +911,12 @@ fn apart_logits<const FMA: bool>(
             (rest, carried(share, bound))
         });
         let value = if d.0 < FAR {
-            far_logit::<FMA>(row, d, whole_u, &x, rounding)
+            far_logit::<FMA>(row, d, whole_u, &x, nearest)
         } else if let (None, Some(f)) = (own, scale) {
             // `+0` times `g` throughout where `U` is an exact zero.
             match nothing {
                 true => Some(0.0 * row.g),
-                false => alone(f, s.e[j], &x, rounding),
+                false => alone(f, s.e[j], &x, nearest),
             }
         } else {
             let (u, own) = own.unwrap_or((whole_u, Carried::default()));
@@ -938,7 +926,7 @@ fn apart_logits<const FMA: bool>(
             } else {
                 x.total.add(e.neg())
             };
-            match rounding.plain.filter(|_| x.plain) {
+            match nearest.plain.filter(|_| x.plain) {
                 Some(round) => plain_slope(row, (u, own), (e, r), &x, round),
                 None => {
                     let p = carried(e.mul::<FMA>(x.inverse), 4.0 * x.rho);
@@ -946,7 +934,7 @@ fn apart_logits<const FMA: bool>(
                     u.product(p)
                         .zip(own.product(q))
                         .and_then(|(first, second)| {
-                            settle(first.merge(negated(second)), row, 1.0, rounding)
+                            settle(first.merge(negated(second)), row, 1.0, nearest)
                         })
                 }
             }
@@ -978,8 +966,8 @@ fn scale_of(u: Carried, row: &Row<'_>, x: &Context) -> Option<Carried> {
 /// once: in float32's plain pass a float64 product, `f` taken as the float
 /// nearest it and its bound and the product's rounding added to the slack,
 /// and otherwise carried.
-fn alone(f: Carried, e: Pair, x: &Context, rounding: &Rounding) -> Option<f64> {
-    if let (true, Some(plain)) = (x.plain, rounding.plain) {
+fn alone(f: Carried, e: Pair, x: &Context, nearest: &Nearest) -> Option<f64> {
+    if let (true, Some(plain)) = (x.plain, nearest.plain) {
         let (value, rest) = super::two_sum(f.sum, f.error);
         let v = value * e.0;
         let slack = (f.slack + rest.abs()) * e.0;
@@ -991,7 +979,7 @@ fn alone(f: Carried, e: Pair, x: &Context, rounding: &Rounding) -> Option<f64> {
         error: 0.0,
         slack: 0.0,
     };
-    (rounding.settled)(f.product(carried(e, x.rho))?, one, 0)
+    (nearest.settled)(f.product(carried(e, x.rho))?, one, 0)
 }
 
 /// A slope `α g (u p - w q) / divisor` in float32's plain pass, for `u` and
@@ -1048,7 +1036,7 @@ fn far_logit<const FMA: bool>(
     d: (f64, f64),
     u: Carried,
     x: &Context,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> Option<f64> {
     if (u.sum, u.error, u.slack) == (0.0, 0.0, 0.0) {
         return Some(0.0 * row.g);
@@ -1065,7 +1053,7 @@ fn far_logit<const FMA: bool>(
         error: 0.0,
         slack: 0.0,
     };
-    (rounding.settled)(numerator, divisor, k)
+    (nearest.settled)(numerator, divisor, k)
 }
 
 /// 2^-4299, above every exponential past `BEYOND`.
@@ -1078,12 +1066,11 @@ fn beyond() -> Wide {
 /// `e^-v` for `v` not below zero, as the lower end or the `high` one: past
 /// 2980 zero below and 2^-4299 above.
 fn exp_minus(v: &Wide, high: bool, l: usize) -> Wide {
-    let approx = pair_of(v, false).0;
-    match approx {
-        _ if zero(v) => Wide::of(1.0),
-        _ if approx > 2980.0 && high => beyond(),
-        _ if approx > 2980.0 => Wide::of(0.0),
-        _ => exp_neg(v, approx, l),
+    let past = pair_of(v, false).0 > 2980.0;
+    match (past, high) {
+        (true, true) => beyond(),
+        (true, false) => Wide::of(0.0),
+        (false, _) => exp_neg(v, l),
     }
 }
 
@@ -1215,7 +1202,7 @@ fn held(grouped: &Grouped, gamma: f64, slopes: bool, l: usize) -> (Span, Vec<Hel
     let total = rest.plus(&Span::exact(one.clone()), l);
     let log = Span::out(rest.0.each_ref().map(|r| log1p_wide_any(r, l)), l);
     let inverse = Span::out([reciprocal(&total.0[1], l), reciprocal(&total.0[0], l)], l);
-    let unbounded = zero(&rest.0[0]);
+    let unbounded = rest.0[0].is_zero();
     let held = (groups.iter().zip(&e).enumerate()).map(|(i, (group, e))| {
         let nlp = match group.key {
             _ if i == 0 => log.clone(),
@@ -1337,7 +1324,7 @@ impl Sides {
                         .map(|&(part, place)| ([part.abs(), 1.0, 1.0, 1.0], place))
                         .collect();
                     let (_, limbs, least) = Total::of_scaled(&terms).difference();
-                    let w = Wide::cut(limbs, i64::from(least), l);
+                    let w = Wide::cut(&limbs, i64::from(least), l);
                     (
                         usize::from(negative),
                         Span::out([w.clone(), w], l).times(&held.b, l),
@@ -1435,7 +1422,7 @@ fn push_logit(
 /// round alike; past the last level, which no input has needed, the lower.
 #[cold]
 #[inline(never)]
-fn exact_row(row: &Row<'_>, s: &mut Scratch, want: Focal, rounding: &Rounding, out: &mut [f64]) {
+fn exact_row(row: &Row<'_>, s: &mut Scratch, want: Focal, nearest: &Nearest, out: &mut [f64]) {
     let grouped = grouped(row, s);
     let mut pending = match want {
         Focal::Rows => vec![0],
@@ -1462,7 +1449,7 @@ fn exact_row(row: &Row<'_>, s: &mut Scratch, want: Focal, rounding: &Rounding, o
                 Focal::Targets => ends.add(&[(1.0, 0)], &held[grouped.of[j]].a, scale),
                 _ => push_loss(&mut ends, &grouped, (&log, &held), row.gamma, scale),
             }
-            match bracketed(ends.rounded(&divisor, rounding.quotient), row.g, last) {
+            match bracketed(ends.rounded(&divisor, nearest.quotient), row.g, last) {
                 Some(value) => {
                     out[if want == Focal::Rows { 0 } else { j }] = value;
                     false
@@ -1486,7 +1473,7 @@ fn exact_total(
     first: &Row<'_>,
     rows: &[Row<'_>],
     carried: Carried,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> Option<f64> {
     let mut s = Scratch::default();
     let grouped: Vec<Grouped> = (rows.iter())
@@ -1514,7 +1501,7 @@ fn exact_total(
             push_loss(&mut ends, grouped, (&log, &held), first.gamma, scale);
         }
         let last = level + 1 == LIMBS.len();
-        let value = bracketed(ends.rounded(&divisor, rounding.quotient), first.g, last);
+        let value = bracketed(ends.rounded(&divisor, nearest.quotient), first.g, last);
         if value.is_some() || carried.slack != 0.0 {
             return value;
         }

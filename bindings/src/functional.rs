@@ -12,7 +12,7 @@ use crate::tensor::{
     Selected, comparison_pair_from_py, operands_from_py, parse_norm_order,
     parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
 };
-use engine::ops::reduction::QuantileRule;
+use engine::ops::reduction::{Limit, QuantileRule};
 use engine::tensor::{Shape, TensorData};
 use engine::{DataType, Device, Tensor};
 use pyo3::Py;
@@ -903,23 +903,35 @@ pub fn pair_distances_rounded(
         .map_err(_convert_error)
 }
 
-/// Each slice along `dim` over the greater of its `p`-norm and `eps`, or
-/// with `capped` each slice whose norm exceeds `eps` scaled back to it.
+/// What a slice over its norm is held to: exactly one of the two.
+fn limit_of(floor: Option<f64>, cap: Option<f64>) -> PyResult<Limit> {
+    match (floor, cap) {
+        (Some(floor), None) => Ok(Limit::Floor(floor)),
+        (None, Some(cap)) => Ok(Limit::Cap(cap)),
+        (Some(_), Some(_)) | (None, None) => Err(PyTypeError::new_err(
+            "exactly one of `floor` and `cap` is needed",
+        )),
+    }
+}
+
+/// Each slice along `dim` over the greater of its `p`-norm and `floor`, or
+/// each one whose norm exceeds `cap` scaled back to it.
 ///
-/// `p` is above zero, zero, or an infinity of either sign, and each element
-/// is the float nearest the exact value. With it, whether each slice was
+/// Exactly one of `floor` and `cap` is given, and is taken as the result's dtype
+/// holds it. `p` is above zero, zero, or an infinity of either sign, and each
+/// element is the float nearest the exact value. With it, whether each slice was
 /// taken over its norm. Behind `normalize` and `renorm`, which differentiate.
 #[pyfunction]
-#[pyo3(name = "_normalized", signature = (input, p, dim, eps, capped))]
+#[pyo3(name = "_normalized", signature = (input, p, dim, *, floor=None, cap=None))]
 pub fn normalized_rounded(
     input: &Bound<PyAny>,
     p: f64,
     dim: usize,
-    eps: f64,
-    capped: bool,
+    floor: Option<f64>,
+    cap: Option<f64>,
 ) -> PyResult<(PyTensor, PyTensor)> {
     let input = borrow_tensor(input)?;
-    engine::ops::reduction::normalized_slices(input.tensor(), p, dim, eps, capped)
+    engine::ops::reduction::normalized_slices(input.tensor(), p, dim, limit_of(floor, cap)?)
         .map(|(quotients, over)| {
             (
                 PyTensor::from_tensor(quotients),
@@ -983,21 +995,27 @@ pub fn instance_running_rounded(
     ))
 }
 
-/// The gradient of `_normalized`'s quotients in their input at `grad`, each
-/// slice along `dim` taken by its flag in `over` as the forward returned it:
-/// `scale` times `g` less its part along the norm's own slopes, over the
-/// norm, where the flag is set, and `g / under` where it is not -- each entry
-/// the value of the dtype nearest its exact value, an exact zero `+0`.
+/// The gradient of `_normalized`'s quotients in their input at `grad`.
+///
+/// Each slice along `dim` is taken by its flag in `over` as the forward
+/// returned it: `grad` less its part along the norm's own slopes, over the norm
+/// and times a cap, where the flag is set, and `grad` over the floor, or as it
+/// is, where it is not -- each entry the value of the dtype nearest its exact
+/// value, an exact zero `+0`. Exactly one of `floor` and `cap` is given, the one
+/// the forward had.
 #[pyfunction]
-#[pyo3(name = "_normalized_backward", signature = (input, grad, over, p, dim, scale, under))]
+#[pyo3(
+    name = "_normalized_backward",
+    signature = (input, grad, over, p, dim, *, floor=None, cap=None)
+)]
 pub fn normalized_backward_rounded(
     input: &Bound<PyAny>,
     grad: &Bound<PyAny>,
     over: &Bound<PyAny>,
     p: f64,
     dim: usize,
-    scale: f64,
-    under: f64,
+    floor: Option<f64>,
+    cap: Option<f64>,
 ) -> PyResult<PyTensor> {
     let (input, grad, over) = (
         borrow_tensor(input)?,
@@ -1010,7 +1028,7 @@ pub fn normalized_backward_rounded(
         over.tensor(),
         p,
         dim,
-        (scale, under),
+        limit_of(floor, cap)?,
     )
     .map(PyTensor::from_tensor)
     .map_err(_convert_error)
@@ -1242,6 +1260,10 @@ pub fn masked_fill(
 }
 
 /// Normalize along `dim` so the values are positive and sum to 1. Shifted by the row maximum, so large inputs do not overflow.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None))]
 pub fn softmax(input: &Bound<PyAny>, dim: Option<isize>) -> PyResult<PyTensor> {
@@ -1250,6 +1272,10 @@ pub fn softmax(input: &Bound<PyAny>, dim: Option<isize>) -> PyResult<PyTensor> {
 }
 
 /// Logarithm of `softmax`, computed directly rather than as `log(softmax(x))`, which underflows for confident rows.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None))]
 pub fn log_softmax(input: &Bound<PyAny>, dim: Option<isize>) -> PyResult<PyTensor> {
@@ -1258,6 +1284,10 @@ pub fn log_softmax(input: &Bound<PyAny>, dim: Option<isize>) -> PyResult<PyTenso
 }
 
 /// `softmax` over the positions `mask` leaves alone: a true entry is excluded from the max and the sum -- not zeroed after normalizing -- and comes out 0.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. A boolean
+/// `input` is refused.
 #[pyfunction]
 #[pyo3(signature = (input, mask, dim=None))]
 pub fn masked_softmax(
@@ -1269,7 +1299,11 @@ pub fn masked_softmax(
     tensor.masked_softmax(mask, dim)
 }
 
-/// `log_softmax` over the positions `mask` selects. See `masked_softmax`.
+/// `log_softmax` over the positions `mask` leaves alone, as in `masked_softmax`: a true entry is excluded and comes out `-inf`.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. A boolean
+/// `input` is refused.
 #[pyfunction]
 #[pyo3(signature = (input, mask, dim=None))]
 pub fn masked_log_softmax(
@@ -1500,6 +1534,10 @@ pub fn cummin(input: &Bound<PyAny>, dim: isize) -> PyResult<(PyTensor, PyTensor)
 }
 
 /// Running `log(sum(exp(x)))` along `dim`. The accumulation stays in the log domain, so a long axis of log-probabilities does not underflow the way `cumsum` of `exp` would.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 // PyO3 renders a negative default as `...`; spelling the signature out
 // keeps `help()` honest about it.
@@ -1550,6 +1588,10 @@ pub fn var(
 }
 
 /// Vector `p`-norm over `dim`, or over every element when `dim` is omitted.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (input, p=None, dim=None, keepdim=false))]
 pub fn norm(
@@ -1563,6 +1605,10 @@ pub fn norm(
 }
 
 /// `log(sum(exp(x)))` over `dim`, shifted by the maximum so large values do not overflow.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None, keepdim=false))]
 pub fn logsumexp(
@@ -1777,6 +1823,10 @@ pub fn celu(input: &Bound<PyAny>, alpha: f64) -> PyResult<PyTensor> {
 }
 
 /// Normalize along `dim` so the values are positive, sum to 1, and favour the smallest element.
+///
+/// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+/// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+/// refused.
 #[pyfunction]
 #[pyo3(signature = (input, dim=None))]
 pub fn softmin(input: &Bound<PyAny>, dim: Option<isize>) -> PyResult<PyTensor> {

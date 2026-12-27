@@ -23,11 +23,13 @@ use super::exact_sum::{
     addcmul_lane_narrow, addcmul_of, exact_terms, exact_terms_over, lerp_lane, lerp_lane_narrow,
     lerp_of,
 };
+use super::extended::Pair;
 use crate::{
     autograd::{GradientFunction, TensorId, accumulate_grad, with_grad_fn},
     error::{MinitensorError, Result},
     ops::arithmetic,
     ops::binary::{promote_arithmetic_dtype, promote_division_dtype},
+    ops::floats::Numbers,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 
@@ -473,19 +475,9 @@ fn past_float64(tensor: &Tensor) -> bool {
             .is_some_and(|values| values.iter().any(|&v| v.unsigned_abs() > 1 << 53))
 }
 
-/// An int64 as the float64 nearest it and what that leaves over, which is
-/// a float64 too: the two add up to it exactly.
-fn split_int64(value: i64) -> (f64, f64) {
-    let head = value as f64;
-    // In 128 bits, where the head of a value near the top, 2^63, fits.
-    (head, (i128::from(value) - head as i128) as f64)
-}
-
 /// [`fused`]'s outputs again where an int64 operand holds a value float64
-/// does not. Each operand is read at the output's shape as pairs that add
-/// up to it -- an int64 as [`split_int64`] splits it, a float as itself and
-/// zero -- and an output an int64 past float64 reaches is the float nearest
-/// the exact formula, rounded once. The others, and one with an operand
+/// does not: one that such a value reaches is the float nearest the formula
+/// over the exact operands, rounded once. The others, and one with an operand
 /// that is not finite, whose answer the formula gives, keep what `out` has.
 fn reread_exactly<T: Output + Copy + Send + Sync>(
     kind: Fused,
@@ -495,29 +487,25 @@ fn reread_exactly<T: Output + Copy + Send + Sync>(
     out: &mut [T],
 ) -> Result<()> {
     let dims: Vec<isize> = shape.dims().iter().map(|&size| size as isize).collect();
-    let missing = || MinitensorError::internal_error("fused: an operand without its storage");
-    let mut parts: Vec<Vec<(f64, f64)>> = Vec::with_capacity(3);
-    for operand in operands {
-        let full = operand.detach().expand(dims.clone())?.contiguous()?;
-        parts.push(match full.dtype() {
-            DataType::Int64 => {
-                let values = full.data().as_i64_slice().ok_or_else(missing)?;
-                values.iter().map(|&v| split_int64(v)).collect()
+    let full = |operand: &Tensor| {
+        let full = operand.detach().expand(dims.clone())?;
+        match full.dtype() {
+            // A truth counts as one.
+            DataType::Bool => full.astype(DataType::Int32),
+            DataType::Float32 | DataType::Float64 | DataType::Int32 | DataType::Int64 => {
+                full.contiguous()
             }
-            _ => {
-                let wide = full.astype(DataType::Float64)?;
-                let values = wide.data().as_f64_slice().ok_or_else(missing)?;
-                values.iter().map(|&v| (v, 0.0)).collect()
-            }
-        });
-    }
+        }
+    };
+    let [a, b, c] = operands;
+    let (a, b, c) = (full(a)?, full(b)?, full(c)?);
+    let numbers = [Numbers::of(&a)?, Numbers::of(&b)?, Numbers::of(&c)?];
     crate::ops::map::par_out_chunks(out, 1 << 12, &|start, block| {
-        for (offset, cell) in block.iter_mut().enumerate() {
-            let index = start + offset;
-            let [x, y, z] = [parts[0][index], parts[1][index], parts[2][index]];
-            let whole = x.1 == 0.0 && y.1 == 0.0 && z.1 == 0.0;
-            if !whole && [x.0, y.0, z.0].iter().all(|part| part.is_finite()) {
-                *cell = exact_formula(kind, [x, y, z], value);
+        for (index, cell) in (start..).zip(block) {
+            let parts = numbers.map(|numbers| numbers.at(index));
+            let whole = parts.iter().all(|part| part.1 == 0.0);
+            if !whole && parts.iter().all(|part| part.0.is_finite()) {
+                *cell = exact_formula(kind, parts, value);
             }
         }
     });
@@ -526,7 +514,7 @@ fn reread_exactly<T: Output + Copy + Send + Sync>(
 
 /// The float nearest `kind`'s formula over operands given as pairs that add
 /// up to each, all finite, summed exactly.
-fn exact_formula<T: Output>(kind: Fused, [x, y, z]: [(f64, f64); 3], value: f64) -> T {
+fn exact_formula<T: Output>(kind: Fused, [x, y, z]: [Pair; 3], value: f64) -> T {
     match kind {
         // start + weight · end - weight · start
         Fused::Lerp => {

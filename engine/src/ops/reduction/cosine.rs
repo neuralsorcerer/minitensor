@@ -14,7 +14,7 @@ use crate::{
         arithmetic::exact_sum::{
             Element, Embedding, Nearest, Output, cosine, cosine_row_slopes, embedding_losses,
         },
-        floats::{Floats, float_tensor, held, nearest_for, with_float_type},
+        floats::{Floats, float_tensor, in_dtype, nearest_for, with_float_type},
         map::{MODERATE_PAR_THRESHOLD, outputs_per_task, par_out_chunks, par_out_chunks_gated},
     },
     tensor::{Shape, Tensor, TensorElement},
@@ -63,7 +63,7 @@ pub(crate) fn cosine_embedding_slices(
     }
     let (x, y) = (Floats::of(&a)?.all(), Floats::of(&b)?.all());
     let (x, y) = (rows_of(&x, layout), rows_of(&y, layout));
-    let floor = held(eps, a.dtype());
+    let floor = in_dtype(eps, a.dtype());
     let embedding = Embedding {
         margin,
         floor: if floor > 0.0 { floor } else { 0.0 },

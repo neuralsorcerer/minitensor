@@ -49,10 +49,10 @@
 //! rounding at the size of its log probabilities `x`, so that over `T` steps
 //! a slope may be off by some `T |x| 2^-53` of itself.
 
-use super::entropy::Rounding;
+use super::nearest::Nearest;
 use super::wide::{
     Bracket, LIMBS, Span, Wide, bracketed, exp_wide, log_2_wide, log1p_wide_any, quotient,
-    scaled_exp_any, zero,
+    scaled_exp_any,
 };
 use super::{Carried, Total, carried_with, fold, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{LN_2, Pair, ln_pair};
@@ -108,7 +108,7 @@ pub(crate) fn ctc_losses(
     batch: &Batch<'_>,
     total: bool,
     zero_infinity: bool,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> (Vec<f64>, Vec<bool>) {
     let count = batch.lengths.len();
     let found = par_map_indexed(count, &|b| batch.sample(b).loss(batch.fallback));
@@ -123,9 +123,9 @@ pub(crate) fn ctc_losses(
         .collect();
     if !total {
         let values = par_map_indexed(count, &|b| match parts[b] {
-            Part::Outright(value) => (rounding.narrow)(value),
-            Part::Carried(loss) => (rounding.settled)(loss, Carried::of(1.0, 0.0, 0.0), 0)
-                .unwrap_or_else(|| exact_total(batch, &[b], &parts, rounding)),
+            Part::Outright(value) => (nearest.narrow)(value),
+            Part::Carried(loss) => (nearest.settled)(loss, Carried::of(1.0, 0.0, 0.0), 0)
+                .unwrap_or_else(|| exact_total(batch, &[b], &parts, nearest)),
         });
         return (values, live);
     }
@@ -136,7 +136,7 @@ pub(crate) fn ctc_losses(
         })
         .collect();
     if !wild.is_empty() {
-        return (vec![(rounding.narrow)(wild.iter().sum())], live);
+        return (vec![(nearest.narrow)(wild.iter().sum())], live);
     }
     let (mut sum, mut clear) = (Carried::default(), true);
     for (b, part) in parts.iter().enumerate() {
@@ -158,9 +158,9 @@ pub(crate) fn ctc_losses(
     }
     let all: Vec<usize> = (0..count).collect();
     let value = (clear
-        .then(|| (rounding.settled)(sum, Carried::of(batch.whole, 0.0, 0.0), 0))
+        .then(|| (nearest.settled)(sum, Carried::of(batch.whole, 0.0, 0.0), 0))
         .flatten())
-    .unwrap_or_else(|| exact_total(batch, &all, &parts, rounding));
+    .unwrap_or_else(|| exact_total(batch, &all, &parts, nearest));
     (vec![value], live)
 }
 
@@ -174,8 +174,8 @@ pub(crate) fn ctc_slopes(
     batch: &Batch<'_>,
     live: &[bool],
     up: &[f64],
-    rounding: &Rounding,
-    wide: &Rounding,
+    nearest: &Nearest,
+    wide: &Nearest,
 ) -> Vec<f64> {
     let (count, steps, classes) = (batch.lengths.len(), batch.steps, batch.classes);
     let planes = par_map_indexed(count, &|b| {
@@ -184,12 +184,12 @@ pub(crate) fn ctc_slopes(
         if live[b] {
             let n = batch.per[b] as f64 * batch.whole;
             let plain = g != 0.0 && g.is_finite();
-            let (factor, round) = if plain { (g, rounding) } else { (1.0, wide) };
+            let (factor, round) = if plain { (g, nearest) } else { (1.0, wide) };
             let put = &mut |t: usize, c: usize, value: f64| {
                 plane[t * classes + c] = if plain {
                     value
                 } else {
-                    (rounding.narrow)(value * g)
+                    (nearest.narrow)(value * g)
                 };
             };
             batch
@@ -444,7 +444,7 @@ impl<'a> Sample<'a> {
     fn slopes(
         &self,
         (g, n): (f64, f64),
-        rounding: &Rounding,
+        nearest: &Nearest,
         fallback: Fallback,
         put: &mut dyn FnMut(usize, usize, f64),
     ) {
@@ -455,7 +455,7 @@ impl<'a> Sample<'a> {
             let (_, slopes) = fallback(self.logs, self.extended, self.steps, self.classes, true);
             for (t, row) in slopes.chunks(self.classes).enumerate() {
                 for &c in &self.distinct {
-                    put(t, c, (rounding.narrow)(row[c] * g / n));
+                    put(t, c, (nearest.narrow)(row[c] * g / n));
                 }
             }
         };
@@ -488,9 +488,9 @@ impl<'a> Sample<'a> {
                         &[([1.0, -g, 1.0, 1.0], 0)],
                         &[([n, 1.0, 1.0, 1.0], 0)],
                         g,
-                        rounding.quotient,
+                        nearest.quotient,
                     )),
-                    _ => self.slope((share, whole), (g, n), rounding, relative, exact),
+                    _ => self.slope((share, whole), (g, n), nearest, relative, exact),
                 };
                 match value {
                     Some(value) => put(t, self.distinct[j], value),
@@ -499,7 +499,7 @@ impl<'a> Sample<'a> {
             }
         });
         if !pending.is_empty() {
-            self.exact_slopes(pending, (g, n), rounding, put);
+            self.exact_slopes(pending, (g, n), nearest, put);
         }
     }
 
@@ -511,7 +511,7 @@ impl<'a> Sample<'a> {
         &self,
         (share, whole): (Scaled, Scaled),
         (g, n): (f64, f64),
-        rounding: &Rounding,
+        nearest: &Nearest,
         relative: f64,
         exact: bool,
     ) -> Option<f64> {
@@ -523,7 +523,7 @@ impl<'a> Sample<'a> {
             let place = power as i32;
             let numerator = [share.0.0, share.0.1].map(|part| ([part, -g, 1.0, 1.0], place));
             let divisor = [whole.0.0, whole.0.1].map(|part| ([part, n, 1.0, 1.0], 0));
-            return Some(quotient(&numerator, &divisor, g, rounding.quotient));
+            return Some(quotient(&numerator, &divisor, g, nearest.quotient));
         }
         let spilled = |k: i64| {
             let bits = self
@@ -538,7 +538,7 @@ impl<'a> Sample<'a> {
         };
         let numerator = carried(share).times(-g)?;
         let divisor = carried(whole).times(n)?;
-        (rounding.settled)(numerator, divisor, (-power).clamp(-4000, 4000) as i32)
+        (nearest.settled)(numerator, divisor, (-power).clamp(-4000, 4000) as i32)
     }
 
     /// The slopes `pending` in whole numbers: at each level `α` and `β`
@@ -551,7 +551,7 @@ impl<'a> Sample<'a> {
         &self,
         mut pending: Vec<(usize, usize)>,
         (g, n): (f64, f64),
-        rounding: &Rounding,
+        nearest: &Nearest,
         put: &mut dyn FnMut(usize, usize, f64),
     ) {
         for (level, &l) in LIMBS.iter().enumerate() {
@@ -574,8 +574,8 @@ impl<'a> Sample<'a> {
                         return true;
                     }
                     let (share, scale) = (&each[j], (g, n));
-                    let value = slope_ends(share, &whole, scale, rounding)
-                        .or_else(|| last.then(|| even(share, &whole, scale, rounding)));
+                    let value = slope_ends(share, &whole, scale, nearest)
+                        .or_else(|| last.then(|| even(share, &whole, scale, nearest)));
                     match value {
                         Some(value) => put(t, self.distinct[j], value),
                         None => return true,
@@ -592,12 +592,12 @@ impl<'a> Sample<'a> {
 
 /// The ends of a slope `-g N / (D n)` from those of `N` and `D`: `N`'s lower
 /// over `D`'s upper, nearer zero, and the other way round, further.
-fn slope_ends_of(share: &Span, whole: &Span, (g, n): (f64, f64), rounding: &Rounding) -> [f64; 2] {
+fn slope_ends_of(share: &Span, whole: &Span, (g, n): (f64, f64), nearest: &Nearest) -> [f64; 2] {
     let end = |a: &Wide, b: &Wide| {
         // Both at `D`'s power of two, which may lie past what an `i32` holds,
         // and `N` no further below it than 2^-4000: there or lower, a slope
         // `g` within float64 makes of it rounds to a zero of its sign.
-        let base = if zero(b) { 0 } else { b.top() };
+        let base = if b.is_zero() { 0 } else { b.top() };
         let lift = (base - 4000 - a.top()).max(0);
         let numerator: Vec<_> = (a.parts(1.0, lift - base))
             .map(|(part, place)| ([part, -g, 1.0, 1.0], place))
@@ -605,7 +605,7 @@ fn slope_ends_of(share: &Span, whole: &Span, (g, n): (f64, f64), rounding: &Roun
         let divisor: Vec<_> = (b.parts(1.0, -base))
             .map(|(part, place)| ([part, n, 1.0, 1.0], place))
             .collect();
-        quotient(&numerator, &divisor, g, rounding.quotient)
+        quotient(&numerator, &divisor, g, nearest.quotient)
     };
     [end(&share.0[0], &whole.0[1]), end(&share.0[1], &whole.0[0])]
 }
@@ -614,12 +614,12 @@ fn slope_ends_of(share: &Span, whole: &Span, (g, n): (f64, f64), rounding: &Roun
 /// where `N` may be as small as zero but is not -- a path through a factor
 /// past [`TINY`] -- the further end a zero, of the slope's sign; `+0` times
 /// `g` where `N` is an exact zero.
-fn slope_ends(share: &Span, whole: &Span, scale: (f64, f64), rounding: &Rounding) -> Option<f64> {
+fn slope_ends(share: &Span, whole: &Span, scale: (f64, f64), nearest: &Nearest) -> Option<f64> {
     if share.is_nothing() {
         return Some(0.0 * scale.0);
     }
-    let [near, far] = slope_ends_of(share, whole, scale, rounding);
-    match zero(&share.0[0]) {
+    let [near, far] = slope_ends_of(share, whole, scale, nearest);
+    match share.0[0].is_zero() {
         true => (far == 0.0).then_some(far),
         false => (near.to_bits() == far.to_bits()).then_some(near),
     }
@@ -627,8 +627,8 @@ fn slope_ends(share: &Span, whole: &Span, scale: (f64, f64), rounding: &Rounding
 
 /// Of a slope's ends, two values beside each other, the even one: what the
 /// halfway point between them rounds to, or the infinity where one is.
-fn even(share: &Span, whole: &Span, scale: (f64, f64), rounding: &Rounding) -> f64 {
-    let [near, far] = slope_ends_of(share, whole, scale, rounding);
+fn even(share: &Span, whole: &Span, scale: (f64, f64), nearest: &Nearest) -> f64 {
+    let [near, far] = slope_ends_of(share, whole, scale, nearest);
     if !(near.is_finite() && far.is_finite()) {
         return if near.is_finite() { far } else { near };
     }
@@ -637,7 +637,7 @@ fn even(share: &Span, whole: &Span, scale: (f64, f64), rounding: &Rounding) -> f
         &ends,
         &[([2.0, 1.0, 1.0, 1.0], 0)],
         scale.0,
-        rounding.quotient,
+        nearest.quotient,
     )
 }
 
@@ -647,7 +647,7 @@ fn even(share: &Span, whole: &Span, scale: (f64, f64), rounding: &Rounding) -> f
 /// level, which no input has needed, the lower.
 #[cold]
 #[inline(never)]
-fn exact_total(batch: &Batch<'_>, which: &[usize], parts: &[Part], rounding: &Rounding) -> f64 {
+fn exact_total(batch: &Batch<'_>, which: &[usize], parts: &[Part], nearest: &Nearest) -> f64 {
     let divisor = Total::of_scaled(&[([batch.whole, 1.0, 1.0, 1.0], 0)]);
     let samples: Vec<_> = which.iter().map(|&b| (b, batch.sample(b))).collect();
     for (level, &l) in LIMBS.iter().enumerate() {
@@ -660,7 +660,7 @@ fn exact_total(batch: &Batch<'_>, which: &[usize], parts: &[Part], rounding: &Ro
             }
         }
         let last = level + 1 == LIMBS.len();
-        if let Some(value) = bracketed(ends.rounded(&divisor, rounding.quotient), 1.0, last) {
+        if let Some(value) = bracketed(ends.rounded(&divisor, nearest.quotient), 1.0, last) {
             return value;
         }
     }
@@ -709,7 +709,7 @@ fn push_exact(ends: &mut Bracket, values: &[f64], sign: f64, per: u64, l: usize)
     }
     let terms: Vec<_> = values.iter().map(|&v| ([v, 1.0, 1.0, 1.0], 0)).collect();
     let (negative, limbs, least) = Total::of_scaled(&terms).difference();
-    let w = Wide::cut(limbs, i64::from(least), l + 1);
+    let w = Wide::cut(&limbs, i64::from(least), l + 1);
     let span = Span::out([w.over(per, l), w.over(per, l)], l);
     ends.add(
         &[(if negative { -sign } else { sign }, 0)],
@@ -867,7 +867,7 @@ impl Weight for Span {
     }
 
     fn is_nothing(&self) -> bool {
-        zero(&self.0[1])
+        self.0[1].is_zero()
     }
 
     fn add(&self, other: &Self, at: Limbs) -> Self {

@@ -17,9 +17,9 @@
 use super::Total;
 use super::entries::Entries;
 use super::form::{Form, compare, product};
-use super::wide::{LIMBS, Wide, exp_neg, log1p_wide_any, pair_of, reciprocal};
+use super::wide::{ByLimbs, LIMBS, Wide, exp_neg, log1p_wide_any, pair_of, reciprocal};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair};
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 
 /// Limbs past a level's own that its numbers are taken to, for what a few
@@ -34,24 +34,6 @@ pub(super) const BASE: usize = LIMBS[0] + MARGIN;
 /// of a total of at least one, which it is left out of.
 pub(super) const LOST: f64 = 2980.0;
 const _: () = assert!(LOST * LOG2_E.0 > 64.0 * (LIMBS[LIMBS.len() - 1] + MARGIN) as f64);
-
-/// A number taken to the limbs of several levels, once each.
-#[derive(Default)]
-struct Kept(RefCell<Vec<(usize, Wide)>>);
-
-impl Kept {
-    /// The number to `l` limbs: as it was `taken` before, or now.
-    fn at(&self, l: usize, taken: impl FnOnce() -> Wide) -> Wide {
-        let known = (self.0.borrow().iter())
-            .find(|(limbs, _)| *limbs == l)
-            .map(|(_, value)| value.clone());
-        known.unwrap_or_else(|| {
-            let value = taken();
-            self.0.borrow_mut().push((l, value.clone()));
-            value
-        })
-    }
-}
 
 /// The float64 near a number, infinite at 2^1000 and past it.
 pub(super) fn near(y: &Wide) -> f64 {
@@ -96,7 +78,7 @@ pub(super) struct Whole<'a> {
     /// The first place of the exactly largest magnitude, not zero.
     pub(super) top: usize,
     falls: OnceCell<Vec<f64>>,
-    rises: Kept,
+    rises: ByLimbs<Wide>,
     form: OnceCell<Option<Form>>,
     order: OnceCell<Option<Vec<u128>>>,
 }
@@ -108,7 +90,7 @@ impl<'a> Whole<'a> {
             p,
             top,
             falls: OnceCell::new(),
-            rises: Kept::default(),
+            rises: ByLimbs::new(),
             form: OnceCell::new(),
             order: OnceCell::new(),
         }
@@ -127,7 +109,7 @@ impl<'a> Whole<'a> {
     pub(super) fn fall(&self, k: usize, l: usize) -> Wide {
         let wide = |total: Total| {
             let (_, limbs, least) = total.difference();
-            Wide::cut(limbs, i64::from(least), l + 1)
+            Wide::cut(&limbs, i64::from(least), l + 1)
         };
         let gap = Total::of_wide(self.x.gap(self.top, k)).expect("finite parts");
         let over = reciprocal(&wide(self.x.total(k)), l + 1);
@@ -166,7 +148,7 @@ impl<'a> Whole<'a> {
             for (k, &fall) in self.scaled_falls().iter().enumerate() {
                 if fall <= LOST {
                     let y = self.fall(k, l).times(&power, l);
-                    rest = rest.plus(&exp_neg(&y, fall, l), false, l);
+                    rest = rest.plus(&exp_neg(&y, l), false, l);
                 }
             }
             log1p_wide_any(&rest, l).times(&reciprocal(&power, l), l)
@@ -246,8 +228,7 @@ mod tests {
 
     /// Whether `a` and `b` agree to a relative `2^-bits`.
     fn agree(a: &Wide, b: &Wide, bits: i64, l: usize) -> bool {
-        let (more, less) = if a.exceeds(b) { (a, b) } else { (b, a) };
-        more.plus(less, true, l).top() < more.top() - bits
+        a.apart(b, l).0.top() < a.top().max(b.top()) - bits
     }
 
     #[test]

@@ -16,13 +16,22 @@ Each is the float nearest its exact value, down to the subnormals.
 
 A gradient further below than any float is a zero of the exact slope's own
 sign. Between about 1440 and 1455 below the largest entry it was `+0`
-whatever that sign.
+whatever that sign. Entries as far apart as floats go leave the float64
+nearest their difference a rest of any size, or no float64 at all: a float32
+slice took that rest for a small correction of a share held at its floor, and
+turned the share's sign.
+
+A slope of equal largest entries alone is a ratio of whole numbers, and often on
+a halfway point between two floats: then every other entry counts, however far
+below. Those past a depth were taken to lie as deep as one another, so that the
+wrong one of them could decide.
 """
 
 from __future__ import annotations
 
 import decimal
 import math
+from collections import defaultdict
 from decimal import Decimal
 from fractions import Fraction
 
@@ -162,3 +171,146 @@ def test_a_vanished_slope_keeps_its_sign(dtype):
         x = mt.Tensor([0.0, float(far)], dtype=dtype, requires_grad=True)
         mt.logsumexp(x, 0).backward(mt.Tensor(-2.0, dtype=dtype))
         assert _bits(x.grad.tolist()) == _bits([-2.0, -0.0]), far
+
+
+# Slices whose first entry has all of the mass but what no float can hold: the
+# others' shares are below every one, and above nothing.
+_DEEPEST = [
+    ("float64", [1e308, -1e308]),
+    ("float64", [1e308, -1e308, 5e307]),
+    ("float64", [1e300, -1e290, 3.0]),
+    ("float32", [5.0, -3.4028234663852886e38]),
+    ("float32", [1e10, -3e38]),
+    ("float32", [3.4e38, -1e10]),
+    ("float32", [3.4e38, 1e25, 1.0]),
+    ("float32", [3.4e38, -3.4e38, 0.0]),
+]
+
+
+@pytest.mark.parametrize("dtype,entries", _DEEPEST)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_the_deepest_entries_keep_their_signs(dtype, entries, dim):
+    z = np.array([entries] * 2, dtype=dtype)
+    exact = [Fraction(float(v)) for v in z[0]]
+    places = range(len(entries))
+
+    def taken(fn, g):
+        """The values and the slopes of a slice, two alike side by side."""
+        flow = np.array([g] * 2, dtype=dtype)
+        x = mt.Tensor(z if dim else z.T, dtype=dtype, requires_grad=True)
+        out = fn(x, dim=dim)
+        out.backward(mt.Tensor(flow if dim else flow.T, dtype=dtype))
+        both = (out.detach().numpy(), x.grad.numpy())
+        both = [(v if dim else v.T).tolist() for v in both]
+        assert all(_bits(first) == _bits(second) for first, second in both)
+        return [_bits(first) for first, _ in both]
+
+    logs = [-0.0, *(_nearest(v - exact[0], dtype) for v in exact[1:])]
+    for g in (1.0, -2.0):
+        for j in places:
+            flow = [g if c == j else 0.0 for c in places]
+            values, slopes = taken(F.softmax, flow)
+            assert values == _bits([1.0] + [0.0] * (len(entries) - 1))
+            # A share grows with its own entry, by `p (1 - p)`, and shrinks
+            # with every other.
+            assert slopes == _bits([_zero(g if c == j else -g) for c in places])
+            values, slopes = taken(F.log_softmax, flow)
+            assert values == _bits(logs)
+            # `1 - p_c` with its own, and `-p_c` with every other.
+            own, others = [_zero(g)] + [g] * len(exact), [-g] + [_zero(-g)] * len(exact)
+            assert slopes == _bits([own[c] if c == j else others[c] for c in places])
+        x = mt.Tensor(z[0], dtype=dtype, requires_grad=True)
+        total = mt.logsumexp(x, 0)
+        total.backward(mt.Tensor(g, dtype=dtype))
+        assert total.item() == float(z[0, 0])
+        assert _bits(x.grad.tolist()) == _bits([g] + [_zero(g)] * (len(entries) - 1))
+
+
+def _slope(z, g, c):
+    """`softmax`'s gradient at entry `c`, exactly to a hundred digits of what the
+    entries below the largest add to it, however far below they lie."""
+
+    at = [x - max(z) for x in z]
+    top = [j for j, x in enumerate(at) if x == 0]
+    below = [j for j, x in enumerate(at) if x != 0]
+    # The factors at each exponent, added exactly, and `sum_j e_j`.
+    terms, mass = defaultdict(Fraction), defaultdict(Fraction)
+    for x in at:
+        mass[x] += 1
+    limit, n = Fraction(0), len(top)
+    if c in top:
+        # `(own + sum_j (g_c - g_j) e_j) / S^2` less `own / n^2`, over the others.
+        own = sum((g[c] - g[j] for j in top), Fraction(0))
+        limit = own / n**2
+        for j in below:
+            terms[at[j]] += g[c] - g[j] - 2 * own / n
+            for k in below:
+                terms[at[j] + at[k]] -= own / n**2
+    else:
+        for x, w in zip(at, g):
+            terms[at[c] + x] += g[c] - w
+    first = max((x for x, w in terms.items() if w), default=0)
+    if first < -(10**9):
+        # Past the least decimal, where the first of them alone tells the side.
+        return limit + Fraction(1 if terms[first] > 0 else -1, 2**5000)
+    with decimal.localcontext(prec=110, Emax=10**9, Emin=-(10**9)):
+
+        def total(parts):
+            number = {x: Decimal(x.numerator) / x.denominator for x in parts}
+            return sum(
+                (Decimal(w.numerator) / w.denominator * number[x].exp())
+                for x, w in parts.items()
+                if w
+            ) + Decimal(0)
+
+        return limit + Fraction(total(terms) / total(mass) ** 2)
+
+
+def _assert_slopes(z, g, dtype):
+    x = mt.Tensor(z, dtype=dtype, requires_grad=True)
+    F.softmax(x, dim=0).backward(mt.Tensor(g, dtype=dtype))
+    exact = [[Fraction(float(np.dtype(dtype).type(v))) for v in row] for row in (z, g)]
+    want = [_nearest(_slope(*exact, c), dtype) for c in range(len(z))]
+    assert _bits(x.grad.tolist()) == _bits(want), (z, g)
+
+
+_ULP = {"float32": 2.0**-23, "float64": 2.0**-52}
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_halfway_slope_leans_as_the_entries_below_have_it(dtype):
+    ulp = _ULP[dtype]
+    # A quarter of `1 + 1.5 ulp` for the first two, but for the rest: each case
+    # has the others' gradients, by their depths.
+    for far in (80.0, 700.0, 2999.0, 3699.0, 5999.0, 1e5, 1e30):
+        for last in (0.0, 3.0, -3.0, 1.0 + ulp, -ulp / 2):
+            _assert_slopes([0.0, 0.0, -far], [1.0 + ulp, -ulp / 2, last], dtype)
+        # The third's and the fourth's take each other away from the first's
+        # slope, `e^-2y` being `(e^-y)^2`, which leaves `e^-3y`, or a fifth's.
+        g = [1.0 + 2 * ulp, ulp / 2, ulp / 2, -(1.0 - ulp / 2) / 4]
+        z = [0.0, 0.0, -far, -2 * far]
+        _assert_slopes(z, g, dtype)
+        for last in (0.0, 4.0, -4.0, ulp / 2):
+            _assert_slopes([*z, -2.5 * far], [*g, last], dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_slopes_that_hang_on_the_deepest_entries(dtype):
+    ulp = _ULP[dtype]
+    rows = [
+        ([-8999, -11999, 1, -3699, 1, -2999], [2, -5, 1 + ulp, 1, -ulp / 2, -ulp / 2]),
+        ([-5999, 1, 1, -2999], [1 + ulp, 1, -ulp / 2, -1]),
+        ([-6000, -3700, 0, 0], [3, -1.5 * ulp, ulp / 2, 2]),
+        ([-3700, -4400, 0, 0, -3000, -9000], [3, -1, 1, -ulp / 2, 1 + ulp, -ulp / 2]),
+        ([-9000, -12000, 0, -2000, -6000.5, -3000], [1, 0.5, ulp, ulp, 1, -1.5 * ulp]),
+        ([-5999, -11999, 1, 1, -4399], [ulp / 2, -5, 1 + ulp, -1, 0.5]),
+        ([0, -12000, -3700, -4400, -12000], [1, 3, ulp / 2, ulp / 2, 1]),
+    ]
+    for z, g in rows:
+        _assert_slopes([float(x) for x in z], [float(w) for w in g], dtype)
+    rng = np.random.default_rng(1231)
+    depths = [0.0, 0.0, 700.0, 2000.0, 2999.0, 3700.0, 4400.0, 5999.0, 6000.5, 12000.0]
+    flows = [1.0, 1.0 + ulp, -ulp / 2, ulp / 2, -1.0, 0.5, 2.0, 3.0, -5.0, -1.5 * ulp]
+    for _ in range(150):
+        z = -rng.choice(depths, int(rng.integers(3, 8)))
+        _assert_slopes(z.tolist(), rng.choice(flows, len(z)).tolist(), dtype)

@@ -7,7 +7,7 @@
 //! The mean: the exact sum over how many were added, divided once.
 
 use super::{
-    core_impl::{reduced_axes, takes_numbers},
+    core_impl::reduced_axes,
     fold_impl::{ColumnFold, join},
     runs_impl::{LIGHT_TASK, Runs},
     sum_impl::{WholeSum, exact_reduction},
@@ -18,6 +18,7 @@ use crate::{
     error::Result,
     ops::{
         arithmetic::exact_sum::{Output, Reduction, int32_means, int64_sum, whole_mean},
+        floats::takes_numbers,
         map::unary_map,
     },
     tensor::{DataType, Tensor},

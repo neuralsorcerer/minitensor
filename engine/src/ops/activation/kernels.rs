@@ -4,8 +4,12 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+//! The values of the elementwise functions: a kernel for each function and
+//! dtype, from a tensor to the data of the result. The operations, which choose
+//! among them and record the gradients, are in `elementwise`, `rectifiers` and
+//! `units`, and those of the special functions in [`crate::ops::special`].
+
 use super::*;
-use crate::autograd::{MaskedLogSoftmaxBackward, MaskedSoftmaxBackward};
 use crate::ops::arithmetic::exact_sum::{
     Activation, Carried, Output, Product, SELU_ALPHA, SELU_SCALE, activation_values,
     ratio_of_products_once, ratio_settled,
@@ -13,314 +17,11 @@ use crate::ops::arithmetic::exact_sum::{
 use crate::ops::arithmetic::extended::Pair;
 use crate::ops::arithmetic::rounded_once::two_sum;
 use crate::ops::simd::F32Kernel;
-use crate::ops::util::check_dim;
 use crate::{
-    autograd::with_grad_fn,
     error::{MinitensorError, Result},
-    tensor::{DataType, Tensor, TensorData},
+    tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::mem::MaybeUninit;
-use std::sync::Arc;
-
-/// Masked softmax activation function with gradient support.
-/// Masked positions are filled with zeros in the output.
-pub fn masked_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Result<Tensor> {
-    if mask.dtype() != DataType::Bool {
-        return Err(MinitensorError::invalid_operation(
-            "masked_softmax mask must have bool dtype",
-        ));
-    }
-
-    // The values widen if they are integers, as they do for `softmax`; the
-    // mask stays boolean. See `ops::util::widen_integer_input`.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, masked_softmax(&widened, mask, dim));
-    }
-
-    if tensor.device() != mask.device() {
-        return Err(MinitensorError::device_mismatch(
-            format!("{:?}", tensor.device()),
-            format!("{:?}", mask.device()),
-        ));
-    }
-
-    let broadcast_shape = mask.shape().broadcast_with(tensor.shape())?;
-    if &broadcast_shape != tensor.shape() {
-        return Err(MinitensorError::shape_mismatch(
-            mask.shape().dims().to_vec(),
-            tensor.shape().dims().to_vec(),
-        ));
-    }
-
-    if tensor.ndim() == 0 {
-        let mut output_data =
-            TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
-        let mask_value = mask
-            .data()
-            .as_bool_slice()
-            .ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get bool slice from mask tensor")
-            })?
-            .first()
-            .copied()
-            .unwrap_or(false);
-        match tensor.dtype() {
-            DataType::Float32 => {
-                let value = tensor
-                    .data()
-                    .as_f32_slice()
-                    .and_then(|values| values.first().copied())
-                    .ok_or_else(|| {
-                        MinitensorError::internal_error("A 0-d tensor without its value")
-                    })?;
-                let output_slice = output_data.as_f32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f32 slice from output data",
-                    )
-                })?;
-                output_slice[0] = if mask_value {
-                    0.0
-                } else {
-                    lone_share(value, false)
-                };
-            }
-            DataType::Float64 => {
-                let value = tensor
-                    .data()
-                    .as_f64_slice()
-                    .and_then(|values| values.first().copied())
-                    .ok_or_else(|| {
-                        MinitensorError::internal_error("A 0-d tensor without its value")
-                    })?;
-                let output_slice = output_data.as_f64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f64 slice from output data",
-                    )
-                })?;
-                output_slice[0] = if mask_value {
-                    0.0
-                } else {
-                    lone_share(value, false)
-                };
-            }
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "masked_softmax only supported for floating point tensors",
-                ));
-            }
-        }
-
-        let output = Tensor::new(
-            Arc::new(output_data),
-            tensor.shape().clone(),
-            tensor.dtype(),
-            tensor.device(),
-            tensor.requires_grad(),
-        );
-
-        if output.requires_grad() {
-            let grad_fn = Arc::new(MaskedSoftmaxBackward {
-                input_id: tensor.id(),
-                input: tensor.detach(),
-                mask: mask.detach(),
-                dim: 0,
-            });
-
-            return with_grad_fn(output, grad_fn);
-        }
-
-        return Ok(output);
-    }
-
-    let dim = dim.unwrap_or(tensor.ndim() - 1);
-
-    check_dim(dim, tensor.ndim())?;
-
-    let mut output_data =
-        TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
-
-    match tensor.dtype() {
-        DataType::Float32 | DataType::Float64 => {
-            softmax_into(tensor, Some(mask), &mut output_data, dim, false)?
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "masked_softmax only supported for floating point tensors",
-            ));
-        }
-    }
-
-    let output = Tensor::new(
-        Arc::new(output_data),
-        tensor.shape().clone(),
-        tensor.dtype(),
-        tensor.device(),
-        tensor.requires_grad(),
-    );
-
-    if output.requires_grad() {
-        let grad_fn = Arc::new(MaskedSoftmaxBackward {
-            input_id: tensor.id(),
-            input: tensor.detach(),
-            mask: mask.detach(),
-            dim,
-        });
-
-        with_grad_fn(output, grad_fn)
-    } else {
-        Ok(output)
-    }
-}
-
-/// Masked log-softmax activation function with gradient support.
-/// Masked positions are filled with -inf in the output.
-pub fn masked_log_softmax(tensor: &Tensor, mask: &Tensor, dim: Option<usize>) -> Result<Tensor> {
-    if mask.dtype() != DataType::Bool {
-        return Err(MinitensorError::invalid_operation(
-            "masked_log_softmax mask must have bool dtype",
-        ));
-    }
-
-    // The values widen if they are integers, as they do for `softmax`; the
-    // mask stays boolean. See `ops::util::widen_integer_input`.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, masked_log_softmax(&widened, mask, dim));
-    }
-
-    if tensor.device() != mask.device() {
-        return Err(MinitensorError::device_mismatch(
-            format!("{:?}", tensor.device()),
-            format!("{:?}", mask.device()),
-        ));
-    }
-
-    let broadcast_shape = mask.shape().broadcast_with(tensor.shape())?;
-    if &broadcast_shape != tensor.shape() {
-        return Err(MinitensorError::shape_mismatch(
-            mask.shape().dims().to_vec(),
-            tensor.shape().dims().to_vec(),
-        ));
-    }
-
-    if tensor.ndim() == 0 {
-        let mut output_data =
-            TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
-        let mask_value = mask
-            .data()
-            .as_bool_slice()
-            .ok_or_else(|| {
-                MinitensorError::internal_error("Failed to get bool slice from mask tensor")
-            })?
-            .first()
-            .copied()
-            .unwrap_or(false);
-        match tensor.dtype() {
-            DataType::Float32 => {
-                let value = tensor
-                    .data()
-                    .as_f32_slice()
-                    .and_then(|values| values.first().copied())
-                    .ok_or_else(|| {
-                        MinitensorError::internal_error("A 0-d tensor without its value")
-                    })?;
-                let output_slice = output_data.as_f32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f32 slice from output data",
-                    )
-                })?;
-                output_slice[0] = if mask_value {
-                    f32::NEG_INFINITY
-                } else {
-                    lone_share(value, true)
-                };
-            }
-            DataType::Float64 => {
-                let value = tensor
-                    .data()
-                    .as_f64_slice()
-                    .and_then(|values| values.first().copied())
-                    .ok_or_else(|| {
-                        MinitensorError::internal_error("A 0-d tensor without its value")
-                    })?;
-                let output_slice = output_data.as_f64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f64 slice from output data",
-                    )
-                })?;
-                output_slice[0] = if mask_value {
-                    f64::NEG_INFINITY
-                } else {
-                    lone_share(value, true)
-                };
-            }
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "masked_log_softmax only supported for floating point tensors",
-                ));
-            }
-        }
-
-        let output = Tensor::new(
-            Arc::new(output_data),
-            tensor.shape().clone(),
-            tensor.dtype(),
-            tensor.device(),
-            tensor.requires_grad(),
-        );
-
-        if output.requires_grad() {
-            let grad_fn = Arc::new(MaskedLogSoftmaxBackward {
-                input_id: tensor.id(),
-                input: tensor.detach(),
-                mask: mask.detach(),
-                dim: 0,
-            });
-
-            return with_grad_fn(output, grad_fn);
-        }
-
-        return Ok(output);
-    }
-
-    let dim = dim.unwrap_or(tensor.ndim() - 1);
-
-    check_dim(dim, tensor.ndim())?;
-
-    let mut output_data =
-        TensorData::uninitialized_on_device(tensor.numel(), tensor.dtype(), tensor.device());
-
-    match tensor.dtype() {
-        DataType::Float32 | DataType::Float64 => {
-            softmax_into(tensor, Some(mask), &mut output_data, dim, true)?
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "masked_log_softmax only supported for floating point tensors",
-            ));
-        }
-    }
-
-    let output = Tensor::new(
-        Arc::new(output_data),
-        tensor.shape().clone(),
-        tensor.dtype(),
-        tensor.device(),
-        tensor.requires_grad(),
-    );
-
-    if output.requires_grad() {
-        let grad_fn = Arc::new(MaskedLogSoftmaxBackward {
-            input_id: tensor.id(),
-            input: tensor.detach(),
-            mask: mask.detach(),
-            dim,
-        });
-
-        with_grad_fn(output, grad_fn)
-    } else {
-        Ok(output)
-    }
-}
 
 // Helper functions for type-specific operations
 
@@ -709,6 +410,307 @@ vector_f32!(
 /// `atanh(x)` of a float64 tensor, each value the float nearest the exact one.
 pub(crate) fn atanh_f64(tensor: &Tensor) -> Result<TensorData> {
     activation_f64(tensor, Activation::Atanh)
+}
+
+pub(crate) fn logaddexp_f32(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    output_shape: &Shape,
+) -> Result<TensorData> {
+    let lhs_data = lhs.data().as_f32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f32 slice from lhs tensor")
+    })?;
+    let rhs_data = rhs.data().as_f32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f32 slice from rhs tensor")
+    })?;
+
+    // The vectorized kernel, broadcast or not, which took a million pairs from
+    // 5.1ms of scalar `exp` and `ln_1p` to 1.15ms and rounds once from float64.
+    let kernel = crate::ops::simd::F32Kernel::select();
+    // SAFETY: the block closure is one `F32Kernel` method call, which writes
+    // every element of the block it is handed.
+    let out = unsafe {
+        crate::ops::kernels::broadcast_binary_blocks(
+            lhs_data,
+            rhs_data,
+            lhs.shape(),
+            rhs.shape(),
+            output_shape,
+            crate::ops::map::VECTOR_F32_PAR_THRESHOLD,
+            move |a, b, out| kernel.logaddexp(a, b, out),
+        )
+    };
+    Ok(TensorData::from_vec::<f32>(
+        out,
+        DataType::Float32,
+        lhs.device(),
+    ))
+}
+
+pub(crate) fn logaddexp_f64(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    output_shape: &Shape,
+) -> Result<TensorData> {
+    let lhs_data = lhs.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from lhs tensor")
+    })?;
+    let rhs_data = rhs.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from rhs tensor")
+    })?;
+
+    let out = crate::ops::kernels::broadcast_binary_map(
+        lhs_data,
+        rhs_data,
+        lhs.shape(),
+        rhs.shape(),
+        output_shape,
+        |a, b| crate::ops::arithmetic::exact_sum::logaddexp_of::<f64>(a, b, true),
+    )?;
+    Ok(TensorData::from_vec::<f64>(
+        out,
+        DataType::Float64,
+        lhs.device(),
+    ))
+}
+
+pub(crate) fn tanh_f32(tensor: &Tensor) -> Result<TensorData> {
+    // Vectorized, each value the float32 nearest the exact one -- see
+    // `ops::simd::transcendental`.
+    // SAFETY: one `F32Kernel` method call; see `map_f32_kernel`.
+    unsafe { map_f32_kernel(tensor, |kernel, src, dst| kernel.tanh(src, dst)) }
+}
+
+pub(crate) fn tanh_f64(tensor: &Tensor) -> Result<TensorData> {
+    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+
+    // Each value the float64 nearest the exact one, which neither the
+    // platform's `tanh` nor the provider's is; see `activation_values`.
+    let out = activation_values(input_data, Activation::Tanh);
+    Ok(TensorData::from_vec::<f64>(
+        out,
+        DataType::Float64,
+        tensor.device(),
+    ))
+}
+
+pub(crate) fn sigmoid_f32(tensor: &Tensor) -> Result<TensorData> {
+    // Vectorized -- see `ops::simd::transcendental`. `e/(e+1)` rather than the
+    // branchy stable form, which needed a sign test per element.
+    // SAFETY: one `F32Kernel` method call; see `map_f32_kernel`.
+    unsafe { map_f32_kernel(tensor, |kernel, src, dst| kernel.sigmoid(src, dst)) }
+}
+
+pub(crate) fn sigmoid_f64(tensor: &Tensor) -> Result<TensorData> {
+    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+
+    // Each value the float64 nearest the exact one; see `activation_values`.
+    let out = activation_values(input_data, Activation::Sigmoid);
+    Ok(TensorData::from_vec::<f64>(
+        out,
+        DataType::Float64,
+        tensor.device(),
+    ))
+}
+
+pub(crate) fn relu_f32(
+    tensor: &Tensor,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f32 slice from input tensor")
+    })?;
+
+    // NaN propagates through ReLU; the backward mask marks strictly positive
+    // inputs only. The mask is materialized only when the caller will attach
+    // a gradient function (`store_mask`).
+    let out = unary_map(
+        input_data,
+        |v: f32| if v.is_nan() || v > 0.0 { v } else { 0.0 },
+    );
+    let mask = store_mask.then(|| unary_map(input_data, |v: f32| v > 0.0));
+    Ok((
+        TensorData::from_vec::<f32>(out, DataType::Float32, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn relu_f64(
+    tensor: &Tensor,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+
+    // NaN propagates through ReLU; the backward mask marks strictly positive
+    // inputs only. The mask is materialized only when the caller will attach
+    // a gradient function (`store_mask`).
+    let out = unary_map(
+        input_data,
+        |v: f64| if v.is_nan() || v > 0.0 { v } else { 0.0 },
+    );
+    let mask = store_mask.then(|| unary_map(input_data, |v: f64| v > 0.0));
+    Ok((
+        TensorData::from_vec::<f64>(out, DataType::Float64, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn relu_i32(
+    tensor: &Tensor,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_i32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get i32 slice from input tensor")
+    })?;
+
+    let out = unary_map(input_data, |v: i32| if v > 0 { v } else { 0 });
+    let mask = store_mask.then(|| unary_map(input_data, |v: i32| v > 0));
+    Ok((
+        TensorData::from_vec::<i32>(out, DataType::Int32, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn relu_i64(
+    tensor: &Tensor,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_i64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get i64 slice from input tensor")
+    })?;
+
+    let out = unary_map(input_data, |v: i64| if v > 0 { v } else { 0 });
+    let mask = store_mask.then(|| unary_map(input_data, |v: i64| v > 0));
+    Ok((
+        TensorData::from_vec::<i64>(out, DataType::Int64, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn hardshrink_f32(
+    tensor: &Tensor,
+    lambd: f64,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f32 slice from input tensor")
+    })?;
+
+    // Phrase the dead-zone test as `-lambd <= v <= lambd` rather than its
+    // finite-value complement `v > lambd || v < -lambd`. The two agree for
+    // every finite input, but for NaN the complement is false on both sides
+    // and would zero the NaN; testing the dead zone leaves NaN in the `else`
+    // branch so it passes through, matching the rest of minitensor's
+    // elementwise ops. Each float32 is compared with the float64 `lambd`
+    // given: against its float32, a value that `lambd` had rounded onto
+    // from below was zeroed where it lies outside the band.
+    let inside = move |v: f32| {
+        let wide = f64::from(v);
+        wide >= -lambd && wide <= lambd
+    };
+    let out = unary_map(input_data, move |v: f32| if inside(v) { 0.0 } else { v });
+    let mask = store_mask.then(|| unary_map(input_data, move |v: f32| !inside(v)));
+    Ok((
+        TensorData::from_vec::<f32>(out, DataType::Float32, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn hardshrink_f64(
+    tensor: &Tensor,
+    lambd: f64,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+
+    // See `hardshrink_f32`: test the dead zone directly so a NaN input passes
+    // through instead of being zeroed by the finite-value complement.
+    let out = unary_map(
+        input_data,
+        |v: f64| {
+            if v >= -lambd && v <= lambd { 0.0 } else { v }
+        },
+    );
+    let mask = store_mask.then(|| unary_map(input_data, |v: f64| !(v >= -lambd && v <= lambd)));
+    Ok((
+        TensorData::from_vec::<f64>(out, DataType::Float64, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn leaky_relu_f32(
+    tensor: &Tensor,
+    negative_slope: f64,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f32_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f32 slice from input tensor")
+    })?;
+
+    // Safe chunked maps replace the previous raw-pointer parallel loop; the
+    // backward mask marks strictly positive inputs and is only materialized
+    // when a gradient function will consume it.
+    //
+    // `> 0`, not `>= 0`: at exactly zero the derivative is the negative
+    // slope, as in `relu_f32` right above, which has always
+    // used the strict comparison. The forward is unaffected -- both branches
+    // give zero at zero -- so only the gradient at the kink moves.
+    let out = unary_map(
+        input_data,
+        // The slope as given, a float64, its product with `v` rounded to
+        // float32 once: taken in float32, the slope was rounded first, and
+        // `0.01` against its float32 moved a quarter of the products.
+        move |v: f32| {
+            if v > 0.0 {
+                v
+            } else {
+                crate::ops::util::product_f32(v, negative_slope)
+            }
+        },
+    );
+    let mask = store_mask.then(|| unary_map(input_data, |v: f32| v > 0.0));
+    Ok((
+        TensorData::from_vec::<f32>(out, DataType::Float32, tensor.device()),
+        mask,
+    ))
+}
+
+pub(crate) fn leaky_relu_f64(
+    tensor: &Tensor,
+    negative_slope: f64,
+    store_mask: bool,
+) -> Result<(TensorData, Option<Vec<bool>>)> {
+    let input_data = tensor.data().as_f64_slice().ok_or_else(|| {
+        MinitensorError::internal_error("Failed to get f64 slice from input tensor")
+    })?;
+
+    // Safe chunked maps replace the previous raw-pointer parallel loop; the
+    // backward mask marks strictly positive inputs and is only materialized
+    // when a gradient function will consume it.
+    //
+    // `> 0`, not `>= 0`: at exactly zero the derivative is the negative
+    // slope, as in `relu_f64` right above, which has always
+    // used the strict comparison. The forward is unaffected -- both branches
+    // give zero at zero -- so only the gradient at the kink moves.
+    let out = unary_map(
+        input_data,
+        move |v: f64| {
+            if v > 0.0 { v } else { negative_slope * v }
+        },
+    );
+    let mask = store_mask.then(|| unary_map(input_data, |v: f64| v > 0.0));
+    Ok((
+        TensorData::from_vec::<f64>(out, DataType::Float64, tensor.device()),
+        mask,
+    ))
 }
 
 /// Vectorized. `log1p(exp(beta*x))/beta`, each value the float32 nearest the

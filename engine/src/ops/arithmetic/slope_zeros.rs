@@ -19,7 +19,7 @@
 //! within an ulp and a half of the exact slope. The coefficients are the
 //! slopes' derivatives at their zeros, formed at ninety digits and rounded.
 
-use crate::ops::arithmetic::extended::Pair;
+use super::extended::Pair;
 
 /// How far either side of a zero the float32 kernels take the series, and
 /// with how many of its terms: past 2^-6 the terms of a float64 slope make an

@@ -16,7 +16,8 @@ numbers, row by row: 5 ms a row for a thousand classes against class
 indices, and 45 against a score per class. Each is the float nearest its
 exact value, down to the subnormals, as are those of rows masked to `-1e9`,
 and a slope whose `g w` lies on a halfway point rounds to the side its share
-moves it.
+moves it. Where the logits lie as far apart as floats go, the target's slope
+was a zero of the wrong sign.
 """
 
 from __future__ import annotations
@@ -246,3 +247,62 @@ def test_targets_gradient_beside_halfway_points(dtype, reduction):
             got = got.numpy().astype(np.float64)
             np.testing.assert_array_equal(got, expected)
             np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+
+
+# Rows whose first logit has all of the mass but what no float can hold: the
+# others' shares are below every one, and above nothing. Their differences from
+# the first leave the float64 nearest each a rest of any size, or lie past
+# float64 altogether.
+_DEEPEST = [
+    ("float64", [1e308, -1e308]),
+    ("float64", [1e308, -1e308, 5e307]),
+    ("float64", [1e300, -1e290, 3.0]),
+    ("float32", [5.0, -3.4028234663852886e38]),
+    ("float32", [1e10, -3e38]),
+    ("float32", [3.4e38, -1e10]),
+    ("float32", [3.4e38, 1e25, 1.0]),
+    ("float32", [3.4e38, -3.4e38, 0.0]),
+]
+
+
+def _signed(values):
+    return [(v, math.copysign(1.0, v)) for v in values]
+
+
+@pytest.mark.parametrize("dtype,row", _DEEPEST)
+@pytest.mark.parametrize("g", [1.0, -1.5])
+@pytest.mark.parametrize("smoothing", [0.0, 0.25])
+def test_the_deepest_classes_keep_their_signs(dtype, row, g, smoothing):
+    # `p_c - τ_c` times `g`, the first class's share just below one.
+    tiny = Decimal("1e-9999") * Decimal(g)
+    for t in range(len(row)):
+        x = mt.Tensor([row], dtype=dtype, requires_grad=True)
+        target = mt.Tensor([t], dtype="int64")
+        (F.cross_entropy(x, target, label_smoothing=smoothing) * g).backward()
+        want = []
+        for c in range(len(row)):
+            aim = Fraction(smoothing) / len(row) + (1 - Fraction(smoothing)) * (c == t)
+            whole, small = (1 - aim, -tiny) if c == 0 else (-aim, tiny)
+            want.append(_nudged(Fraction(g) * whole, small, dtype))
+        assert _signed(x.grad.tolist()[0]) == _signed(want), t
+
+
+@pytest.mark.parametrize("dtype,row", _DEEPEST)
+@pytest.mark.parametrize("g", [1.0, -1.5])
+def test_the_deepest_classes_against_scores_keep_their_signs(dtype, row, g):
+    # `T p_c - t_c` and `-log p_c`, times `g`.
+    tiny = Decimal("1e-9999") * Decimal(g)
+    exact = [Fraction(v) for v in mt.Tensor(row, dtype=dtype).tolist()]
+    for t in (*np.eye(len(row)).tolist(), [0.5, 0.375, 0.125][: len(row)]):
+        x = mt.Tensor([row], dtype=dtype, requires_grad=True)
+        target = mt.Tensor([t], dtype=dtype, requires_grad=True)
+        (F.cross_entropy(x, target) * g).backward()
+        logits, scores = [], []
+        for c, mine in enumerate(Fraction(v) for v in t):
+            whole, small = (
+                (sum(map(Fraction, t)) - mine, -tiny) if c == 0 else (-mine, tiny)
+            )
+            logits.append(_nudged(Fraction(g) * whole, small, dtype))
+            scores.append(_nudged(Fraction(g) * (exact[0] - exact[c]), tiny, dtype))
+        assert _signed(x.grad.tolist()[0]) == _signed(logits), t
+        assert _signed(target.grad.tolist()[0]) == _signed(scores), t

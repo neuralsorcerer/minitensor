@@ -10,8 +10,8 @@
 //! one dtype to the other only where it rounds. Handed those steps it is
 //! built once, and gives each value as a float64, which holds it exactly.
 
-use super::carried::finish;
-use super::{Carried, Exact, Output, Total, over_floor, two_sum};
+use super::carried::{carried_by, finish};
+use super::{Carried, Exact, Output, Total, halfway_f32, power_of_two, quotient_at, two_sum};
 use crate::ops::arithmetic::extended::Pair;
 
 /// How a kernel rounds to the dtype asked for: each value the one nearest,
@@ -24,16 +24,27 @@ pub(crate) struct Nearest {
     /// The value nearest every number within `bound 2^power` of a pair times
     /// `2^power`, where that is one value: [`finish`].
     pub(super) finish: fn(Pair, f64, i32) -> Option<f64>,
+    /// For float32, the value nearest every number within a bound of one float64,
+    /// where that is one value: what plain arithmetic in float64 settles. None
+    /// for float64, of which it says nothing.
+    pub(super) plain: Option<fn(f64, f64) -> Option<f64>>,
+    /// The value nearest a pair, within a bound of what it stands for, times a
+    /// factor and over a count: [`carried_by`].
+    pub(super) carried: CarriedBy,
+    /// The value nearest the quotient of two carried totals, the numerator kept
+    /// at `2^power` times itself: [`quotient_at`].
+    pub(super) settled: fn(Carried, Carried, i32) -> Option<f64>,
     /// The value nearest an exact total over a whole number.
     pub(super) exact: fn(Total, u64) -> f64,
     /// The value nearest a float64.
     pub(super) narrow: fn(f64) -> f64,
+    /// The value nearest a number, by the float64 nearest that: none where
+    /// this lies halfway between two values, and the number on either side.
+    pub(super) renarrow: fn(f64) -> Option<f64>,
     /// The value nearest a quotient of two exact totals.
     pub(super) quotient: Quotient,
     /// The value nearest the root of one, neither total negative.
     pub(super) root: Root,
-    /// The value nearest a float over another: [`over_floor`].
-    pub(super) over: fn(f64, f64) -> f64,
 }
 
 impl Nearest {
@@ -41,15 +52,55 @@ impl Nearest {
         Self {
             settle: |value, rest, bound| T::settle(value, rest, bound).map(T::widen),
             finish: |w, bound, power| finish::<T>(w, bound, power).map(T::widen),
+            plain: T::PLAIN.then_some(|value, bound| T::settle(value, 0.0, bound).map(T::widen)),
+            carried: |slope, bound, factor, count, inverse| {
+                carried_by::<T, false>(slope, bound, factor, count, inverse).map(T::widen)
+            },
+            settled: |numerator, divisor, power| {
+                quotient_at::<T>(numerator, divisor, power).map(T::widen)
+            },
             exact: |total, count| match count {
                 1 => total.rounded::<T>().widen(),
                 _ => total.divided::<T>(count).widen(),
             },
             narrow: |value| T::narrow(value).widen(),
+            renarrow: |value| {
+                let told = !(T::PLAIN && halfway_f32(value));
+                told.then(|| T::narrow(value).widen())
+            },
             quotient: rounding::<T>(),
             root: root_rounding::<T>(),
-            over: |value, floor| over_floor::<T>(value, floor).widen(),
         }
+    }
+
+    /// The value nearest `v c / n`, each of them exact, `v` and `n` as the sum
+    /// of two floats: where these are one and the product and the quotient lie
+    /// well inside the range, the float64 quotient of the product beside what
+    /// is left of it -- the product's error and the quotient's remainder, each
+    /// exact, over `n` -- settled by the bound on that; and where that cannot
+    /// say, by long division of the exact product. A zero, an infinity, a NaN
+    /// or a factor of zero takes what `v (c / n)` takes, which holds no
+    /// rounding.
+    #[inline(never)]
+    pub(super) fn scaled_quotient(&self, v: Pair, c: f64, n: Pair) -> f64 {
+        let (high, q) = (v.0 * c, v.0 * c / n.0);
+        let range = 2f64.powi(-968)..=2f64.powi(1000);
+        let single = v.1 == 0.0 && n.1 == 0.0;
+        if single && range.contains(&high.abs()) && range.contains(&q.abs()) {
+            let rest = (v.0.mul_add(c, -high) + (-q).mul_add(n.0, high)) / n.0;
+            let (value, low) = two_sum(q, rest);
+            let bound = rest.abs() * 2f64.powi(-51) + power_of_two(-1070);
+            if let Some(value) = (self.settle)(value, low, bound) {
+                return value;
+            }
+        }
+        let finite = v.0.is_finite() && c.is_finite() && n.0.is_finite();
+        if v.0 == 0.0 || !(finite && c > 0.0 && n.0 > 0.0) {
+            return v.0 * (c / n.0);
+        }
+        let times = |a: Pair, c: f64| Total::of_products([(a.0, c), (a.1, c)]);
+        let exact = |a, c| times(a, c).expect("finite factors");
+        (self.quotient)(exact(v, c), exact(n, 1.0))
     }
 
     /// The value nearest a carried total over a whole number `count`, when its
@@ -71,6 +122,9 @@ impl Nearest {
         midpoint((low, high), self.quotient).map_or(low, |(_, even)| even)
     }
 }
+
+/// [`carried_by`] for one dtype, the value widened.
+type CarriedBy = fn(Pair, f64, (f64, f64), (f64, f64), f64) -> Option<f64>;
 
 /// A total in whole numbers rounded to an output dtype, widened.
 pub(super) type Quotient = fn(Total, Total) -> f64;
@@ -148,7 +202,17 @@ mod tests {
                 (nearest.quotient)(on([3.0, 3.0 * half]), on([3.0, 0.0])),
                 1.0
             );
-            assert_eq!((nearest.over)(3.0 * least[of], 2.0), 2.0 * least[of]);
+            // A product over a number, its rounding not seen; a tie of the
+            // least floats; and numbers that are the sum of two floats, one
+            // of them on a halfway point and one just past it.
+            let over = |v: Pair, c: f64, n: Pair| nearest.scaled_quotient(v, c, n);
+            let [one, two, three] = [1.0, 2.0, 3.0].map(|v| Pair(v, 0.0));
+            assert_eq!(over(three, up, three), up);
+            assert_eq!(over(Pair(3.0 * least[of], 0.0), 1.0, two), 2.0 * least[of]);
+            let large = Pair(2f64.powi(53), 1.0);
+            assert_eq!((over(large, 3.0, large), over(one, 0.0, large)), (3.0, 0.0));
+            let (tied, past) = (Pair(2.0, ulp[of]), Pair(2.0, ulp[of] * 1.001));
+            assert_eq!((over(tied, 1.0, two), over(past, 1.0, two)), (1.0, up));
             // Three carried over three, and nothing where a bound reaches a
             // halfway point.
             let carried = |error: f64, slack: f64| Carried {
@@ -172,6 +236,10 @@ mod tests {
             (single.finish)(Pair(1.0 + 2f64.powi(-24), 0.0), 1e-30, 0),
             None
         );
+        let tie = 1.0 + 2f64.powi(-24);
+        assert_eq!(((single.renarrow)(tie), (single.narrow)(tie)), (None, 1.0));
+        assert_eq!((single.renarrow)(tie + f64::EPSILON), Some(1.0 + ulp[0]));
+        assert_eq!((Nearest::of::<f64>().renarrow)(tie), Some(tie));
         assert_eq!((single.narrow)(f64::MAX), f64::INFINITY);
         assert_eq!((single.narrow)(-1e-60).to_bits(), (-0f64).to_bits());
     }

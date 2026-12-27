@@ -24,7 +24,7 @@
 //! incoming gradient over the count times each distance's slope, where the
 //! term is above zero exactly.
 
-use super::entries::{CrossedRow, Entries, Other, Spread, difference, sign_of};
+use super::entries::{CrossedRow, Entries, Other, Reals, Spread, difference, sign_of};
 use super::extreme::extreme_slope_sums;
 use super::nearest::{Nearest, midpoint};
 use super::norm::{euclidean_slope_sums, squares_total};
@@ -462,8 +462,8 @@ impl Triplet {
             Some(Greater) => {}
             Some(_) => return,
         }
-        let [a, p, n] = rows;
-        let (shift, width) = (self.shift, a.len());
+        let (shift, width) = (self.shift, rows[0].len());
+        let [a, p, n] = rows.map(Reals::from);
         let other = |row, shift, g| Other { row, shift, g };
         for (index, slot) in slots.chunks_mut(width).enumerate() {
             if !wanted[index] {
@@ -474,7 +474,7 @@ impl Triplet {
             let others = match (index, gap.swapped) {
                 // Where the positive is the negative, the anchor's two
                 // slopes cancel exactly.
-                (0, false) if p == n => continue,
+                (0, false) if rows[1] == rows[2] => continue,
                 (0, false) => vec![other(p, shift, g), other(n, shift, -g)],
                 (0, true) => vec![other(p, shift, g)],
                 (1, false) => vec![other(a, -shift, g)],
@@ -592,7 +592,7 @@ fn root_wide(square: &Total, l: usize) -> Wide {
     if limbs.iter().all(|&limb| limb == 0) {
         return Wide::of(0.0);
     }
-    Wide::cut(limbs, i64::from(least), l + 1).times(&inverse_root(square, l), l + 1)
+    Wide::cut(&limbs, i64::from(least), l + 1).times(&inverse_root(square, l), l + 1)
 }
 
 /// The sign of `sqrt(A) - sqrt(B) + c`, `A` and `B` the exact `first` and

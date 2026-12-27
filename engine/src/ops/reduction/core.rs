@@ -49,14 +49,6 @@ pub(super) fn single_axis(dim: Option<isize>) -> Option<Vec<isize>> {
     dim.map(|dim| vec![dim])
 }
 
-/// The error of `op`, which takes numbers, for a tensor of booleans.
-#[cold]
-pub(super) fn takes_numbers(op: &str) -> MinitensorError {
-    MinitensorError::invalid_operation(format!(
-        "{op}() takes a tensor of numbers, got one of booleans"
-    ))
-}
-
 /// Reject an empty reduction for an operation that has no identity element.
 ///
 /// `sum` and `prod` can answer for an empty input because they have identities

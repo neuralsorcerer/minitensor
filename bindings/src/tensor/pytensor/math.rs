@@ -470,6 +470,10 @@ impl PyTensor {
     }
 
     /// Normalize along `dim` so the values are positive, sum to 1, and favour the smallest element.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+    /// refused.
     #[pyo3(signature = (dim=None))]
     pub fn softmin(&self, dim: Option<isize>) -> PyResult<Self> {
         let resolved_dim = dim
@@ -488,6 +492,10 @@ impl PyTensor {
     }
 
     /// Normalize along `dim` so the values are positive and sum to 1. Shifted by the row maximum, so large inputs do not overflow.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+    /// refused.
     #[pyo3(signature = (dim=None))]
     pub fn softmax(&self, dim: Option<isize>) -> PyResult<Self> {
         let resolved_dim = dim
@@ -500,6 +508,10 @@ impl PyTensor {
     }
 
     /// Logarithm of `softmax`, computed directly rather than as `log(softmax(x))`, which underflows for confident rows.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. Booleans are
+    /// refused.
     #[pyo3(signature = (dim=None))]
     pub fn log_softmax(&self, dim: Option<isize>) -> PyResult<Self> {
         let resolved_dim = dim
@@ -515,6 +527,10 @@ impl PyTensor {
     }
 
     /// `softmax` over the positions `mask` leaves alone: a true entry is excluded from the max and the sum -- not zeroed after normalizing -- and comes out 0.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. A boolean
+    /// tensor to normalize is refused.
     #[pyo3(signature = (mask, dim=None))]
     pub fn masked_softmax(&self, mask: &Bound<PyAny>, dim: Option<isize>) -> PyResult<Self> {
         let mask_tensor = tensor_from_py_value(&self.inner, mask)?;
@@ -530,7 +546,11 @@ impl PyTensor {
         Ok(Self::from_tensor(result))
     }
 
-    /// `log_softmax` over the positions `mask` selects. See `masked_softmax`.
+    /// `log_softmax` over the positions `mask` leaves alone, as in `masked_softmax`: a true entry is excluded and comes out `-inf`.
+    ///
+    /// Each is the float nearest its exact value, `float32` for an `int32` tensor and
+    /// `float64` for an `int64` one, whose integers are taken exactly. A boolean
+    /// tensor to normalize is refused.
     #[pyo3(signature = (mask, dim=None))]
     pub fn masked_log_softmax(&self, mask: &Bound<PyAny>, dim: Option<isize>) -> PyResult<Self> {
         let mask_tensor = tensor_from_py_value(&self.inner, mask)?;

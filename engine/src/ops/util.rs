@@ -146,67 +146,6 @@ impl_accumulate! {
     i64: i64::wrapping_add;
 }
 
-/// Sum `count` terms produced by `term(k)`, blocked and folded pairwise.
-///
-/// For sequences that are not a slice: a strided walk down a column, a masked
-/// subset, or terms computed on the fly. It takes the zero explicitly rather
-/// than through `Default`, which is what lets the softmax kernels use it --
-/// they are generic over `num_traits::Float`, and `Float` does not imply
-/// `Default`.
-///
-/// Its blocks are `PAIRWISE_BLOCK / 8`, because it can afford them: the partials
-/// here are single values, so a million terms leave 976 of them rather than 976
-/// *vectors*, which is what made a small block ruinous for the slab form this
-/// once had.
-/// Eight times shorter blocks means eight times shorter runs inside a lane, and
-/// that is the whole remaining error -- it took `softmax` over a million-class
-/// axis from 6.9e-7 to 2.5e-8, and measured no slower on any shape.
-#[inline]
-pub(crate) fn accurate_indexed_sum<U>(count: usize, zero: U, mut term: impl FnMut(usize) -> U) -> U
-where
-    U: Copy + std::ops::Add<Output = U>,
-{
-    /// Eight independent chains rather than one, the same split `simd_sum_f32`
-    /// uses. It divides the dependent chain -- and so the error growth -- by
-    /// eight, and lets the loop vectorize where a single accumulator cannot.
-    #[inline(always)]
-    fn run<U, F>(from: usize, to: usize, zero: U, term: &mut F) -> U
-    where
-        U: Copy + std::ops::Add<Output = U>,
-        F: FnMut(usize) -> U,
-    {
-        const LANES: usize = 8;
-        let mut lanes = [zero; LANES];
-        let whole = from + (to - from) / LANES * LANES;
-        let mut k = from;
-        while k < whole {
-            for (lane, slot) in lanes.iter_mut().enumerate() {
-                *slot = *slot + term(k + lane);
-            }
-            k += LANES;
-        }
-        let mut acc = zero;
-        for slot in lanes {
-            acc = acc + slot;
-        }
-        while k < to {
-            acc = acc + term(k);
-            k += 1;
-        }
-        acc
-    }
-
-    const BLOCK: usize = PAIRWISE_BLOCK / 8;
-    if count <= BLOCK {
-        return run(0, count, zero, &mut term);
-    }
-    let partials: Vec<U> = (0..count)
-        .step_by(BLOCK)
-        .map(|from| run(from, (from + BLOCK).min(count), zero, &mut term))
-        .collect();
-    pairwise_fold(partials, zero, |a, b| a + b)
-}
-
 /// [`pairwise_fold`] over owned accumulator *vectors*.
 ///
 /// `pairwise_fold` wants `Copy`, which a `Vec` is not, so the same halving is
@@ -237,6 +176,53 @@ pub(crate) fn pairwise_fold_vectors<A: Copy>(
         len = write;
     }
     partials.swap_remove(0)
+}
+
+/// Bins beyond which a private tally per task costs more than the contention it
+/// saves: each task allocates one, and a wide one is a page fault per task.
+const TALLY_PRIVATE_BINS: usize = 1 << 16;
+
+/// The smallest run worth handing a task, and how many to aim for.
+///
+/// Both come from the value count alone -- never from the thread pool --
+/// because a weighted tally adds floats, and a sum whose grouping follows the
+/// pool answers differently on different machines.
+///
+/// 131,072 values, from 16,384: a band that short is tens of microseconds,
+/// less than the pool costs to wake from Python, and `bincount` of 65,536
+/// labels took 170-220us split four ways.
+const TALLY_MIN_BAND: usize = 1 << 17;
+const TALLY_BANDS: usize = 64;
+
+/// Add each value's contribution into `bins` slots: `fill(first, last,
+/// slots)` adds everything in `first..last` into `slots`.
+///
+/// Each band keeps a private tally and they merge pairwise afterwards, which is
+/// what makes this parallel at all: the slots a band touches are scattered, so
+/// bands cannot be given disjoint pieces of one output.
+pub(crate) fn tally_bands<T, F>(count: usize, bins: usize, zero: T, fill: F) -> Vec<T>
+where
+    T: Copy + Send + Sync + std::ops::Add<Output = T>,
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    if bins == 0 || count == 0 {
+        return vec![zero; bins];
+    }
+    let band = count.div_ceil(TALLY_BANDS).max(TALLY_MIN_BAND);
+    let bands = count.div_ceil(band);
+    if bands < 2 || bins > TALLY_PRIVATE_BINS {
+        let mut slots = vec![zero; bins];
+        fill(0, count, &mut slots);
+        return slots;
+    }
+    let partials = crate::ops::map::par_map_indexed(bands, &|index| {
+        let first = index * band;
+        let last = (first + band).min(count);
+        let mut slots = vec![zero; bins];
+        fill(first, last, &mut slots);
+        slots
+    });
+    pairwise_fold_vectors(partials, |a, b| a + b)
 }
 
 /// How many terms a block of a long sum takes, whose blocks are then folded
@@ -374,105 +360,6 @@ where
 pub(crate) fn stable_sigmoid_f64(x: f64) -> f64 {
     let e = (-x.abs()).exp();
     std::hint::select_unpredictable(x >= 0.0, 1.0, e) / (1.0 + e)
-}
-
-/// `log(exp(a) + exp(b))`, without forming either exponential, in float64
-/// arithmetic within an ulp or two: the CTC forward-backward's step. The
-/// elementwise `logaddexp` rounds each value once instead; see
-/// `arithmetic::exact_sum::logaddexp_of`.
-///
-/// `ln_1p` rather than `ln` of the sum is the whole point. Writing it as
-/// `max + ln(exp(a - max) + exp(b - max))` adds a number near 1 to a tiny one
-/// and then takes the logarithm, so the tiny one is rounded away entirely:
-/// `logaddexp(1e-20, -39)` came back as `1e-20` where the answer is `1.15e-17`,
-/// three orders out. `ln(1 + x)` evaluated as `ln_1p(x)` keeps it.
-///
-/// The infinite guard is not decoration either. Without it `+inf` against
-/// `+inf` reaches `inf - inf`, which is NaN, and a sum of two certainties comes
-/// back as no answer at all.
-///
-/// The exponent is the exact difference, a two-sum's pair, where rounding it
-/// put its error into the power. And where `e^a + e^b` is near one the sum
-/// `high + log1p(...)` cancels to a number many times smaller than its terms,
-/// which a float64 `log1p` leaves with an ulp of the larger: `logaddexp` at
-/// `(-0.7, -0.69)` was some 270 ulps out, and of equal operands near `-log 2`
-/// thousands. Those few are formed again with the terms carried as pairs; see
-/// [`crate::ops::arithmetic::extended`].
-#[inline]
-pub(crate) fn log_add_exp(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return f64::NAN;
-    }
-    let (high, low) = if a > b { (a, b) } else { (b, a) };
-    if high.is_infinite() {
-        // `+inf` swallows anything; `-inf` here means both were `-inf`, and
-        // the log of nothing at all is still `-inf`.
-        return high;
-    }
-    let rest = crate::ops::activation::exp_difference(low, high).ln_1p();
-    let value = high + rest;
-    if value.abs() < rest {
-        cancelled_log_add_exp(high, low).unwrap_or(value)
-    } else {
-        value
-    }
-}
-
-/// [`log_add_exp`] where its sum cancelled: `high + log1p(exp(low - high))`
-/// with the difference, the power and the logarithm carried as pairs, and the
-/// sum rounded once. `None` past where the pairs reach, a difference below
-/// -700, whose power no float64 sum can hold beside a `high` it cancels.
-#[cold]
-fn cancelled_log_add_exp(high: f64, low: f64) -> Option<f64> {
-    use crate::ops::arithmetic::extended::{self, Pair};
-    use crate::ops::arithmetic::rounded_once::two_sum;
-    #[inline(always)]
-    fn body<const FMA: bool>(high: f64, low: f64) -> f64 {
-        let (d, e) = two_sum(low, -high);
-        let rest = extended::ln_1p::<FMA>(extended::exp::<FMA>(Pair(d, e)));
-        let (sum, error) = two_sum(high, rest.0);
-        sum + (error + rest.1)
-    }
-    let d = low - high;
-    if d.is_nan() || d < -700.0 {
-        return None;
-    }
-    Some(extended::fused!(body(high: f64, low: f64) -> f64))
-}
-
-/// Map a linear index into an output tensor onto the corresponding element of
-/// a mask that broadcasts against it.
-///
-/// Used by the masked softmax / log-softmax kernels and their gradients, which
-/// must agree exactly on which mask element governs which output position.
-pub(crate) fn broadcast_mask_index(
-    linear_idx: usize,
-    output_dims: &[usize],
-    output_strides: &[usize],
-    mask_dims: &[usize],
-    mask_strides: &[usize],
-) -> usize {
-    if mask_dims.is_empty() {
-        return 0;
-    }
-
-    let output_ndim = output_dims.len();
-    let mask_ndim = mask_dims.len();
-    let mut mask_index = 0usize;
-
-    for i in 0..mask_ndim {
-        let output_dim_idx = output_ndim - 1 - i;
-        let mask_dim_idx = mask_ndim - 1 - i;
-        let stride = output_strides[output_dim_idx];
-        let coord = linear_idx
-            .checked_div(stride)
-            .map_or(0, |quotient| quotient % output_dims[output_dim_idx]);
-        let mask_dim = mask_dims[mask_dim_idx];
-        let mask_coord = if mask_dim == 1 { 0 } else { coord };
-        mask_index += mask_coord * mask_strides[mask_dim_idx];
-    }
-
-    mask_index
 }
 
 /// The float tensor an integer input is evaluated in, or `None` if it is
@@ -785,25 +672,6 @@ mod tests {
         for x in [0.5f64, 1.0, 3.25, 12.0] {
             assert!((stable_sigmoid_f64(-x) - (1.0 - stable_sigmoid_f64(x))).abs() < 1e-15);
         }
-    }
-
-    #[test]
-    fn broadcast_mask_index_maps_output_positions_onto_a_broadcast_mask() {
-        // output [2, 3] with a [1, 3] mask: both rows read the same mask row.
-        let out_dims = [2usize, 3];
-        let out_strides = [3usize, 1];
-        let mask_dims = [1usize, 3];
-        let mask_strides = [3usize, 1];
-        let got: Vec<usize> = (0..6)
-            .map(|i| broadcast_mask_index(i, &out_dims, &out_strides, &mask_dims, &mask_strides))
-            .collect();
-        assert_eq!(got, vec![0, 1, 2, 0, 1, 2]);
-
-        // A rank-0 mask always selects its single element.
-        assert_eq!(
-            broadcast_mask_index(5, &out_dims, &out_strides, &[], &[]),
-            0
-        );
     }
 
     #[test]

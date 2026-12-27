@@ -42,23 +42,32 @@ Tensor = _C.Tensor
 _F = _C.functional
 
 
+def _require_numbers(tensor: Tensor, name: str) -> Tensor:
+    """`tensor` itself, for a kernel that reads an integer as it is.
+
+    A distance between integer points, a normalized integer vector and a
+    covariance of integers are real numbers -- `float32` for `int32` and
+    `float64` for `int64`, the width `mean` answers in -- and their kernels
+    take them from the exact integers, so nothing is rounded on the way there.
+    A `bool` is no number, and is refused as `mean` refuses it.
+    """
+
+    if str(tensor.dtype) == "bool":
+        raise ValueError(f"{name}() takes a tensor of numbers, got one of booleans")
+    return tensor
+
+
 def _require_float(tensor: Tensor, name: str) -> Tensor:
     """`tensor` as a float, widening an integer rather than refusing it.
 
-    A distance between integer points, a normalized integer vector and an
-    integral of integers are all real numbers, so these take an integer
-    argument by widening it -- to `float32` for `int32` and `float64` for
-    `int64`, the width `mean` widens to and the one the element-wise maths
-    uses. A `bool` has no width to take and is still refused, as it is there.
+    An integral of integers is a real number, so what takes a float takes an
+    integer by widening it, to the width `mean` answers in. A `bool` is
+    refused as `_require_numbers` refuses it.
     """
 
-    dtype = str(tensor.dtype)
-    if "float" in dtype:
-        return tensor
+    dtype = str(_require_numbers(tensor, name).dtype)
     widened = {"int32": "float32", "int64": "float64"}.get(dtype)
-    if widened is not None:
-        return tensor.astype(widened)
-    raise ValueError(f"{name} requires a floating point tensor, got {tensor.dtype}")
+    return tensor if widened is None else tensor.astype(widened)
 
 
 def outer(input: object, other: object) -> Tensor:
@@ -117,14 +126,13 @@ def dist(input: object, other: object, p: float = 2.0) -> Tensor:
     `norm` takes, and each entry of its gradient the float nearest that
     entry's exact slope, summed over the places the entry is broadcast to.
 
-    Integer inputs widen, as they do for every other distance here. This was
-    the one that did not: it reached `norm` with an integer difference and
-    came back with "norm requires floating point tensors", while `cdist` --
-    the same distance, taken pairwise -- answered.
+    Integers are taken as they are, here and in every other distance: an
+    `int32` counts as a `float32` and an `int64` as a `float64` in the
+    result's dtype, the wider of the two, and is rounded to neither first.
     """
 
     a, b = _operand_pair(input, other)
-    a, b = _require_float(a, "dist"), _require_float(b, "dist")
+    a, b = _require_numbers(a, "dist"), _require_numbers(b, "dist")
     return _F._distance(a, b, p, shift=0.0, row_axes=max(a.ndim(), b.ndim()))
 
 
@@ -139,7 +147,7 @@ def cdist(input: object, other: object, p: float = 2.0) -> Tensor:
     """
 
     a, b = _operand_pair(input, other)
-    a, b = _require_float(a, "cdist"), _require_float(b, "cdist")
+    a, b = _require_numbers(a, "cdist"), _require_numbers(b, "cdist")
     if a.ndim() < 2 or b.ndim() < 2:
         raise ValueError("cdist requires tensors with at least two dimensions")
     if a.shape[-1] != b.shape[-1]:
@@ -159,7 +167,7 @@ class _Normalized(_Function):
 
     @staticmethod
     def forward(ctx, tensor, p, axis, eps):
-        result, over = _F._normalized(tensor, p, axis, eps, False)
+        result, over = _F._normalized(tensor, p, axis, floor=eps)
         ctx.save_for_backward(tensor)
         ctx.p, ctx.axis, ctx.eps, ctx.over = p, axis, eps, over
         return result
@@ -182,8 +190,7 @@ class _Normalized(_Function):
             ctx.over,
             ctx.p,
             ctx.axis,
-            1.0,
-            ctx.eps,
+            floor=ctx.eps,
         )
         return grad, None, None, None
 
@@ -199,10 +206,12 @@ def normalize(
     shrink every vector slightly, which is a bias no caller asked for.
 
     Each element is the float nearest the exact quotient of the element by
-    the exact norm, or by `eps` as the dtype holds it where the norm is
-    smaller: for any `p` above zero, for `inf` and `-inf`, the largest and
+    the exact norm, or by `eps` as the result's dtype holds it where the norm
+    is smaller: for any `p` above zero, for `inf` and `-inf`, the largest and
     the smallest magnitude, and for `0`, the count of entries that are not
-    zero -- a NaN among them -- however many there are.
+    zero -- a NaN among them -- however many there are. Of an integer tensor
+    the elements and the norm are the exact integers', and the quotients
+    `float32` for `int32` and `float64` for `int64`.
 
     The gradient is the incoming one less its part along the norm's own
     slopes -- the slice's direction for the 2-norm, its signs for the 1-norm,
@@ -214,7 +223,7 @@ def normalize(
     is the incoming one over `eps`, rounded once.
     """
 
-    tensor = _require_float(_atleast_tensor(input), "normalize")
+    tensor = _require_numbers(_atleast_tensor(input), "normalize")
     axis = _normalize_axis(dim, tensor.ndim(), "normalize")
     return _Normalized.apply(tensor, _F._norm_order(p), axis, float(eps))
 
@@ -238,10 +247,10 @@ def pairwise_distance(
     float nearest that entry's exact slope, summed over the rows and places
     the entry is broadcast to.
 
-    `eps`, as the wider of the two dtypes holds it, is added to each
-    difference `input - other` before the norm: a difference above zero grows
-    by it and one below shrinks, and two identical rows are `eps * d ** (1 /
-    p)` apart rather than zero. For `p = 0`, which counts the differences that
+    `eps`, as the result's dtype holds it, is added to each difference
+    `input - other` before the norm: a difference above zero grows by it and
+    one below shrinks, and two identical rows are `eps * d ** (1 / p)` apart
+    rather than zero. For `p = 0`, which counts the differences that
     are not zero, it is what counts two equal entries: `eps=0.0` counts those
     that differ.
 
@@ -253,7 +262,7 @@ def pairwise_distance(
     """
 
     a, b = _operand_pair(input, other)
-    a, b = (_require_float(side, "pairwise_distance") for side in (a, b))
+    a, b = (_require_numbers(side, "pairwise_distance") for side in (a, b))
     distances = _F._distance(a, b, p, shift=float(eps), row_axes=1)
     return distances.unsqueeze(-1) if keepdim else distances
 
@@ -274,7 +283,7 @@ def pdist(input: object, p: float = 2.0) -> Tensor:
     in.
     """
 
-    tensor = _require_float(_atleast_tensor(input), "pdist")
+    tensor = _require_numbers(_atleast_tensor(input), "pdist")
     if tensor.ndim() != 2:
         raise ValueError(
             f"pdist takes a single matrix of rows, got {tensor.ndim()} dimensions"
@@ -776,8 +785,7 @@ def _cov_operands(
     single_variable = matrix.ndim() <= 1
     if single_variable:
         matrix = matrix.reshape(1, -1)
-    if str(matrix.dtype) not in ("int32", "int64"):
-        matrix = _require_float(matrix, name)
+    matrix = _require_numbers(matrix, name)
 
     observations = matrix.shape[1]
     if observations == 0:
@@ -875,12 +883,16 @@ def average(
     one-dimensional form needs a single axis to line up with, so weighting an
     average over several axes takes weights shaped like the input.
 
+    A boolean tensor is refused without weights, as `mean` refuses it, and is
+    averaged as zeros and ones with them.
+
     With `returned=True` the weight total comes back alongside, which is what a
     caller combining averages needs and cannot recover afterwards.
     """
 
     tensor = _atleast_tensor(input)
     if weights is None:
+        tensor = _require_numbers(tensor, "average")
         axes = (
             None
             if dim is None

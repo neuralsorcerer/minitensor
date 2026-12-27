@@ -4,7 +4,7 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The entries a norm is taken over, exactly: a slice of floats, or the
+//! The entries a norm is taken over, exactly: a slice of numbers, or the
 //! differences `a - b + shift` of two rows, whose norm is their distance.
 //!
 //! A difference in float64 is rounded before the norm sees it. Here an entry
@@ -13,12 +13,17 @@
 //! few floats it is the exact sum of. The pair is what the norms are formed
 //! from; the floats settle what it cannot -- which of two entries is the
 //! larger, whether one is a float, and which float one is nearest.
+//!
+//! The numbers are floats, or integers past 2^53, each of them the sum of two
+//! ([`Reals`]).
 
 use super::nearest::Nearest;
 use super::{Total, expansion_sign, two_sum};
 use crate::ops::arithmetic::extended::Pair;
 use crate::ops::norm_order::Extreme;
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::Range;
 
 /// Two magnitudes further apart than this, relative to themselves, stand as
 /// their pairs' high parts do: each lies within 2^-52 of its own.
@@ -105,6 +110,97 @@ pub(super) fn sign(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v.signum() }
 }
 
+/// Floats of either dtype, for a kernel that reads them in float64 and is built
+/// once for both.
+#[derive(Clone, Copy)]
+pub(crate) enum Floats<'a> {
+    Narrow(&'a [f32]),
+    Wide(&'a [f64]),
+}
+
+impl<'a> Floats<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Narrow(values) => values.len(),
+            Self::Wide(values) => values.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(self, place: usize) -> f64 {
+        match self {
+            Self::Narrow(values) => f64::from(values[place]),
+            Self::Wide(values) => values[place],
+        }
+    }
+
+    /// Row `r` of rows `width` long.
+    pub(super) fn row(self, r: usize, width: usize) -> Self {
+        let places = r * width..(r + 1) * width;
+        match self {
+            Self::Narrow(values) => Self::Narrow(&values[places]),
+            Self::Wide(values) => Self::Wide(&values[places]),
+        }
+    }
+
+    /// The values at `places` in float64, float64s as they lie.
+    pub(crate) fn span(self, places: Range<usize>) -> Cow<'a, [f64]> {
+        match self {
+            Self::Narrow(values) => values[places].iter().map(|&v| f64::from(v)).collect(),
+            Self::Wide(values) => Cow::Borrowed(&values[places]),
+        }
+    }
+
+    /// Every value in float64, float64s as they lie.
+    pub(crate) fn all(self) -> Cow<'a, [f64]> {
+        self.span(0..self.len())
+    }
+}
+
+/// A run of real numbers, each exactly: a float, or where that cannot be, for
+/// an integer past 2^53, the sum of the float nearest it and what it leaves of
+/// the integer, less than 2^10.
+#[derive(Clone, Copy)]
+pub(crate) struct Reals<'a> {
+    high: &'a [f64],
+    low: Option<&'a [f64]>,
+}
+
+impl<'a> Reals<'a> {
+    /// Numbers whose nearest floats are `high`, `low` what these leave of
+    /// them: nothing where each is a float itself.
+    pub(crate) fn of(high: &'a [f64], low: Option<&'a [f64]>) -> Self {
+        debug_assert!(low.is_none_or(|low| low.len() == high.len()));
+        Self { high, low }
+    }
+
+    /// Those at `places`.
+    pub(crate) fn span(self, places: Range<usize>) -> Self {
+        let low = self.low.map(|low| &low[places.clone()]);
+        Self {
+            high: &self.high[places],
+            low,
+        }
+    }
+
+    /// The numbers as floats, where each is one.
+    pub(crate) fn floats(self) -> Option<&'a [f64]> {
+        self.low.is_none().then_some(self.high)
+    }
+
+    /// The number at `k` as the two floats it is the sum of.
+    #[inline(always)]
+    fn at(self, k: usize) -> (f64, f64) {
+        (self.high[k], self.low.map_or(0.0, |low| low[k]))
+    }
+}
+
+impl<'a, T: AsRef<[f64]> + ?Sized> From<&'a T> for Reals<'a> {
+    fn from(floats: &'a T) -> Self {
+        Self::of(floats.as_ref(), None)
+    }
+}
+
 /// The exact sign of the sum of a few finite floats.
 fn sign_of_parts(parts: &[f64]) -> Ordering {
     expansion_sign(parts).unwrap_or_else(|| {
@@ -118,7 +214,7 @@ fn sign_of_parts(parts: &[f64]) -> Ordering {
 /// gradient of their distance.
 #[derive(Clone, Copy)]
 pub(super) struct Other<'a> {
-    pub(super) row: &'a [f64],
+    pub(super) row: Reals<'a>,
     pub(super) shift: f64,
     pub(super) g: f64,
 }
@@ -127,6 +223,11 @@ impl<'a> Other<'a> {
     /// The row's differences from the first one, `x`.
     pub(super) fn differences(&self, x: &'a [f64]) -> Entries<'a> {
         Entries::between(x, self.row, self.shift)
+    }
+
+    /// The row's numbers, for a kernel that is handed rows of floats alone.
+    pub(super) fn floats(&self) -> &'a [f64] {
+        self.row.floats().expect("a row of floats")
     }
 
     /// Whether every difference from `x` is exactly zero: a corner of their
@@ -192,6 +293,10 @@ pub(super) struct CrossedRow<'a> {
     pub(super) spread: &'a Spread,
 }
 
+/// The rows of floats that entries are the differences of, the second none
+/// for a slice's own numbers, and what the differences are shifted by.
+pub(super) type FloatRows<'a> = (&'a [f64], Option<&'a [f64]>, f64);
+
 /// The entries of a slice, or of one row less another and shifted.
 ///
 /// Three methods read the operands, and every other goes through them:
@@ -200,43 +305,90 @@ pub(super) struct CrossedRow<'a> {
 /// magnitudes, a loop over the operands themselves.
 #[derive(Clone, Copy)]
 pub(crate) struct Entries<'a> {
-    a: &'a [f64],
-    b: Option<&'a [f64]>,
+    a: Reals<'a>,
+    b: Option<Reals<'a>>,
     shift: f64,
+    /// Whether every number of the operands is a float.
+    floats: bool,
 }
 
 impl<'a> Entries<'a> {
-    /// A slice's own floats.
-    pub(crate) fn of(x: &'a [f64]) -> Self {
+    /// A slice's own numbers.
+    pub(crate) fn of(x: impl Into<Reals<'a>>) -> Self {
+        let a = x.into();
         Self {
-            a: x,
+            a,
             b: None,
             shift: 0.0,
+            floats: a.low.is_none(),
         }
     }
 
     /// `a - b + shift` for two rows of one length.
-    pub(crate) fn between(a: &'a [f64], b: &'a [f64], shift: f64) -> Self {
-        debug_assert_eq!(a.len(), b.len());
+    pub(crate) fn between(a: impl Into<Reals<'a>>, b: impl Into<Reals<'a>>, shift: f64) -> Self {
+        let (a, b) = (a.into(), b.into());
+        debug_assert_eq!(a.high.len(), b.high.len());
         Self {
             a,
             b: Some(b),
             shift,
+            floats: a.low.is_none() && b.low.is_none(),
         }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.a.len()
+        self.a.high.len()
+    }
+
+    /// The rows of the entries, or nothing where a number of theirs is no
+    /// float.
+    pub(super) fn rows(&self) -> Option<FloatRows<'a>> {
+        let rows = (self.a.high, self.b.map(|b| b.high), self.shift);
+        self.floats.then_some(rows)
     }
 
     /// The entry at `k` as [`difference`] gives it.
     #[inline(always)]
     pub(super) fn at(&self, k: usize) -> Pair {
+        if !self.floats {
+            return self.of_sums(k);
+        }
         let Some(b) = self.b else {
-            return Pair(self.a[k], 0.0);
+            return Pair(self.a.high[k], 0.0);
         };
-        let (high, low) = difference(self.a[k], b[k], self.shift);
+        let (high, low) = difference(self.a.high[k], b.high[k], self.shift);
         Pair(high, low)
+    }
+
+    /// [`Entries::at`] where a number of the operands is the sum of two
+    /// floats.
+    ///
+    /// What two integers leave of their floats is whole and small, and so is
+    /// everything it is added to here but for the shift: their difference is
+    /// exact. Only a float beside an integer has a part to round, and that far
+    /// below the two, unless a shift takes them away.
+    #[inline(never)]
+    fn of_sums(&self, k: usize) -> Pair {
+        let (a, a_rest) = self.a.at(k);
+        let (b, b_rest) = self.b.map_or((0.0, 0.0), |b| b.at(k));
+        let (high, low) = two_sum(a, -b);
+        let (rest, error) = two_sum(low, a_rest - b_rest);
+        let (high, low) = if error != 0.0 && (self.shift != 0.0 || !high.is_finite()) {
+            past_range(&self.parts(k).collect::<Vec<_>>())
+        } else {
+            let (high, rest) = two_sum(high, rest);
+            let (high, low) = two_sum(high, rest + error);
+            difference(high, -low, self.shift)
+        };
+        Pair(high, low)
+    }
+
+    /// Whether the pair of an entry of finite operands is that entry exactly:
+    /// where nothing is shifted, for two rows of floats and for two of
+    /// integers.
+    fn exact_pairs(&self) -> bool {
+        let alike = |b: Reals<'_>| b.low.is_some() == self.a.low.is_some();
+        self.shift == 0.0 && self.b.is_none_or(alike)
     }
 
     /// The magnitude at `k` as a pair, like [`Entries::at`].
@@ -248,7 +400,10 @@ impl<'a> Entries<'a> {
 
     /// The floats whose exact sum the entry at `k` is.
     fn parts(&self, k: usize) -> impl Iterator<Item = f64> + Clone {
-        [self.a[k], self.b.map_or(0.0, |b| -b[k]), self.shift].into_iter()
+        let (a, a_rest) = self.a.at(k);
+        let (b, b_rest) = self.b.map_or((0.0, 0.0), |b| b.at(k));
+        let parts = [a, -b, self.shift, a_rest, -b_rest];
+        parts.into_iter().take(if self.floats { 3 } else { 5 })
     }
 
     /// [`Entries::parts`] of the magnitude at `k`, or with `less` of its
@@ -278,9 +433,10 @@ impl<'a> Entries<'a> {
         self.parts(k).all(f64::is_finite)
     }
 
-    /// Whether every entry's pair is that entry exactly.
+    /// Whether every entry's pair is that entry exactly, as far as the
+    /// operands tell without a look at each.
     pub(super) fn exact(&self) -> bool {
-        self.shift == 0.0 && (0..self.len()).all(|k| self.at(k).0.is_finite())
+        self.exact_pairs() && (0..self.len()).all(|k| self.at(k).0.is_finite())
     }
 
     /// Whether every entry but the one at `k` is zero.
@@ -303,7 +459,7 @@ impl<'a> Entries<'a> {
     /// and level with another.
     pub(super) fn order(&self, k: usize, j: usize) -> Ordering {
         let (u, v) = (self.size(k), self.size(j));
-        if self.shift == 0.0 && u.0.is_finite() && v.0.is_finite() {
+        if self.exact_pairs() && u.0.is_finite() && v.0.is_finite() {
             // Both pairs are exact, each low part within half an ulp of its
             // high one.
             return (u.0, u.1).partial_cmp(&(v.0, v.1)).expect("no NaN");
@@ -317,14 +473,20 @@ impl<'a> Entries<'a> {
     /// The floats nearest the magnitudes from `from` on, as [`Entries::at`]
     /// has them, into `out`.
     fn sizes(&self, from: usize, out: &mut [f64]) {
-        let a = &self.a[from..][..out.len()];
+        if !self.floats {
+            for (k, out) in (from..).zip(out) {
+                *out = self.at(k).0.abs();
+            }
+            return;
+        }
+        let a = &self.a.high[from..][..out.len()];
         let Some(b) = self.b else {
             for (out, a) in out.iter_mut().zip(a) {
                 *out = a.abs();
             }
             return;
         };
-        let pairs = a.iter().zip(&b[from..][..out.len()]);
+        let pairs = a.iter().zip(&b.high[from..][..out.len()]);
         if self.shift == 0.0 {
             for (out, (a, b)) in out.iter_mut().zip(pairs) {
                 *out = (a - b).abs();
@@ -438,7 +600,7 @@ impl<'a> Entries<'a> {
     /// it is a sum of where the pair cannot say.
     pub(super) fn magnitude(&self, k: usize, nearest: Nearest) -> f64 {
         let v = self.size(k);
-        let slack = if self.shift == 0.0 {
+        let slack = if self.exact_pairs() {
             0.0
         } else {
             v.0 * 2f64.powi(-102)

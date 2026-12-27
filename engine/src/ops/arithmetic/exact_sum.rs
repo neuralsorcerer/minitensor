@@ -37,7 +37,9 @@ use super::close::add_shifted;
 use super::rounded_once::{
     Exact, Target, halves_of_power, power_of_two, product_error, rounded, two_sum,
 };
-use crate::ops::util::{pairwise_fold, pairwise_fold_vectors};
+use crate::ops::norm_order::Limit;
+use crate::ops::util::{pairwise_fold, pairwise_fold_vectors, tally_bands};
+use std::cmp::Ordering;
 
 #[path = "exact_activation.rs"]
 mod activation;
@@ -70,7 +72,10 @@ pub(crate) use self::covariance::{Refusal, Sample, covariances};
 
 #[path = "exact_distance.rs"]
 mod distances;
-pub(crate) use self::distances::{Against, Crossing, order_norm, order_slope_sums, order_slopes};
+pub(crate) use self::distances::{
+    Against, Crossing, order_norm, order_normalized, order_normalized_slopes, order_slope_sums,
+    order_slopes,
+};
 
 #[path = "exact_divergence.rs"]
 mod divergence;
@@ -78,13 +83,15 @@ pub(crate) use self::divergence::{kl_losses, kl_target_slopes};
 
 #[path = "exact_entries.rs"]
 mod entries;
-pub(crate) use self::entries::{Entries, Spread};
+pub(crate) use self::entries::{Entries, Floats, Reals, Spread};
 
 #[path = "exact_entropy.rs"]
 mod entropy;
-pub(crate) use self::entropy::{
-    Mass, Reduce, Rounding, Smoothing, Wides, entropy_losses, entropy_slopes,
-};
+pub(crate) use self::entropy::{Mass, Reduce, Smoothing, entropy_losses, entropy_slopes};
+
+#[path = "exact_exponentials.rs"]
+mod exponentials;
+pub(crate) use self::exponentials::{ExpSum, chained, exp_rest};
 
 #[path = "exact_extreme.rs"]
 mod extreme;
@@ -103,6 +110,10 @@ pub(crate) use self::huber::{Huber, huber_terms, huber_total};
 #[path = "exact_log_cosh.rs"]
 mod log_cosh;
 pub(crate) use self::log_cosh::log_cosh_losses;
+
+#[path = "exact_log_sum.rs"]
+mod log_sum;
+pub(crate) use self::log_sum::{LogSum, Prefixes, running_log_sums, running_slopes};
 
 #[path = "exact_logits.rs"]
 mod logits;
@@ -147,7 +158,6 @@ mod lp;
 
 #[path = "exact_lp_normalize.rs"]
 mod lp_normalize;
-pub(crate) use self::lp_normalize::{lp_normalized, lp_normalized_slopes};
 
 #[path = "exact_lp_sum.rs"]
 mod lp_sum;
@@ -168,9 +178,6 @@ pub(crate) use self::norm::{hypot_slope, row_norm_slopes};
 
 #[path = "exact_normalize.rs"]
 mod normalize_slopes;
-pub(crate) use self::normalize_slopes::{
-    Norm, count_normalized_slopes, exactly_normalized, extreme_normalized_slopes, normalized_slopes,
-};
 
 #[path = "exact_pool.rs"]
 mod pool;
@@ -213,8 +220,7 @@ mod wide;
 #[path = "exact_softmax.rs"]
 mod softmax;
 pub(crate) use self::softmax::{
-    dense_entropy_slopes, exp_rest, logsumexp_value, softmax_row_values, softmax_slopes,
-    softmax_values,
+    Share, dense_entropy_slopes, softmax_row_values, softmax_slopes, softmax_values,
 };
 
 #[path = "exact_standard.rs"]
@@ -257,6 +263,10 @@ pub(crate) trait Element: Copy + Send + Sync + 'static {
     fn carried_dot(a: &[Self], b: &[Self]) -> Carried;
     /// `values` as float64s, when they are.
     fn as_wide(_values: &[Self]) -> Option<&[f64]> {
+        None
+    }
+    /// `values` as float32s, when they are.
+    fn as_single(_values: &[Self]) -> Option<&[f32]> {
         None
     }
 }
@@ -367,6 +377,10 @@ impl Element for f32 {
             return block(a, b);
         }
         pairwise_fold(dot_blocks(a, b, block), Carried::default(), Carried::merge)
+    }
+
+    fn as_single(values: &[Self]) -> Option<&[f32]> {
+        Some(values)
     }
 }
 
@@ -663,12 +677,17 @@ impl Output for f32 {
     }
 }
 
+/// The most floats [`expansion_sign`] adds up: what one entry of a norm is
+/// less another, each of them two numbers' difference and a shift, and each
+/// number the sum of two floats.
+const FEW_TERMS: usize = 10;
+
 /// The sign of the exact sum of a few finite floats, by growing them into an
 /// expansion of parts that do not overlap, smallest first, whose largest
 /// nonzero part carries the sign; none for a sum past the largest float on
 /// the way.
 fn expansion_sign(terms: &[f64]) -> Option<std::cmp::Ordering> {
-    let mut parts = [0f64; 8];
+    let mut parts = [0f64; FEW_TERMS];
     debug_assert!(terms.len() <= parts.len());
     for (count, &term) in terms.iter().enumerate() {
         let mut carry = term;
@@ -721,6 +740,13 @@ impl Carried {
         let slack = (self.slack + other.slack) * (1.0 + 2f64.powi(-50))
             + 2.0 * (first.abs() + second.abs());
         Self { sum, error, slack }
+    }
+
+    /// The same total with `sum` the float nearest `sum + error`.
+    #[inline(always)]
+    fn normal(self) -> Self {
+        let (sum, error) = two_sum(self.sum, self.error);
+        Self { sum, error, ..self }
     }
 
     /// The value nearest the exact total over `count`, when the bound says
@@ -1158,7 +1184,7 @@ pub(crate) fn bin_totals<I: Element, T: Output>(
     bins: usize,
     label: impl Fn(usize) -> usize + Sync,
 ) -> Vec<T> {
-    let totals = crate::ops::search::tally_bands(
+    let totals = tally_bands(
         weights.len(),
         bins,
         BinTotal::default(),
@@ -5621,13 +5647,13 @@ fn exact_distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool, shif
     }
 }
 
-/// Each of `values` over the greater of their 2-norm -- their 1-norm with
-/// `taxicab` -- and `floor`, into `out`, each the value nearest the exact
-/// quotient; or with `capped`, each times `floor` over the norm where the
-/// norm exceeds `floor`, and as it is where it does not: the values scaled
-/// back to a norm of `floor`. `scratch` is room for the values' magnitudes
-/// scaled into range. Whether the values were taken over their norm, rather
-/// than over the floor or as they are.
+/// Each of `values` over their 2-norm -- their 1-norm with `taxicab` -- as
+/// `limit` has it, whose number is taken as a `T` holds it, into `out`, each the
+/// value nearest the exact one: over the greater of the norm and a floor, or
+/// times a cap over the norm where that exceeds it, and as it is where it does
+/// not. `scratch` is room for the values' magnitudes scaled into range. Whether
+/// the values were taken over their norm, rather than over the floor or as they
+/// are.
 ///
 /// A quotient does not move when the values are scaled by a power of two,
 /// so they are, to bring the largest magnitude into `[1, 2)`; there the norm
@@ -5637,9 +5663,9 @@ fn exact_distance<I: Element, T: Output>(x: &[I], y: &[I], euclidean: bool, shif
 /// scaled copy to be exact, the quotient is formed in whole numbers: the
 /// root of the value's square, times the cap's, over the exact sum of the
 /// squares, or the value, times the cap, over the exact sum of the
-/// magnitudes. A norm below a positive `floor` -- or for a cap, at or below
-/// it -- decided exactly where the bound cannot, leaves each value over the
-/// floor, rounded once, or as it is. A NaN makes NaN of every quotient, an
+/// magnitudes. A norm below a floor that is above zero, or at or below a cap,
+/// decided exactly where the bound cannot, leaves each value over the floor,
+/// rounded once, or as it is. A NaN makes NaN of every quotient, an
 /// infinity what dividing by an infinite norm gives, and a zero norm with no
 /// floor NaN; a cap of zero leaves `x · 0` of each value, and one of an
 /// infinity each as it is.
@@ -5647,8 +5673,7 @@ pub(crate) fn normalized<I: Element, T: Output>(
     values: &[I],
     out: &mut [T],
     taxicab: bool,
-    floor: f64,
-    capped: bool,
+    limit: Limit,
     scratch: &mut Vec<f64>,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -5657,20 +5682,19 @@ pub(crate) fn normalized<I: Element, T: Output>(
         values: &[I],
         out: &mut [T],
         taxicab: bool,
-        floor: f64,
-        capped: bool,
+        limit: Limit,
         scratch: &mut Vec<f64>,
     ) -> bool {
-        normalized_with::<I, T, true>(values, out, taxicab, floor, capped, scratch)
+        normalized_with::<I, T, true>(values, out, taxicab, limit, scratch)
     }
     // A float32 answer comes from plain float64 sums nearly always, and has
     // no use for a second build of the rest.
     #[cfg(target_arch = "x86_64")]
     if fused() && !T::PLAIN {
         // SAFETY: avx2 and fma were detected on this CPU.
-        return unsafe { with_fma(values, out, taxicab, floor, capped, scratch) };
+        return unsafe { with_fma(values, out, taxicab, limit, scratch) };
     }
-    normalized_with::<I, T, false>(values, out, taxicab, floor, capped, scratch)
+    normalized_with::<I, T, false>(values, out, taxicab, limit, scratch)
 }
 
 /// [`normalized`], the products' errors by a fused multiply-add where `FMA`.
@@ -5679,15 +5703,15 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
     values: &[I],
     out: &mut [T],
     taxicab: bool,
-    floor: f64,
-    capped: bool,
+    limit: Limit,
     scratch: &mut Vec<f64>,
 ) -> bool {
     debug_assert_eq!(values.len(), out.len());
-    // The floor as the output's dtype holds it.
-    let floor = T::narrow(floor).widen();
-    let floored = floor > 0.0;
-    if capped && !(floored && floor < f64::INFINITY) {
+    let limit = limit.rounded(|number| T::narrow(number).widen());
+    let number = limit.number();
+    // A floor that is not above zero is none.
+    let limits = number > 0.0;
+    if matches!(limit, Limit::Cap(_)) && !(limits && number < f64::INFINITY) {
         // A cap of nothing takes every norm that is not zero back to
         // `x · 0` of each value, and one of an infinity takes none; a NaN
         // makes NaN of each.
@@ -5695,7 +5719,7 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
         let mut scaled = nan;
         for (slot, value) in out.iter_mut().zip(values) {
             let value = value.wide();
-            let nothing = floor == 0.0;
+            let nothing = number == 0.0;
             scaled |= nothing && value != 0.0;
             *slot = T::narrow(if nan {
                 f64::NAN
@@ -5708,7 +5732,7 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
         return scaled;
     }
     if T::PLAIN
-        && let Some(over) = plain_normalized(values, out, taxicab, floor, capped)
+        && let Some(over) = plain_normalized(values, out, taxicab, limit)
     {
         return over;
     }
@@ -5749,22 +5773,22 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
             }
             if special || largest == 0.0 {
                 // A norm that is NaN, infinite or zero: each quotient is what
-                // dividing by it gives -- by the floor where a zero norm has
-                // one.
+                // dividing by it gives -- zeros over the limit's number where
+                // a zero norm has one.
                 let nan = special && values.iter().any(|value| value.wide().is_nan());
                 let divisor = if nan {
                     f64::NAN
                 } else if special {
                     f64::INFINITY
-                } else if floored {
-                    floor
+                } else if limits {
+                    number
                 } else {
                     0.0
                 };
                 for (slot, value) in out.iter_mut().zip(values) {
                     *slot = T::narrow(value.wide() / divisor);
                 }
-                return special || !floored;
+                return special || !limits;
             }
             // `2^-shift` as two powers of two, each in the normal range.
             let (first, second) = halves_of_power(-binary_exponent(largest));
@@ -5792,33 +5816,33 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
     } else {
         let (norm, rest, bound, ordinary) = root_parts::<FMA>(carried);
         if !ordinary {
-            return exact_normalized(values, out, taxicab, floor, capped);
+            return exact_normalized(values, out, taxicab, limit);
         }
         (norm, rest, bound)
     };
-    if floored {
-        let limit = floor * first * second;
+    if limits {
+        let edge = number * first * second;
         let (low, high) = (
             (norm - bound) * (1.0 - 2f64.powi(-50)),
             (norm + bound) * (1.0 + 2f64.powi(-50)),
         );
-        let below = if limit > high {
-            true
-        } else if limit < low {
+        let over = if edge > high {
             false
+        } else if edge < low {
+            true
         } else {
-            below_floor(values, taxicab, floor, capped)
+            limit.divides_by_norm(norm_against(values, taxicab, number))
         };
-        if below {
-            return floored_values(values, out, floor, capped);
+        if !over {
+            return limited_values(values, out, limit);
         }
     }
     // A quotient too small for its remainder to be exact leaves the values to
     // whole numbers.
-    let scale = if capped { floor } else { 1.0 };
+    let scale = limit.scale();
     let (inverse, tail) = over_norm::<FMA>(scale, (norm, rest));
     if inverse.is_nan() || inverse < SMALL {
-        return exact_normalized(values, out, taxicab, floor, capped);
+        return exact_normalized(values, out, taxicab, limit);
     }
     let relative =
         (bound / norm * (1.0 + 2f64.powi(-40)) + 24.0 * 2f64.powi(-106)) * (1.0 + 2f64.powi(-40));
@@ -5862,42 +5886,34 @@ fn normalized_with<I: Element, T: Output, const FMA: bool>(
     true
 }
 
-/// `values` over `floor`, each rounded once, or with `capped` each as it
-/// is: a slice whose norm is under the floor; not taken over its norm.
-fn floored_values<I: Element, T: Output>(
-    values: &[I],
-    out: &mut [T],
-    floor: f64,
-    capped: bool,
-) -> bool {
+/// The values of a slice that is not taken over its norm: over the floor `limit`
+/// is, each rounded once, or under a cap as they are.
+fn limited_values<I: Element, T: Output>(values: &[I], out: &mut [T], limit: Limit) -> bool {
     for (slot, value) in out.iter_mut().zip(values) {
         let value = value.wide();
-        *slot = if capped {
-            T::narrow(value)
-        } else {
-            over_floor(value, floor)
+        *slot = match limit {
+            Limit::Floor(floor) => over_floor(value, floor),
+            Limit::Cap(_) => T::narrow(value),
         };
     }
     false
 }
 
-/// [`normalized`] for a float32 answer from a plain float64 norm, the
-/// floor already in the output's dtype and a cap in range: the sum of the
-/// squares or of the magnitudes within `(n - 1)u` of itself, its root within
-/// half that and a rounding more, and each quotient by `1` -- or the cap --
-/// over it within two roundings more, some thirty bits finer than a float32
-/// place. Rounding is monotonic, so a quotient whose two ends narrow alike
-/// is settled. What [`normalized`] answers where every one was, or where a
-/// norm plainly under a cap leaves the values as they are; none where not,
-/// or where the norm is not plainly in range and clear of the floor, and
-/// `out` is for writing again.
+/// [`normalized`] for a float32 answer from a plain float64 norm, a cap in
+/// range: the sum of the squares or of the magnitudes within `(n - 1)u` of
+/// itself, its root within half that and a rounding more, and each quotient by
+/// `1` -- or the cap -- over it within two roundings more, some thirty bits
+/// finer than a float32 place. Rounding is monotonic, so a quotient whose two
+/// ends narrow alike is settled. What [`normalized`] answers where every one
+/// was, or where a norm plainly under a cap leaves the values as they are; none
+/// where not, or where the norm is not plainly in range and clear of the floor,
+/// and `out` is for writing again.
 #[inline(always)]
 fn plain_normalized<I: Element, T: Output>(
     values: &[I],
     out: &mut [T],
     taxicab: bool,
-    floor: f64,
-    capped: bool,
+    limit: Limit,
 ) -> Option<bool> {
     debug_assert!(T::PLAIN);
     const U: f64 = 1.0 / (1u64 << 53) as f64;
@@ -5925,15 +5941,16 @@ fn plain_normalized<I: Element, T: Output>(
         (total.sqrt(), (count / 2.0 + 3.0) * U)
     };
     let relative = relative * 1.01;
-    if floor > 0.0 && norm * (1.0 - 2.0 * relative) <= floor {
+    let number = limit.number();
+    if number > 0.0 && norm * (1.0 - 2.0 * relative) <= number {
         // Plainly under a cap, the values as they are; else at or near the
-        // floor, and the carried norm decides.
-        return (capped && norm * (1.0 + 2.0 * relative) < floor)
-            .then(|| floored_values(values, out, floor, capped));
+        // limit, and the carried norm decides.
+        let capped = matches!(limit, Limit::Cap(_)) && norm * (1.0 + 2.0 * relative) < number;
+        return capped.then(|| limited_values(values, out, limit));
     }
     // Each end a float64 ulp further out for its own rounding.
     let relative = relative + 2.0 * U;
-    let inverse = if capped { floor } else { 1.0 } / norm;
+    let inverse = limit.scale() / norm;
     let mut settled = true;
     for (slot, value) in out.iter_mut().zip(values) {
         let quotient = value.wide() * inverse;
@@ -5980,21 +5997,20 @@ fn norm_total<I: Element>(values: &[I], taxicab: bool) -> Total {
     total.expect("finite values")
 }
 
-/// Whether the norm of `values`, all finite, lies below `floor` -- or with
-/// `at`, at or below it: the exact sum of the squares against its square,
-/// or of the magnitudes against it.
+/// How the 2-norm of `values`, all finite, stands to `number`, or with
+/// `taxicab` their 1-norm: the exact sum of the squares to its square, or of the
+/// magnitudes to it.
 #[cold]
 #[inline(never)]
-fn below_floor<I: Element>(values: &[I], taxicab: bool, floor: f64, at: bool) -> bool {
+fn norm_against<I: Element>(values: &[I], taxicab: bool, number: f64) -> Ordering {
     let total = if taxicab {
         let magnitudes = values.iter().map(|value| value.wide().abs());
-        Total::of_wide(magnitudes.chain(std::iter::once(-floor)))
+        Total::of_wide(magnitudes.chain(std::iter::once(-number)))
     } else {
         let squares = values.iter().map(|value| (value.wide(), value.wide()));
-        Total::of_products(squares.chain(std::iter::once((floor, -floor))))
+        Total::of_products(squares.chain(std::iter::once((number, -number))))
     };
-    let (negative, limbs, _) = total.expect("finite values").difference();
-    negative || (at && limbs.iter().all(|&limb| limb == 0))
+    total.expect("finite values").order()
 }
 
 /// The value nearest `value / floor`: the quotient rounded once, and the
@@ -6041,16 +6057,15 @@ fn exact_normalized<I: Element, T: Output>(
     values: &[I],
     out: &mut [T],
     taxicab: bool,
-    floor: f64,
-    capped: bool,
+    limit: Limit,
 ) -> bool {
-    if floor > 0.0 && below_floor(values, taxicab, floor, capped) {
-        return floored_values(values, out, floor, capped);
+    let number = limit.number();
+    if number > 0.0 && !limit.divides_by_norm(norm_against(values, taxicab, number)) {
+        return limited_values(values, out, limit);
     }
     let total = norm_total(values, taxicab);
-    let scale = if capped { floor } else { 1.0 };
     for (slot, value) in out.iter_mut().zip(values) {
-        *slot = quotient_by_norm(value.wide(), total.clone(), taxicab, scale);
+        *slot = quotient_by_norm(value.wide(), total.clone(), taxicab, limit.scale());
     }
     true
 }
@@ -6222,7 +6237,7 @@ pub(super) fn edges<'a, I: Element>(
 ) -> (f64, impl Fn(usize) -> bool + 'a) {
     let lost = a.len() as f64 * f64::from_bits(4);
     let below =
-        move |which: usize| below_floor(if which == 0 { a } else { b }, false, floor, false);
+        move |which: usize| norm_against(if which == 0 { a } else { b }, false, floor).is_lt();
     (lost, below)
 }
 
@@ -6478,7 +6493,7 @@ fn exact_cosine<I: Element, T: Output>(a: &[I], b: &[I], floor: f64) -> T {
         return T::narrow(f64::NAN);
     };
     let floored = |values: &[I], squares: Total| {
-        if floor > 0.0 && below_floor(values, false, floor, false) {
+        if floor > 0.0 && norm_against(values, false, floor).is_lt() {
             Total::of_products(std::iter::once((floor, floor))).expect("a finite floor")
         } else {
             squares
@@ -7955,6 +7970,15 @@ impl Total {
         total
     }
 
+    /// The exact sum of floats at powers of two, as [`Total::pieces`] hands one
+    /// back.
+    fn of_pieces(pieces: impl IntoIterator<Item = (f64, i32)>) -> Self {
+        let terms: Vec<_> = (pieces.into_iter())
+            .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
+            .collect();
+        Self::of_scaled(&terms)
+    }
+
     /// The value nearest this sum over `divisor`'s: sixty-six bits of the
     /// quotient by long division, with whether a remainder is left marked
     /// below them. An infinity of this sum's sign over an exact zero, and NaN
@@ -7962,13 +7986,7 @@ impl Total {
     fn quotient<T: Output>(self, divisor: Self) -> T {
         let (negative, numerator, least) = self.difference();
         let (divisor_negative, divisor, divisor_least) = divisor.difference();
-        let bits = |limbs: &[u64]| {
-            limbs
-                .iter()
-                .rposition(|&limb| limb != 0)
-                .map_or(0, |top| 64 * top + 64 - limbs[top].leading_zeros() as usize)
-        };
-        let (top, bottom) = (bits(&numerator), bits(&divisor));
+        let (top, bottom) = (bit_length(&numerator), bit_length(&divisor));
         if bottom == 0 {
             return T::narrow(match (top, negative) {
                 (0, _) => f64::NAN,
@@ -7982,20 +8000,7 @@ impl Total {
         // The dividend `bottom + 65` bits long against a divisor `bottom`
         // long, so that the quotient has 65 or 66 bits.
         let shift = bottom as i64 + 65 - top as i64;
-        let (mut remainder, divisor) = if shift >= 0 {
-            (shifted(&numerator, shift as usize), divisor)
-        } else {
-            (numerator, shifted(&divisor, (-shift) as usize))
-        };
-        let mut quotient = 0u128;
-        for bit in (0..66).rev() {
-            let step = shifted(&divisor, bit);
-            if at_least(&remainder, &step) {
-                subtract(&mut remainder, &step);
-                quotient |= 1 << bit;
-            }
-        }
-        let inexact = remainder.iter().any(|&limb| limb != 0);
+        let (quotient, inexact) = long_division(&numerator, &divisor, shift);
         let exponent = i64::from(least) - i64::from(divisor_least) - shift - 1;
         rounded(
             negative != divisor_negative,
@@ -8011,13 +8016,7 @@ impl Total {
     fn quotient_root<T: Output>(self, divisor: Self) -> T {
         let (_, numerator, least) = self.difference();
         let (_, divisor, divisor_least) = divisor.difference();
-        let bits = |limbs: &[u64]| {
-            limbs
-                .iter()
-                .rposition(|&limb| limb != 0)
-                .map_or(0, |top| 64 * top + 64 - limbs[top].leading_zeros() as usize)
-        };
-        let (top, bottom) = (bits(&numerator), bits(&divisor));
+        let (top, bottom) = (bit_length(&numerator), bit_length(&divisor));
         if bottom == 0 {
             return T::narrow(f64::NAN);
         }
@@ -8030,21 +8029,9 @@ impl Total {
         if (i64::from(least) - i64::from(divisor_least) - shift).rem_euclid(2) != 0 {
             shift += 1;
         }
-        let (mut remainder, divisor) = if shift >= 0 {
-            (shifted(&numerator, shift as usize), divisor)
-        } else {
-            (numerator, shifted(&divisor, (-shift) as usize))
-        };
-        let mut quotient = 0u128;
-        for bit in (0..127).rev() {
-            let step = shifted(&divisor, bit);
-            if at_least(&remainder, &step) {
-                subtract(&mut remainder, &step);
-                quotient |= 1 << bit;
-            }
-        }
+        let (quotient, inexact) = long_division(&numerator, &divisor, shift);
         let root = quotient.isqrt();
-        let inexact = remainder.iter().any(|&limb| limb != 0) || root * root != quotient;
+        let inexact = inexact || root * root != quotient;
         let exponent = (i64::from(least) - i64::from(divisor_least) - shift) / 2 - 1;
         rounded(false, (root << 1) | u128::from(inexact), exponent as i32)
     }
@@ -8097,6 +8084,19 @@ impl Total {
     fn below_zero(&self) -> Option<bool> {
         let order = self.order();
         order.is_ne().then(|| order.is_lt())
+    }
+
+    /// The product of two sums, exactly: their magnitudes' limbs, without the
+    /// zero limbs at either end, multiplied.
+    fn times(&self, other: &Self) -> Self {
+        let [(a_negative, a, a_least), (b_negative, b, b_least)] =
+            [self, other].map(|total| total.clone().difference());
+        let ((a, a_least), (b, b_least)) = (trimmed(&a, a_least), trimmed(&b, b_least));
+        let mut total = Self::of_magnitude(product_of(a, b), a_least + b_least);
+        if a_negative != b_negative {
+            std::mem::swap(&mut total.positive, &mut total.negative);
+        }
+        total
     }
 
     /// The sum as the halves of its limbs that are not zero: floats of at most
@@ -8179,6 +8179,12 @@ fn fold(terms: &mut Vec<([f64; 4], i32)>) {
 /// `a · b` of two magnitudes in limbs, schoolbook.
 pub(super) fn product_of(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut out = vec![0u64; a.len() + b.len() + 1];
+    add_limb_product(&mut out, a, b);
+    out
+}
+
+/// `out += a b`, for a sum that `out` holds.
+fn add_limb_product(out: &mut [u64], a: &[u64], b: &[u64]) {
     for (i, &x) in a.iter().enumerate() {
         if x == 0 {
             continue;
@@ -8197,7 +8203,6 @@ pub(super) fn product_of(a: &[u64], b: &[u64]) -> Vec<u64> {
             index += 1;
         }
     }
-    out
 }
 
 /// `limbs << bits`, in little-endian 64-bit limbs with room for every bit.
@@ -8211,6 +8216,57 @@ fn shifted(limbs: &[u64], bits: usize) -> Vec<u64> {
         }
     }
     out
+}
+
+/// How many bits `limbs` take, up to the highest one set.
+pub(super) fn bit_length(limbs: &[u64]) -> usize {
+    let top = limbs.iter().rposition(|&limb| limb != 0);
+    top.map_or(0, |top| 64 * top + 64 - limbs[top].leading_zeros() as usize)
+}
+
+/// `limbs 2^shift` over a `divisor` above zero as a whole number, which 128
+/// bits hold, and whether anything is left: long division by digits of a
+/// limb, two of them.
+fn long_division(limbs: &[u64], divisor: &[u64], shift: i64) -> (u128, bool) {
+    let bits = bit_length(divisor) as i64;
+    // The divisor's leading bit at the top of a limb, both moved as far, and
+    // by whole limbs more where that takes the dividend down.
+    let up = (-bits).rem_euclid(64);
+    let more = 64 * (-(shift + up)).max(0).unsigned_abs().div_ceil(64) as i64;
+    let mut divisor = shifted(divisor, (up + more) as usize);
+    divisor.truncate(((bits + up + more) / 64) as usize);
+    let count = divisor.len();
+    let mut left = shifted(limbs, (shift + up + more) as usize);
+    // Below the divisor times 2^128, as the quotient is below that.
+    left.resize(count + 2, 0);
+    let lead = u128::from(divisor[count - 1]);
+    let digit = |at: usize, left: &mut [u64]| {
+        let part = &mut left[at..=at + count];
+        let top = (u128::from(part[count]) << 64) | u128::from(part[count - 1]);
+        // One or two more than the digit at most, as the divisor's leading
+        // bit is set.
+        let mut digit = (top / lead).min(u128::from(u64::MAX));
+        let mut carry = 0u128;
+        for (limb, &y) in part.iter_mut().zip(divisor.iter().chain(&[0])) {
+            let product = digit * u128::from(y) + carry;
+            let (rest, below) = limb.overflowing_sub(product as u64);
+            *limb = rest;
+            carry = (product >> 64) + u128::from(below);
+        }
+        while carry != 0 {
+            digit -= 1;
+            let mut over = 0u128;
+            for (limb, &y) in part.iter_mut().zip(divisor.iter().chain(&[0])) {
+                let sum = u128::from(*limb) + u128::from(y) + over;
+                *limb = sum as u64;
+                over = sum >> 64;
+            }
+            carry -= over;
+        }
+        digit
+    };
+    let quotient = (digit(1, &mut left) << 64) | digit(0, &mut left);
+    (quotient, left.iter().any(|&limb| limb != 0))
 }
 
 /// Whether `a >= b`, the shorter read as zero-extended.
@@ -8616,6 +8672,39 @@ mod tests {
                 }
             }
             let _ = scalar;
+        }
+    }
+
+    #[test]
+    fn a_long_division_is_the_whole_quotient() {
+        let mut next = generator(0x6c62_272e_07bb_0142);
+        // Limbs that take a digit's first estimate furthest off among them.
+        let mut limbs = |count: usize| -> Vec<u64> {
+            let limb = |_| match next() % 6 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1 << 63,
+                3 => 1,
+                _ => next(),
+            };
+            (0..count).map(limb).collect()
+        };
+        for round in 0..20_000 {
+            let (n, d) = (limbs(1 + round % 5), limbs(1 + round / 5 % 4));
+            let (top, bottom) = (bit_length(&n) as i64, bit_length(&d) as i64);
+            if top == 0 || bottom == 0 {
+                continue;
+            }
+            let bits = 1 + (round % 126) as i64;
+            let shift = bottom + bits - top;
+            let (quotient, inexact) = long_division(&n, &d, shift);
+            let n = shifted(&n, shift.max(0) as usize);
+            let [below, above] = [quotient, quotient + 1].map(|quotient| {
+                let product = product_of(&[quotient as u64, (quotient >> 64) as u64], &d);
+                shifted(&product, (-shift).max(0) as usize)
+            });
+            assert!(at_least(&n, &below) && !at_least(&n, &above), "{round}");
+            assert_eq!(inexact, !at_least(&below, &n), "{round}");
         }
     }
 

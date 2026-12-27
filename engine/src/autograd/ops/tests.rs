@@ -360,14 +360,10 @@ mod tests {
         let sub = arithmetic::sub(&grad_output, &sum).unwrap();
         let expected = arithmetic::mul(&softmax_out, &sub).unwrap();
 
-        let grad_fn = SoftmaxBackward {
-            input_id: TensorId::new(),
-            input: input.clone(),
-            dim: 1,
-        };
-        let grads = grad_fn.backward(&grad_output).unwrap();
-        let grad_input = grads.values().next().unwrap();
-        assert!(grad_input.allclose(&expected, 1e-6, 1e-6));
+        let leaf = input.requires_grad_(true);
+        let output = activation::softmax(&leaf, Some(1)).unwrap();
+        let grads = output.grad_fn().unwrap().backward(&grad_output).unwrap();
+        assert!(grads[&leaf.id()].allclose(&expected, 1e-6, 1e-6));
     }
 
     #[test]
@@ -396,14 +392,10 @@ mod tests {
         let sub = arithmetic::sub(&grad_output, &sum).unwrap();
         let expected = arithmetic::mul(&softmax_out, &sub).unwrap();
 
-        let grad_fn = SoftmaxBackward {
-            input_id: TensorId::new(),
-            input: input.clone(),
-            dim: 0,
-        };
-        let grads = grad_fn.backward(&grad_output).unwrap();
-        let grad_input = grads.values().next().unwrap();
-        assert!(grad_input.allclose(&expected, 1e-6, 1e-6));
+        let leaf = input.requires_grad_(true);
+        let output = activation::softmax(&leaf, Some(0)).unwrap();
+        let grads = output.grad_fn().unwrap().backward(&grad_output).unwrap();
+        assert!(grads[&leaf.id()].allclose(&expected, 1e-6, 1e-6));
     }
 
     #[test]

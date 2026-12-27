@@ -29,7 +29,7 @@ import operator as _operator
 import struct as _struct
 
 from . import _core as _C
-from ._derived import _require_float
+from ._derived import _require_numbers
 from ._elementwise import signbit as _signbit
 from ._shape import _atleast_tensor, _element_count, _normalize_axis, _operand_pair
 from .autograd import Function as _Function
@@ -391,13 +391,13 @@ class _Renormed(_Function):
         size = tensor.numel() // max(length, 1)
         if axis == len(shape) - 1 and axis > 0:
             result, scaled = _F._normalized(
-                tensor.reshape([size, length]), p, 0, maxnorm, True
+                tensor.reshape([size, length]), p, 0, cap=maxnorm
             )
             result = result.reshape(shape)
         else:
             moved = _F.movedim(tensor, axis, 0)
             result, scaled = _F._normalized(
-                moved.reshape([length, size]), p, 1, maxnorm, True
+                moved.reshape([length, size]), p, 1, cap=maxnorm
             )
             result = _F.movedim(result.reshape(list(moved.shape)), 0, axis)
         ctx.save_for_backward(tensor)
@@ -424,8 +424,7 @@ class _Renormed(_Function):
                 ctx.scaled,
                 ctx.p,
                 0,
-                ctx.maxnorm,
-                1.0,
+                cap=ctx.maxnorm,
             )
             return grad.reshape(shape), None, None, None
         moved = _F.movedim(tensor, axis, 0)
@@ -435,8 +434,7 @@ class _Renormed(_Function):
             ctx.scaled,
             ctx.p,
             1,
-            ctx.maxnorm,
-            1.0,
+            cap=ctx.maxnorm,
         )
         grad = _F.movedim(grad.reshape(list(moved.shape)), 0, axis)
         return grad, None, None, None
@@ -449,14 +447,14 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     `maxnorm`. The ones at or under it are left exactly as they are, not
     rescaled by a factor of one: an untouched row has to come back
     bit-for-bit, which is what makes this usable as an embedding constraint
-    applied every step.
+    applied every step. Of an integer row, that is the float nearest each.
 
     For any order `norm` takes the comparison is with the exact norm, and
     each scaled element is the float nearest its exact value,
-    `maxnorm` as the dtype holds it; an integer input widens as `normalize`'s
-    does, and the gradient of a scaled sub-tensor is formed as `normalize`'s
-    is. A NaN in a sub-tensor makes NaN of all of it, but for `0`, whose
-    count takes a NaN as an entry that is not zero.
+    `maxnorm` as the result's dtype holds it; an integer input is taken as
+    `normalize` takes it, and the gradient of a scaled sub-tensor is formed as
+    `normalize`'s is. A NaN in a sub-tensor makes NaN of all of it, but for
+    `0`, whose count takes a NaN as an entry that is not zero.
     """
 
     tensor = _atleast_tensor(input)
@@ -464,7 +462,7 @@ def renorm(input: object, p: float, dim: int, maxnorm: float) -> Tensor:
     if not maxnorm >= 0:
         raise ValueError(f"renorm requires a non-negative maxnorm, got {maxnorm}")
     axis = _normalize_axis(dim, tensor.ndim(), "renorm")
-    tensor = _require_float(tensor, "renorm")
+    tensor = _require_numbers(tensor, "renorm")
     return _Renormed.apply(tensor, _F._norm_order(p), axis, maxnorm)
 
 

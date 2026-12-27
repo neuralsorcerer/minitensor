@@ -54,9 +54,9 @@ pub(super) fn extreme_magnitude_slopes(
 ) {
     out.fill(0.0);
     if let Some(Share { gradient, places }) = share(x, g, which) {
-        let count = places.len() as f64;
+        let count = Pair(places.len() as f64, 0.0);
         for (k, sign) in places {
-            out[k] = (nearest.over)(gradient * sign, count);
+            out[k] = nearest.scaled_quotient(Pair(gradient * sign, 0.0), 1.0, count);
         }
     }
 }
@@ -151,7 +151,11 @@ mod tests {
         let nearest = Nearest::of::<f64>();
         let sums = |x: &[f64], rows: &[(&[f64], f64)], spread: &Spread, count| {
             let others: Vec<_> = (rows.iter())
-                .map(|&(row, g)| Other { row, shift: 0.0, g })
+                .map(|&(row, g)| Other {
+                    row: row.into(),
+                    shift: 0.0,
+                    g,
+                })
                 .collect();
             let mut out = vec![f64::NAN; spread.floats()];
             let crossed = CrossedRow {

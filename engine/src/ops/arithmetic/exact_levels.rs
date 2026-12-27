@@ -8,15 +8,17 @@
 //! answers take a logarithm, an exponential or another number no sum of
 //! products holds.
 //!
-//! Each level takes those numbers to as many limbs as [`LIMBS`] says, puts the
-//! total at both ends of what they may lack, and settles where the ends round
-//! alike. A total no level settles lies on the halfway point between two
-//! values.
+//! Each level takes those numbers to as many limbs as [`LIMBS`] says, or as a
+//! kernel names ([`settled_at_levels`]), puts the total at both ends of what
+//! they may lack, and settles where the ends round alike. A total no level
+//! settles lies on the halfway point between two values, unless its kernel
+//! knows to which side of it.
 
 use super::nearest::{Quotient, midpoint};
-use super::wide::{LIMBS, Wide, exp_neg, log_2_wide, pair_of, reciprocal};
+use super::wide::{LIMBS, Wide, exp_neg, log_2_wide, reciprocal};
 use super::{Products, Total, fold};
 use crate::ops::order::ranked;
+use std::cmp::Ordering;
 
 /// What [`settled_total`] hands its parts to: a positive number to `l`
 /// limbs, the factors it is taken at, each with a power of two, and the
@@ -27,6 +29,15 @@ pub(super) type Put<'a> = dyn FnMut(&Wide, &[(f64, i32)], &[(f64, i32)]) + 'a;
 /// How a total between two values may be settled other than by more limbs:
 /// from the two, and whether no level is left.
 pub(super) type Decide<'a> = dyn Fn((f64, f64), bool) -> Option<f64> + 'a;
+
+/// Where a number lies against another that no count of limbs tells it from, as
+/// its kernel knows otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Below,
+    Above,
+    Unknown,
+}
 
 /// How far below one an exponential among a total's parts is taken: past
 /// this `y`, `e^-y` stands at `e^-FARTHEST`, below 2^-23636. A sum of
@@ -45,11 +56,21 @@ pub(super) type Gathered = ((f64, f64), Vec<(f64, i32)>);
 /// `parts` with their factors at each key added exactly, which may cancel:
 /// the keys left, in order.
 pub(super) fn gathered(parts: &[Keyed]) -> Vec<Gathered> {
-    let order = ranked((0..parts.len()).collect(), &|a, b| {
-        let ((a, below_a), (b, below_b)) = (parts[a].0, parts[b].0);
-        a.total_cmp(&b).then(below_a.total_cmp(&below_b))
-    });
-    (order.chunk_by(|&a, &b| parts[a].0 == parts[b].0))
+    // A zero of either sign is one key.
+    gathered_by(parts, &|(a, below_a), (b, below_b)| {
+        ((a + 0.0).total_cmp(&(b + 0.0))).then((below_a + 0.0).total_cmp(&(below_b + 0.0)))
+    })
+}
+
+/// [`gathered`] for keys that are one number where `compare` finds them equal,
+/// in the order it puts them in.
+pub(super) fn gathered_by(
+    parts: &[Keyed],
+    compare: &dyn Fn((f64, f64), (f64, f64)) -> Ordering,
+) -> Vec<Gathered> {
+    let compare = |a: usize, b: usize| compare(parts[a].0, parts[b].0);
+    let order = ranked((0..parts.len()).collect(), &compare);
+    (order.chunk_by(|&a, &b| compare(a, b).is_eq()))
         .map(|level| {
             let factors: Vec<_> = level.iter().map(|&part| parts[part].1).collect();
             (parts[level[0]].0, Total::of_scaled(&factors).pieces())
@@ -82,12 +103,10 @@ pub(super) type Depth = (Wide, bool);
 pub(super) fn decays(depths: Vec<Option<Depth>>, l: usize) -> Vec<Option<Wide>> {
     let less = |(a, below): &Depth, (b, under): &Depth| -> Depth {
         if below != under {
-            (a.plus(b, false, l), *below)
-        } else if a.exceeds(b) {
-            (a.plus(b, true, l), *below)
-        } else {
-            (b.plus(a, true, l), !below)
+            return (a.plus(b, false, l), *below);
         }
+        let (apart, nearer) = a.apart(b, l);
+        (apart, nearer != *below)
     };
     let least = |a, b| if less(a, b).1 { a } else { b };
     let Some(least) = depths.iter().flatten().reduce(least).cloned() else {
@@ -108,7 +127,7 @@ pub(super) fn decays(depths: Vec<Option<Depth>>, l: usize) -> Vec<Option<Wide>> 
             beyond
         };
         let (y, below) = less(&first, &(beyond, true));
-        let w = exp_neg(&y, pair_of(&y, false).0, l);
+        let w = exp_neg(&y, l);
         if below { reciprocal(&w, l) } else { w }
     };
     let decay = |depth: &Option<Depth>| depth.as_ref().map(decay);
@@ -148,6 +167,27 @@ pub(super) fn settled_total(
     settled_ratio(exact, pieces, wides, &divisor, quotient)
 }
 
+/// [`settled_total`] of `exact + Σ f W` over one, at the levels `limbs`
+/// rather than [`LIMBS`]: for a kernel whose answers in doubt take more than
+/// the first of those hold, or some of them more than the last. What the last
+/// of them leaves in doubt lies to that `side` of the point between the two
+/// values it may round to.
+pub(super) fn settled_at_levels(
+    limbs: &[usize],
+    exact: &Products,
+    wides: &dyn Fn(usize, &mut Put<'_>),
+    quotient: Quotient,
+    side: Side,
+) -> f64 {
+    let one = [([1.0; 4], 0)];
+    let decide = |(low, high): (f64, f64), last: bool| match side {
+        Side::Below if last => Some(low),
+        Side::Above if last => Some(high),
+        _ => None,
+    };
+    levelled(limbs, exact, (&[], &[]), wides, &one, quotient, &decide)
+}
+
 /// [`settled_total`] over a divisor that is itself a sum of exact products,
 /// which is not zero.
 pub(super) fn settled_ratio(
@@ -168,6 +208,19 @@ pub(super) fn settled_ratio(
 /// none.
 pub(super) fn settled_ratio_or(
     exact: &Products,
+    pieces: (&Products, &Products),
+    wides: &dyn Fn(usize, &mut Put<'_>),
+    divisor: &Products,
+    quotient: Quotient,
+    decide: &Decide<'_>,
+) -> f64 {
+    levelled(&LIMBS, exact, pieces, wides, divisor, quotient, decide)
+}
+
+/// [`settled_ratio_or`] at the levels `limbs`.
+fn levelled(
+    limbs: &[usize],
+    exact: &Products,
     (multiple, size): (&Products, &Products),
     wides: &dyn Fn(usize, &mut Put<'_>),
     divisor: &Products,
@@ -180,7 +233,7 @@ pub(super) fn settled_ratio_or(
     let (exact, multiple, size) = (pieces(exact), pieces(multiple), pieces(size));
     let divisor = Total::of_scaled(divisor);
     let mut asked = None;
-    for (level, &l) in LIMBS.iter().enumerate() {
+    for (level, &l) in limbs.iter().enumerate() {
         let reach = 96 - 64 * l as i32;
         // The total at the parts, and what they may lack, in size.
         let mut middle: Vec<_> = (exact.iter())
@@ -213,12 +266,15 @@ pub(super) fn settled_ratio_or(
         if low.to_bits() == high.to_bits() {
             return low;
         }
-        let last = level + 1 == LIMBS.len();
-        if level > 0 && (last || asked != Some((low.to_bits(), high.to_bits()))) {
+        let last = level + 1 == limbs.len();
+        if last || level > 0 && asked != Some((low.to_bits(), high.to_bits())) {
             asked = Some((low.to_bits(), high.to_bits()));
             if let Some(value) = decide((low, high), last) {
                 return value;
             }
+        }
+        if last && low.is_sign_negative() && high.is_sign_positive() {
+            return 0.0;
         }
         if last {
             return midpoint((low, high), quotient).map_or_else(|| end(0.0), |(_, value)| value);

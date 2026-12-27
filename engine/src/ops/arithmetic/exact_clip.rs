@@ -142,7 +142,7 @@ impl NormClip {
         let squares = || {
             let total = gradients.total(0.0).expect("finite values");
             let (_, limbs, least) = total.difference();
-            Wide::cut(limbs, i64::from(least), ALL)
+            Wide::cut(&limbs, i64::from(least), ALL)
         };
         let (root, rest, bound, ordinary) = root_parts::<false>(carried);
         // `cap / (root + rest + eps)` as a pair, within some `16u²` of

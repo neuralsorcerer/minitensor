@@ -191,19 +191,8 @@ fn erfinv_wide(m: f64, start: f64, l: usize) -> Wide {
     let half_root = half_sqrt_pi_wide(l);
     let mut y = Wide::of(start);
     for _ in 0..(64 * l / 40).ilog2() + 2 {
-        let value = erf_wide_at(&y, start, l);
-        let square = y.times(&y, l);
-        let growth = inverse_wide(
-            &exp_neg(&square, start * start, l),
-            (start * start).exp(),
-            l,
-        );
-        let high = value.exceeds(&target);
-        let residual = if high {
-            value.plus(&target, true, l)
-        } else {
-            target.plus(&value, true, l)
-        };
+        let growth = exp_up(&y.times(&y, l), l);
+        let (residual, high) = target.apart(&erf_wide_at(&y, start, l), l);
         y = y.plus(&residual.times(&growth, l).times(&half_root, l), high, l);
     }
     y
@@ -220,12 +209,7 @@ pub(super) fn exact_erfinv_slope(x: f64, g: f64, round: Quotient) -> f64 {
     let start = erfinv_bracket(m).0;
     let wides = |l: usize, put: &mut Put<'_>| {
         let y = erfinv_wide(m, start, l + 2);
-        let square = y.times(&y, l + 2);
-        let growth = inverse_wide(
-            &exp_neg(&square, start * start, l + 2),
-            (start * start).exp(),
-            l + 1,
-        );
+        let growth = exp_up(&y.times(&y, l + 2), l + 2);
         put(
             &growth.times(&half_sqrt_pi_wide(l + 1), l),
             &[(g, 0)],

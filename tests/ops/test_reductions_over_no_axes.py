@@ -65,6 +65,7 @@ def test_a_boolean_counts_and_has_no_mean(dims):
 
 
 _NUMBERS_ONLY = {
+    "average": (),
     "mean": (),
     "nanmean": (),
     "var": (),
@@ -86,7 +87,7 @@ _NUMBERS_ONLY = {
 @pytest.mark.parametrize("name", _NUMBERS_ONLY)
 def test_a_statistic_of_booleans_is_refused_by_its_name(name):
     tensor = mt.tensor([True, False], dtype="bool")
-    message = rf"{name}\(\) takes a tensor of numbers, got one of booleans"
+    message = rf"\b{name}\(\) takes a tensor of numbers, got one of booleans"
     with pytest.raises(ValueError, match=message):
         getattr(mt, name)(tensor, *_NUMBERS_ONLY[name])
 

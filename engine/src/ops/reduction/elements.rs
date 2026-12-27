@@ -4,8 +4,8 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! The elements of a tensor of any dtype, as the numbers they are and as
-//! their order keys: the one place a selection meets their type.
+//! The elements of a tensor of any dtype as their order keys: the one place a
+//! selection meets their type.
 
 use crate::{
     error::{MinitensorError, Result},
@@ -44,23 +44,6 @@ impl<'a> Elements<'a> {
             DataType::Bool => data.as_bool_slice().map(Self::Bool),
         }
         .ok_or_else(|| MinitensorError::internal_error("a tensor is not of its own dtype"))
-    }
-
-    /// The number at `place`, exactly: the float64 nearest it, and what that
-    /// leaves of it, which is nothing but for an int64 past `2^53`.
-    pub(super) fn exact(self, place: usize) -> (f64, f64) {
-        match self {
-            Self::Float32(values) => (values[place].into(), 0.0),
-            Self::Float64(values) => (values[place], 0.0),
-            Self::Int32(values) => (values[place].into(), 0.0),
-            Self::Int64(values) => {
-                // The float64 is within 2^10 of the value, and may be 2^63,
-                // which no int64 is.
-                let high = values[place] as f64;
-                (high, (i128::from(values[place]) - high as i128) as f64)
-            }
-            Self::Bool(values) => (u8::from(values[place]).into(), 0.0),
-        }
     }
 }
 
@@ -311,28 +294,5 @@ mod tests {
             DataType::Int64,
             1
         ));
-    }
-
-    /// Both halves of a number together are the number, wherever float64
-    /// rounds it.
-    #[test]
-    fn a_number_past_float64_keeps_what_rounding_leaves() {
-        let longs = vec![
-            0,
-            -7,
-            (1 << 53) + 1,
-            -(1 << 53) - 1,
-            i64::MAX,
-            i64::MIN,
-            i64::MIN + 1,
-        ];
-        let data = TensorData::from_vec_i64(longs.clone(), Device::cpu());
-        let tensor = tensor(data, DataType::Int64, longs.len());
-        let elements = Elements::of(&tensor).unwrap();
-        for (place, &value) in longs.iter().enumerate() {
-            let (high, rest) = elements.exact(place);
-            assert_eq!(high as i128 + rest as i128, i128::from(value));
-            assert_eq!(high, value as f64);
-        }
     }
 }

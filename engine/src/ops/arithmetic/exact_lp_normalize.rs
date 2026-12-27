@@ -4,8 +4,9 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! A slice over its p-norm for orders other than 0, 1, 2 and the infinities,
-//! and that quotient's gradient, each value rounded once.
+//! A slice over its p-norm, for a finite order above zero, and that quotient's
+//! gradient, each value rounded once. The orders 1 and 2 of floats have kernels
+//! of their own; of integers past what a float holds, they are taken here too.
 //!
 //! Over the norm `N = m e^u` of [`super::lp`] an entry is `(x / m) e^-u`, a
 //! pair settled by a bound, and `N` is set against the floor the same way.
@@ -22,73 +23,73 @@ use super::lp::{Parts, Scaled, UnitSlopes};
 use super::lp_total::{NONE, ONCE, Power, Powers, UNIT};
 use super::lp_whole::Whole;
 use super::nearest::{Nearest, Quotient};
+use super::normalize_slopes::{divides_by_norm, limited};
 use super::wide::scaled_exp;
 use super::{Element, Total, power_into, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::Pair;
+use crate::ops::norm_order::Limit;
 use std::cmp::Ordering;
 
 /// Past this, a slice's norm is so far above its largest magnitude that each
 /// value over it lies below `2^1024 e^-2900`, far below the least float.
 const VANISHED: f64 = 2900.0;
 
-/// Each of `x` over the greater of its p-norm `N` and `floor`, into `out`,
-/// or with `capped` each times `floor` over `N` where `N` exceeds `floor`
-/// and as it is where it does not, for a finite order `p` above zero and
-/// the floor as the dtype holds it: the value nearest each. `x / N = (x /
-/// m) e^-u` is a pair settled by a bound, and where that cannot say, taken
-/// in whole numbers ([`exact_over`]); `N` is set against the floor alike
-/// ([`above`]). Whether the values were taken over `N`; None for a slice
-/// with no largest magnitude to scale by -- one holding a NaN or an
-/// infinity, or only zeros -- or a cap of zero or an infinity, whose values
-/// do not depend on `p`.
-pub(crate) fn lp_normalized(
-    x: &[f64],
+/// Each entry of the slice `x` over its p-norm `N`, for a finite order `p`
+/// above zero, as `limit` has it, a number of the dtype, into `out`: the value
+/// nearest each. `x / N = (x / m) e^-u` is a pair settled by a bound, and where
+/// that cannot say, taken in whole numbers ([`exact_over`]); `N` is set against
+/// the limit alike ([`above`]). Whether the values were taken over `N`; None for
+/// a slice with no largest magnitude to scale by -- one holding a NaN or an
+/// infinity, or only zeros -- or a cap of zero or an infinity, whose values do
+/// not depend on `p`.
+pub(super) fn lp_normalized(
+    x: Entries<'_>,
     out: &mut [f64],
     p: f64,
-    (floor, capped): (f64, bool),
+    limit: Limit,
     nearest: Nearest,
 ) -> Option<bool> {
-    let floor = (nearest.narrow)(floor);
-    let entries = Entries::of(x);
-    let taken = Scaled::of(entries, p).ok()?;
+    let taken = Scaled::of(x, p).ok()?;
     let parts = taken.parts?;
-    if capped && !(floor > 0.0 && floor < f64::INFINITY) {
+    if let Limit::Cap(cap) = limit
+        && !(cap > 0.0 && cap < f64::INFINITY)
+    {
         return None;
     }
-    let whole = Whole::new(entries, p, taken.top);
-    let m = parts.base.m.0;
-    // Over the norm but where it lies below the floor -- for a cap, at or
-    // below it -- which nothing does where that is NaN. A norm no level parts
-    // from the floor gives the same values either way.
-    let over = if taken.alone || floor.is_nan() {
-        !(m < floor || (capped && m == floor))
+    let whole = Whole::new(x, p, taken.top);
+    let m = parts.base.m;
+    // A norm no level parts from the limit gives the same values either way.
+    let over = if taken.alone || limit.number().is_nan() {
+        divides_by_norm(m, limit)
     } else {
-        above(&whole, &parts, floor).unwrap_or(!capped)
+        above(&whole, &parts, limit.number()).unwrap_or(limit.divides_by_norm(Ordering::Equal))
     };
     let u = parts.u;
-    if !over || u.0 > VANISHED {
-        for (slot, &v) in out.iter_mut().zip(x) {
-            *slot = match (over, capped) {
-                (true, _) => 0.0 * v,
-                (false, true) => v,
-                (false, false) => (nearest.over)(v, floor),
-            };
+    if !over {
+        limited(x, out, limit, nearest);
+        return Some(false);
+    }
+    if u.0 > VANISHED {
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = 0.0 * x.at(k).0;
         }
-        return Some(over);
+        return Some(true);
     }
     // `(c / m) e^-u` as a pair at `2^(power_c - power_m - k)`, within its
     // bound, and each value its significand times that.
-    let c = if capped { floor } else { 1.0 };
+    let c = limit.scale();
     let (e, k) = scaled_exp((u.0, u.1));
-    let ((sm, em), (sc, ec)) = (split(m), split(c));
-    let factor = Pair(sc, 0.0).div::<false>(Pair(sm, 0.0)).mul::<false>(e);
+    let ((sm, em), (sc, ec)) = (parts.base.split, split(c));
+    let factor = Pair(sc, 0.0).div::<false>(sm).mul::<false>(e);
     let relative = parts.reach + 2f64.powi(-97);
-    for (slot, &v) in out.iter_mut().zip(x) {
-        *slot = if v == 0.0 {
-            v
+    for (at, slot) in out.iter_mut().enumerate() {
+        let v = x.at(at);
+        *slot = if v.0 == 0.0 {
+            v.0
         } else {
-            let (s, power) = split(v.abs());
-            let w = Pair(s.copysign(v), 0.0).mul::<false>(factor);
+            let (s, power) = split(v.0.abs());
+            let rest = if v.1 == 0.0 { 0.0 } else { scaled(v.1, -power) };
+            let w = Pair(s.copysign(v.0), rest).mul::<false>(factor);
             (nearest.finish)(w, w.0.abs() * relative, power + ec - em - k)
                 .unwrap_or_else(|| exact_over(&whole, (v, c, m), nearest.quotient))
         };
@@ -101,9 +102,10 @@ pub(crate) fn lp_normalized(
 /// even neighbour ([`halfway`]).
 #[cold]
 #[inline(never)]
-fn exact_over(whole: &Whole<'_>, (v, c, m): (f64, f64, f64), round: Quotient) -> f64 {
-    let a = product(&[(c, 0)], &[(v, 0)]);
-    let over = Powers::over(whole, a.clone(), vec![([m, 1.0, 1.0, 1.0], 0)]);
+fn exact_over(whole: &Whole<'_>, (v, c, m): (Pair, f64, Pair), round: Quotient) -> f64 {
+    let a = product(&[(c, 0)], &[(v.0, 0), (v.1, 0)]);
+    let m = [m.0, m.1].map(|part| ([part, 1.0, 1.0, 1.0], 0));
+    let over = Powers::over(whole, a.clone(), m.to_vec());
     let decide = |low, high| {
         let (form, one) = (whole.form()?, [(1.0, 0)]);
         halfway(form, (&a, &one), NormAs::Divisor, round, (low, high))
@@ -118,11 +120,11 @@ fn exact_over(whole: &Whole<'_>, (v, c, m): (f64, f64, f64), round: Quotient) ->
 /// difference's sign in whole numbers. None for a norm equal to the floor, or
 /// one no level parts from it.
 fn above(whole: &Whole<'_>, parts: &Parts, floor: f64) -> Option<bool> {
-    let (m, u) = (parts.base.m.0, parts.u);
+    let (m, u) = (parts.base.m, parts.u);
     if floor == f64::INFINITY {
         return Some(false);
     }
-    if floor <= m || u.0 > VANISHED {
+    if divides_by_norm(m, Limit::Floor(floor)) || u.0 > VANISHED {
         // `N` past `m`, or past `2^-1074 e^2900`.
         return Some(true);
     }
@@ -130,15 +132,15 @@ fn above(whole: &Whole<'_>, parts: &Parts, floor: f64) -> Option<bool> {
     // and `floor = s_f 2^power_f`, each significand from one to two, and
     // `e^-u = e 2^-k` with `e` from `2^-1/2` to `2^1/2`.
     let (e, k) = scaled_exp((u.0, u.1));
-    let ((sm, em), (sf, ef)) = (split(m), split(floor));
+    let ((sm, em), (sf, ef)) = (parts.base.split, split(floor));
     let shift = ef - k - em;
     if !(-3..=2).contains(&shift) {
         return Some(shift < 0);
     }
     let t = Pair(sf, 0.0).mul::<false>(e);
     let at = power_of_two(shift);
-    let (high, low) = two_sum(sm, -t.0 * at);
-    let gap = high + (low - t.1 * at);
+    let (high, low) = two_sum(sm.0, -t.0 * at);
+    let gap = high + (low + (sm.1 - t.1 * at));
     if gap.abs() > t.0 * at * (parts.reach + 2f64.powi(-98)) {
         return Some(gap > 0.0);
     }
@@ -151,7 +153,8 @@ fn above(whole: &Whole<'_>, parts: &Parts, floor: f64) -> Option<bool> {
         };
     }
     let mut gap = Powers::over(whole, vec![(-floor, 0)], vec![UNIT]);
-    gap.exact.push(([m, 1.0, 1.0, 1.0], 0));
+    let m = [m.0, m.1].map(|part| ([part, 1.0, 1.0, 1.0], 0));
+    gap.exact.extend(m);
     match gap.sign() {
         Ordering::Equal => None,
         order => Some(order == Ordering::Greater),
@@ -171,7 +174,7 @@ fn above(whole: &Whole<'_>, parts: &Parts, floor: f64) -> Option<bool> {
 /// and its difference from `g_k` formed beside it, and each slope settled by
 /// a bound ([`bounded_slopes`]); where that cannot say, it is formed from
 /// whole numbers ([`exact_slopes`]).
-pub(crate) fn lp_normalized_slopes(
+pub(super) fn lp_normalized_slopes(
     (x, g): (&[f64], &[f64]),
     p: f64,
     scale: f64,

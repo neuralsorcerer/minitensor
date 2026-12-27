@@ -19,7 +19,7 @@ use super::*;
 use crate::{
     autograd::{ActivationUnitBackward, with_grad_fn},
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::Activation,
+    ops::arithmetic::{exact_sum::Activation, slope_zeros},
     ops::map::unary_map,
     tensor::{DataType, Tensor, TensorData},
 };
@@ -528,7 +528,7 @@ const MISH_D: UnitGradKernel = {
         } else if x.is_infinite() {
             // The limit at the bottom, 0, where the formula would form `inf * 0`.
             0.0 * g
-        } else if let Some(slope) = super::slope_zeros::MISH.near(x) {
+        } else if let Some(slope) = slope_zeros::MISH.near(x) {
             // About its zero, near -1.1924, the slope's two terms cancel.
             g * slope
         } else {
@@ -918,21 +918,6 @@ pub fn celu(tensor: &Tensor, alpha: f64) -> Result<Tensor> {
         alpha,
     });
     with_grad_fn(output, grad_fn)
-}
-
-/// `softmax` of the negated input: the distribution that favours the smallest
-/// element instead of the largest.
-pub fn softmin(tensor: &Tensor, dim: Option<usize>) -> Result<Tensor> {
-    // An integer argument widens rather than being refused, as it does for
-    // the rest of this family: none of these has an integer answer. See
-    // `ops::util::widen_integer_input`.
-    if let Some(widened) = crate::ops::util::widen_integer_input(tensor)? {
-        return crate::ops::util::narrowed(tensor, softmin(&widened, dim));
-    }
-    // Composed rather than given its own kernel: negation is exact in floating
-    // point, so this is the same distribution to the last bit, and it inherits
-    // the shift-by-the-maximum that keeps `softmax` from overflowing.
-    softmax(&crate::ops::arithmetic::neg(tensor)?, dim)
 }
 
 #[cfg(test)]

@@ -26,22 +26,17 @@
 //! with a bound, where it was `log_softmax`'s values, each rounded, weighed
 //! and summed.
 
-use super::carried::{SCALE, divided, in_range, rounded};
-use super::nearest::{Quotient, rounding};
-use super::wide::{LIMBS, Wide, exp_wide, scaled_exp};
-use super::{Carried, Element, Output, Total, power_of_two, two_sum};
-use crate::ops::arithmetic::extended::{
-    Pair, Pairs, WIDTH, error_of, exp_lanes, exp_pair, ln_1p_pair,
+use super::carried::{SCALE, beneath_total, carried_by, carried_total, in_range};
+use super::entries::Floats;
+use super::exponentials::{
+    BEYOND, ExpSum, Exponential, FAR, FLOOR, Factor, chained, differences, exponentials, left_out,
+    linear_in_shares, pair_rest, plain_exponentials, scaled_rest, without,
 };
+use super::nearest::{Nearest, rounding};
+use super::wide::{LIMBS, Wide, scaled_exp};
+use super::{Carried, Element, Output, Total, fold, power_of_two, two_sum};
+use crate::ops::arithmetic::extended::{Pair, error_of, ln_1p_pair_any_cpu};
 use std::mem::MaybeUninit;
-
-/// Below this difference from a row's largest logit, its exponential is below
-/// 2^-865, and a pair holds it only to its last few bits.
-pub(super) const FAR: f64 = -600.0;
-
-/// Below this difference, the exponential is below 2^-4299: see
-/// [`exact_row`].
-pub(super) const BEYOND: f64 = -2980.0;
 
 /// Each logit's slope in cross entropy against class-index targets, times
 /// `g w / count`, `g` one incoming gradient for every row or each row's own
@@ -58,7 +53,6 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
     targets: &[usize],
     (upstream, weights): (&[f64], &[f64]),
     count: (f64, f64),
-    shifted: Shifted<T>,
     smoothing: Option<&Smoothing>,
 ) -> Vec<T> {
     if classes == 0 {
@@ -74,7 +68,7 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
                 let z = &logits[r * classes..(r + 1) * classes];
                 let g = upstream[if upstream.len() == 1 { 0 } else { r }];
                 let w = weights.get(r).copied().unwrap_or(1.0);
-                let row = (z, targets[r], (g, w), count, shifted);
+                let row = (z, targets[r], (g, w), count);
                 if let Some(smoothing) = smoothing {
                     smoothed(row, smoothing, &mut scratch, out);
                 } else if fma && !T::PLAIN {
@@ -94,15 +88,9 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
     unsafe { crate::ops::map::build_vec(logits.len(), fill) }
 }
 
-/// A row: its logits, its target, its incoming gradient and weight, the
-/// count as a pair, and [`Shifted`].
-type Row<'a, T> = (&'a [T], usize, (f64, f64), (f64, f64), Shifted<T>);
-
-/// `out[i] = exp(z[i] - top)` in float64 for a row `z` and its largest
-/// value `top`, each difference rounded to float64 and the exponential at
-/// least `e^-700`: the vectorized pass `softmax` takes, which float32's first
-/// pass here does.
-pub(crate) type Shifted<T> = fn(&[T], T, &mut [f64]);
+/// A row: its logits, its target, its incoming gradient and weight, and the
+/// count as a pair.
+type Row<'a, T> = (&'a [T], usize, (f64, f64), (f64, f64));
 
 /// What a row's slopes are formed in, kept from row to row.
 #[derive(Default)]
@@ -132,20 +120,20 @@ fn row_fma<T: Element + Output>(
 /// One row's slopes: see [`entropy_slopes`].
 #[inline(always)]
 fn slopes<T: Element + Output, const FMA: bool>(
-    (z, target, (g, w), (count, under), shifted): Row<'_, T>,
+    (z, target, (g, w), (count, under)): Row<'_, T>,
     scratch: &mut Scratch,
     out: &mut [MaybeUninit<T>],
 ) {
     let k = z.len();
     let t = (target < k).then_some(target);
-    let (mut top, mut nan) = (z[0], false);
+    let (mut m, mut nan) = (z[0].wide(), false);
     for &v in z {
-        nan |= v.wide().is_nan();
-        if v.wide() > top.wide() || top.wide().is_nan() {
-            top = v;
+        let v = v.wide();
+        nan |= v.is_nan();
+        if v > m || m.is_nan() {
+            m = v;
         }
     }
-    let m = top.wide();
     if nan || m.is_infinite() || !g.is_finite() || !w.is_finite() {
         return special(z, t, (m, nan), (g, w), (count, under), out);
     }
@@ -174,43 +162,18 @@ fn slopes<T: Element + Output, const FMA: bool>(
         cold,
         ..
     } = scratch;
-    // Each difference `z - m` exactly, as a pair; `-inf` as itself.
-    d.clear();
-    d.extend(z.iter().map(|&v| {
-        let v = v.wide();
-        if v == f64::NEG_INFINITY {
-            (v, 0.0)
-        } else {
-            two_sum(v, -m)
-        }
-    }));
+    differences(z, m, d);
     let absent = |j: usize| d[j].0 == f64::NEG_INFINITY;
     pending.clear();
-    if T::PLAIN && factor.1 == 0.0 && under == 0.0 {
+    if let Some(single) = T::as_single(z).filter(|_| factor.1 == 0.0 && under == 0.0) {
         let g = factor.0;
-        // For float32, plain float64 first: the exponentials of the
-        // differences rounded, vectorized and within an ulp or two, each
-        // difference's trailing part put back to first order, and the others'
-        // sum in plain chains, with a bound of 2^-46 and twice the chains'
-        // rounding. The exponentials are floored at `e^-700`, whose excess, at
-        // most `e^-700` a term, is in the bound, and a floored logit's own
-        // slope is below `e^-700 g / (n S)`. A value below 2^-160 is a zero of
-        // float32, signed as it is.
-        plain.clear();
-        plain.resize(k, 0.0);
-        shifted(z, top, plain);
-        for (value, &(_, low)) in plain.iter_mut().zip(d.iter()) {
-            *value *= 1.0 + low;
-        }
-        let floored = d.iter().filter(|&&(high, _)| high < -700.0).count();
-        let excess = floored as f64 * 2f64.powi(-1009) * (g * inverse).abs();
-        // The others' sum in plain chains, its own rounding in the bound:
-        // carried errors of terms near `e^-700` would be subnormals.
-        let own = t.map(|t| std::mem::take(&mut plain[t]));
-        let (rest, relative) = chained(plain);
-        if let (Some(t), Some(own)) = (t, own) {
-            plain[t] = own;
-        }
+        // For float32, plain float64 first, with a bound of 2^-46, what the
+        // floor may add, and twice the rounding of the others' sum in plain
+        // chains: carried errors of terms near `e^-700` would be subnormals. A
+        // floored logit's own slope is below `e^-700 g / (n S)`. A value below
+        // 2^-160 is a zero of float32, signed as it is.
+        let excess = plain_exponentials(single, m, d, plain) * (g * inverse).abs();
+        let (rest, relative) = without(plain, t, chained);
         let total = rest + t.map_or(0.0, |t| plain[t]);
         let scale = g * inverse / total;
         let relative = 2f64.powi(-46) + 2.0 * relative;
@@ -220,7 +183,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
                 cell.write(T::narrow(zero));
                 continue;
             }
-            if !target && d[c].0 < -700.0 {
+            if !target && d[c].0 < FLOOR {
                 if scale.abs() < 2f64.powi(849) {
                     cell.write(T::narrow(zero));
                 } else {
@@ -250,52 +213,15 @@ fn slopes<T: Element + Output, const FMA: bool>(
     } else {
         pending.extend(0..k);
     }
-    // The exponentials as pairs, side by side for float64 with fused
-    // multiply-adds; one past `FAR` is left to the whole numbers, and below
-    // it adds less than `2^-865` to a total of at least one.
-    let near = |(high, _): (f64, f64)| high >= FAR;
-    let argument = |pair: (f64, f64)| {
-        if near(pair) {
-            Pair(pair.0, pair.1)
-        } else {
-            Pair(0.0, 0.0)
-        }
-    };
-    e.clear();
-    if FMA && !T::PLAIN {
-        for block in d.chunks(WIDTH) {
-            if block.len() == WIDTH {
-                let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
-                e.extend((0..WIDTH).map(|lane| values.lane(lane)));
-            } else {
-                e.extend(block.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
-            }
-        }
-    } else {
-        e.extend(d.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
-    }
-    for (cell, &pair) in e.iter_mut().zip(d.iter()) {
-        if !near(pair) {
-            *cell = Pair(0.0, 0.0);
-        }
-    }
-    let far = d
-        .iter()
-        .filter(|&&(high, _)| !near((high, 0.0)) && high != f64::NEG_INFINITY)
-        .count();
-    let mut rest = Pair(0.0, 0.0);
-    for (j, &v) in e.iter().enumerate() {
-        if Some(j) != t {
-            rest = rest.add(v);
-        }
-    }
-    let total = t.map_or(rest, |t| rest.add(e[t]));
-    let reciprocal = Pair(1.0, 0.0).div::<FMA>(total);
-    // The pairs' and the sums' roundings, and what the far terms add.
-    let relative = 2f64.powi(-95) + k as f64 * 2f64.powi(-104);
-    let reach = far as f64 * 2f64.powi(-864);
+    // The exponentials as pairs, and the others' sum; a slope past `FAR` is
+    // settled by itself.
+    let rest = pair_rest(d, t, e);
+    let total = t.map_or(rest, |t| rest.with(e[t]));
+    let shares = total.inverse::<FMA>();
+    // `reach` is what the far terms may add to the others' sum, of which the
+    // target's slope is made.
+    let (relative, reach) = (total.relative_of_share(), total.left_out());
     cold.clear();
-    let shares = (reciprocal, relative + reach);
     for &c in pending.iter() {
         let target = Some(c) == t;
         if (target && lone) || (!target && absent(c)) {
@@ -303,7 +229,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
             continue;
         }
         let row = (factor, (count, under), inverse);
-        if !target && !near(d[c]) {
+        if !target && d[c].0 < FAR {
             match far_slope::<T>(d[c], shares, row) {
                 Some(value) => {
                     out[c].write(value);
@@ -312,15 +238,14 @@ fn slopes<T: Element + Output, const FMA: bool>(
             }
             continue;
         }
-        let share = if target { rest.neg() } else { e[c] };
-        let quotient = share.mul::<FMA>(reciprocal);
-        let bound = quotient.0.abs() * (relative + reach) + if target { reach } else { 0.0 };
+        let share = if target { rest.sum.neg() } else { e[c] };
+        let quotient = share.mul::<FMA>(shares.0);
+        let bound = quotient.0.abs() * relative + if target { reach } else { 0.0 };
         let value =
             carried_by::<T, FMA>(quotient, bound, factor, (count, under), inverse).or_else(|| {
                 // The far terms may outweigh the others' share: with them, at
                 // `2^SCALE` times itself.
-                let alone = target && far > 0 && rest.0 < 2f64.powi(-700);
-                alone
+                (target && rest.outweighed())
                     .then(|| scaled_target::<T>(d, t, shares, row))
                     .flatten()
             });
@@ -332,11 +257,22 @@ fn slopes<T: Element + Output, const FMA: bool>(
         }
     }
     if !cold.is_empty() {
-        let mut put = |c: usize, value: f64| {
-            out[c].write(T::narrow(value));
+        // `e_c g w / (S n)`, and less `S g w / (S n)` for the target.
+        let kept: Vec<usize> = (0..k).filter(|&c| !absent(c)).collect();
+        let line = |c: usize| {
+            let own = f64::from(u8::from(Some(c) == t));
+            [vec![([g, w, 1.0], 0)], vec![([-own, g, w], 0)]]
         };
-        let gw = (g, w);
-        exact_row(d, t, gw, (count, under), cold, rounding::<T>(), &mut put);
+        linear_in_shares(
+            (d, &kept),
+            cold,
+            &line,
+            (&Total::of_pieces([(count, 0), (under, 0)]), zero),
+            rounding::<T>(),
+            &mut |c, value| {
+                out[c].write(T::narrow(value));
+            },
+        );
     }
 }
 
@@ -448,63 +384,6 @@ fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
     // division's rounding; and what the products lose to the subnormals.
     let bound = size / classes * 2f64.powi(-100) + low.abs() * 2f64.powi(-52) + f64::from_bits(8);
     (Pair(high, low), bound)
-}
-
-/// How a value is rounded to the output's dtype `T`, each the value of `T`
-/// widened: a carried slope's settling, a quotient of carried totals, the
-/// numerator `2^-power` times what it carries, and one of whole numbers, a
-/// float64 narrowed, and for float32 a plain value within a bound; so that
-/// what forms the values need not be built for each dtype.
-pub(crate) struct Rounding {
-    carried: Settle,
-    pub(super) settled: fn(Carried, Carried, i32) -> Option<f64>,
-    pub(super) quotient: Quotient,
-    pub(super) narrow: fn(f64) -> f64,
-    pub(super) plain: Option<fn(f64, f64) -> Option<f64>>,
-}
-
-/// [`carried_by`] for one dtype, the value widened.
-type Settle = fn(Pair, f64, (f64, f64), (f64, f64), f64) -> Option<f64>;
-
-impl Rounding {
-    pub(crate) fn of<T: Output>() -> Self {
-        Self {
-            carried: |slope, bound, g, count, inverse| {
-                carried_by::<T, false>(slope, bound, g, count, inverse).map(T::widen)
-            },
-            settled: |numerator, divisor, power| {
-                super::quotient_at::<T>(numerator, divisor, power).map(T::widen)
-            },
-            quotient: rounding::<T>(),
-            narrow: |value| T::narrow(value).widen(),
-            plain: T::PLAIN.then_some(|value, bound| T::settle(value, 0.0, bound).map(T::widen)),
-        }
-    }
-}
-
-/// Values of either float dtype, read as float64.
-#[derive(Clone, Copy)]
-pub(crate) enum Wides<'a> {
-    Single(&'a [f32]),
-    Double(&'a [f64]),
-}
-
-impl Wides<'_> {
-    pub(super) fn at(self, i: usize) -> f64 {
-        match self {
-            Self::Single(values) => f64::from(values[i]),
-            Self::Double(values) => values[i],
-        }
-    }
-
-    /// Row `r` of rows `classes` long.
-    pub(super) fn row(self, r: usize, classes: usize) -> Self {
-        let span = r * classes..(r + 1) * classes;
-        match self {
-            Self::Single(values) => Self::Single(&values[span]),
-            Self::Double(values) => Self::Double(&values[span]),
-        }
-    }
 }
 
 /// How [`entropy_losses`] reduces its rows: not at all, to their sum, or
@@ -704,12 +583,11 @@ impl Mass<'_> {
 /// an infinity of its mass's sign, but `inf * 0`, NaN, on the one class with
 /// any probability.
 pub(crate) fn entropy_losses(
-    logits: Wides<'_>,
+    logits: Floats<'_>,
     classes: usize,
     mass: &Mass<'_>,
     reduce: Reduce,
-    rounding: &Rounding,
-    shifted: Shifted<f32>,
+    nearest: &Nearest,
 ) -> Vec<f64> {
     let rows = mass.rows();
     let scale = mass.scale();
@@ -735,17 +613,17 @@ pub(crate) fn entropy_losses(
             mass,
             rows,
             &Total::of_scaled(&divisor),
-            rounding,
+            nearest,
         )
     };
-    let tiers: &[bool] = if matches!(logits, Wides::Single(_)) {
+    let tiers: &[bool] = if matches!(logits, Floats::Narrow(_)) {
         &[true, false]
     } else {
         &[false]
     };
     let per_task = (4096 / classes.max(1)).max(1);
     let term = |r: usize, plain: bool, scratch: &mut Scratch| {
-        row_term(logits, classes, mass, r, plain, shifted, scratch)
+        row_term(logits, classes, mass, r, plain, scratch)
     };
     if none {
         let mut out = vec![0.0; rows];
@@ -756,9 +634,9 @@ pub(crate) fn entropy_losses(
                 let mut value = None;
                 for &plain in tiers {
                     match term(r, plain, &mut scratch) {
-                        Term::Outright(outright) => value = Some((rounding.narrow)(outright)),
+                        Term::Outright(outright) => value = Some((nearest.narrow)(outright)),
                         Term::Carried(total, power) => {
-                            value = (rounding.settled)(total, divisor, power);
+                            value = (nearest.settled)(total, divisor, power);
                         }
                         Term::Exact => break,
                     }
@@ -806,7 +684,7 @@ pub(crate) fn entropy_losses(
         let ([normal, scaled], outright, exact) = gather(plain);
         if outright != 0.0 {
             // An infinity or NaN, over the divisor as float64 divides them.
-            return vec![(rounding.narrow)(outright / (scale * (whole.0 + whole.1)))];
+            return vec![(nearest.narrow)(outright / (scale * (whole.0 + whole.1)))];
         }
         if exact {
             break;
@@ -827,7 +705,7 @@ pub(crate) fn entropy_losses(
         } else {
             (Some(super::scaled_by(normal, SCALE).merge(scaled)), SCALE)
         };
-        if let Some(value) = total.and_then(|total| (rounding.settled)(total, divisor, power)) {
+        if let Some(value) = total.and_then(|total| (nearest.settled)(total, divisor, power)) {
             return vec![value];
         }
     }
@@ -850,12 +728,11 @@ enum Term {
 /// times the scale: `log S` for float32 in plain float64 where `plain`, and
 /// otherwise from pairs of floats.
 fn row_term(
-    logits: Wides<'_>,
+    logits: Floats<'_>,
     classes: usize,
     mass: &Mass<'_>,
     r: usize,
     plain: bool,
-    shifted: Shifted<f32>,
     scratch: &mut Scratch,
 ) -> Term {
     let target = mass.target(r);
@@ -872,8 +749,8 @@ fn row_term(
     } = scratch;
     let row = logits.row(r, classes);
     let (m, nan, top) = match row {
-        Wides::Single(z) => scan(z, d),
-        Wides::Double(z) => scan(z, d),
+        Floats::Narrow(z) => scan(z, d),
+        Floats::Wide(z) => scan(z, d),
     };
     if nan {
         return Term::Outright(f64::NAN);
@@ -920,16 +797,12 @@ fn row_term(
     if far {
         return Term::Exact;
     }
-    let fma = super::splits_fused();
     let (log, bound, power) = match row {
-        Wides::Single(z) if plain && m.is_finite() => {
-            let (log, bound) = plain_log(z, m, d, top, terms, shifted);
+        Floats::Narrow(z) if plain && m.is_finite() => {
+            let (log, bound) = plain_log(z, m, d, top, terms);
             (Pair(log, 0.0), bound, 0)
         }
-        // SAFETY: where `fma` the CPU has avx2 and fma, or the target a fused
-        // multiply-add of its own.
-        Wides::Double(_) if fma => unsafe { pair_log_fma(d, top, e) },
-        _ => pair_log::<false>(d, top, e),
+        _ => pair_log(d, top, e),
     };
     let log = Carried {
         sum: log.0,
@@ -1033,10 +906,7 @@ fn dense_term(
 }
 
 /// A row's largest logit, whether it holds a NaN, and the first place of the
-/// largest; and each difference from it exactly, as a pair, into `d`: as
-/// `softmax` takes them, only the `+inf`s with a share where the largest is
-/// one, none in a row of `-inf`, and a difference past float64's range below
-/// every other, as `f64::MIN`.
+/// largest; and its [`differences`] from it, into `d`.
 pub(super) fn scan<T: Element>(z: &[T], d: &mut Vec<(f64, f64)>) -> (f64, bool, Option<usize>) {
     let (mut m, mut nan) = (f64::NEG_INFINITY, false);
     for v in z {
@@ -1044,186 +914,41 @@ pub(super) fn scan<T: Element>(z: &[T], d: &mut Vec<(f64, f64)>) -> (f64, bool, 
         nan |= x.is_nan();
         m = if x > m { x } else { m };
     }
-    d.clear();
-    d.extend(z.iter().map(|v| {
-        let x = v.wide();
-        if x == f64::NEG_INFINITY || (m == f64::INFINITY && x != m) {
-            (f64::NEG_INFINITY, 0.0)
-        } else if m == f64::INFINITY {
-            (0.0, 0.0)
-        } else {
-            let (high, low) = two_sum(x, -m);
-            if high.is_finite() {
-                (high, low)
-            } else {
-                (f64::MIN, 0.0)
-            }
-        }
-    }));
+    differences(z, m, d);
     let top = d.iter().position(|&(high, _)| high == 0.0);
     (m, nan, top)
 }
 
 /// `log S` for a float32 row in plain float64, and how far from it the
-/// exact one may lie: the exponentials vectorized and each difference's
-/// trailing part put back to first order, within 2^-46 of `log S` with
-/// `log1p`'s rounding, as `log_softmax` takes them, and the others' sum's
-/// own rounding; one below `e^-700` floored there, at most that much too
-/// large.
+/// exact one may lie: within 2^-46 of itself with `log1p`'s rounding, the
+/// others' sum's own rounding, and what the floor may add.
 fn plain_log(
     z: &[f32],
     m: f64,
     d: &[(f64, f64)],
     top: Option<usize>,
     terms: &mut Vec<f64>,
-    shifted: Shifted<f32>,
 ) -> (f64, f64) {
-    terms.clear();
-    terms.resize(z.len(), 0.0);
-    shifted(z, m as f32, terms);
-    let mut floored = 0usize;
-    for (value, &(high, low)) in terms.iter_mut().zip(d) {
-        if high >= -700.0 {
-            *value *= 1.0 + low;
-        } else if high != f64::NEG_INFINITY {
-            floored += 1;
-        }
-    }
-    if let Some(top) = top {
-        terms[top] = 0.0;
-    }
-    let (rest, relative) = chained(terms);
+    let excess = plain_exponentials(z, m, d, terms);
+    let (rest, relative) = without(terms, top, chained);
     let log = rest.ln_1p();
-    (
-        log,
-        (2f64.powi(-46) + relative) * log + floored as f64 * 2f64.powi(-1009),
-    )
-}
-
-/// The sum of `terms`, none below zero, in eight chains merged pairwise, and
-/// a bound on its rounding relative to it: `γ_k` for the `k` additions along
-/// the longest of its paths. Without the carried errors that a carried sum
-/// keeps, it does no arithmetic on subnormals for terms of `e^-700` and up.
-pub(super) fn chained(terms: &[f64]) -> (f64, f64) {
-    let mut chains = [0.0f64; 8];
-    let (blocks, rest) = terms.as_chunks::<8>();
-    for block in blocks {
-        for (chain, &term) in chains.iter_mut().zip(block) {
-            *chain += term;
-        }
-    }
-    for (chain, &term) in chains.iter_mut().zip(rest) {
-        *chain += term;
-    }
-    let [a, b, c, d, e, f, g, h] = chains;
-    let sum = ((a + b) + (c + d)) + ((e + f) + (g + h));
-    let k = (blocks.len() + 4) as f64 * 2f64.powi(-53);
-    (sum, k / (1.0 - k) * (1.0 + 2f64.powi(-50)))
+    (log, (2f64.powi(-46) + relative) * log + excess)
 }
 
 /// `log S` for a row from pairs of floats, how far from it the exact one
-/// may lie, and the power of two it is kept at: each exponential within
-/// 2^-98 of itself, one past `FAR` left out, which moves the sum by less than
-/// `2^-864` of a total of at least one, and `log1p` of the others' sum
-/// within 2^-95 of itself, as `log_softmax` takes it; and for a sum near the
-/// subnormals, the least places they may lose. Where the far terms may
-/// outweigh the others, `log S` at `2^1000` times itself, [`SCALE`].
-#[inline(always)]
-fn pair_log<const FMA: bool>(
-    d: &[(f64, f64)],
-    top: Option<usize>,
-    e: &mut Vec<Pair>,
-) -> (Pair, f64, i32) {
-    let mut shift = Pair(0.0, 0.0);
-    let (rest, far) = loop {
-        let (rest, far) = pair_rest::<FMA>(d, top, e, shift);
-        if shift.0 != 0.0 {
-            // `log1p(R)` is `R` to within `R / 2` of itself, and each term
-            // within 2^-96 of itself, from its difference with `1000 log 2`
-            // added.
-            let relative = 2f64.powi(-94) + d.len() as f64 * 2f64.powi(-103);
-            let slack = rest.0 * (relative + 2f64.powi(-699)) + far as f64 * 2f64.powi(-864);
-            return (rest, slack, SCALE);
-        }
-        if far == 0 || rest.0 >= 2f64.powi(-700) {
-            break (rest, far);
-        }
-        // The far terms may outweigh the rest: each at `2^1000` times itself,
-        // through the same lanes.
-        shift = super::softmax::SHIFT;
-    };
-    let log = ln_1p_pair::<FMA>(rest);
-    let relative = 2f64.powi(-95) + d.len() as f64 * 2f64.powi(-103);
-    let tiny = if rest.0 != 0.0 && rest.0 < 2f64.powi(-900) {
-        f64::from_bits(16)
-    } else {
-        0.0
-    };
-    let slack = rest.0 * relative + far as f64 * 2f64.powi(-864) + log.0 * 2f64.powi(-95) + tiny;
-    (log, slack, 0)
-}
-
-/// The sum of a row's exponentials but the first of the largest, each from
-/// its difference with `shift` added, as pairs; one past `FAR` left out, and
-/// how many were.
-#[inline(always)]
-pub(super) fn pair_rest<const FMA: bool>(
-    d: &[(f64, f64)],
-    top: Option<usize>,
-    e: &mut Vec<Pair>,
-    shift: Pair,
-) -> (Pair, usize) {
-    let moved = |(high, low): (f64, f64)| {
-        if high <= f64::MIN {
-            Pair(f64::NEG_INFINITY, 0.0)
-        } else if shift.0 == 0.0 {
-            Pair(high, low)
-        } else {
-            Pair(high, low).add(shift)
-        }
-    };
-    let near = |high: f64| high >= FAR;
-    let argument = |pair: (f64, f64)| {
-        let moved = moved(pair);
-        if near(moved.0) { moved } else { Pair(0.0, 0.0) }
-    };
-    e.clear();
-    if FMA {
-        for block in d.chunks(WIDTH) {
-            if block.len() == WIDTH {
-                let values = exp_lanes::<FMA>(Pairs::of(|lane| argument(block[lane])));
-                e.extend((0..WIDTH).map(|lane| values.lane(lane)));
-            } else {
-                e.extend(block.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
-            }
-        }
-    } else {
-        e.extend(d.iter().map(|&pair| exp_pair::<FMA>(argument(pair))));
+/// may lie, and the power of two it is kept at: `log1p` of the others' sum
+/// `R`, within 2^-95 of itself, as `log_softmax` takes it. Where the far terms
+/// may outweigh the others it is `R` to within `R / 2` of itself, at `2^SCALE`
+/// times itself.
+fn pair_log(d: &[(f64, f64)], top: Option<usize>, e: &mut Vec<Pair>) -> (Pair, f64, i32) {
+    let rest = pair_rest(d, top, e);
+    if rest.outweighed() {
+        let rest = scaled_rest(d, top);
+        let slack = rest.bound() + rest.sum.0 * 2f64.powi(-699);
+        return (rest.sum, slack, SCALE);
     }
-    let mut far = 0usize;
-    for (j, (cell, &pair)) in e.iter_mut().zip(d).enumerate() {
-        if !near(moved(pair).0) {
-            far += usize::from(pair.0 != f64::NEG_INFINITY);
-            *cell = Pair(0.0, 0.0);
-        } else if Some(j) == top {
-            *cell = Pair(0.0, 0.0);
-        }
-    }
-    (super::softmax::pair_sum(e), far)
-}
-
-/// [`pair_log`] compiled for fused multiply-adds.
-///
-/// # Safety
-///
-/// The CPU has avx2 and fma, or the target a fused multiply-add of its own.
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
-unsafe fn pair_log_fma(
-    d: &[(f64, f64)],
-    top: Option<usize>,
-    e: &mut Vec<Pair>,
-) -> (Pair, f64, i32) {
-    pair_log::<true>(d, top, e)
+    let (log, bound) = rest.log1p(ln_1p_pair_any_cpu);
+    (log, bound, 0)
 }
 
 /// A smoothed row's term times the classes, `C A log S - (C - C ε) w_t d_t -
@@ -1307,14 +1032,13 @@ fn dotted(d: &[(f64, f64)], weights: Option<&[f64]>, parts: &mut Vec<f64>) -> Ca
 #[cold]
 #[inline(never)]
 fn exact_losses(
-    logits: Wides<'_>,
+    logits: Floats<'_>,
     classes: usize,
     mass: &Mass<'_>,
     rows: std::ops::Range<usize>,
     divisor: &Total,
-    rounding: &Rounding,
+    nearest: &Nearest,
 ) -> f64 {
-    const FOLD: usize = 1 << 16;
     let (mut z, mut d) = (Vec::new(), Vec::new());
     let read = |r: usize, z: &mut Vec<f64>, d: &mut Vec<(f64, f64)>| {
         z.clear();
@@ -1347,7 +1071,7 @@ fn exact_losses(
                 }
             }
         }
-        fold(&mut fixed, FOLD);
+        fold(&mut fixed);
         let whole: Vec<_> = (mass.whole(r).into_iter())
             .map(|(a, b, place)| ([a, b, 1.0, 1.0], place))
             .collect();
@@ -1387,16 +1111,16 @@ fn exact_losses(
                         sum.extend(parts.map(|(part, place)| ([a, b, part, 1.0], place + at)));
                     }
                 }
-                fold(sum, FOLD);
+                fold(sum);
             }
         }
         let [low, high] =
-            [0, 1].map(|end| (rounding.quotient)(Total::of_scaled(&sums[end]), divisor.clone()));
+            [0, 1].map(|end| (nearest.quotient)(Total::of_scaled(&sums[end]), divisor.clone()));
         if low.to_bits() == high.to_bits() {
             return low;
         }
         if last {
-            return (rounding.quotient)(Total::of_scaled(&sums[2]), divisor.clone());
+            return (nearest.quotient)(Total::of_scaled(&sums[2]), divisor.clone());
         }
     }
     unreachable!("the last level returns")
@@ -1411,15 +1135,14 @@ fn logs_at(d: &[(f64, f64)], top: Option<usize>, level: usize, l: usize, last: b
         if Some(j) == top || pair.0 == f64::NEG_INFINITY {
             continue;
         }
-        let (value, reach) = term(pair, level);
+        let term = Exponential::at(pair, level, Exponential::DEEPEST);
         for (terms, side) in sides.iter_mut().zip([-1.0, 1.0, 0.0]) {
-            let spread = reach.filter(|_| side != 0.0).map(|reach| (side, reach));
-            push(terms, &value, spread, [1.0; 3]);
+            term.push(side, [1.0; 3], terms);
         }
     }
     let log = |terms: &[([f64; 4], i32)]| {
         let (_, limbs, least) = Total::of_scaled(terms).difference();
-        super::wide::log1p_wide_any(&Wide::cut(limbs, i64::from(least), l + 1), l)
+        super::wide::log1p_wide_any(&Wide::cut(&limbs, i64::from(least), l + 1), l)
     };
     let [low, high, middle] = &sides;
     [
@@ -1429,25 +1152,15 @@ fn logs_at(d: &[(f64, f64)], top: Option<usize>, level: usize, l: usize, last: b
     ]
 }
 
-/// `terms` folded, once they pass `limit`, into the pieces of their total.
-fn fold(terms: &mut Vec<([f64; 4], i32)>, limit: usize) {
-    if terms.len() > limit {
-        let total = Total::of_scaled(terms);
-        terms.clear();
-        let pieces = total.pieces().into_iter();
-        terms.extend(pieces.map(|(part, place)| ([part, 1.0, 1.0, 1.0], place)));
-    }
-}
-
 /// One row's slopes under label smoothing, `(A p_c - τ_c) g / count`: as
 /// [`slopes`] forms them without it, for float32 in plain float64 first,
 /// then from pairs of floats with a bound, and in whole numbers where that
 /// does not settle the answer, each formed in float64 and rounded to `T`
-/// once (see [`Rounding`]). A row with no target has none to smooth, and is
+/// once (see [`Nearest`]). A row with no target has none to smooth, and is
 /// left for the caller to set.
 #[inline(never)]
 fn smoothed<T: Element + Output>(
-    (z, target, (g, _), count, _): Row<'_, T>,
+    (z, target, (g, _), count): Row<'_, T>,
     smoothing: &Smoothing,
     scratch: &mut Scratch,
     out: &mut [MaybeUninit<T>],
@@ -1464,14 +1177,14 @@ fn smoothed<T: Element + Output>(
     plain.extend(z.iter().map(|v| v.wide()));
     values.clear();
     values.resize(z.len(), 0.0);
-    let rounding = Rounding::of::<T>();
+    let nearest = Nearest::of::<T>();
     smoothed_wide(
         plain,
         target,
         (g, count),
         smoothing,
         (d, e, pending),
-        &rounding,
+        &nearest,
         values,
     );
     for (cell, &value) in out.iter_mut().zip(values.iter()) {
@@ -1479,8 +1192,6 @@ fn smoothed<T: Element + Output>(
     }
 }
 
-/// [`smoothed`] in float64, each value rounded by `rounding`; a zero `g`
-/// times each slope's sign, a zero slope's `+0`.
 /// A row's masses under label smoothing, for its slopes `(A p_c - τ_c) g /
 /// count`: `A` and each `τ_c` as pairs with how far from them the exact
 /// ones may lie, and `C A` and each `C τ_c` as products of two floats for the
@@ -1604,7 +1315,7 @@ pub(crate) fn scored_slopes<T: Element + Output>(
     (g, count): (f64, f64),
     out: &mut [T],
 ) {
-    let rounding = Rounding::of::<T>();
+    let nearest = Nearest::of::<T>();
     let plain: Vec<f64> = z.iter().map(|v| v.wide()).collect();
     let row: Vec<f64> = scores.iter().map(|v| v.wide()).collect();
     let mut values = vec![0.0; z.len()];
@@ -1616,7 +1327,7 @@ pub(crate) fn scored_slopes<T: Element + Output>(
             &masses,
             (g, (count, 0.0)),
             (&mut d, &mut e, &mut pending),
-            &rounding,
+            &nearest,
             &mut values,
         );
     } else {
@@ -1643,17 +1354,17 @@ fn masses_wide(
     masses: &impl Masses,
     (g, count): (f64, (f64, f64)),
     scratch: (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
-    rounding: &Rounding,
+    nearest: &Nearest,
     out: &mut [f64],
 ) {
     let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
     let nan = z.iter().any(|v| v.is_nan());
     if nan || m.is_infinite() || !g.is_finite() {
-        return smoothed_special(z, (m, nan), masses, (g, count), rounding, out);
+        return smoothed_special(z, (m, nan), masses, (g, count), nearest, out);
     }
     // A zero `g` times each slope's sign: the slopes for one, then times it.
     let factor = if g == 0.0 { 1.0 } else { g };
-    smoothed_row(z, m, masses, (factor, count), scratch, rounding, out);
+    smoothed_row(z, m, masses, (factor, count), scratch, nearest, out);
     if g == 0.0 {
         for value in out.iter_mut() {
             *value *= g;
@@ -1661,13 +1372,15 @@ fn masses_wide(
     }
 }
 
+/// [`smoothed`] in float64, each value rounded by `rounding`; a zero `g`
+/// times each slope's sign, a zero slope's `+0`.
 fn smoothed_wide(
     z: &[f64],
     target: usize,
     (g, count): (f64, (f64, f64)),
     smoothing: &Smoothing,
     scratch: (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
-    rounding: &Rounding,
+    nearest: &Nearest,
     out: &mut [f64],
 ) {
     if target >= z.len() {
@@ -1675,7 +1388,7 @@ fn smoothed_wide(
         return;
     }
     let masses = Indexed(smoothing, target);
-    masses_wide(z, &masses, (g, count), scratch, rounding, out);
+    masses_wide(z, &masses, (g, count), scratch, nearest, out);
 }
 
 /// [`smoothed_wide`] for a finite row, its largest logit `m`, beside a finite
@@ -1686,23 +1399,16 @@ fn smoothed_row(
     masses: &impl Masses,
     (g, (count, under)): (f64, (f64, f64)),
     (d, e, pending): (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
-    rounding: &Rounding,
+    nearest: &Nearest,
     out: &mut [f64],
 ) {
     let k = z.len();
     let inverse = 1.0 / count;
-    d.clear();
-    d.extend(z.iter().map(|&v| {
-        if v == f64::NEG_INFINITY {
-            (v, 0.0)
-        } else {
-            two_sum(v, -m)
-        }
-    }));
+    differences(z, m, d);
     let (whole, whole_bound) = masses.whole();
     let tau = |c: usize| masses.tau(c);
     pending.clear();
-    match rounding.plain {
+    match nearest.plain {
         Some(settle) if under == 0.0 => {
             // For float32, plain float64 first: each exponential within
             // 2^-52 of itself and of its difference's trailing part, a term
@@ -1740,131 +1446,53 @@ fn smoothed_row(
     if pending.is_empty() {
         return;
     }
-    let near = |(high, _): (f64, f64)| high >= FAR;
-    e.clear();
-    e.extend(d.iter().map(|&pair| {
-        if near(pair) {
-            exp_pair::<false>(Pair(pair.0, pair.1))
-        } else {
-            Pair(0.0, 0.0)
-        }
-    }));
-    let far = d
-        .iter()
-        .filter(|&&(high, _)| !near((high, 0.0)) && high != f64::NEG_INFINITY)
-        .count();
-    let total = e.iter().fold(Pair(0.0, 0.0), |sum, &v| sum.add(v));
-    let reciprocal = Pair(1.0, 0.0).div::<false>(total);
-    // The pairs' and the sums' roundings, and what the far terms add.
-    let relative = 2f64.powi(-95) + k as f64 * 2f64.powi(-104) + far as f64 * 2f64.powi(-864);
+    let far = exponentials(d, e);
+    let total = ExpSum::of(e, far);
+    let (reciprocal, _) = total.inverse::<false>();
+    let relative = total.relative_of_share();
     let open = std::mem::take(pending);
     for c in open {
         let (tau, tau_bound) = tau(c);
         let share = e[c].mul::<false>(reciprocal);
         let product = whole.mul::<false>(share);
         let slope = product.add(tau.neg());
-        // The share within `relative` of itself, or for a far term below
-        // 2^-864; the factors' own bounds; and the product's and the
-        // difference's roundings.
-        let gap = if near(d[c]) || d[c].0 == f64::NEG_INFINITY {
+        // The share within `relative` of itself, or for a far term no more
+        // than what that leaves out; the factors' own bounds; and the product's
+        // and the difference's roundings.
+        let gap = if d[c].0 >= FAR || d[c].0 == f64::NEG_INFINITY {
             0.0
         } else {
-            2f64.powi(-863)
+            left_out(1)
         };
         let bound = product.0.abs() * (relative + 2f64.powi(-98))
             + (whole.0.abs() + whole_bound) * gap
             + whole_bound * (share.0.abs() + gap)
             + tau_bound
             + (tau.0.abs() + slope.0.abs()) * 2f64.powi(-100);
-        match (rounding.carried)(slope, bound, (g, 0.0), (count, under), inverse) {
+        match (nearest.carried)(slope, bound, (g, 0.0), (count, under), inverse) {
             Some(value) => out[c] = value,
             None => pending.push(c),
         }
     }
     if !pending.is_empty() {
-        smoothed_exact(d, masses, (g, (count, under)), pending, rounding, out);
-    }
-}
-
-/// [`smoothed_wide`]'s slopes where the bound cannot settle them, in whole
-/// numbers as [`exact_row`] takes them: at each level the exponentials with
-/// what each may lack taken off and put on, and `(C A e_c - C τ_c S) g /
-/// (C S count)` at both ends, `e_c` at one and `S` at the other, between
-/// which the slope lies whichever sign `A` has.
-#[cold]
-#[inline(never)]
-fn smoothed_exact(
-    d: &[(f64, f64)],
-    masses: &impl Masses,
-    (g, (count, under)): (f64, (f64, f64)),
-    pending: &[usize],
-    rounding: &Rounding,
-    out: &mut [f64],
-) {
-    let mut pending = pending.to_vec();
-    let whole = masses.whole_products();
-    let classes = masses.classes();
-    for level in 0..=LIMBS.len() {
-        let last = level == LIMBS.len();
-        let terms: Vec<_> = d.iter().map(|&pair| term(pair, level)).collect();
-        let at = |side: f64, j: usize| {
-            terms[j]
-                .1
-                .filter(|_| side != 0.0)
-                .map(|reach| (side, reach))
+        // `(C A e_c - C τ_c S) g / (C S n)`.
+        let kept: Vec<usize> = (0..k).filter(|&c| d[c].0 != f64::NEG_INFINITY).collect();
+        let whole: Factor = (masses.whole_products().into_iter())
+            .map(|(a, b)| ([a, b, g], 0))
+            .collect();
+        let line = |c: usize| {
+            let own = masses.target_products(c).map(|(a, b)| ([-a, b, g], 0));
+            [whole.clone(), own.to_vec()]
         };
-        let divisor = |side: f64| {
-            let mut parts = Vec::new();
-            for (j, (value, _)) in terms.iter().enumerate() {
-                push(&mut parts, value, at(side, j), [classes, count, 1.0]);
-                if under != 0.0 {
-                    push(&mut parts, value, at(side, j), [classes, under, 1.0]);
-                }
-            }
-            Total::of_scaled(&parts)
-        };
-        let ends = if last {
-            [divisor(0.0), divisor(0.0)]
-        } else {
-            [divisor(1.0), divisor(-1.0)]
-        };
-        pending.retain(|&c| {
-            let target = masses.target_products(c);
-            // `(C A e_c - C τ_c S) g`, `e_c` at `side` and `S` at `other`.
-            let numerator = |side: f64, other: f64| {
-                let mut parts = Vec::new();
-                for &(a, b) in &whole {
-                    push(&mut parts, &terms[c].0, at(side, c), [a, b, g]);
-                }
-                for (j, (value, _)) in terms.iter().enumerate() {
-                    for &(a, b) in target.iter().filter(|(a, b)| *a != 0.0 && *b != 0.0) {
-                        push(&mut parts, value, at(other, j), [-a, b, g]);
-                    }
-                }
-                Total::of_scaled(&parts)
-            };
-            let sides = if last {
-                [(0.0, 0.0); 2]
-            } else {
-                [(-1.0, 1.0), (1.0, -1.0)]
-            };
-            let values = [0, 1].map(|end| {
-                let numerator = numerator(sides[end].0, sides[end].1);
-                if numerator.positive == numerator.negative {
-                    0.0 * g
-                } else {
-                    (rounding.quotient)(numerator, ends[end].clone())
-                }
-            });
-            let settled = last || values[0].to_bits() == values[1].to_bits();
-            if settled {
-                out[c] = values[0];
-            }
-            !settled
-        });
-        if pending.is_empty() {
-            return;
-        }
+        let over = [count, under].map(|part| ([masses.classes(), part, 1.0, 1.0], 0));
+        linear_in_shares(
+            (d, &kept),
+            pending,
+            &line,
+            (&Total::of_scaled(&over), 0.0 * g),
+            nearest.quotient,
+            &mut |c, value| out[c] = value,
+        );
     }
 }
 
@@ -1881,7 +1509,7 @@ fn smoothed_special(
     (m, nan): (f64, bool),
     masses: &impl Masses,
     (g, (count, under)): (f64, (f64, f64)),
-    rounding: &Rounding,
+    nearest: &Nearest,
     out: &mut [f64],
 ) {
     let infinities = z.iter().filter(|&&v| v == f64::INFINITY).count();
@@ -1920,78 +1548,12 @@ fn smoothed_special(
             } else {
                 let classes = masses.classes();
                 let divisor = [([k, classes, count, 1.0], 0), ([k, classes, under, 1.0], 0)];
-                (rounding.quotient)(numerator, Total::of_scaled(&divisor))
+                (nearest.quotient)(numerator, Total::of_scaled(&divisor))
             };
             continue;
         };
-        *cell = (rounding.narrow)(value);
+        *cell = (nearest.narrow)(value);
     }
-}
-
-/// A slope's pair, within `bound` of it, times `g` and over the count: the
-/// value of `T` nearest it where the bound settles which that is.
-#[inline(always)]
-pub(super) fn carried<T: Output, const FMA: bool>(
-    slope: Pair,
-    bound: f64,
-    g: f64,
-    (count, inverse): (f64, f64),
-) -> Option<T> {
-    carried_by::<T, FMA>(slope, bound, (g, 0.0), (count, 0.0), inverse)
-}
-
-/// [`carried`] with the factor `g` and the count each the exact sum of a
-/// pair, the count's reciprocal of its leading part `inverse`.
-///
-/// The factor's trailing part adds a product carried beside the leading
-/// one's error, and its roundings, and what of the two parts' product is
-/// left out, to the slack; for the count's, `x / (c + l)` is `(x - x l / c)
-/// / c` to within `2^-104` of itself, so `x l / c` is taken from the
-/// numerator.
-#[inline(always)]
-pub(super) fn carried_by<T: Output, const FMA: bool>(
-    slope: Pair,
-    bound: f64,
-    factor: (f64, f64),
-    count: (f64, f64),
-    inverse: f64,
-) -> Option<T> {
-    carried_total::<FMA>(slope, bound, factor, count, inverse).and_then(rounded::<T>)
-}
-
-/// [`carried_by`]'s total before its rounding.
-#[inline(always)]
-fn carried_total<const FMA: bool>(
-    slope: Pair,
-    bound: f64,
-    (g, trailing): (f64, f64),
-    (count, under): (f64, f64),
-    inverse: f64,
-) -> Option<Carried> {
-    let product = slope.0 * g;
-    let mut total = Carried {
-        sum: product,
-        error: error_of::<FMA>(slope.0, g, product) + slope.1 * g,
-        // The bound, and the trailing product's rounding.
-        slack: bound * g.abs() + product.abs() * 2f64.powi(-104),
-    };
-    if trailing != 0.0 {
-        let part = slope.0 * trailing;
-        total.error += part;
-        total.slack += bound * trailing.abs() + product.abs() * 2f64.powi(-103) + f64::from_bits(2);
-    }
-    if under != 0.0 {
-        let ratio = under / count;
-        let part = total.sum * ratio;
-        total.error -= part;
-        total.slack += total.sum.abs() * 2f64.powi(-103) + total.error.abs() * 2f64.powi(-52);
-    }
-    let fine = in_range(product)
-        & (g.abs() < 2f64.powi(990))
-        & (slope.0.abs() < 2f64.powi(990))
-        & (trailing == 0.0 || in_range(g));
-    fine.then(|| divided::<FMA>(total, (count, inverse)))
-        .flatten()
 }
 
 /// A row's shares of its total: its reciprocal as a pair, and the bound on
@@ -2021,12 +1583,12 @@ fn far_slope<T: Output>(
     let quotient = share.mul::<false>(reciprocal);
     let bound = quotient.0.abs() * 3.0 * relative;
     let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
-    super::carried::beneath_total::<T>(total, -power)
+    beneath_total::<T>(total, -power)
 }
 
 /// The target's slope, `-R g w / (S count)`, where the target is the largest
 /// and the others' sum `R` may lie wholly past `FAR`: `R` at `2^SCALE` times
-/// itself with every term ([`scaled_rest`](super::softmax::scaled_rest)),
+/// itself with every term ([`scaled_rest`]),
 /// and the slope settled at that power; where every term is past the
 /// scaling too, a zero signed against `g w`, `R` being more than nothing.
 #[cold]
@@ -2037,7 +1599,8 @@ pub(super) fn scaled_target<T: Output>(
     (reciprocal, relative): Shares,
     (factor, count, inverse): Factors,
 ) -> Option<T> {
-    let (rest, slack) = super::softmax::scaled_rest(d, t);
+    let rest = scaled_rest(d, t);
+    let (rest, slack) = (rest.sum, rest.bound());
     if rest.0 == 0.0 {
         // `R` below `2^-SCALE slack`, beside a factor that leaves it below
         // half the least subnormal.
@@ -2047,64 +1610,7 @@ pub(super) fn scaled_target<T: Output>(
     let quotient = rest.neg().mul::<false>(reciprocal);
     let bound = quotient.0.abs() * relative + slack * reciprocal.0.abs() * 1.01;
     let total = carried_total::<false>(quotient, bound, factor, count, inverse)?;
-    super::carried::beneath_total::<T>(total, -SCALE)
-}
-
-/// [`carried`] for a slope kept at `2^-power` times itself: the value of `T`
-/// nearest `slope g 2^power / count`, settled at that power, down to the
-/// subnormals.
-#[cold]
-#[inline(never)]
-pub(super) fn carried_at<T: Output>(
-    slope: Pair,
-    bound: f64,
-    g: f64,
-    (count, inverse): (f64, f64),
-    power: i32,
-) -> Option<T> {
-    let total = carried_total::<false>(slope, bound, (g, 0.0), (count, 0.0), inverse)?;
-    super::carried::beneath_total::<T>(total, power)
-}
-
-/// The value of `T` nearest `(x + λ) g / count` for an exact pair `x` and a
-/// `λ` above zero and at most `most`, where a bound on it reaches the
-/// halfway point between two values: which side of the point `h` the value
-/// lies on is the sign of `x g - h count + λ g`, of `g` where `x g - h count`
-/// is an exact zero and otherwise of `x g - h count` where adding `most g`
-/// keeps it, each sum of products exact in whole numbers.
-#[cold]
-#[inline(never)]
-pub(super) fn beside_point<T: Output>(
-    x: Pair,
-    most: f64,
-    g: f64,
-    (count, inverse): (f64, f64),
-) -> Option<T> {
-    let middle = most * 0.5;
-    let s = x.add(Pair(middle, 0.0));
-    let bound = middle * (1.0 + 2f64.powi(-50)) + s.0.abs() * 2f64.powi(-104);
-    let total = carried_total::<false>(s, bound, (g, 0.0), (count, 0.0), inverse)?;
-    let (value, rest) = two_sum(total.sum, total.error);
-    T::split(value, rest, total.slack, |high, low| {
-        let mut terms = vec![
-            ([x.0, g, 1.0, 1.0], 0),
-            ([x.1, g, 1.0, 1.0], 0),
-            ([-high, count, 1.0, 1.0], 0),
-            ([-low, count, 1.0, 1.0], 0),
-        ];
-        let below = match Total::of_scaled(&terms).below_zero() {
-            None => g < 0.0,
-            Some(below) => {
-                terms.push(([most, g, 1.0, 1.0], 0));
-                (Total::of_scaled(&terms).below_zero() == Some(below)).then_some(below)?
-            }
-        };
-        Some(if below {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        })
-    })
+    beneath_total::<T>(total, -SCALE)
 }
 
 /// A row with a NaN, an infinite largest logit, or an incoming gradient that
@@ -2158,172 +1664,5 @@ fn special<T: Element + Output>(
             continue;
         };
         cell.write(T::narrow(value));
-    }
-}
-
-/// A row's exponential `e^d` for the exact difference `d = high + low` at a
-/// level of [`exact_row`]: the value, and how far below itself it may lie
-/// off, as a power of two -- none where it is exact, at a difference of zero
-/// or `-inf`.
-fn term((high, low): (f64, f64), level: usize) -> (Wide, Option<i64>) {
-    if high == 0.0 {
-        return (Wide::of(1.0), None);
-    }
-    if high == f64::NEG_INFINITY {
-        return (Wide::of(0.0), None);
-    }
-    if high < BEYOND {
-        // Below 2^-4299, from zero up: half of 2^-4299 either way of its
-        // middle.
-        let mut middle = Wide::of(1.0);
-        middle.e -= 4300;
-        return (middle, Some(0));
-    }
-    match level {
-        0 if high >= FAR => {
-            let pair = exp_pair_any(Pair(high, low));
-            (Wide::pair(pair, 0, 3), Some(-95))
-        }
-        0 => {
-            let (pair, power) = scaled_exp((-high, -low));
-            (Wide::pair(pair, -power, 3), Some(-95))
-        }
-        _ => {
-            let l = LIMBS[level - 1];
-            (exp_wide((-high, -low), l), Some(88 - 64 * l as i64))
-        }
-    }
-}
-
-/// [`exp_pair`] as the CPU allows, outside a build for either.
-fn exp_pair_any(x: Pair) -> Pair {
-    crate::ops::arithmetic::extended::exp_pair_any_cpu(x)
-}
-
-/// The slopes of a row's classes `pending` in whole numbers: at each level,
-/// its exponentials ([`term`]) with what each may lack taken off and put on,
-/// and the quotients at both ends, the same for every slope of the row; a
-/// slope is settled where its two ends round alike. Its quotient moves one
-/// way with each exponential, so that the exact one lies between the ends and
-/// rounds as they do. Past the last level, which no input has needed, the
-/// value at the exponentials themselves. Below 2^-4299 an exponential is
-/// below 2^-4250 of its total, which is at least one, over the finest place
-/// the last level reaches.
-#[cold]
-#[inline(never)]
-fn exact_row(
-    d: &[(f64, f64)],
-    t: Option<usize>,
-    (g, w): (f64, f64),
-    (count, under): (f64, f64),
-    pending: &[usize],
-    round: Quotient,
-    out: &mut dyn FnMut(usize, f64),
-) {
-    let mut pending = pending.to_vec();
-    let mut terms = Vec::new();
-    for level in 0..=LIMBS.len() {
-        terms = d.iter().map(|&pair| term(pair, level)).collect();
-        // The total at an end, `side` a whole one or zero, times the count.
-        let total = |side: f64| {
-            let mut parts = Vec::new();
-            for (value, reach) in &terms {
-                let spread = reach.filter(|_| side != 0.0).map(|reach| (side, reach));
-                push(&mut parts, value, spread, [count, 1.0, 1.0]);
-                if under != 0.0 {
-                    push(&mut parts, value, spread, [under, 1.0, 1.0]);
-                }
-            }
-            Total::of_scaled(&parts)
-        };
-        let (low, high) = (total(-1.0), total(1.0));
-        pending.retain(|&c| {
-            let [small, large] = [-1.0, 1.0].map(|side| share(&terms, c, t, side, (g, w)));
-            let ends = [(small, &high), (large, &low)].map(|(numerator, divisor)| {
-                if numerator.positive == numerator.negative {
-                    0.0 * g * w
-                } else {
-                    round(numerator, divisor.clone())
-                }
-            });
-            let settled = ends[0].to_bits() == ends[1].to_bits();
-            if settled {
-                out(c, ends[0]);
-            }
-            !settled
-        });
-        if pending.is_empty() {
-            return;
-        }
-    }
-    let mut parts = Vec::new();
-    for (value, _) in &terms {
-        push(&mut parts, value, None, [count, 1.0, 1.0]);
-        if under != 0.0 {
-            push(&mut parts, value, None, [under, 1.0, 1.0]);
-        }
-    }
-    let total = Total::of_scaled(&parts);
-    for c in pending {
-        let numerator = share(&terms, c, t, 0.0, (g, w));
-        let value = if numerator.positive == numerator.negative {
-            0.0 * g * w
-        } else {
-            round(numerator, total.clone())
-        };
-        out(c, value);
-    }
-}
-
-/// A slope's numerator at an end, `side` a whole one or zero: `e_c g w`, or
-/// for the target `-R g w`, each exponential with what it may lack put on by
-/// `side`.
-fn share(
-    terms: &[(Wide, Option<i64>)],
-    c: usize,
-    t: Option<usize>,
-    side: f64,
-    (g, w): (f64, f64),
-) -> Total {
-    let mut parts = Vec::new();
-    let mut add = |j: usize, sign: f64| {
-        let (value, reach) = &terms[j];
-        let spread = reach.filter(|_| side != 0.0);
-        push(
-            &mut parts,
-            value,
-            spread.map(|reach| (side, reach)),
-            [sign * g, w, 1.0],
-        );
-    };
-    if Some(c) == t {
-        for j in (0..terms.len()).filter(|&j| j != c) {
-            add(j, -1.0);
-        }
-    } else {
-        add(c, 1.0);
-    }
-    Total::of_scaled(&parts)
-}
-
-/// The parts of `value` times all three `factors`, and with `spread` what it
-/// may lack, `side 2^reach` of it.
-fn push(
-    parts: &mut Vec<([f64; 4], i32)>,
-    value: &Wide,
-    spread: Option<(f64, i64)>,
-    [a, b, c]: [f64; 3],
-) {
-    parts.extend(
-        value
-            .parts(1.0, 0)
-            .map(|(part, power)| ([part, a, b, c], power)),
-    );
-    if let Some((side, reach)) = spread {
-        parts.extend(
-            value
-                .parts(side, reach)
-                .map(|(part, power)| ([part, a, b, c], power)),
-        );
     }
 }

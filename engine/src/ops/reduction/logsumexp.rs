@@ -8,7 +8,7 @@
 //! once.
 
 use super::{
-    core_impl::{reduced_axes, takes_numbers},
+    core_impl::reduced_axes,
     fold_impl::each_slab,
     greatest_impl::{Extremum, Ordered},
     runs_impl::Runs,
@@ -17,27 +17,32 @@ use crate::{
     autograd::{LogSumExpBackward, manual_backward_needed, with_grad_fn},
     error::Result,
     ops::{
-        activation::{CarriedSum, ShiftedExp, exp_columns_into, log1p_of_rest},
         arithmetic::{
-            exact_sum::{Element, Output, entropy_slopes, exp_rest, logsumexp_value},
+            exact_sum::{Element, ExpSum, LogSum, Output, chained, entropy_slopes, exp_rest},
             extended::Pair,
+            rounded_once::split_int64,
         },
-        floats::with_float_type,
+        floats::{depth_below, exponent_at, floats_where_exact, real_dtype, with_float_type},
         map::{par_map_indexed, unary_map},
-        util::{
-            PAIRWISE_BLOCK, first_place, narrowed, pairwise_fold, pairwise_fold_vectors,
-            widen_integer_input,
-        },
+        simd::{EXP_GROUP, F32Kernel},
+        util::{PAIRWISE_BLOCK, first_place, pairwise_fold, pairwise_fold_vectors},
     },
     tensor::{DataType, Tensor},
 };
+use num_traits::Float;
 use std::{borrow::Cow, sync::Arc};
+
+/// A float dtype whose log-sum-exp is formed here.
+trait Real: Element + Output + Ordered + Float {}
+
+impl<T: Element + Output + Ordered + Float> Real for T {}
 
 /// The logarithm of the sum of `exp` of `tensor` over `dim`, over every axis
 /// for `None`: each the float nearest the exact one, whatever the axes and
 /// whether or not a gradient is wanted. Of nothing it is `log 0`, minus
-/// infinity; of a zero of either sign alone it is `log 1`, `+0`. A boolean is
-/// refused.
+/// infinity; of a zero of either sign alone it is `log 1`, `+0`. That of
+/// integers is of the real numbers they are, float32 for an int32 tensor and
+/// float64 for an int64 one, and a boolean is refused.
 ///
 /// The gradient is its own, the softmax times the output's: see
 /// [`softmax_times`]. Composed from `sub`, `exp`, `sum` and `log1p` in the
@@ -46,19 +51,18 @@ use std::{borrow::Cow, sync::Arc};
 /// sum that cancelled -- a float64 `logsumexp` of normalised
 /// log-probabilities, with a gradient wanted, was 1e16 ulps out.
 pub fn logsumexp(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Result<Tensor> {
-    // An integer argument widens rather than being refused: the answer is a
-    // real number, as a mean's and a norm's is.
-    if let Some(widened) = widen_integer_input(tensor)? {
-        return narrowed(tensor, logsumexp(&widened, dim, keepdim));
-    }
-    if !tensor.dtype().is_float() {
-        return Err(takes_numbers("logsumexp"));
-    }
+    let dtype = real_dtype("logsumexp", tensor.dtype())?;
     let axes = reduced_axes(dim, tensor.ndim())?;
     let runs = Runs::over(tensor.shape(), &axes);
     let (shape, device) = (runs.output_shape(keepdim), tensor.device());
-    let value = with_float_type!(tensor.dtype(), T => {
-        Ok(Tensor::from_vec(run_values::<T>(tensor, &runs)?, shape, device))
+    let numbers = floats_where_exact(tensor, dtype)?;
+    let value = with_float_type!(dtype, T => {
+        let values = if numbers.dtype() == dtype {
+            run_values::<T>(&numbers, &runs)
+        } else {
+            whole_run_values::<T>(&numbers, &runs)
+        };
+        Ok(Tensor::from_vec(values?, shape, device))
     })?;
     if !manual_backward_needed(&[tensor]) {
         return Ok(value);
@@ -84,9 +88,9 @@ pub fn logsumexp(tensor: &Tensor, dim: Option<Vec<isize>>, keepdim: bool) -> Res
 /// A slab is done whole on one thread, or spread across the pool where there
 /// are too few of them. Both cut it into the same pieces and fold them the same
 /// way, so which it is changes the time and not the answer.
-fn run_values<T: ShiftedExp + Ordered>(tensor: &Tensor, runs: &Runs) -> Result<Vec<T>> {
+fn run_values<T: Real>(tensor: &Tensor, runs: &Runs) -> Result<Vec<T>> {
     let (source, inner) = match runs.block() {
-        Some([_, _, after]) if after != 1 && T::CARRIES => (Cow::Owned(runs.rows(tensor)?), 1),
+        Some([_, _, after]) if after != 1 && !T::PLAIN => (Cow::Owned(runs.rows(tensor)?), 1),
         _ => runs.columns(tensor)?,
     };
     let values = source.values::<T>()?;
@@ -100,12 +104,33 @@ fn run_values<T: ShiftedExp + Ordered>(tensor: &Tensor, runs: &Runs) -> Result<V
         &mut out,
         [runs.len, inner],
         shared_from::<T>(),
-        &|slab, out, _: &mut (), spread| {
-            if T::CARRIES || inner == 1 {
-                out[0] = lse_run(slab, spread);
-            } else {
-                lse_columns(slab, out, spread);
-            }
+        &|slab, out, _: &mut (), spread| match T::as_single(slab) {
+            Some(slab) if inner != 1 => lse_columns(slab, out, spread),
+            _ => out[0] = lse_run(slab, Pair(0.0, 0.0), spread),
+        },
+    );
+    Ok(out)
+}
+
+/// [`run_values`] for integers with one among them that is no `T`: each run's
+/// by how far they lie below its largest ([`exponent_at`]), and that largest
+/// exactly.
+fn whole_run_values<T: Real>(tensor: &Tensor, runs: &Runs) -> Result<Vec<T>> {
+    let rows = runs.rows(&tensor.astype(DataType::Int64)?)?;
+    let mut out = vec![T::neg_infinity(); runs.count];
+    each_slab(
+        rows.values::<i64>()?,
+        &mut out,
+        [runs.len, 1],
+        shared_from::<T>(),
+        &|run, out, below: &mut Vec<T>, spread| {
+            let Some(&top) = run.iter().max() else {
+                return;
+            };
+            below.clear();
+            below.extend((run.iter()).map(|&value| exponent_at::<T>(depth_below(top, value))));
+            let (high, low) = split_int64(top);
+            out[0] = lse_run(below, Pair(high, low), spread);
         },
     );
     Ok(out)
@@ -120,18 +145,13 @@ fn run_values<T: ShiftedExp + Ordered>(tensor: &Tensor, runs: &Runs) -> Result<V
 /// `softmax` takes there, times `g`.
 pub(crate) fn softmax_times(input: &Tensor, dims: &[usize], grad: &Tensor) -> Result<Tensor> {
     /// The slopes of the elements of each of `runs`, in the input's shape.
-    fn slopes<T: ShiftedExp + Element + Output>(
-        input: &Tensor,
-        runs: &Runs,
-        grad: &Tensor,
-    ) -> Result<Tensor> {
+    fn slopes<T: Real>(input: &Tensor, runs: &Runs, grad: &Tensor) -> Result<Tensor> {
         let rows = runs.rows(input)?;
         let flows = grad.astype(DataType::Float64)?.contiguous()?;
         let (flows, one) = (flows.values::<f64>()?, (1.0, 0.0));
         let targets = vec![runs.len; runs.count];
-        let shifted = <T as ShiftedExp>::exp_shifted_into;
         let z = rows.values::<T>()?;
-        let slopes = entropy_slopes(z, runs.len, &targets, (flows, &[]), one, shifted, None);
+        let slopes = entropy_slopes(z, runs.len, &targets, (flows, &[]), one, None);
         let shape = rows.shape().clone();
         runs.restored(&Tensor::from_vec(slopes, shape, input.device()))
     }
@@ -146,8 +166,8 @@ pub(crate) fn softmax_times(input: &Tensor, dims: &[usize], grad: &Tensor) -> Re
 /// The bytes of input from which slabs are shared out, some thirty microseconds
 /// of work: an exponential takes a nanosecond or two, and one as a pair of
 /// float64s twenty or more.
-const fn shared_from<T: ShiftedExp>() -> usize {
-    if T::CARRIES { 1 << 13 } else { 1 << 16 }
+const fn shared_from<T: Real>() -> usize {
+    if T::PLAIN { 1 << 16 } else { 1 << 13 }
 }
 
 /// Bands a slab's rows are cut into, and the fewest elements a band may hold,
@@ -181,78 +201,25 @@ fn joined_pieces<U: Copy + Send>(
     pairwise_fold(of_pieces(count, spread, work), none, join)
 }
 
-/// Log-sum-exp of one contiguous run: every last-axis reduction, one output
-/// at a time, and every float64 one. The value is the float nearest the
-/// exact one: float32's from a float64 sum where a bound on its error settles
-/// that, and float64's, or float32's where it does not, from the
-/// exponentials as pairs; see `exact_sum::logsumexp_value`.
+/// Log-sum-exp of one contiguous run, every entry of it `raised` by an exact
+/// number, which is zero or the entries' largest is: every last-axis
+/// reduction, one output at a time, and every float64 one. The value is the
+/// float nearest the exact one: float32's from a float64 sum where a bound on
+/// its error settles that, and float64's, or float32's where it does not, from
+/// the exponentials as pairs; see `exact_sum::LogSum`.
 ///
 /// [`lse_columns`] would do this as a one-column slab, but it sizes its
 /// buffers to a group of rows and folds them back to columns, which a row of
 /// a few thousand elements cannot pay for: 16384 rows of 256 took 67ms on one
-/// thread. Here the exponentials land in a stack buffer straight from the
-/// kernel. Runs longer than `PAIRWISE_BLOCK` split into chunks of that length
+/// thread. Runs longer than `PAIRWISE_BLOCK` split into chunks of that length
 /// -- fixed, so the split is the same on any pool -- whose partials fold
 /// pairwise.
-fn lse_run<T: ShiftedExp + Ordered>(run: &[T], spread: bool) -> T {
-    const PIECE: usize = 1024;
-
-    // The sum of `exp(x - top)` over the chunk, less the term at `skip`, in
-    // float64; see `ShiftedExp::wide_sum`.
-    fn chunk_sum<T: ShiftedExp>(chunk: &[T], top: T, skip: Option<usize>) -> f64 {
-        // Built with AVX2 where the CPU has it: the float64 lanes are half the
-        // float32 ones' width on the baseline.
-        //
-        // A short run takes a short buffer: zeroing the full piece for a row
-        // of 64 cost more than the row's arithmetic.
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn avx2<T: ShiftedExp, const P: usize>(chunk: &[T], top: T, skip: Option<usize>) -> f64 {
-            chunk_body::<T, P>(chunk, top, skip)
-        }
-        let short = chunk.len() <= SHORT_PIECE;
-        #[cfg(target_arch = "x86_64")]
-        if crate::ops::simd::simd_capabilities().avx2_fma {
-            // SAFETY: avx2 and fma were detected on this CPU.
-            return unsafe {
-                if short {
-                    avx2::<T, SHORT_PIECE>(chunk, top, skip)
-                } else {
-                    avx2::<T, PIECE>(chunk, top, skip)
-                }
-            };
-        }
-        if short {
-            chunk_body::<T, SHORT_PIECE>(chunk, top, skip)
-        } else {
-            chunk_body::<T, PIECE>(chunk, top, skip)
-        }
-    }
-
-    const SHORT_PIECE: usize = 128;
-
-    #[inline(always)]
-    fn chunk_body<T: ShiftedExp, const P: usize>(chunk: &[T], top: T, skip: Option<usize>) -> f64 {
-        let mut buffer = [0.0f64; P];
-        let mut sum = CarriedSum::default();
-        for (index, piece) in chunk.chunks(P).enumerate() {
-            let terms = &mut buffer[..piece.len()];
-            T::exp_shifted_into(piece, top, terms);
-            if let Some(at) = skip.and_then(|at| at.checked_sub(index * P))
-                && at < terms.len()
-            {
-                terms[at] = 0.0;
-            }
-            sum.add(T::total(terms));
-        }
-        sum.value()
-    }
-
+fn lse_run<T: Real>(run: &[T], raised: Pair, spread: bool) -> T {
     let pieces = (run.len().div_ceil(PAIRWISE_BLOCK), spread);
     let span = |index: usize| index * PAIRWISE_BLOCK..((index + 1) * PAIRWISE_BLOCK).min(run.len());
     let (top, nan) = joined_pieces(
         pieces,
-        (T::LEAST, false),
+        (<T as Ordered>::LEAST, false),
         &|index| T::greatest(&run[span(index)], T::mask(false)),
         |a, b| (a.0.max(b.0), a.1 | b.1),
     );
@@ -273,35 +240,80 @@ fn lse_run<T: ShiftedExp + Ordered>(run: &[T], spread: bool) -> T {
             .filter(|&s| s < PAIRWISE_BLOCK)
     };
     let m = top.wide();
-    if let Some(values) = T::as_wide(run) {
-        // Float64: every exponential a pair, from the exact difference, and
-        // `m + log1p(R)` settled from their sum `R`; see
-        // `exact_sum::logsumexp_value`. Formed in float64, the logarithm and
-        // its sum with `m` rounded twice, and the terms' own roundings came
-        // to an ulp of the value.
+    let lead = raised.add(Pair(m, 0.0));
+    if let Some(run) = T::as_single(run) {
         let rest = joined_pieces(
             pieces,
-            (Pair(0.0, 0.0), 0),
-            &|index| exp_rest(&values[span(index)], m, skip(index)),
-            |a, b| (a.0.add(b.0), a.1 + b.1),
+            0.0,
+            &|index| chunk_sum(&run[span(index)], m, skip(index)),
+            |a, b| a + b,
         );
-        return T::narrow(logsumexp_value::<f64>(values, m, at, rest));
+        let log_total = log1p_of_rest(rest);
+        let value = lead.0 + log_total;
+        if lse_settled(value, log_total) {
+            return T::narrow(value);
+        }
     }
+    // Every exponential a pair, from the exact difference, and `m + log1p(R)`
+    // settled from their sum `R`; see `exact_sum::LogSum`. Formed in float64, a
+    // float64 one's logarithm and its sum with `m` rounded twice, and the
+    // terms' own roundings came to an ulp of the value.
+    let values = match T::as_wide(run) {
+        Some(values) => Cow::Borrowed(values),
+        None => run.iter().map(|value| value.wide()).collect(),
+    };
     let rest = joined_pieces(
         pieces,
-        0.0,
-        &|index| chunk_sum(&run[span(index)], top, skip(index)),
-        |a, b| a + b,
+        ExpSum::NONE,
+        &|index| exp_rest(&values[span(index)], m, skip(index)),
+        ExpSum::join,
     );
-    let log_total = log1p_of_rest(rest);
-    let value = m + log_total;
-    if lse_settled(value, log_total) {
-        T::narrow(value)
-    } else {
-        let values: Vec<f64> = run.iter().map(|v| v.wide()).collect();
-        let rest = exp_rest(&values, m, at);
-        T::narrow(f64::from(logsumexp_value::<f32>(&values, m, at, rest)))
+    LogSum::of_rest(&values, (m, at), rest).added_to(lead)
+}
+
+/// The sum of `exp(x - m)` over `chunk`, less its term at `skip`, in float64:
+/// the exponentials land in a buffer on the stack straight from the kernel.
+fn chunk_sum(chunk: &[f32], m: f64, skip: Option<usize>) -> f64 {
+    /// In pieces of at most `P`.
+    #[inline(always)]
+    fn body<const P: usize>(chunk: &[f32], m: f64, skip: Option<usize>) -> f64 {
+        let mut buffer = [0.0f64; P];
+        let mut sum = 0.0;
+        for (index, piece) in chunk.chunks(P).enumerate() {
+            let terms = &mut buffer[..piece.len()];
+            F32Kernel::select().exp_shifted_wide(piece, terms, m);
+            if let Some(at) = skip.and_then(|at| at.checked_sub(index * P))
+                && at < terms.len()
+            {
+                terms[at] = 0.0;
+            }
+            sum += chained(terms).0;
+        }
+        sum
     }
+    // A short run takes a short buffer: zeroing the full piece for a row of 64
+    // cost more than the row's arithmetic.
+    #[inline(always)]
+    fn sized(chunk: &[f32], m: f64, skip: Option<usize>) -> f64 {
+        if chunk.len() <= 128 {
+            body::<128>(chunk, m, skip)
+        } else {
+            body::<1024>(chunk, m, skip)
+        }
+    }
+    // Built with AVX2 where the CPU has it: the float64 lanes are half the
+    // float32 ones' width on the baseline.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn avx2(chunk: &[f32], m: f64, skip: Option<usize>) -> f64 {
+        sized(chunk, m, skip)
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::ops::simd::simd_capabilities().avx2_fma {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { avx2(chunk, m, skip) };
+    }
+    sized(chunk, m, skip)
 }
 
 /// Whether a float32 log-sum-exp's float64 `value` -- the maximum plus the
@@ -309,14 +321,17 @@ fn lse_run<T: ShiftedExp + Ordered>(run: &[T], spread: bool) -> T {
 /// settled, the value moved either way by a bound on its error rounding the
 /// same way, to the same bits, so that a zero's sign is settled too.
 ///
-/// A float32 total is a blocked float64 sum, a few hundred additions in a
-/// chain at most, so within 2^-44 of itself; the bound is twice that, and the
-/// logarithm's and the sum's own roundings. Where the sum is many times
-/// smaller than the logarithm the bound is a larger share of it, but a float32
-/// value is in doubt only near a point where its rounding changes.
+/// The total is within 2^-43 of itself: a term's exponent is off by its
+/// rounding, half an ulp of at most 700, 2^-44, and the additions, a few
+/// hundred in a chain at most, are off by less. The logarithm is off by no
+/// more than that where the total is at least two, and is `log 2` at least;
+/// below, by no more than that of itself: the bound is twice it, and the sum's
+/// own rounding. Where the sum is many times smaller than the logarithm the
+/// bound is a larger share of it, but a float32 value is in doubt only near a
+/// point where its rounding changes.
 #[inline]
 fn lse_settled(value: f64, log_total: f64) -> bool {
-    const TOTAL: f64 = 1.0 / 8_796_093_022_208.0; // 2^-43
+    const TOTAL: f64 = 1.0 / 4_398_046_511_104.0; // 2^-42
     const VALUE: f64 = 1.0 / 4_503_599_627_370_496.0; // 2^-52
     let bound = log_total * TOTAL + value.abs() * VALUE;
     value.is_nan() || ((value - bound) as f32).to_bits() == ((value + bound) as f32).to_bits()
@@ -326,10 +341,10 @@ fn lse_settled(value: f64, log_total: f64) -> bool {
 /// `out`.
 ///
 /// Two passes: the column maxima, then the column sums of `exp(x - max)` over
-/// bands of rows from [`exp_columns_into`], which never stores the exponentials
+/// bands of rows from [`column_totals`], which never stores the exponentials
 /// beyond one group. Bands fold pairwise. `spread` runs them on the pool; it
 /// does not change how they are cut or folded, so it cannot change the result.
-fn lse_columns<T: ShiftedExp + Ordered>(slab: &[T], out: &mut [T], spread: bool) {
+fn lse_columns<T: Real>(slab: &[f32], out: &mut [T], spread: bool) {
     let cols = out.len();
     let rows = slab.len() / cols;
     let band_rows = rows
@@ -340,23 +355,135 @@ fn lse_columns<T: ShiftedExp + Ordered>(slab: &[T], out: &mut [T], spread: bool)
     let maxima = Extremum::MAX.values(slab, [rows, cols]);
     let totals = pairwise_fold_vectors(
         of_pieces(rows.div_ceil(band_rows), spread, &|index| {
-            exp_columns_into::<T, true>(band(index), None, &maxima, cols)
+            column_totals(band(index), &maxima)
         }),
-        |a, b| a + b,
+        ExpTotal::join,
     );
-    // The logarithm of each total split as `ExpTotal` splits it, so a total
-    // near one keeps its small part; a column whose value does not stand is
-    // formed again from its terms as a run.
-    for (c, (slot, (&m, &t))) in out.iter_mut().zip(maxima.iter().zip(&totals)).enumerate() {
-        let log_total = t.ln();
-        let value = m.wide() + log_total;
-        *slot = if !m.is_finite() {
-            if m.is_nan() { T::nan() } else { m }
+    // A column whose value does not stand is formed again from its terms as a
+    // run.
+    for (c, (slot, (&m, &total))) in out.iter_mut().zip(maxima.iter().zip(&totals)).enumerate() {
+        let m = f64::from(m);
+        let log_total = total.ln();
+        let value = m + log_total;
+        *slot = if m.is_nan() {
+            T::nan()
+        } else if m.is_infinite() {
+            T::narrow(m)
         } else if lse_settled(value, log_total) {
             T::narrow(value)
         } else {
-            let column: Vec<T> = slab.iter().skip(c).step_by(cols).copied().collect();
-            lse_run(&column, false)
+            let column = slab.iter().skip(c).step_by(cols);
+            let column: Vec<T> = column.map(|&v| T::narrow(f64::from(v))).collect();
+            lse_run(&column, Pair(0.0, 0.0), false)
         };
     }
+}
+
+/// The total of a slice's `exp(x - max)`, split for its logarithm: how many
+/// of the terms are exactly one -- the maximum's own always is -- and the sum
+/// of the rest.
+///
+/// The total of a slice with one dominant entry is `1 + rest` for a small
+/// `rest`. Taken whole, its logarithm keeps only the digits of `rest` that
+/// survived being added to one; `log1p(rest)` keeps them.
+#[derive(Clone, Copy)]
+struct ExpTotal {
+    /// How many terms are exactly one.
+    ones: f64,
+    /// The sum of the others.
+    rest: f64,
+}
+
+impl ExpTotal {
+    fn join(self, other: Self) -> Self {
+        Self {
+            ones: self.ones + other.ones,
+            rest: self.rest + other.rest,
+        }
+    }
+
+    /// `log` of the whole total: `log1p(rest)` over a single unit term, the
+    /// case where taking the total first loses digits. Over several the total
+    /// is at least two and its logarithm loses nothing.
+    fn ln(self) -> f64 {
+        if self.ones == 1.0 {
+            log1p_of_rest(self.rest)
+        } else {
+            (self.ones + self.rest).ln()
+        }
+    }
+}
+
+/// `log(1 + rest)`, through `log1p` where that keeps digits -- a `rest` below
+/// one, where `1 + rest` rounds part of it away -- and as the logarithm of the
+/// sum above, where the sum is at least two and a logarithm of it is at least
+/// `log 2`: the rounding of `1 + rest` moves it by under an ulp, and the call
+/// costs half of `log1p`'s, once a row.
+#[inline]
+fn log1p_of_rest(rest: f64) -> f64 {
+    if rest < 1.0 {
+        rest.ln_1p()
+    } else {
+        (1.0 + rest).ln()
+    }
+}
+
+/// The rounding chain each column accumulator lane is held to.
+const EXP_BLOCK_ROWS: usize = 128;
+
+/// The total of `exp(x - shift[column])` down each column of a row-major block
+/// of rows as wide as `shift`, in float64. One under a shift that is not finite
+/// is of no use, and not read.
+///
+/// The exponentials go through the vectorized kernel a group of rows at a
+/// time, the shift tiled to match: one kernel call per [`EXP_GROUP`] elements
+/// however narrow the rows, where a call per row of three would cost more
+/// than the arithmetic. Each accumulator lane runs `EXP_BLOCK_ROWS` additions
+/// before the blocks fold pairwise.
+fn column_totals(rows: &[f32], shift: &[f32]) -> Vec<ExpTotal> {
+    #[inline(always)]
+    fn body(rows: &[f32], shift: &[f32]) -> Vec<ExpTotal> {
+        let cols = shift.len();
+        let group = EXP_GROUP.div_ceil(cols) * cols;
+        let shifts: Vec<f32> = shift.iter().copied().cycle().take(group).collect();
+        let mut buffer = vec![0.0f64; group];
+        let kernel = F32Kernel::select();
+        let blocks = rows.chunks(group * EXP_BLOCK_ROWS).map(|block| {
+            let (mut ones, mut rest) = (vec![0.0f64; group], vec![0.0f64; group]);
+            for part in block.chunks(group) {
+                let terms = &mut buffer[..part.len()];
+                kernel.exp_diff_wide(part, &shifts[..part.len()], terms);
+                for ((one, rest), &term) in ones.iter_mut().zip(&mut rest).zip(&*terms) {
+                    let whole = term == 1.0;
+                    *one += if whole { 1.0 } else { 0.0 };
+                    *rest += if whole { 0.0 } else { term };
+                }
+            }
+            // The lanes folded back down to one value for each column.
+            let mut totals: Vec<ExpTotal> = (ones.iter().zip(&rest))
+                .map(|(&ones, &rest)| ExpTotal { ones, rest })
+                .collect();
+            let (first, tiles) = totals.split_at_mut(cols);
+            for tile in tiles.chunks_exact(cols) {
+                for (total, &other) in first.iter_mut().zip(tile) {
+                    *total = total.join(other);
+                }
+            }
+            totals.truncate(cols);
+            totals
+        });
+        pairwise_fold_vectors(blocks.collect(), ExpTotal::join)
+    }
+    // Built with AVX2 as `chunk_sum` is.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn avx2(rows: &[f32], shift: &[f32]) -> Vec<ExpTotal> {
+        body(rows, shift)
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::ops::simd::simd_capabilities().avx2_fma {
+        // SAFETY: avx2 and fma were detected on this CPU.
+        return unsafe { avx2(rows, shift) };
+    }
+    body(rows, shift)
 }

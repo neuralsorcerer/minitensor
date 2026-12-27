@@ -10,7 +10,7 @@
 //! gradient is that gradient, its negative or zero, and only a sum of several
 //! has anything to round.
 
-use super::entries::{CrossedRow, Entries, sign, sign_of};
+use super::entries::{CrossedRow, Entries, sign};
 use super::nearest::Nearest;
 use super::{Carried, Total, product_error};
 
@@ -46,7 +46,8 @@ pub(super) fn taxicab_slope_sums(
         terms.clear();
         let mut total = Carried::default();
         for other in &others {
-            let signs = (places.iter()).map(|&k| sign_of(crossed.x[k], other.row[k], other.shift));
+            let differences = other.differences(crossed.x);
+            let signs = places.iter().map(|&k| sign(differences.at(k).0));
             // The gradient times how many more of the float's differences lie
             // above zero than below it.
             let term = if other.g.is_finite() {
@@ -102,7 +103,11 @@ mod tests {
         let nearest = Nearest::of::<f64>();
         let sums = |x: &[f64], rows: &[(&[f64], f64)], spread: &Spread, count| {
             let others: Vec<_> = (rows.iter())
-                .map(|&(row, g)| Other { row, shift: 0.0, g })
+                .map(|&(row, g)| Other {
+                    row: row.into(),
+                    shift: 0.0,
+                    g,
+                })
                 .collect();
             let mut out = vec![f64::NAN; spread.floats()];
             let crossed = CrossedRow {

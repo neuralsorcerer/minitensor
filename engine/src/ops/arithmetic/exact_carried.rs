@@ -5,10 +5,11 @@
 // LICENSE file in the root directory of this source tree.
 
 //! What the kernels do with a [`Carried`] value and its bound: divide it,
-//! scale it, and settle the value of a dtype nearest it.
+//! scale it, take it times a factor and over a count, and settle the value of a
+//! dtype nearest it.
 
 use super::{Carried, Output, power_of_two, product_error, quotient_at, two_sum};
-use crate::ops::arithmetic::extended::Pair;
+use crate::ops::arithmetic::extended::{Pair, error_of};
 
 /// Whether `value` lies far enough inside the range that its product's
 /// split, and what is carried beside it, stay clear of underflow.
@@ -209,4 +210,86 @@ pub(super) fn beneath_total<T: Output>(total: Carried, power: i32) -> Option<T> 
         slack: 0.0,
     };
     quotient_at::<T>(moved, one, SCALE)
+}
+
+/// A slope's pair, within `bound` of it, times `g` and over the count: the
+/// value of `T` nearest it where the bound settles which that is.
+#[inline(always)]
+pub(super) fn carried<T: Output, const FMA: bool>(
+    slope: Pair,
+    bound: f64,
+    g: f64,
+    (count, inverse): (f64, f64),
+) -> Option<T> {
+    carried_by::<T, FMA>(slope, bound, (g, 0.0), (count, 0.0), inverse)
+}
+
+/// [`carried`] with the factor `g` and the count each the exact sum of a
+/// pair, the count's reciprocal of its leading part `inverse`.
+///
+/// The factor's trailing part adds a product carried beside the leading
+/// one's error, and its roundings, and what of the two parts' product is
+/// left out, to the slack; for the count's, `x / (c + l)` is `(x - x l / c)
+/// / c` to within `2^-104` of itself, so `x l / c` is taken from the
+/// numerator.
+#[inline(always)]
+pub(super) fn carried_by<T: Output, const FMA: bool>(
+    slope: Pair,
+    bound: f64,
+    factor: (f64, f64),
+    count: (f64, f64),
+    inverse: f64,
+) -> Option<T> {
+    carried_total::<FMA>(slope, bound, factor, count, inverse).and_then(rounded::<T>)
+}
+
+/// [`carried_by`]'s total before its rounding.
+#[inline(always)]
+pub(super) fn carried_total<const FMA: bool>(
+    slope: Pair,
+    bound: f64,
+    (g, trailing): (f64, f64),
+    (count, under): (f64, f64),
+    inverse: f64,
+) -> Option<Carried> {
+    let product = slope.0 * g;
+    let mut total = Carried {
+        sum: product,
+        error: error_of::<FMA>(slope.0, g, product) + slope.1 * g,
+        // The bound, and the trailing product's rounding.
+        slack: bound * g.abs() + product.abs() * 2f64.powi(-104),
+    };
+    if trailing != 0.0 {
+        let part = slope.0 * trailing;
+        total.error += part;
+        total.slack += bound * trailing.abs() + product.abs() * 2f64.powi(-103) + f64::from_bits(2);
+    }
+    if under != 0.0 {
+        let ratio = under / count;
+        let part = total.sum * ratio;
+        total.error -= part;
+        total.slack += total.sum.abs() * 2f64.powi(-103) + total.error.abs() * 2f64.powi(-52);
+    }
+    let fine = in_range(product)
+        & (g.abs() < 2f64.powi(990))
+        & (slope.0.abs() < 2f64.powi(990))
+        & (trailing == 0.0 || in_range(g));
+    fine.then(|| divided::<FMA>(total, (count, inverse)))
+        .flatten()
+}
+
+/// [`carried`] for a slope kept at `2^-power` times itself: the value of `T`
+/// nearest `slope g 2^power / count`, settled at that power, down to the
+/// subnormals.
+#[cold]
+#[inline(never)]
+pub(super) fn carried_at<T: Output>(
+    slope: Pair,
+    bound: f64,
+    g: f64,
+    (count, inverse): (f64, f64),
+    power: i32,
+) -> Option<T> {
+    let total = carried_total::<false>(slope, bound, (g, 0.0), (count, 0.0), inverse)?;
+    beneath_total::<T>(total, power)
 }

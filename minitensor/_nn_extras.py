@@ -1220,7 +1220,8 @@ def affine_grid(theta: object, size: object, align_corners: bool = False) -> Ten
     `(2i + 1 - L) / (L - 1)`, the ends exactly -1 and 1. `align_corners` must
     match what `grid_sample` is then given. Each entry of the grid is the float
     nearest `theta` applied to the exact coordinates, and so is each entry of
-    the gradient in `theta`; an integer `theta` widens as `normalize`'s does.
+    the gradient in `theta`; an integer `theta` widens, `int32` to `float32`
+    and `int64` to `float64`.
     """
 
     matrix = _require_float(_atleast_tensor(theta), "affine_grid")
