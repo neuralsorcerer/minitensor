@@ -765,7 +765,8 @@ pub(crate) fn gelu_f64(tensor: &Tensor, approximate: bool) -> Result<TensorData>
 }
 
 /// `positive_scale * x` above zero and `negative_scale * expm1(x)` below,
-/// through one vectorized kernel that forms both in float64 and narrows once.
+/// through one vectorized kernel that forms both in float64 and narrows once,
+/// a value beside a float32 halfway point from the exact one.
 ///
 /// Built on `expm1` rather than `exp(x) - 1`: near zero the subtraction
 /// cancels every digit, and `elu(-1e-8)` in float32 came out as exactly 0.

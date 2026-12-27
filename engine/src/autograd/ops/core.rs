@@ -7,7 +7,8 @@
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::Summed,
-    ops::floats::{float_tensor, nearest_for},
+    ops::floats::{float_tensor, nearest_for, with_float_type},
+    ops::map::binary_map,
     ops::{arithmetic, linalg, minmax, reduction, selection},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
@@ -683,21 +684,19 @@ impl GradientFunction for MulBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
 
+        // One tensor times itself: a function of its own, with one slope.
+        if self.input_ids[0] == self.input_ids[1] && self.input_requires_grad[0] {
+            gradients.insert(self.input_ids[0], square_slope(&self.lhs, grad_output)?);
+            return Ok(gradients);
+        }
+
         // d/dx(x*y) = y and d/dy(x*y) = x; skip frozen inputs entirely.
         let sides = [(&self.lhs, &self.rhs), (&self.rhs, &self.lhs)];
         for (side, (operand, other)) in sides.into_iter().enumerate() {
             if !self.input_requires_grad[side] {
                 continue;
             }
-            let other = other.detach();
-            let grad =
-                match gathered_gradient(grad_output, &other, Gathered::Factor, operand.shape())? {
-                    Some(grad) => grad,
-                    None => {
-                        let term = arithmetic::mul(grad_output, &other)?;
-                        reduce_gradient_for_broadcasting(&term, operand.shape())?
-                    }
-                };
+            let grad = factor_gradient(grad_output, &other.detach(), operand.shape())?;
             accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
         }
 
@@ -707,6 +706,39 @@ impl GradientFunction for MulBackward {
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// The gradient of a product in the factor of `shape` beside `other`: the
+/// incoming gradient times `other`, and for a factor broadcast the sum of
+/// that over the positions it was read at, each rounded once.
+pub(crate) fn factor_gradient(
+    grad_output: &Tensor,
+    other: &Tensor,
+    shape: &Shape,
+) -> Result<Tensor> {
+    if let Some(grad) = gathered_gradient(grad_output, other, Gathered::Factor, shape)? {
+        return Ok(grad);
+    }
+    let term = arithmetic::mul(grad_output, other)?;
+    reduce_gradient_for_broadcasting(&term, shape)
+}
+
+/// `2 x g`, the slope of `x * x` times the incoming gradient, rounded once:
+/// the two taken with whichever factor it cannot carry past the floats while
+/// the product is one. As two terms `x g` added, each was rounded on its own,
+/// which among the subnormals leaves their sum off by one.
+fn square_slope(x: &Tensor, grad_output: &Tensor) -> Result<Tensor> {
+    fn doubled<F: num_traits::Float>(x: F, g: F) -> F {
+        if x.abs() < F::one() {
+            (x + x) * g
+        } else {
+            x * (g + g)
+        }
+    }
+    with_float_type!(grad_output.dtype(), T => {
+        let slopes = binary_map(x.values::<T>()?, grad_output.values::<T>()?, doubled::<T>);
+        Ok(Tensor::from_vec(slopes, x.shape().clone(), x.device()))
+    })
 }
 
 /// What an operand's gradient gathers in [`gathered_gradient`].

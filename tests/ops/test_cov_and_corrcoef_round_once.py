@@ -231,6 +231,9 @@ def test_errors():
     rows = mt.tensor([[1.0, 2.0, 4.0], [3.0, 1.0, 2.0]], dtype="float64")
     with pytest.raises(ValueError, match="non-positive divisor"):
         mt.cov(rows, 3)
+    for correction in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="finite correction"):
+            mt.cov(rows, correction)
     with pytest.raises(ValueError, match="positive value"):
         mt.cov(rows, 1, mt.tensor([0.0, 0.0, 0.0], dtype="float64"))
     with pytest.raises(ValueError, match="non-positive divisor"):

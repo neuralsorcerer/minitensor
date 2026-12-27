@@ -647,15 +647,15 @@ fn ldexp_f64(x: f64, n: f64) -> f64 {
     libm::scalbn(x, n.clamp(-2200.0, 2200.0) as i32)
 }
 
-/// `d/dx x * 2^n = 2^n`, exact for the same reason the forward is.
-const LDEXP_D_X: FloatBinaryKernel = (|_x, n| ldexp_f32(1.0, n), |_x, n| ldexp_f64(1.0, n));
-/// `d/dn x * 2^n = x * 2^n * ln 2`. Only an integer exponent reaches the
-/// kernel, and an integer tensor never asks for a gradient; this is the slope
-/// of the same function read continuously, so the pair stays complete.
-const LDEXP_D_N: FloatBinaryKernel = (
-    |x, n| ldexp_f32(x, n) * std::f32::consts::LN_2,
-    |x, n| ldexp_f64(x, n) * std::f64::consts::LN_2,
-);
+/// The incoming gradient times `d/dx x * 2^n = 2^n`: scaled as the forward
+/// scales `x`, by exponent arithmetic. The power formed on its own is infinite
+/// or zero for some `n` that take `g` to an ordinary number. Only an integer
+/// exponent reaches the kernel, and an integer tensor asks for no gradient, so
+/// the second operand's is a zero never taken.
+const LDEXP_SLOPES: ChainedPartials = [
+    (|_x, n, g| ldexp_f32(g, n), |_x, n, g| ldexp_f64(g, n)),
+    (|_x, _n, _g| 0.0, |_x, _n, _g| 0.0),
+];
 
 /// `input * 2^other`.
 ///
@@ -679,12 +679,15 @@ pub fn ldexp(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     if let Some(fused) = ldexp_fused(lhs, rhs) {
         return Ok(fused);
     }
-    if lhs.dtype().is_float() {
-        float_binary_mono(lhs, rhs, ldexp_f32, ldexp_f64, [LDEXP_D_X, LDEXP_D_N])
+    let lhs = if lhs.dtype().is_float() {
+        lhs.clone()
     } else {
-        let widened = lhs.astype(DataType::Float64)?;
-        float_binary_mono(&widened, rhs, ldexp_f32, ldexp_f64, [LDEXP_D_X, LDEXP_D_N])
-    }
+        lhs.astype(DataType::Float64)?
+    };
+    let slopes = Slopes::Summed(LDEXP_SLOPES, Summed::Ldexp);
+    float_binary_with(&lhs, rhs, slopes, |x, n, dtype, shape| {
+        float_binary_data_with(x, n, dtype, shape, ldexp_f32, ldexp_f64)
+    })
 }
 
 /// `ldexp` with an integer exponent in one pass, each operand read in its own

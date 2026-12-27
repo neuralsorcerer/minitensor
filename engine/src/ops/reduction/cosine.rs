@@ -13,6 +13,7 @@ use crate::{
     ops::{
         arithmetic::exact_sum::{
             Element, Embedding, Nearest, Output, cosine, cosine_row_slopes, embedding_losses,
+            held_floor,
         },
         floats::{Floats, float_tensor, in_dtype, nearest_for, with_float_type},
         map::{MODERATE_PAR_THRESHOLD, outputs_per_task, par_out_chunks, par_out_chunks_gated},
@@ -144,8 +145,7 @@ fn gradient_pairs<T: Element + Output>(
     eps: f64,
     which: usize,
 ) {
-    let floor = T::narrow(eps).widen();
-    let floor = if floor > 0.0 { floor } else { 0.0 };
+    let floor = held_floor::<T>(eps);
     let nearest = Nearest::of::<T>();
     let block = len * inner;
     if block == 0 {

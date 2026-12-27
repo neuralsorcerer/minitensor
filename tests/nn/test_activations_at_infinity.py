@@ -76,6 +76,22 @@ def test_learned_and_random_leaks_keep_plus_infinity(fn, dtype):
     assert grads[1] == 1.0
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_the_exponential_units_reach_their_ends(dtype):
+    # `selu`'s scaled infinity was formed in whole numbers, which hold none.
+    ends = [
+        (mt.selu, -1.7580993408473768599402, 1.0507009873554804934193),
+        (mt.elu, -1.0, 1.0),
+        (lambda x: mt.elu(x, 2.5), -2.5, 1.0),
+        (lambda x: mt.celu(x, 2.5), -2.5, 1.0),
+    ]
+    for fn, low, slope in ends:
+        values, grads = _run(fn, dtype)
+        assert values[0] == np.dtype(dtype).type(low) and values[1] == INF
+        assert grads[0] == 0.0 and grads[1] == np.dtype(dtype).type(slope)
+        assert np.isnan(values[4]) and np.isnan(grads[4])
+
+
 def test_prelu_still_takes_the_slope_at_zero():
     x = mt.tensor([0.0], requires_grad=True)
     nn.prelu(x, mt.tensor([0.25])).sum().backward()

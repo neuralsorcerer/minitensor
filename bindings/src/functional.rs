@@ -1894,6 +1894,18 @@ pub fn leaky_relu(input: &Bound<PyAny>, negative_slope: f64) -> PyResult<PyTenso
     tensor.leaky_relu(negative_slope)
 }
 
+/// `input` where positive and `weight input` elsewhere, `weight` broadcast
+/// against it -- see `engine::ops::activation::prelu`. Private to the Python
+/// package, whose `prelu` lines a weight per channel up with its axis first.
+#[pyfunction]
+#[pyo3(name = "_prelu", signature = (input, weight))]
+pub fn prelu_broadcast(input: &Bound<PyAny>, weight: &Bound<PyAny>) -> PyResult<PyTensor> {
+    let (input, weight) = (borrow_tensor(input)?, borrow_tensor(weight)?);
+    engine::ops::activation::prelu(input.tensor(), weight.tensor())
+        .map(PyTensor::from_tensor)
+        .map_err(_convert_error)
+}
+
 /// Zero everything below the `diagonal`-th diagonal.
 #[pyfunction]
 #[pyo3(signature = (input, diagonal=0))]
@@ -2729,6 +2741,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(gelu, parent)?)?;
     parent.add_function(wrap_pyfunction!(elu, parent)?)?;
     parent.add_function(wrap_pyfunction!(leaky_relu, parent)?)?;
+    parent.add_function(wrap_pyfunction!(prelu_broadcast, parent)?)?;
     parent.add_function(wrap_pyfunction!(selu, parent)?)?;
     parent.add_function(wrap_pyfunction!(silu, parent)?)?;
     parent.add_function(wrap_pyfunction!(softsign, parent)?)?;

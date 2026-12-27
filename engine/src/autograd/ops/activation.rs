@@ -10,13 +10,15 @@
 use super::shape::{mask_select_into, zip_mask_into};
 use super::*;
 use crate::{
+    device::Device,
     error::{MinitensorError, Result},
     ops::activation::units::UnitParams,
     ops::arithmetic::exact_sum::{
         Activation, SELU_ALPHA, SELU_SCALE, activation_slope_f32, activation_slopes,
     },
     ops::arithmetic::extended::Pair,
-    tensor::{DataType, Tensor, TensorData},
+    ops::selection::where_op,
+    tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -704,6 +706,47 @@ impl GradientFunction for LeakyReluBackward {
 
     fn input_ids(&self) -> &[TensorId] {
         std::slice::from_ref(&self.input_id)
+    }
+}
+/// Gradient function for PReLU
+pub struct PreluBackward {
+    pub input: Tensor,
+    pub weight: Tensor,
+    /// Where the input is positive, and so the output itself.
+    pub positive: Tensor,
+    pub input_ids: [TensorId; 2],
+    pub input_requires_grad: [bool; 2],
+}
+impl GradientFunction for PreluBackward {
+    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+        let mut gradients = FxHashMap::default();
+        gradients.reserve(2);
+        let alike = |of: fn(Shape, DataType, Device, bool) -> Tensor, tensor: &Tensor| {
+            of(Shape::scalar(), tensor.dtype(), tensor.device(), false)
+        };
+
+        // Where the input is positive the output is it, and elsewhere the
+        // weight times it: a product with one, or with the weight.
+        if self.input_requires_grad[0] {
+            let one = alike(Tensor::ones, &self.weight);
+            let slope = where_op(&self.positive, &one, &self.weight)?;
+            let grad = factor_gradient(grad_output, &slope, self.input.shape())?;
+            accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
+        }
+        // And with the input in the weight, which has no part in the positive
+        // elements, whatever they are and whatever reaches them.
+        if self.input_requires_grad[1] {
+            let elsewhere =
+                |tensor: &Tensor| where_op(&self.positive, &alike(Tensor::zeros, tensor), tensor);
+            let (reaching, input) = (elsewhere(grad_output)?, elsewhere(&self.input)?);
+            let grad = factor_gradient(&reaching, &input, self.weight.shape())?;
+            accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
+        }
+        Ok(gradients)
+    }
+
+    fn input_ids(&self) -> &[TensorId] {
+        &self.input_ids
     }
 }
 /// Gradient function for tanh

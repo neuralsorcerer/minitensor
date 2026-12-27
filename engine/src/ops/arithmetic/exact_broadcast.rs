@@ -62,8 +62,9 @@ pub(crate) fn group_dots<T: Element + Output>(
 /// time, `-(Σ g x)` over the run over `y[k] z`, the value of `T` nearest it:
 /// with `z = y[k]`, where `scale` is none, the gradient of `x / y` in its
 /// divisor, and otherwise `z = scale`. Where a value is not finite or the
-/// divisor is zero, it is the formula's. A float64 run's products' errors
-/// are fused multiply-adds where the CPU has them, the same to the bit.
+/// divisor is zero, it is what the formula has there, an infinity, NaN or a
+/// zero. A float64 run's products' errors are fused multiply-adds where the
+/// CPU has them, the same to the bit.
 pub(crate) fn divisor_slopes<T: Element + Output>(
     (g, x): (&[T], &[T]),
     (y, scale): (&[T], Option<f64>),
@@ -368,6 +369,8 @@ pub enum Summed {
     /// is set an int64 past what a float64 holds, the second its float64
     /// and the first what that lacks of it.
     Quotient(bool),
+    /// `x 2^n`'s in `x`, `g 2^n`, for a whole `n`.
+    Ldexp,
 }
 
 impl Summed {
@@ -383,6 +386,7 @@ impl Summed {
             Self::Atan2 => atan2_term(a, b, g, second),
             Self::Pow => pow_term(a, b, g, second),
             Self::Quotient(split) => quotient_term(g, (b, if split { a } else { 0.0 })),
+            Self::Ldexp => ldexp_term(g, b),
         }
     }
 
@@ -411,6 +415,7 @@ impl Summed {
                 parts.push(((side * t, side * rest), alone(g)));
             }
             Self::Xlogy if second => exact.push(([g, a, 1.0, 1.0], 0)),
+            Self::Ldexp => exact.push(([g, 1.0, 1.0, 1.0], power_within(b))),
             Self::Pow if !second && let Some(terms) = pow_rational(a, b, g) => exact.extend(terms),
             _ => parts.push(((a, b), alone(g))),
         }
@@ -464,6 +469,7 @@ impl Summed {
                 let size = size.plus(&Wide::of(low.abs()), (low < 0.0) != (b < 0.0), l + 1);
                 (reciprocal(&size, l + 1), b < 0.0)
             }
+            Self::Ldexp => unreachable!("every term is an exact product"),
         }
     }
 }
@@ -644,6 +650,27 @@ fn quotient_term(g: f64, (high, low): (f64, f64)) -> Term {
     let q = Pair(g, 0.0).div::<false>(Pair(high, 0.0));
     let (value, rest) = two_sum(q.0, q.1);
     Term::Pair(value, rest, value.abs() * 2f64.powi(-96))
+}
+
+/// The whole power of two `n` as `ldexp` takes it, where past 2200 either way
+/// every float64 has left the floats.
+fn power_within(n: f64) -> i32 {
+    n.clamp(-2200.0, 2200.0) as i32
+}
+
+/// `x 2^n`'s slope in `x` times `g` as a term, `g 2^n`: a float while it lies
+/// within 2^±960, a zero or not finite as `g` is, and otherwise in whole
+/// numbers only.
+fn ldexp_term(g: f64, n: f64) -> Term {
+    if g == 0.0 || !g.is_finite() {
+        return exact_term(g, 1.0);
+    }
+    let value = libm::scalbn(g, power_within(n));
+    if (2f64.powi(-960)..=2f64.powi(960)).contains(&value.abs()) {
+        Term::Exact(value, 1.0)
+    } else {
+        Term::Open
+    }
 }
 
 /// `Σ g / y` over the `parts` of a run, `(a, b)` and what `g` sums to there,
@@ -860,32 +887,31 @@ fn grouped<T: Output>(groups: usize, run: usize, each: impl Fn(usize) -> T + Syn
 
 /// `-(Σ g x) / (y z)`: the dot carried, settled over the exact pair `y z`,
 /// and in whole numbers where the bound cannot say -- or where a product is
-/// small enough that its error might have been rounded.
+/// small enough that its error might have been rounded. An exact zero is
+/// signed as the formula signs it: minus the one product, or a longer dot's
+/// `+0`, over the divisor.
 #[inline(always)]
 fn negated_ratio<T: Element + Output, const FMA: bool>(g: &[T], x: &[T], (y, z): (f64, f64)) -> T {
     let error =
         |a: f64, b: f64, product: f64| crate::ops::simd::product_error::<FMA>(a, b, product);
     let pairs = || g.iter().zip(x).map(|(&a, &b)| (a.wide(), b.wide()));
-    let (mut finite, mut tiny) = (
-        y.is_finite() && y != 0.0 && z.is_finite() && z != 0.0,
-        false,
-    );
+    let divides = |v: f64| v.is_finite() && v != 0.0;
+    let (mut finite, mut tiny) = (divides(y) && divides(z), false);
     for (a, b) in pairs() {
         finite &= a.is_finite() & b.is_finite();
         tiny |= (a != 0.0) & (b != 0.0) & ((a * b).abs() < 2f64.powi(-968));
     }
     if !finite {
-        let dot: f64 = pairs().map(|(a, b)| a * b).sum();
-        return T::narrow(-dot / (y * z));
+        return T::narrow(limiting_ratio(pairs().collect(), (y, z)));
     }
     let square = y * z;
     let numerator = if let ([a], [b]) = (g, x) {
         let (a, b) = (a.wide(), b.wide());
-        let sum = a * b;
-        if sum == 0.0 {
-            // Signed as the formula signs it.
-            return T::narrow(-sum / square);
+        if a == 0.0 || b == 0.0 {
+            // The signs alone: `y z` itself may fall below the floats.
+            return T::narrow(-(a * b) / (y.signum() * z.signum()));
         }
+        let sum = a * b;
         Carried {
             sum,
             error: error(a, b, sum),
@@ -901,6 +927,37 @@ fn negated_ratio<T: Element + Output, const FMA: bool>(g: &[T], x: &[T], (y, z):
     }
 }
 
+/// [`negated_ratio`] where a value is not finite or the divisor is zero: NaN,
+/// an infinity or a zero, as the formula has it at the exact dot -- its sign,
+/// that is, though its products, or `y z`, lie past the floats at either end.
+#[cold]
+#[inline(never)]
+fn limiting_ratio(terms: Vec<(f64, f64)>, (y, z): (f64, f64)) -> f64 {
+    let finite = |v: f64| v.is_finite();
+    let dot = if terms.iter().all(|&(a, b)| finite(a) && finite(b)) {
+        let zero = match terms[..] {
+            [(a, b)] => a * b,
+            _ => 0.0,
+        };
+        let total = Total::of_products(terms).expect("finite values");
+        total
+            .below_zero()
+            .map_or(zero, |below| if below { -1.0 } else { 1.0 })
+    } else {
+        // Beside an infinity the finite terms change nothing, so each finite
+        // factor is brought within one, which keeps a zero and every sign.
+        let within = |v: f64| {
+            if v.is_infinite() {
+                v
+            } else {
+                v.clamp(-1.0, 1.0)
+            }
+        };
+        terms.iter().map(|&(a, b)| within(a) * within(b)).sum()
+    };
+    -dot / y / z
+}
+
 /// [`negated_ratio`] in whole numbers.
 #[cold]
 #[inline(never)]
@@ -908,9 +965,10 @@ fn exact_negated_ratio<T: Element + Output>(g: &[T], x: &[T], (y, z): (f64, f64)
     let terms: Vec<(f64, f64, f64)> = g
         .iter()
         .zip(x)
-        .map(|(&a, &b)| (-a.wide(), b.wide(), 1.0))
+        .map(|(&a, &b)| (a.wide(), b.wide(), 1.0))
         .collect();
-    Total::of_terms(&terms).quotient::<T>(Total::of_terms(&[(y, z, 1.0)]))
+    let ratio = Total::of_terms(&terms).quotient::<T>(Total::of_terms(&[(y, z, 1.0)]));
+    T::narrow(-ratio.widen())
 }
 
 #[cfg(test)]
@@ -1013,6 +1071,115 @@ mod tests {
         )[0];
         let exact = -3.0 * 2f64.powi(-106) * (1.0 - 2f64.powi(-53));
         assert_eq!(pair, exact);
+    }
+
+    /// `-(Σ g x) / (y z)` over one run, `z` the divisor `y` itself where it is
+    /// none, as a divisor broadcast over it gathers its gradient.
+    fn divisor_slope<T: Element + Output>(g: &[T], x: &[T], (y, z): (T, Option<f64>)) -> f64 {
+        divisor_slopes((g, x), (&[y], z), g.len())[0].wide()
+    }
+
+    #[test]
+    fn a_divisors_slope_is_past_the_floats_only_where_its_value_is() {
+        let two = |k: i32| libm::scalbn(1.0, k);
+        // Products and squares that leave the floats, and a quotient that
+        // does not: `-(2^k 2^k) / 2^(2k)`, over one position and three.
+        for k in [-1070, -600, -500, 500, 600, 1000] {
+            let run = [two(k); 3];
+            assert_eq!(
+                divisor_slope(&run[..1], &run[..1], (two(k), None)),
+                -1.0,
+                "{k}"
+            );
+            assert_eq!(divisor_slope(&run, &run, (two(k), None)), -3.0, "{k}");
+            let single = two(k / 8) as f32;
+            assert_eq!(
+                divisor_slope(&[single], &[single], (single, None)),
+                -1.0,
+                "{k}"
+            );
+            // Over `y z`, each on its own side of one.
+            let k = k.max(-1000);
+            let apart = (two(k), Some(two(-k)));
+            assert_eq!(divisor_slope(&[two(3)], &[5.0], apart), -40.0, "{k}");
+        }
+        // Below every float and past the largest, by its sign.
+        let zero = divisor_slope(&[two(-600)], &[two(-600)], (-1.0, None));
+        assert!(zero == 0.0 && zero.is_sign_negative());
+        let zero = divisor_slope(&[-two(-600)], &[two(-600)], (3.0, None));
+        assert!(zero == 0.0 && zero.is_sign_positive());
+        assert_eq!(
+            divisor_slope(&[two(600)], &[-two(600)], (1.0, None)),
+            f64::INFINITY
+        );
+        // An exact zero is minus the one product, or a longer dot's `+0`,
+        // over the divisor -- whose own product may be less than any float.
+        for (y, z) in [(3.0, None), (two(-600), None), (two(600), None)] {
+            for (g, x, negative) in [(0.0, 5.0, true), (-0.0, 5.0, false), (2.0, -0.0, false)] {
+                let zero = divisor_slope(&[g], &[x], (y, z));
+                assert!(
+                    zero == 0.0 && zero.is_sign_negative() == negative,
+                    "{g} {x} {y}"
+                );
+            }
+            let zero = divisor_slope(&[1.0, -1.0], &[5.0, 5.0], (y, z));
+            assert!(zero == 0.0 && zero.is_sign_negative(), "{y}");
+        }
+    }
+
+    #[test]
+    fn a_divisors_slope_beside_infinities_and_zeros_is_the_formulas() {
+        let inf = f64::INFINITY;
+        let slope = |g: &[f64], x: &[f64], y: f64| divisor_slope(g, x, (y, None));
+        let small = 2f64.powi(-600);
+        // Over a zero, an infinity of the sign its exact dot says, though
+        // each product is less than any float; NaN for an exact zero.
+        assert_eq!(slope(&[small], &[small], 0.0), -inf);
+        assert_eq!(slope(&[-small, small], &[small, 0.5 * small], -0.0), inf);
+        assert!(slope(&[0.0], &[3.0], 0.0).is_nan());
+        assert!(slope(&[1.0, -1.0], &[3.0, 3.0], 0.0).is_nan());
+        // Over an infinity a zero of that sign, and NaN for an infinite dot.
+        for (g, negative) in [(3.0, true), (-3.0, false)] {
+            let zero = slope(&[g, g], &[2.0, 5.0], inf);
+            assert!(zero == 0.0 && zero.is_sign_negative() == negative);
+        }
+        assert!(slope(&[1.0], &[inf], inf).is_nan());
+        // An infinite dividend is one however large the divisor's square, and
+        // whatever overflows beside it.
+        assert_eq!(slope(&[2.0], &[inf], 2f64.powi(600)), -inf);
+        assert_eq!(slope(&[-2.0], &[inf], small), inf);
+        let large = 2f64.powi(600);
+        assert_eq!(slope(&[1.0, -large], &[inf, large], 3.0), -inf);
+        assert!(slope(&[1.0, 1.0], &[inf, -inf], 3.0).is_nan());
+        assert!(slope(&[0.0, 1.0], &[inf, 1.0], 3.0).is_nan());
+        assert!(slope(&[f64::NAN], &[1.0], 3.0).is_nan());
+    }
+
+    #[test]
+    fn a_scaled_gradient_is_scaled_once_however_far() {
+        let nearest = Nearest::of::<f64>();
+        let slope = |g: &[f64], n: &[f64]| {
+            summed_slopes((g, g, n), (g.len(), 1), (Summed::Ldexp, false), nearest)[0]
+        };
+        let two = |k: i32| libm::scalbn(1.0, k);
+        // Terms a float cannot hold that leave one it can.
+        assert_eq!(slope(&[3.0, -3.0, 1.0], &[1100.0, 1100.0, 0.0]), 1.0);
+        assert_eq!(
+            slope(&[two(-1000), two(-1000)], &[1500.0, 1501.0]),
+            3.0 * two(500)
+        );
+        // Half of the least float twice is that float, and once nothing.
+        assert_eq!(slope(&[1.0, 1.0], &[-1075.0, -1075.0]), two(-1074));
+        assert_eq!(slope(&[1.0], &[-1075.0]), 0.0);
+        // However far an exponent lies, which side of a tie its term leaves.
+        let [one, half] = TIE;
+        assert_eq!(slope(&[one, half, 1.0], &[0.0, 0.0, -1e18]), ABOVE);
+        assert_eq!(slope(&[one, half, -1.0], &[0.0, 0.0, -1e18]), BELOW);
+        assert_eq!(slope(&[-1.0, 1.0], &[1e18, 0.0]), -f64::INFINITY);
+        // Zeros and specials are the float sum's.
+        assert!(slope(&[-0.0, -0.0], &[5.0, 7.0]).is_sign_negative());
+        assert!(slope(&[1.0, -1.0], &[5.0, 5.0]).is_sign_positive());
+        assert_eq!(slope(&[f64::INFINITY, 1.0], &[-5000.0, 3.0]), f64::INFINITY);
     }
 
     /// `1 + 2^-52 + 2^-53`, a halfway point whose float64s are `BELOW`, odd,

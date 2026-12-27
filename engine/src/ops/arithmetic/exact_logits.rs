@@ -73,14 +73,16 @@ type Operands<'a, T> = (
 /// of whole numbers -- at a zero logit, without a weight in the target, and
 /// where `1 + (w - 1) t` is zero. Where an operand is NaN, or the target or
 /// the weight is infinite, it is the formula's; an infinite logit's is the
-/// limit's, and a zero `g` gives a zero signed as it and the slope sign it.
+/// limit's, and a zero or infinite `g` gives a zero or an infinity signed as
+/// it and the slope sign it, NaN for an infinite one and a slope of zero.
 ///
 /// With `weights`, one a term or one for every term, each slope is the
 /// weighted term's: `g` is the incoming gradient times the weight, an exact
 /// pair, and in whole numbers each product is taken with each of its parts.
-/// Below 2^-960 that product's error may lie past the least subnormal: there
-/// the gradient is taken at the power of two that brings the product near
-/// 2^-900, the divisor at the same power, and the slope in whole numbers.
+/// Below 2^-960 that product's error may lie past the least subnormal, and
+/// the product of two floats may lie past the greatest: there the gradient is
+/// taken at the power of two that brings the product near 2^-900 or 2^900,
+/// the divisor at the same power, and the slope in whole numbers.
 pub(crate) fn logit_slopes<T: Element + Output>(
     (x, t, w): (&[T], &[T], Option<&[T]>),
     (upstream, weights): (&[f64], Option<&[f64]>),
@@ -150,8 +152,13 @@ fn run<T: Element + Output, const FMA: bool>(
             None => (Pair(g, 0.0), 0),
             Some(v) => {
                 let v = v[if v.len() == 1 { 0 } else { i }];
-                let shift = if (g * v).abs() < 2f64.powi(-960) && g != 0.0 && v != 0.0 {
+                let size = (g * v).abs();
+                let shift = if !(g != 0.0 && v != 0.0 && g.is_finite() && v.is_finite()) {
+                    0
+                } else if size < 2f64.powi(-960) {
                     -900 - binary_exponent(g) - binary_exponent(v)
+                } else if size.is_infinite() {
+                    900 - binary_exponent(g) - binary_exponent(v)
                 } else {
                     0
                 };
@@ -264,14 +271,14 @@ fn logit_slope<T: Output, const FMA: bool>(
     (count, inverse): (f64, f64),
     pair: impl FnOnce() -> (Pair, f64),
 ) -> T {
-    let ordinary = t.is_finite() & w.is_finite() & g.1.is_finite() & !x.is_nan();
-    if !ordinary || g.0 == 0.0 {
+    let ordinary = t.is_finite() & w.is_finite() & !g.0.is_nan() & !x.is_nan();
+    if !ordinary || g.0 == 0.0 || g.0.is_infinite() {
         let (slope, terms) = logit_formula(x, t, w);
         if !ordinary {
             return T::narrow(slope * g.0 / count);
         }
-        return zero((slope, terms), g.0, || {
-            exact_logit_slope(x, t, w, Pair(1.0, 0.0), (1.0, 0), rounding::<f64>())
+        return signed((slope, terms), g.0, || {
+            exact_logit_slope(x, t, w, Pair(1.0, 0.0), (1.0, RAISED), rounding::<f64>())
         });
     }
     let near =
@@ -369,8 +376,8 @@ fn target_slope<T: Output, const FMA: bool>(
     (count, inverse): (f64, f64),
     pair: impl FnOnce() -> (Pair, f64),
 ) -> T {
-    let ordinary = w.is_finite() & g.1.is_finite() & x.is_finite();
-    if !ordinary || g.0 == 0.0 {
+    let ordinary = w.is_finite() & !g.0.is_nan() & x.is_finite();
+    if !ordinary || g.0 == 0.0 || g.0.is_infinite() {
         if x.is_infinite() & w.is_finite() & !g.0.is_nan() {
             // The limit, `-x` or `-w x`; below zero without a weight, `-0`.
             let lead = if x > 0.0 { 1.0 } else { w };
@@ -381,8 +388,8 @@ fn target_slope<T: Output, const FMA: bool>(
         if !ordinary {
             return T::narrow(slope * g.0 / count);
         }
-        return zero((slope, terms), g.0, || {
-            exact_target_slope(x, w, Pair(1.0, 0.0), (1.0, 0), rounding::<f64>())
+        return signed((slope, terms), g.0, || {
+            exact_target_slope(x, w, Pair(1.0, 0.0), (1.0, RAISED), rounding::<f64>())
         });
     }
     let near = (x.abs() <= FAR) & (w.abs() <= 2f64.powi(890));
@@ -442,14 +449,26 @@ fn target_lanes<const FMA: bool>(operands: [(f64, f64, f64, f64); WIDTH]) -> [(P
     })
 }
 
-/// A zero `g` times the slope: signed as `g` and the slope sign it, the
-/// slope's sign taken from `exact` where the float64 one lies within its
-/// roundings of zero, or past the range. An exact zero slope is positive.
-#[inline(always)]
-fn zero<T: Output>((slope, terms): (f64, f64), g: f64, exact: impl FnOnce() -> f64) -> T {
+/// A power of two under a divisor at which no slope of finite operands that
+/// is not zero is rounded to one: each is a sum of whole multiples of the
+/// least product of three floats and `2^-4300`.
+const RAISED: i32 = -8000;
+
+/// A zero or infinite `g` times the slope: signed as `g` and the slope sign
+/// it, the slope's sign taken from `exact`, the slope over `2^RAISED`, where
+/// the float64 one lies within its roundings of zero, or past the range. An
+/// exact zero slope is positive beside a zero, and makes NaN of an infinity.
+#[cold]
+#[inline(never)]
+fn signed<T: Output>((slope, terms): (f64, f64), g: f64, exact: impl FnOnce() -> f64) -> T {
     let clear = (slope.abs() > terms * 2f64.powi(-48)) & in_range(terms) & in_range(slope);
     let slope = if clear { slope } else { exact() };
-    T::narrow(slope.signum() * g)
+    let sign = if slope == 0.0 && g.is_infinite() {
+        0.0
+    } else {
+        slope.signum()
+    };
+    T::narrow(sign * g)
 }
 
 /// A slope's pair, within `bound` of it, times the pair `g` and over the

@@ -256,6 +256,56 @@ def test_zero_incoming_gradients_keep_the_slopes_sign(dtype):
     assert signs == [-1.0, 1.0, 1.0, -1.0]
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_infinite_incoming_gradients_take_the_slopes_sign(dtype, weighted):
+    # However small the slope, down to `e^-2000`; a slope of exactly zero
+    # makes NaN of an infinity, and a NaN stays one.
+    x = np.array([2.0, -2.0, 0.5, -0.5, -2000.0, 2000.0, 0.0], dtype=dtype)
+    t = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.5], dtype=dtype)
+    slopes = [_slopes(float(a), float(b), 1.0) for a, b in zip(x, t)]
+    weight = mt.Tensor(np.full(7, 3.0, dtype=dtype), dtype=dtype) if weighted else None
+    for g in (math.inf, -math.inf, math.nan):
+        xi = mt.Tensor(x, dtype=dtype, requires_grad=True)
+        ti = mt.Tensor(t, dtype=dtype, requires_grad=True)
+        out = F.binary_cross_entropy_with_logits(
+            xi, ti, reduction="none", weight=weight
+        )
+        out.backward(mt.Tensor(np.full(7, g, dtype=dtype), dtype=dtype))
+        for which, grad in enumerate((xi.grad.numpy(), ti.grad.numpy())):
+            for k in range(7):
+                slope = slopes[k][which]
+                want = g * (0 if slope == 0 else 1 if slope > 0 else -1)
+                assert grad[k] == want or math.isnan(want) and math.isnan(grad[k]), (
+                    which,
+                    k,
+                    g,
+                    grad[k],
+                )
+
+
+def test_a_weighted_gradient_past_the_range():
+    # The gradient times the weight is `2^1400`, and with the slope back in
+    # the range, or past it, or a zero of its own sign.
+    x = np.array([-600.0, -700.0, 600.0, 2.0, -2.0, -5.0])
+    t = np.array([0.0, 0.0, 1.0, 0.25, 1.0, 0.0])
+    for scale, count in ((2.0**700, 6), (-(2.0**1000), 1)):
+        xi = mt.Tensor(x, requires_grad=True)
+        ti = mt.Tensor(t, requires_grad=True)
+        out = F.binary_cross_entropy_with_logits(
+            xi,
+            ti,
+            reduction="mean" if count > 1 else "sum",
+            weight=mt.Tensor(np.full(6, 2.0**700)),
+        )
+        out.backward(mt.Tensor(np.array(scale)))
+        factor = Fraction(scale) * Fraction(2) ** 700 / count
+        for k in range(6):
+            logit, target = _slopes(float(x[k]), float(t[k]), 1.0)
+            assert xi.grad.numpy()[k] == _nearest(logit * factor, "float64"), k
+            assert ti.grad.numpy()[k] == _nearest(target * factor, "float64"), k
+
+
 def test_zero_incoming_gradients_take_the_exact_sign():
     # Where `w t` is past float64's range the slope is finite, `-w t` over
     # one and a bit, not `inf - inf`; and at a soft label's logit rounded the

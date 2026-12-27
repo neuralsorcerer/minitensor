@@ -208,9 +208,9 @@
 //!
 //! So the kernels for `tanh`, `exp`, `exp2`, `expm1`, `sinh`, `cosh`, `log`,
 //! `log2`, `log10`, `log1p`, `asinh`, `acosh`, `atanh`, `sin`, `cos`, `tan`,
-//! `atan`, `asin`, `acos`, `cbrt`, `sigmoid`, `silu`, `mish`, `softplus`,
-//! `-logsigmoid`, `erf`, `erfc` and both GELUs look at each float64 before
-//! narrowing it. One within [`HALFWAY_SLACK`] float64
+//! `atan`, `asin`, `acos`, `cbrt`, `sigmoid`, `silu`, `mish`, `elu`, `selu`,
+//! `softplus`, `-logsigmoid`, `erf`, `erfc` and both GELUs look at each
+//! float64 before narrowing it. One within [`HALFWAY_SLACK`] float64
 //! ulps of a float32 halfway point -- for `erfc` and GELU, [`ERFC_SLACK`] --
 //! marks its lane, and a block with a marked lane redoes just those lanes
 //! through `activation_value_f32`, which rounds the exact value to float32
@@ -352,9 +352,10 @@
 
 use crate::ops::arithmetic::{
     exact_sum::{
-        Activation, activation_slope_f32, activation_value_f32, atan2_value_f32, pow_rounded_f32,
-        pow_value_f32,
+        Activation, SELU_ALPHA, SELU_SCALE, activation_slope_f32, activation_value_f32,
+        atan2_value_f32, pow_rounded_f32, pow_value_f32,
     },
+    extended::Pair,
     slope_zeros,
 };
 use std::mem::MaybeUninit;
@@ -999,12 +1000,12 @@ fn expm1_wide<const FMA: bool>(x: f32) -> f64 {
 }
 
 /// `positive · x` above zero and `negative · expm1(x)` elsewhere, in
-/// float64 and rounded once: `elu` and `selu`.
+/// float64: `elu` and `selu`, before the checked narrowing.
 #[inline(always)]
-fn scaled_expm1_one<const FMA: bool>(x: f32, positive: f64, negative: f64) -> f32 {
+fn scaled_expm1_wide<const FMA: bool>(x: f32, positive: f64, negative: f64) -> f64 {
     let xd = x as f64;
     let below = negative * expm1_core::<FMA>(xd);
-    (if x > 0.0 { positive * xd } else { below }) as f32
+    if x > 0.0 { positive * xd } else { below }
 }
 
 #[inline(always)]
@@ -2067,32 +2068,6 @@ fn acos_wide<const FMA: bool>(x: f32) -> f64 {
     }
 }
 
-/// The parameterized form, for kernels that take runtime scalars. The
-/// parameters are captured once per block, never per element.
-macro_rules! block_kernel_param {
-    ($block:ident, $one:ident, $avx512:ident, $avx2:ident) => {
-        #[inline(always)]
-        fn $block<const FMA: bool>(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            debug_assert_eq!(input.len(), out.len());
-            for (o, &x) in out.iter_mut().zip(input.iter()) {
-                o.write($one::<FMA>(x, a, b));
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx512f")]
-        fn $avx512(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            $block::<true>(input, out, a, b)
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2,fma")]
-        fn $avx2(input: &[f32], out: &mut [MaybeUninit<f32>], a: f64, b: f64) {
-            $block::<true>(input, out, a, b)
-        }
-    };
-}
-
 /// Slack about a float32 halfway point, in float64 ulps: each checked
 /// kernel's float64 value lies within it of the exact value, which the sweep
 /// over every float32 input confirms.
@@ -2234,8 +2209,8 @@ macro_rules! checked_block_kernel {
 }
 
 /// [`checked_block_kernel!`] for a kernel that takes two runtime scalars,
-/// and marks as well the inputs `$needs` names, which the float64 cannot
-/// express.
+/// captured once per block and never per element, and marks as well the
+/// inputs `$needs` names, which the float64 cannot express.
 macro_rules! checked_block_kernel_param {
     ($block:ident, $wide:ident, $avx512:ident, $avx2:ident, $exact:expr) => {
         checked_block_kernel_param!($block, $wide, $avx512, $avx2, $exact, |_, _| false);
@@ -2282,7 +2257,19 @@ fn log_scaled_exact(x: f32, inv_ln_base: f64, _unused: f64) -> f32 {
     }
 }
 
-/// Dispatch for [`block_kernel_param!`].
+/// The float32 nearest `elu` or `selu` of `x`, [`scaled_expm1_wide`]'s two
+/// functions: a `positive` of one is `elu`'s, `negative` its `alpha`, and any
+/// other `selu`'s, whose constants are pairs.
+fn scaled_expm1_exact(x: f32, positive: f64, negative: f64) -> f32 {
+    let (alpha, scale) = if positive == 1.0 {
+        (Pair(negative, 0.0), Pair(1.0, 0.0))
+    } else {
+        (SELU_ALPHA, SELU_SCALE)
+    };
+    activation_value_f32(x, Activation::Elu { alpha, scale })
+}
+
+/// Dispatch for [`checked_block_kernel_param!`].
 macro_rules! dispatch_param {
     ($self:expr, $input:expr, $out:expr, $a:expr, $b:expr,
      $block:ident, $avx512:ident, $avx2:ident) => {{
@@ -2588,11 +2575,12 @@ checked_block_kernel!(
     expm1_block_avx2,
     |x| activation_value_f32(x, Activation::Expm1)
 );
-block_kernel_param!(
+checked_block_kernel_param!(
     scaled_expm1_block,
-    scaled_expm1_one,
+    scaled_expm1_wide,
     scaled_expm1_block_avx512,
-    scaled_expm1_block_avx2
+    scaled_expm1_block_avx2,
+    scaled_expm1_exact
 );
 checked_block_kernel!(
     sinh_block,
@@ -3412,9 +3400,10 @@ impl F32Kernel {
         )
     }
 
-    /// Write `positive * x` for each positive `x` of `input`, and
-    /// `negative * expm1(x)` for every other, into `out`, each in float64 and
-    /// rounded once.
+    /// Write `elu(input[i])`, `positive` one and `negative` its `alpha`, or
+    /// `selu(input[i])`, `positive` its scale and `negative` that times its
+    /// `alpha`, into every element of `out`: `positive * x` above zero and
+    /// `negative * expm1(x)` at and below it.
     #[inline]
     pub(crate) fn scaled_expm1(
         self,
@@ -3564,7 +3553,12 @@ mod tests {
         Acos,
         Softplus,
         NegLogSigmoid,
+        Elu,
+        Selu,
     }
+
+    /// The `alpha` of [`Op::Elu`].
+    const ELU_ALPHA: f64 = 0.7;
 
     fn apply(op: Op, backend: Backend, input: &[f32], out: &mut [MaybeUninit<f32>]) {
         let k = F32Kernel(backend);
@@ -3598,6 +3592,8 @@ mod tests {
             Op::Acos => k.acos(input, out),
             Op::Softplus => k.softplus(input, out, 1.0, SOFTPLUS_THRESHOLD),
             Op::NegLogSigmoid => k.neg_log_sigmoid(input, out),
+            Op::Elu => k.scaled_expm1(input, out, 1.0, ELU_ALPHA),
+            Op::Selu => k.scaled_expm1(input, out, SELU_SCALE.0, SELU_SCALE.0 * SELU_ALPHA.0),
         }
     }
 
@@ -3911,6 +3907,14 @@ mod tests {
             Op::Atan => Activation::Atan,
             Op::Asin => Activation::Asin,
             Op::Acos => Activation::Acos,
+            Op::Elu => Activation::Elu {
+                alpha: Pair(ELU_ALPHA, 0.0),
+                scale: Pair(1.0, 0.0),
+            },
+            Op::Selu => Activation::Elu {
+                alpha: SELU_ALPHA,
+                scale: SELU_SCALE,
+            },
         };
         activation_value_f32(x, kind)
     }
@@ -3927,7 +3931,7 @@ mod tests {
 
     /// The ops whose every output [`reference`] pins bit for bit, rather than
     /// to within an ulp: the float32 nearest the exact value.
-    fn bit_exact_ops() -> [Op; 29] {
+    fn bit_exact_ops() -> [Op; 31] {
         [
             Op::Cbrt,
             Op::Tanh,
@@ -3958,6 +3962,8 @@ mod tests {
             Op::Atan,
             Op::Asin,
             Op::Acos,
+            Op::Elu,
+            Op::Selu,
         ]
     }
 

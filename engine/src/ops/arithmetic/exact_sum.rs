@@ -6120,9 +6120,7 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
     scratch: &mut (Vec<f64>, Vec<f64>),
 ) -> T {
     debug_assert_eq!(a.len(), b.len());
-    // The floor as the output's dtype holds it, and zero for none.
-    let floor = T::narrow(floor).widen();
-    let floor = if floor > 0.0 { floor } else { 0.0 };
+    let floor = held_floor::<T>(floor);
     if T::PLAIN
         && let Some(value) = plain_cosine(a, b, floor)
     {
@@ -6137,6 +6135,13 @@ fn cosine_with<I: Element, T: Output, const FMA: bool>(
                 .unwrap_or_else(|| exact_cosine(a, b, floor))
         }
     }
+}
+
+/// A norm's `floor` as `T` holds it, and zero for none. One past the range of
+/// `T`, over which every quotient of values of `T` is a zero of its own sign,
+/// is the largest float64, over which it is that too.
+pub(crate) fn held_floor<T: Output>(floor: f64) -> f64 {
+    T::narrow(floor).widen().clamp(0.0, f64::MAX)
 }
 
 /// What the carried sums say of two vectors' cosine.

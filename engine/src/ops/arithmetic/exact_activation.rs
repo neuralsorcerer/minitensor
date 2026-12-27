@@ -732,11 +732,16 @@ fn settle_subnormal(p: Pair, a: i32, b: i32, share: f64) -> Option<f64> {
 /// A `g` past 2^600 in size, or below 2^-600, is taken that power of two
 /// nearer one, and the power put with `n`: so that its product with `p`
 /// neither leaves the range -- nor, split in halves where there is no fused
-/// multiply-add, overflows from 2^996 -- and settles on its own grid.
+/// multiply-add, overflows from 2^996 -- and settles on its own grid. A `p`
+/// below 2^-960, whose second part the subnormals round, holds fewer digits
+/// than `share` says, which a large `g` would show: None.
 #[inline(always)]
 fn times_scaled<const FMA: bool>(p: Pair, n: i32, g: f64, share: f64) -> Option<f64> {
     if g == 0.0 {
         return Some(g * p.0);
+    }
+    if p.0 != 0.0 && p.0.abs() < 2f64.powi(-960) {
+        return None;
     }
     let shift = if g.abs() > 2f64.powi(600) {
         -600
@@ -878,8 +883,9 @@ fn log_sigmoid_pair<const FMA: bool>(x: f64) -> Option<f64> {
 /// `elu(x)` as a pair: `scale x` above zero, the leading part's product
 /// split exactly and the rest's beside it, and at and below zero
 /// `k expm1(x)` for `k = scale alpha`, settled; below -709 `-k` where `k` is a
-/// float, `k e^x` below 2^-1022 of it. A NaN is itself, and a zero `k` or
-/// `x` the zero of `k expm1(x)`; the whole numbers take `-inf`, `-k` exactly.
+/// float, `k e^x` below 2^-1022 of it. A NaN is itself, `inf` too, and a
+/// zero `k` or `x` the zero of `k expm1(x)`; the whole numbers take `-inf`,
+/// `-k` exactly.
 #[inline(always)]
 fn elu_pair<const FMA: bool>(x: f64, alpha: Pair, scale: Pair) -> Option<f64> {
     if x.is_nan() {
@@ -887,7 +893,7 @@ fn elu_pair<const FMA: bool>(x: f64, alpha: Pair, scale: Pair) -> Option<f64> {
     }
     if x > 0.0 {
         let p = scale.0 * x;
-        if scale.1 == 0.0 {
+        if scale.1 == 0.0 || x == f64::INFINITY {
             return Some(p);
         }
         let split = p.abs() > 2f64.powi(-960) && p.abs() < 2f64.powi(990);
@@ -1076,10 +1082,11 @@ const SEVENTEEN_315THS: Pair = Pair(0.053_968_253_968_253_97, -2.555_275_215_407
 /// `tanhshrink(x)` as a pair with the sign of `x`, settled: below 2^-20 in
 /// size its series `|x|^3/3 - 2|x|^5/15 + 17|x|^7/315`, the next term below
 /// 2^-120 of it, and otherwise `|x| - tanh|x|`, which loses some forty bits
-/// at 2^-20 to the cancellation and fewer past it. Below 2^-359 a zero of
-/// `x`'s sign, the value below 2^-1076; from 19.5 `|x| - 1` while that is a
-/// float, `tanh` within 2^-55 of one, and `|x|` past 2^53, whose `|x| - 1`
-/// lies at or past the halfway point below it. A NaN is itself.
+/// at 2^-20 to the cancellation and fewer past it. Below 2^-300 the series'
+/// first term alone, of `x` taken 2^320 up, and below 2^-359 a zero of `x`'s
+/// sign, the value below 2^-1076; from 19.5 `|x| - 1` while that is a float,
+/// `tanh` within 2^-55 of one, and `|x|` past 2^53, whose `|x| - 1` lies at
+/// or past the halfway point below it. A NaN is itself.
 #[inline(always)]
 fn tanhshrink_pair<const FMA: bool>(x: f64) -> Option<f64> {
     let m = x.abs();
@@ -1088,6 +1095,12 @@ fn tanhshrink_pair<const FMA: bool>(x: f64) -> Option<f64> {
     }
     if m < 2f64.powi(-359) {
         return Some(0f64.copysign(x));
+    }
+    if m < 2f64.powi(-300) {
+        let up = x * 2f64.powi(320);
+        let square = Pair(up * up, error_of::<FMA>(up, up, up * up));
+        let cube = square.mul::<FMA>(Pair(up, 0.0));
+        return settle_scaled(cube.mul::<FMA>(THIRD), -960, 2f64.powi(-96));
     }
     if m >= 19.5 {
         let value = if m <= 2f64.powi(53) { m - 1.0 } else { m };
@@ -1955,6 +1968,9 @@ fn ratio(numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)], round: Quot
 fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
     let m = x.abs();
     let one = ([1.0, 1.0, 1.0, 1.0], 0);
+    // An odd function's sign, put on what is rounded and not on the rounded:
+    // two ends either side of zero are two answers.
+    let side = 1f64.copysign(x);
     let over = |numerator: &[([f64; 4], i32)], divisor: &[([f64; 4], i32)]| -> f64 {
         ratio(numerator, divisor, round)
     };
@@ -1984,9 +2000,9 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             over_one_plus(numerator, parts)
         }),
         Activation::Tanh => of_u(2.0 * m, &|parts| {
-            let mut numerator = times(parts, -1.0);
-            numerator.push(one);
-            over_one_plus(numerator, parts).copysign(x)
+            let mut numerator = times(parts, -side);
+            numerator.push(([side, 1.0, 1.0, 1.0], 0));
+            over_one_plus(numerator, parts)
         }),
         Activation::Silu => of_u(m, &|parts| {
             let numerator = if x < 0.0 {
@@ -2084,12 +2100,13 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
             over(&numerator, &divisor)
         }),
         Activation::Tanhshrink => of_u(2.0 * m, &|parts| {
-            // `(|x| - 1 + v (|x| + 1)) / (1 + v)`, rising with `v`.
-            let mut numerator = times(parts, m);
-            numerator.extend(times(parts, 1.0));
-            numerator.push(([m, 1.0, 1.0, 1.0], 0));
-            numerator.push(([-1.0, 1.0, 1.0, 1.0], 0));
-            over_one_plus(numerator, parts).copysign(x)
+            // `(|x| - 1 + v (|x| + 1)) / (1 + v)`, rising with `v`, and with
+            // the sign of `x`.
+            let mut numerator = times(parts, x);
+            numerator.extend(times(parts, side));
+            numerator.push(([x, 1.0, 1.0, 1.0], 0));
+            numerator.push(([-side, 1.0, 1.0, 1.0], 0));
+            over_one_plus(numerator, parts)
         }),
         // `u`, and `1 / u` for a positive `x`.
         Activation::Exp if x < 0.0 => of_u(m, &|parts| ratio(&times(parts, 1.0), &[one], round)),
@@ -2112,12 +2129,17 @@ fn exact(x: f64, kind: Activation, round: Quotient) -> f64 {
         }
         Activation::Ln1p => exact_ln1p(x, round),
         Activation::Exp2 => exact_exp2(x, round),
-        // `(1 - u^2) / 2u` and `(1 + u^2) / 2u`, falling with `u`.
+        // `(1 - u^2) / 2u` with the sign of `x`, and `(1 + u^2) / 2u`,
+        // falling with `u`.
         Activation::Sinh | Activation::Cosh => of_u(m, &|parts| {
-            let sign = if kind == Activation::Sinh { -1.0 } else { 1.0 };
-            let mut numerator = squared(parts, sign);
-            numerator.push(one);
-            over(&numerator, &times(parts, 2.0)).copysign(if sign < 0.0 { x } else { 1.0 })
+            let (first, second) = if kind == Activation::Sinh {
+                (side, -side)
+            } else {
+                (1.0, 1.0)
+            };
+            let mut numerator = squared(parts, second);
+            numerator.push(([first, 1.0, 1.0, 1.0], 0));
+            over(&numerator, &times(parts, 2.0))
         }),
         Activation::Asinh | Activation::Acosh => {
             exact_inverse_hyperbolic(m, kind, round).copysign(x)
@@ -2933,6 +2955,12 @@ fn tanhshrink_slope<const FMA: bool>(x: f64, g: f64) -> Option<f64> {
     }
     if m == 0.0 {
         return Some(g * 0.0);
+    }
+    if m < 2f64.powi(-400) {
+        // `x^2` alone, the next term below 2^-800 of it, `x` taken 2^600 up.
+        let up = m * 2f64.powi(600);
+        let square = Pair(up * up, error_of::<FMA>(up, up, up * up));
+        return times_scaled::<FMA>(square, -1200, g, 2f64.powi(-93));
     }
     let t = if m < 2f64.powi(-27) {
         // `x (1 - x^2/3)`, the next term below 2^-104 of it.
@@ -3943,7 +3971,13 @@ mod tests {
         ];
         let polygammas = [0.001, 0.5, 3.3, 55.9, 56.1, 1e10, 1e300, 5e-324];
         let celus = [-0.3, -2.5, -1e-20, -50.0, -700.0, -1e4, -5e-324, 3.0];
-        let cases: [(Activation, &[f64]); 46] = [
+        // Slopes among the subnormals, which a large gradient brings back.
+        let shrunk = [400, 470, 500, 512, 530, 537, 545].map(|k| 1.7 * power_of_two(-k));
+        let small_elu = |alpha: f64| Activation::Elu {
+            alpha: Pair(alpha, 0.0),
+            scale: Pair(1.0, 0.0),
+        };
+        let cases: [(Activation, &[f64]); 49] = [
             (Activation::Sigmoid, &common),
             (Activation::Tanh, &common),
             (Activation::Silu, &common),
@@ -3999,6 +4033,9 @@ mod tests {
             (Activation::Celu { alpha: 0.1 }, &celus),
             (Activation::Celu { alpha: -0.5 }, &celus),
             (Activation::Celu { alpha: 7.25 }, &celus),
+            (Activation::Tanhshrink, &shrunk),
+            (small_elu(1.2345 * power_of_two(-320)), &celus),
+            (small_elu(-1.2345 * power_of_two(-900)), &celus),
         ];
         let gradients = [
             f64::MAX,
@@ -4028,6 +4065,28 @@ mod tests {
                             "{kind:?} at {x:e} times {g:e}: {got:e} against {want:e}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// `x - tanh x` below 2^-300 is `x^3 / 3` next to nothing less, down to
+    /// where that leaves the floats: the float nearest it, its sign `x`'s
+    /// and its zeros' too, from the pairs and in whole numbers.
+    #[test]
+    fn a_small_shrunk_tangent_is_a_third_of_its_cube() {
+        let three = || Total::of_terms(&[(3.0, 1.0, 1.0)]);
+        for m in [1.0, 2.0, 5.0, 1_000_003.0, (1u64 << 52) as f64 + 7.0] {
+            let digits = super::super::binary_exponent(m);
+            for k in -365..=-295 {
+                let x = libm::scalbn(m, k - digits);
+                let cube = Total::of_scaled(&[([m, m, m, 1.0], 3 * (k - digits))]);
+                let want: f64 = cube.quotient(three());
+                for (x, want) in [(x, want), (-x, -want)] {
+                    let whole = exact(x, Activation::Tanhshrink, nearest_f64);
+                    assert_eq!(whole.to_bits(), want.to_bits(), "{x:e} whole");
+                    let plain = tanhshrink_pair::<false>(x).expect("settled");
+                    assert_eq!(plain.to_bits(), want.to_bits(), "{x:e}");
                 }
             }
         }

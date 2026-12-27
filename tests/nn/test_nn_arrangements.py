@@ -192,10 +192,8 @@ def test_prelu_and_leaky_relu_take_the_same_side_at_exactly_zero():
 
 
 def test_prelu_leaves_the_positive_branch_bit_exact():
-    # `relu(x) + w (x - relu(x))` is written that way rather than as
-    # `w x + (1 - w) relu(x)` precisely so this holds: the second form pays a
-    # rounding error on every positive element for a `w` that is not a dyadic
-    # rational.
+    # Chosen, not computed: written as `w x + (1 - w) relu(x)` every positive
+    # element pays a rounding error for a `w` that is not a dyadic rational.
     values = np.array([1e-300, 0.1, 1.0, 3.0, 1e300])
     np.testing.assert_array_equal(F.prelu(_t(values), _t([0.1])).numpy(), values)
 

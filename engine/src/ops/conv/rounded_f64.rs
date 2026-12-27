@@ -103,21 +103,18 @@ struct Class {
 }
 
 /// The classes of one axis of a grid `extent` long under a kernel of
-/// `kernel` taps: position `i` and tap `t` are of one class where `i +
-/// padding` and `t · dilation` leave the same remainder over the stride.
+/// `kernel` taps, those that have a position: position `i` and tap `t` are of
+/// one class where `i + padding` and `t · dilation` leave the same remainder
+/// over the stride.
 fn classes(
     extent: usize,
     kernel: usize,
     (stride, padding, dilation): (usize, usize, usize),
 ) -> Vec<Class> {
-    (0..stride)
-        .map(|class| {
-            let first = (class + stride - padding % stride) % stride;
-            let count = if first < extent {
-                (extent - first).div_ceil(stride)
-            } else {
-                0
-            };
+    (0..stride.min(extent))
+        .map(|first| {
+            let class = (first + padding) % stride;
+            let count = (extent - first).div_ceil(stride);
             let taps = (0..kernel)
                 .filter(|tap| (tap * dilation) % stride == class)
                 .map(|tap| {
@@ -613,14 +610,16 @@ mod tests {
 
     #[test]
     fn classes_share_out_the_positions_and_the_taps() {
-        // Every position of the grid and every tap of the kernel is of one
-        // class, and a tap reads for a position what the definition says.
+        // Every position of the grid is of one class, and every tap of the
+        // kernel that some position is read by; and a tap reads for a
+        // position what the definition says.
         for (extent, kernel, stride, padding, dilation) in [
             (11, 3, 1, 1, 1),
             (13, 4, 3, 2, 2),
             (7, 2, 3, 4, 1),
             (12, 5, 4, 0, 6),
             (5, 3, 7, 1, 2),
+            (4, 3, 1 << 62, 1, 1),
         ] {
             let all = classes(extent, kernel, (stride, padding, dilation));
             let mut positions = vec![0; extent];
@@ -643,7 +642,10 @@ mod tests {
                 }
             }
             assert!(positions.iter().all(|&count| count == 1));
-            assert!(taps.iter().all(|&count| count == 1));
+            for (tap, &count) in taps.iter().enumerate() {
+                let reached = |i: usize| (i + padding) % stride == (tap * dilation) % stride;
+                assert_eq!(count, usize::from((0..extent).any(reached)));
+            }
         }
     }
 

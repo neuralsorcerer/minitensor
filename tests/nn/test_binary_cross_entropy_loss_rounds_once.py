@@ -109,6 +109,20 @@ def test_the_floors_and_the_ends(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_a_small_prediction_beside_a_smaller_target(dtype):
+    # Two terms of like size, `-t log p` and `-log(1 - p)`, of which the
+    # whole numbers that settle them took the second for another power of
+    # two's: up to a hundredth out for a `p` that is none itself.
+    k = np.arange(-102, -20, dtype=np.float64)
+    p = np.concatenate([m * 2.0**k for m in (1.0, 1.5, 1.25, 1.9375)])
+    t = np.concatenate([np.full(p.size // 4, v) for v in (1.99e-17, 3e-12, 1e-25, 0.0)])
+    p, t = p.astype(dtype), t.astype(dtype)
+    for reduction in ("none", "sum"):
+        got = _loss(p, t, dtype, reduction)
+        np.testing.assert_array_equal(got, _expected(p, t, dtype, reduction, prec=200))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_nan_and_nothing_to_reduce(dtype):
     got = _loss(np.array([math.nan, 0.5]), np.array([0.5, math.nan]), dtype, "none")
     assert np.isnan(got).all()

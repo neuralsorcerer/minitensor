@@ -11,17 +11,22 @@ use super::*;
 use crate::{
     autograd::{
         EluBackward, GeluBackward, HardshrinkBackward, LeakyReluBackward, LogAddExpBackward,
-        ReluBackward, SeluBackward, SiluBackward, SoftplusBackward, SoftsignBackward, with_grad_fn,
+        NoGradGuard, PreluBackward, ReluBackward, SeluBackward, SiluBackward, SoftplusBackward,
+        SoftsignBackward, manual_backward_needed, with_grad_fn,
     },
     error::{MinitensorError, Result},
     ops::{
         arithmetic::{
+            self,
             exact_sum::{Activation, SELU_ALPHA, SELU_SCALE},
             extended::Pair,
         },
         binary::BinaryOpKind,
+        comparison,
+        floats::takes_numbers,
+        selection::where_op,
     },
-    tensor::{DataType, Tensor},
+    tensor::{DataType, Shape, Tensor},
 };
 use std::sync::Arc;
 
@@ -545,4 +550,37 @@ pub fn leaky_relu(tensor: &Tensor, negative_slope: f64) -> Result<Tensor> {
     } else {
         Ok(output)
     }
+}
+
+/// `input` where it is positive and `weight input` elsewhere: a leaky
+/// rectifier whose slope is a tensor of its own, broadcast against `input`,
+/// that a gradient reaches.
+///
+/// The dtype is that of `input * weight`, and each value the one nearest the
+/// exact product, an integer operand read as the whole number it is. At
+/// exactly zero the slope in `input` is the weight, as [`leaky_relu`] takes
+/// its own there.
+pub fn prelu(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    if input.dtype() == DataType::Bool {
+        return Err(takes_numbers("prelu"));
+    }
+    let recorded = manual_backward_needed(&[input, weight]);
+    let (output, positive) = {
+        let _guard = NoGradGuard::new();
+        let zero = Tensor::zeros(Shape::scalar(), input.dtype(), input.device(), false);
+        let positive = comparison::gt(input, &zero)?;
+        let scaled = arithmetic::mul(input, weight)?;
+        (where_op(&positive, input, &scaled)?, positive)
+    };
+    if !recorded {
+        return Ok(output);
+    }
+    let node = PreluBackward {
+        input: input.detach(),
+        weight: weight.detach(),
+        positive,
+        input_ids: [input.id(), weight.id()],
+        input_requires_grad: [input.requires_grad(), weight.requires_grad()],
+    };
+    with_grad_fn(output.requires_grad_(true), Arc::new(node))
 }

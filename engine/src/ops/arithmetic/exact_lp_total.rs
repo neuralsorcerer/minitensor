@@ -428,8 +428,8 @@ impl<'a> Powers<'a> {
     /// float64's range holds, so that they are compared by their exponents:
     /// those the largest outweighs in every level are left out, and where all
     /// that are near it are of one sign it is theirs. Those of both signs are
-    /// added over the first of them; and where no level parts that sum from
-    /// zero they cancel, as the entries two rows share do, and what lies
+    /// added over the one that falls least; and where no level parts that sum
+    /// from zero they cancel, as the entries two rows share do, and what lies
     /// below them tells -- each term's own entries among it.
     fn side(&self, exponents: &[f64], held: &dyn Fn(usize) -> Held) -> Ordering {
         let lost = |fall: f64, _: f64| fall > LOST;
@@ -469,21 +469,32 @@ impl<'a> Powers<'a> {
                 .map(|y| y.down.top().max(y.up.top()).max(0) as usize / 64 + 1)
                 .max()
                 .unwrap_or(1);
-            let from_first = |l: usize, use_it: &mut dyn FnMut(usize, &Exponent)| {
-                let first = self.exponent(&near[0].1, l);
+            // Over the first of them the others could rise past what an
+            // exponential holds.
+            let least = (1..near.len()).fold(0, |least, index| {
+                let l = BASE + filled;
+                let [this, other] = [index, least].map(|part| self.exponent(&near[part].1, l));
+                if this.less(&other, l).parts(l).1 {
+                    index
+                } else {
+                    least
+                }
+            });
+            let from_least = |l: usize, use_it: &mut dyn FnMut(usize, &Exponent)| {
+                let least = self.exponent(&near[least].1, l);
                 for (index, (_, part)) in near.iter().enumerate() {
-                    use_it(index, &self.exponent(part, l).less(&first, l));
+                    use_it(index, &self.exponent(part, l).less(&least, l));
                 }
             };
             let mut sized = Vec::with_capacity(near.len());
-            from_first(BASE + filled, &mut |index, y| {
+            from_least(BASE + filled, &mut |index, y| {
                 sized.push(y.float(BASE + filled) - log_size(&factors[index]));
             });
             let least = sized.iter().copied().fold(f64::INFINITY, f64::min);
             let seen = |index: usize| sized[index] <= least + SEEN;
             let wides = |l: usize, put: &mut Put<'_>| {
                 let l = l + MARGIN + filled;
-                from_first(l, &mut |index, y| {
+                from_least(l, &mut |index, y| {
                     if seen(index) {
                         put(&y.power(l), &factors[index], &size(&factors[index]));
                     }
@@ -694,6 +705,39 @@ mod tests {
             assert_eq!(against(3.0), Ordering::Greater, "order {p}");
             assert_eq!(against(3f64.next_down()), Ordering::Greater, "order {p}");
             assert_eq!(against(4.0), Ordering::Less, "order {p}");
+        }
+    }
+
+    /// Of two terms whose exponents no float64 holds the one that falls less
+    /// tells, whichever stands first, and two that fall alike what is left of
+    /// their factors.
+    #[test]
+    fn the_least_of_falls_past_every_range_tells() {
+        let nearest = Nearest::of::<f64>();
+        for p in [1e20, 1e35, 1e100, 1e300, 1e308, f64::MAX] {
+            let rows = [&[1.0, 0.5], &[1.0, 0.25], &[2.0, 1.0]].map(|x: &[f64; 2]| x.as_slice());
+            let wholes = rows.map(|x| Whole::new(Entries::of(x), p, 0));
+            let sum = |of: &[(usize, f64)]| {
+                let terms = (of.iter())
+                    .map(|&(row, g)| Power::slope(vec![(&wholes[row], 1, vec![(g, 0)])]))
+                    .collect();
+                exact_slope(&[], terms, nearest)
+            };
+            for sign in [1.0, -1.0] {
+                let what = format!("order {p:e}, {sign}");
+                // `2^-(p - 1)` against `4^-(p - 1)`, in either order.
+                assert_same(sum(&[(0, sign), (1, -sign)]), 0.0 * sign, &what);
+                assert_same(sum(&[(1, -sign), (0, sign)]), 0.0 * sign, &what);
+                assert_same(
+                    sum(&[(1, -1e300 * sign), (0, 1e-300 * sign)]),
+                    0.0 * sign,
+                    &what,
+                );
+                // The same power twice, one row twice the other.
+                assert_same(sum(&[(0, sign), (2, -2.0 * sign)]), -0.0 * sign, &what);
+                assert_same(sum(&[(1, sign), (0, sign), (2, -sign)]), 0.0 * sign, &what);
+                assert_same(sum(&[(0, sign), (2, -sign)]), 0.0, &what);
+            }
         }
     }
 

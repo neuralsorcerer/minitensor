@@ -773,7 +773,7 @@ pub(super) fn atan2_settled<const FMA: bool>(y: f64, x: f64) -> Option<f64> {
 /// `g`; a zero numerator, `g` or an infinite `g` the numerator times `g`.
 /// Otherwise the operands taken a common power of two nearer one, the sum
 /// of squares a pair, and their quotient times `g`; a numerator too small
-/// to scale exactly, None.
+/// for the quotient's pair to hold its digits, None.
 #[inline(always)]
 pub(super) fn atan2_slope_settled<const FMA: bool>(
     y: f64,
@@ -805,7 +805,7 @@ pub(super) fn atan2_slope_settled<const FMA: bool>(
     let k = (y.abs().max(x.abs()).to_bits() >> 52) as i32 - 1023;
     let unit = power_of_two(-k);
     let (y, x, n) = (y * unit, x * unit, num * unit);
-    if n.abs() < 2f64.powi(-1000) {
+    if n.abs() < 2f64.powi(-950) {
         return None;
     }
     let square = |v: f64| Pair(v * v, error_of::<FMA>(v, v, v * v));

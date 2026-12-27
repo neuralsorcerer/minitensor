@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 
 import minitensor as mt
+from minitensor import functional as F
 
 
 def _windows(x, kernel, stride, padding, dilation):
@@ -165,6 +166,25 @@ def test_the_convolution_and_its_gradients_match_the_definition(case):
         ("output", "input gradient", "weight gradient", "bias gradient"),
     ):
         np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12, err_msg=name)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("dims", [1, 2, 3])
+def test_a_stride_past_the_input_has_one_position(dims, dtype):
+    # The gradient set its positions out in as many classes as the stride.
+    rng = np.random.default_rng(dims)
+    convolve = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}[dims]
+    x = rng.standard_normal((2, 3) + (5,) * dims)
+    w = rng.standard_normal((4, 3) + (2,) * dims)
+    found = []
+    for stride in (5, 2**62, 2**63 - 1):
+        a = mt.tensor(x, dtype=dtype, requires_grad=True)
+        b = mt.tensor(w, dtype=dtype, requires_grad=True)
+        y = convolve(a, b, stride=stride)
+        assert list(y.shape) == [2, 4] + [1] * dims
+        (y * y).sum().backward()
+        found.append([v.numpy().tolist() for v in (y, a.grad, b.grad)])
+    assert found[0] == found[1] == found[2]
 
 
 def test_the_two_paths_agree_in_float32():

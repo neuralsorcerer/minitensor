@@ -751,7 +751,8 @@ def cov(
 
     `fweights` counts repeats of each observation and `aweights` weights their
     reliability; the difference shows in the denominator, where `aweights`
-    reduces the effective sample size rather than the count.
+    reduces the effective sample size rather than the count. `correction` is
+    what is taken from that size, any finite number.
 
     Each entry is the float nearest the exact covariance of the values as
     given: `(W Σ w x y - Σ w x Σ w y) / D` for weights `w` totalling `W` and

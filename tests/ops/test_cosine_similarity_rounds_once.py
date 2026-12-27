@@ -177,6 +177,19 @@ def test_exact_answers_zeros_and_specials(dtype):
     assert got == _rounded(Fraction(0) / floor, dtype)
     got = cosine([0.25, 0.125], [0.25, 0.25], 0.5)
     assert got == _rounded(Fraction(3, 32) / (floor * floor), dtype)
+    # Floors past every norm, float32's an infinity: zeros of the dot's sign.
+    for eps in (1e30, 1e200, 1e308):
+        up, down = cosine([1.0, 2.0], [3.0, 1.0], eps), cosine([1.0], [-3.0], eps)
+        floor = Fraction(
+            eps if dtype == "float64" else float(np.float32(min(eps, 1e30)))
+        )
+        assert up == _rounded(Fraction(5) / floor**2, dtype)
+        assert down == _rounded(Fraction(-3) / floor**2, dtype)
+        assert math.copysign(1.0, up) == 1.0 and math.copysign(1.0, down) == -1.0
+        x = mt.tensor([[1.0, -2.0]], dtype=dtype, requires_grad=True)
+        mt.cosine_similarity(x, mt.tensor([[3.0, 1.0]], dtype=dtype), 1, eps).backward()
+        want = [_rounded(Fraction(v) / floor**2, dtype) for v in (3, 1)]
+        assert x.grad.tolist() == [want]
     # A NaN or an infinity anywhere has no angle.
     assert math.isnan(cosine([nan, 1.0], [1.0, 1.0]))
     assert math.isnan(cosine([inf, 1.0], [1.0, 1.0]))

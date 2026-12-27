@@ -518,6 +518,50 @@ def test_a_vanished_slope_keeps_its_sign():
         assert _same(x.grad.tolist()[0][1], -sign * 0.0)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("p", [1e20, 1e35, 1e100, 1e308, 1.7976931348623157e308])
+def test_orders_whose_exponents_no_float_holds(p, dtype):
+    # A share `(|d| / D)^(p - 1)` is `c^(1 / p) / c` at the `c` largest of a
+    # row and past every float below any other, where the largest of what
+    # is put to a place leaves a zero of its sign. Shares that cancel leave
+    # what their rows' other entries make of them.
+    rng = np.random.default_rng(int(math.log10(p)))
+    with localcontext(prec=60):
+        logs = [0] + [
+            Fraction(Decimal(count).ln()) / Fraction(p) for count in range(1, 5)
+        ]
+    for _ in range(12):
+        a, b = (rng.integers(-4, 5, (n, 4)).astype(float) for n in (2, 3))
+        g = rng.choice([1.0, -1.0, 3.0, -0.75], (2, 3))
+        x = mt.tensor(a, dtype=dtype, requires_grad=True)
+        y = mt.tensor(b, dtype=dtype, requires_grad=True)
+        z = mt.cdist(x, y, p)
+        z.backward(mt.tensor(g, dtype=dtype))
+        parts = {}
+        for i, j in np.ndindex(2, 3):
+            d = [Fraction(v) - Fraction(w) for v, w in zip(a[i], b[j])]
+            most = max(map(abs, d))
+            count = sum(abs(v) == most for v in d)
+            grown = 1 + logs[count]
+            assert z.numpy()[i, j] == _nearest(most * grown, dtype)
+            for k, v in enumerate(d):
+                share = Fraction(g[i, j]) * (1 if v > 0 else -1) * grown / count
+                if v:
+                    parts.setdefault(("a", i, k), []).append((abs(v) / most, share))
+                    parts.setdefault(("b", j, k), []).append((abs(v) / most, -share))
+        for name, grad in (("a", x.grad.numpy()), ("b", y.grad.numpy())):
+            for at, got in np.ndenumerate(grad):
+                put = parts.get((name, *at), [])
+                most = max((ratio for ratio, _ in put), default=1)
+                total = sum(share for ratio, share in put if ratio == most)
+                if put and total == 0:
+                    continue
+                want = _nearest(total, dtype)
+                if most < 1:
+                    want = math.copysign(0.0, total)
+                assert _same(float(got), want), (name, at, got, want)
+
+
 def test_magnitudes_far_apart():
     # Each term's largest magnitude lies far from one, and the two terms'
     # apart from each other.

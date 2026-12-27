@@ -500,8 +500,8 @@ fn exact_losses(terms: &[(f64, f64, f64)], divisor: f64, quotient: Quotient) -> 
         if !above {
             exact.push(([t, 100.0, w, 1.0], 0));
         } else if p < 1.0 {
-            let (b, e) = whole(p);
-            let k = f64::from(e + 52);
+            let (b, place) = whole(p);
+            let k = f64::from(place + 52);
             multiple.push(([-t, k, w, 1.0], 0));
             size.push(([t, -k, w.abs(), 1.0], 0));
             let factors = [(-tw, tw.abs()), (-tw_low, tw_low.abs()), (0.0, 0.0)];
@@ -626,6 +626,64 @@ mod tests {
                 exact32.to_bits(),
                 "{p:e} {g:e}"
             );
+        }
+    }
+
+    /// A loss for each of `terms`, or their total over `divisor`, from the
+    /// pairs: `bce_losses` of their values and weights, each over `per`.
+    fn losses<T: Element + Output>(
+        terms: &[(T, T, f64)],
+        per: f64,
+        divisor: Option<f64>,
+    ) -> Vec<T> {
+        let p: Vec<T> = terms.iter().map(|term| term.0).collect();
+        let t: Vec<T> = terms.iter().map(|term| term.1).collect();
+        let w: Vec<f64> = terms.iter().map(|term| term.2).collect();
+        bce_losses((&p, &t), Some((&w, per)), divisor)
+    }
+
+    #[test]
+    fn whole_numbers_give_the_losses_the_settled_pairs_do() {
+        let mut state = 29;
+        let mut terms = Vec::new();
+        for k in 0..2000 {
+            let p = match k % 4 {
+                0 => draw(&mut state, (-1074, 0)).abs(),
+                1 => 1.0 - draw(&mut state, (-53, -1)).abs(),
+                2 => draw(&mut state, (-150, -140)).abs(),
+                _ => draw(&mut state, (-120, -50)).abs(),
+            };
+            let t = match k % 5 {
+                0 => draw(&mut state, (-60, -40)).abs(),
+                1 => 1.0 - draw(&mut state, (-53, -1)).abs(),
+                2 => 0.0,
+                3 => 1.0,
+                _ => draw(&mut state, (-3, 0)).abs(),
+            };
+            let w = draw(&mut state, (-40, 40));
+            let per = (1 + k % 7) as f64;
+            let one = [(p, t, w)];
+            let whole = exact_losses(&one, per, rounding::<f64>());
+            assert_eq!(
+                losses(&one, per, None)[0].to_bits(),
+                whole.to_bits(),
+                "{one:?}"
+            );
+            let one = [(p as f32, t as f32, w)];
+            let held = one.map(|(p, t, w)| (f64::from(p), f64::from(t), w));
+            let whole = exact_losses(&held, per, rounding::<f32>()) as f32;
+            assert_eq!(
+                losses(&one, per, None)[0].to_bits(),
+                whole.to_bits(),
+                "{one:?}"
+            );
+            terms.push((p, t, w));
+            if terms.len() == 5 {
+                let whole = exact_losses(&terms, 5.0 * per, rounding::<f64>());
+                let total = losses(&terms, per, Some(5.0))[0];
+                assert_eq!(total.to_bits(), whole.to_bits(), "{terms:?} over {per}");
+                terms.clear();
+            }
         }
     }
 }

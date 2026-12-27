@@ -144,6 +144,19 @@ def test_zero_targets(dtype):
     assert np.isnan(by_t[0]) and np.isnan(by_t[2])
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_probabilities_far_below_one(dtype):
+    # `t g` below the floats beside a `p` that brings the slope back.
+    rng = np.random.default_rng(241)
+    least = _FORMATS[dtype][1]
+    size = np.ldexp(1.0, rng.integers(least + 30, least // 2, (6, 23)))
+    p = (rng.uniform(1.0, 2.0, (6, 23)) * size).astype(dtype)
+    t = (rng.uniform(0.25, 4.0, (6, 23)) * p).astype(dtype)
+    g = np.ldexp(rng.uniform(1.0, 2.0, (6, 23)), rng.integers(-60, 1, (6, 23)))
+    _check(p, t, dtype, "none", g.astype(dtype))
+    _check(p, t, dtype, "mean")
+
+
 def test_an_incoming_gradient_of_another_dtype():
     rng = np.random.default_rng(239)
     p = rng.uniform(0.1, 1.0, 12)

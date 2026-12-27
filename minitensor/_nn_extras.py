@@ -6,11 +6,10 @@
 
 """Neural-network pieces defined in terms of the kernels that already exist.
 
-`nll_loss` is a gather and a weighted mean, `prelu` is two rectifiers,
-`gumbel_softmax` is a softmax of perturbed logits, and the pixel shuffles are
-a reshape and a permute. None of them earns a kernel, so none of them gets
-one: each is written here, once, in terms of operations whose accuracy and
-gradients are already established.
+`nll_loss` is a gather and a weighted mean, `gumbel_softmax` is a softmax of
+perturbed logits, and the pixel shuffles are a reshape and a permute. None of
+them earns a kernel, so none of them gets one: each is written here, once, in
+terms of operations whose accuracy and gradients are already established.
 
 `unfold` and `fold` are the same idea aimed at the largest target in the file.
 A convolution is a matrix product once the sliding blocks are laid out as
@@ -34,7 +33,7 @@ import operator as _operator
 import numpy as _np
 
 from . import _core as _C
-from ._derived import _require_float
+from ._derived import _require_float, _require_numbers
 from ._indexing import _scaled_exactly
 from ._sampling import bernoulli as _bernoulli
 from ._shape import (
@@ -44,6 +43,7 @@ from ._shape import (
     _element_count,
     _index_tensor,
     _normalize_axis,
+    _operand_pair,
     broadcast_to,
 )
 from .autograd import Function as _Function
@@ -378,17 +378,21 @@ def binary_cross_entropy_with_logits(
 
 
 def prelu(input: object, weight: object) -> Tensor:
-    """`max(x, 0) + weight * min(x, 0)`: a leaky rectifier whose slope is
-    learned rather than fixed.
+    """`x` where positive and `weight * x` elsewhere: a leaky rectifier whose
+    slope is learned rather than fixed.
 
     `weight` is either a single value shared by every channel or one value per
     channel, in which case it is lined up with dimension 1 -- the channel axis
     for the `(n, c, ...)` layout the convolutions use. The gradient reaches it,
-    which is the entire point of the op.
+    which is the entire point of the op. A weight given as a Python number is
+    read at the input's width, as an operator reads one.
+
+    At exactly zero the derivative in `x` is `weight`, the side `leaky_relu`
+    takes for its own fixed slope, so the two agree on the one input where a
+    rectifier has a choice.
     """
 
-    tensor = _atleast_tensor(input)
-    slope = _atleast_tensor(weight)
+    tensor, slope = _operand_pair(input, weight)
 
     if slope.ndim() > 1:
         raise ValueError(
@@ -404,20 +408,7 @@ def prelu(input: object, weight: object) -> Tensor:
         shape = [1] * tensor.ndim()
         shape[channel_axis] = slope.shape[0]
         slope = slope.reshape(shape)
-
-    # `relu(x) + w * min(x, 0)` rather than a branch. The negative part is a
-    # clamp -- exactly zero above the origin and exactly `x` below it, so the
-    # value is the same to the last bit as the branch would give -- and the
-    # gradient reaches `weight` without a kernel of its own. It used to be
-    # `x - relu(x)`, which is the same number everywhere but `+inf`, where it
-    # is `inf - inf` and made `prelu(inf)` NaN.
-    #
-    # At exactly zero the derivative comes out as `weight`: `relu` takes the
-    # flat side there and the clamp passes its boundary through. That is the side `leaky_relu` takes for its
-    # own fixed slope, so the two agree on the one input where a rectifier has
-    # a choice.
-    positive = _F.relu(tensor)
-    return positive + slope * tensor.clamp(max=0.0)
+    return _F._prelu(tensor, slope)
 
 
 def gumbel_softmax(
@@ -842,13 +833,12 @@ def rrelu(
     in evaluation every element gets the midpoint, so the network sees the
     average of what it was trained against rather than a fresh draw.
 
-    Written as `relu(x) + slope * min(x, 0)`, which is bit-exact on the
-    positive side -- the clamp is exactly zero there, `+inf` included -- and takes the
-    negative side's derivative at the origin, agreeing with `leaky_relu` and
-    `prelu` on the one point where the two sides disagree.
+    A positive element is itself, bit for bit, and the derivative at the origin
+    is the negative side's: with its slopes drawn this is `prelu`, and with one
+    slope `leaky_relu`.
     """
 
-    tensor = _atleast_tensor(input)
+    tensor = _require_numbers(_atleast_tensor(input), "rrelu")
     low, high = float(lower), float(upper)
     # A NaN bound passed both range checks below and made every slope NaN.
     if not (_math.isfinite(low) and _math.isfinite(high)):
@@ -860,15 +850,11 @@ def rrelu(
     if low < 0.0:
         raise ValueError(f"rrelu requires non-negative slopes, got {low}")
 
-    # A fresh slope per element while training; the midpoint otherwise, so the
-    # network sees the average of what it was trained against. A range with
-    # nothing in it is the midpoint either way.
-    if training and low != high:
-        slope: object = Tensor.rand_like(tensor) * (high - low) + low
-    else:
-        slope = (low + high) / 2.0
-    positive = _F.relu(tensor)
-    return positive + slope * tensor.clamp(max=0.0)
+    # The midpoint, too, for a range with nothing else in it.
+    if not training or low == high:
+        return _F.leaky_relu(tensor, (low + high) / 2.0)
+    real = _require_float(tensor, "rrelu")
+    return _F._prelu(tensor, Tensor.uniform_like(real, low, high, requires_grad=False))
 
 
 # --- completing the pairs ---------------------------------------------------

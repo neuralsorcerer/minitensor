@@ -43,6 +43,11 @@ pub fn covariance_matrix(
             input.ndim()
         )));
     }
+    if !correction.is_finite() {
+        return Err(MinitensorError::invalid_argument(format!(
+            "{name} requires a finite correction, got {correction}"
+        )));
+    }
     let input = input.contiguous()?;
     let (variables, observations) = (input.shape().dims()[0], input.shape().dims()[1]);
     let missing = || MinitensorError::internal_error("covariance_matrix: a typed slice");
