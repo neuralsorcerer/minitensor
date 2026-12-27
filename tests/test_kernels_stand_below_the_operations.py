@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 
 def _table(name):
     """The modules that each row of the table at the head of a file names."""
-    text = (ENGINE / name).read_text()
+    text = (ENGINE / name).read_text(encoding="utf-8")
     rows = [line for line in text.splitlines() if line.startswith("//! | `")]
     return [re.findall(r"`(\w+)`", row.split("|")[1]) for row in rows]
 
@@ -41,7 +41,7 @@ def _shared():
 
 def _families():
     """The modules of `ops` that the table does not name."""
-    text = (ENGINE / "mod.rs").read_text()
+    text = (ENGINE / "mod.rs").read_text(encoding="utf-8")
     modules = re.findall(r"^(?:pub(?:\(crate\))? )?mod (\w+);", text, re.MULTILINE)
     return set(modules) - set(_shared())
 
@@ -101,7 +101,7 @@ def test_nothing_shared_takes_from_a_family():
         for path in _files(module):
             if not path.is_file():
                 continue
-            names = _taken(path.read_text(), top=path.parent == ENGINE)
+            names = _taken(path.read_text(encoding="utf-8"), top=path.parent == ENGINE)
             late = sorted(names - shared)
             assert not late, f"{path.relative_to(ENGINE)} takes from {late}"
             taken |= names
@@ -111,7 +111,7 @@ def test_nothing_shared_takes_from_a_family():
 
 
 def test_no_kernel_takes_from_what_reads_operands_for_it():
-    text = (ENGINE / "arithmetic.rs").read_text()
+    text = (ENGINE / "arithmetic.rs").read_text(encoding="utf-8")
     *kernels, operations = _table("arithmetic.rs")
     named = sorted(sum(kernels, []) + operations)
     modules = re.findall(r'^#\[path = "arithmetic/(\w+)\.rs"\]', text, re.MULTILINE)
@@ -122,7 +122,7 @@ def test_no_kernel_takes_from_what_reads_operands_for_it():
     files = [path for path in files if path.stem not in operations]
     assert len(files) > 50, "the files are no longer found"
     for path in files:
-        assert "floats" not in _taken(path.read_text()), path.name
+        assert "floats" not in _taken(path.read_text(encoding="utf-8")), path.name
 
 
 def test_a_name_from_a_family_is_seen():

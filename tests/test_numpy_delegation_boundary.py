@@ -72,7 +72,7 @@ def _integers_only_functions() -> dict[str, str]:
     package = pathlib.Path(mt.__file__).parent
     found: dict[str, str] = {}
     for name in _OPERATION_MODULES:
-        tree = ast.parse((package / f"{name}.py").read_text())
+        tree = ast.parse((package / f"{name}.py").read_text(encoding="utf-8"))
         bodies = {
             node.name: ast.unparse(node)
             for node in ast.walk(tree)

@@ -829,7 +829,7 @@ def test_the_gradcheck_list_covers_every_differentiable_no_arg_op():
     # "leaky_relu_slope"), so matching on them needs a prefix rule that quietly
     # accepts the wrong things -- "nan_to_num" would vouch for a method named
     # "nan". The source is unambiguous about which methods are exercised.
-    block = pathlib.Path(__file__).read_text()
+    block = pathlib.Path(__file__).read_text(encoding="utf-8")
     block = block[block.index("_GRADCHECK_OPS = [") : block.index("_GRADCHECK_EXEMPT")]
     listed = set(re.findall(r"\.([a-z_0-9]+)\(", block))
 
@@ -1213,7 +1213,7 @@ def test_the_argument_gradcheck_list_covers_every_op_it_can_reach():
     # Exactly the two list literals, and nothing between them: a slice wide
     # enough to take in the test bodies would count any method those happen to
     # call, which is how a guard quietly stops guarding.
-    text = pathlib.Path(__file__).read_text()
+    text = pathlib.Path(__file__).read_text(encoding="utf-8")
     no_arg = text[text.index("_GRADCHECK_OPS = [") : text.index("_GRADCHECK_EXEMPT")]
     with_arg = text[
         text.index("_ARG_GRADCHECK_OPS = [") : text.index("_ARG_GRADCHECK_EXEMPT")
@@ -1416,7 +1416,7 @@ def test_the_module_gradcheck_list_covers_every_function_it_can_reach():
     """
     recipes, sources = _arg_probe_recipes()
     recipes = recipes + [(_MOD_O34,), (_MOD_V3,), (40.0,), (10000.0,), ([2, 3],)]
-    text = pathlib.Path(__file__).read_text()
+    text = pathlib.Path(__file__).read_text(encoding="utf-8")
     listed = set(
         re.findall(
             r"\bmt\.([a-z_0-9]+)\(",

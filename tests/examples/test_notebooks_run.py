@@ -39,7 +39,7 @@ import json, sys, os, pathlib
 # does not, so emulate the kernel rather than the script.
 sys.path.insert(0, os.getcwd())
 cells = [
-    c for c in json.loads(pathlib.Path(sys.argv[1]).read_text())["cells"]
+    c for c in json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["cells"]
     if c["cell_type"] == "code"
 ]
 env = {"__name__": "__main__"}
@@ -133,7 +133,7 @@ def test_notebook_imports_the_library_it_demonstrates(name, stub_root, tmp_path)
 def test_notebook_outputs_are_not_stale_errors(name):
     """A committed traceback tells a reader the library is broken before they
     have run anything."""
-    document = json.loads((NOTEBOOKS / name).read_text())
+    document = json.loads((NOTEBOOKS / name).read_text(encoding="utf-8"))
     for number, cell in enumerate(document["cells"], 1):
         for output in cell.get("outputs", []):
             assert (

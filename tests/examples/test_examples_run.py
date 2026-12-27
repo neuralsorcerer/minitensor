@@ -37,7 +37,8 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 SCRIPTS = sorted(
     path.name
     for path in EXAMPLES.glob("*.py")
-    if path.name != "__init__.py" and "import minitensor" in path.read_text()
+    if path.name != "__init__.py"
+    and "import minitensor" in path.read_text(encoding="utf-8")
 )
 
 # Long-running by design; they are checked for *startup*, below.
@@ -95,7 +96,7 @@ def test_example_does_not_point_at_the_wrong_fix(name):
     """`maturin develop --release` was the advice given for a `sys.path`
     problem, which sends the reader to rebuild something that is already
     built."""
-    source = (EXAMPLES / name).read_text()
+    source = (EXAMPLES / name).read_text(encoding="utf-8")
     if "maturin develop" not in source:
         return
     # If it still suggests rebuilding, that must not be reachable when the

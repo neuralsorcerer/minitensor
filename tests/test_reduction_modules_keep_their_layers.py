@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 
 def _table():
     """The modules in the order the table gives them, row after row."""
-    text = (ENGINE / "reduction.rs").read_text()
+    text = (ENGINE / "reduction.rs").read_text(encoding="utf-8")
     rows = [line for line in text.splitlines() if line.startswith("//! | `")]
     return [name for row in rows for name in re.findall(r"`(\w+)`", row.split("|")[1])]
 
@@ -48,7 +48,9 @@ def test_a_module_takes_only_from_those_before_it():
     table = _table()
     imported = 0
     for place, name in enumerate(table):
-        taken = _taken((ENGINE / "reduction" / f"{name}.rs").read_text())
+        taken = _taken(
+            (ENGINE / "reduction" / f"{name}.rs").read_text(encoding="utf-8")
+        )
         late = [other for other in taken if other not in table[:place]]
         assert not late, f"{name} takes from {late}, which the table puts after it"
         imported += len(taken)
