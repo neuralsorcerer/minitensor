@@ -28,7 +28,7 @@ parking_lot = "0.12"
 rayon = "1.12"
 wide = "1.5"
 matrixmultiply = { version = "0.3", features = ["threading"] }
-smallvec = "1.15"
+smallvec = "2.0"
 rustc-hash = "2.1"
 
 # GPU backends
