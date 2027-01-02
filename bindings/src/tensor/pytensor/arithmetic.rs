@@ -16,51 +16,51 @@ impl PyTensor {
     }
 
     fn __add__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::add)
+        apply_binary(&self.inner, other, arithmetic::add)
     }
 
     fn __radd__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::add)
+        apply_reflected(&self.inner, other, arithmetic::add)
     }
 
     fn __sub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::sub)
+        apply_binary(&self.inner, other, arithmetic::sub)
     }
 
     fn __rsub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::sub)
+        apply_reflected(&self.inner, other, arithmetic::sub)
     }
 
     pub fn __mul__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::mul)
+        apply_binary(&self.inner, other, arithmetic::mul)
     }
 
     pub fn __rmul__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::mul)
+        apply_reflected(&self.inner, other, arithmetic::mul)
     }
 
     fn __truediv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::div)
+        apply_binary(&self.inner, other, arithmetic::div)
     }
 
     fn __rtruediv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::div)
+        apply_reflected(&self.inner, other, arithmetic::div)
     }
 
     fn __floordiv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::floor_div)
+        apply_binary(&self.inner, other, arithmetic::floor_div)
     }
 
     fn __rfloordiv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::floor_div)
+        apply_reflected(&self.inner, other, arithmetic::floor_div)
     }
 
     fn __mod__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::remainder)
+        apply_binary(&self.inner, other, arithmetic::remainder)
     }
 
     fn __rmod__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, true, arithmetic::remainder)
+        apply_reflected(&self.inner, other, arithmetic::remainder)
     }
 
     /// Element-wise division rounded towards negative infinity, matching Python's `//`.
@@ -75,6 +75,6 @@ impl PyTensor {
 
     /// Element-wise modulo taking the sign of the dividend, matching C's `fmod`.
     pub fn fmod(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, arithmetic::fmod)
+        apply_binary(&self.inner, other, arithmetic::fmod)
     }
 }

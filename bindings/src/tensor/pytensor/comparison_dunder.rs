@@ -360,16 +360,16 @@ impl PyTensor {
 
     /// Element-wise larger of two tensors.
     pub fn maximum(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, Tensor::maximum)
+        apply_binary(&self.inner, other, Tensor::maximum)
     }
 
     /// Element-wise smaller of two tensors.
     pub fn minimum(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, Tensor::minimum)
+        apply_binary(&self.inner, other, Tensor::minimum)
     }
 
     /// `log(exp(a) + exp(b))`, shifted so neither term overflows.
     pub fn logaddexp(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        beside(&self.inner, other, false, Tensor::logaddexp)
+        apply_binary(&self.inner, other, Tensor::logaddexp)
     }
 }

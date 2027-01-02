@@ -5,7 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::error::_convert_error;
-use crate::tensor::PyTensor;
+use crate::tensor::{PyTensor, borrow_wrapped_tensor, borrow_wrapped_tensor_mut};
 use engine::optim::{
     Adadelta, Adagrad, Adam, AdamW, Adamax, Lion, NAdam, Optimizer, RAdam, RMSprop, Rprop, SGD,
 };
@@ -14,7 +14,6 @@ use engine::{autograd, tensor::Tensor};
 use pyo3::Py;
 use pyo3::PyClassInitializer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyModule as Pyo3Module};
 
@@ -114,7 +113,8 @@ impl PyOptimizer {
         {
             let mut borrowed: Vec<PyRefMut<PyTensor>> = Vec::with_capacity(self.parameters.len());
             for value in &self.parameters {
-                borrowed.push(borrow_tensor_mut(py, value)?);
+                let tensor = borrow_wrapped_tensor_mut(value.bind(py));
+                borrowed.push(tensor.ok_or_else(not_a_tensor)?);
             }
 
             let mut tensor_refs: Vec<&mut Tensor> = borrowed
@@ -163,7 +163,8 @@ impl PyOptimizer {
         {
             let mut borrowed: Vec<PyRefMut<PyTensor>> = Vec::with_capacity(self.parameters.len());
             for value in &self.parameters {
-                borrowed.push(borrow_tensor_mut(py, value)?);
+                let tensor = borrow_wrapped_tensor_mut(value.bind(py));
+                borrowed.push(tensor.ok_or_else(not_a_tensor)?);
             }
 
             let mut tensor_refs: Vec<&mut Tensor> = borrowed
@@ -230,21 +231,16 @@ impl PyOptimizer {
         }
         let mut borrowed = Vec::with_capacity(self.parameters.len());
         for value in &self.parameters {
-            borrowed.push(borrow_tensor(py, value)?);
+            let tensor = borrow_wrapped_tensor(value.bind(py));
+            borrowed.push(tensor.ok_or_else(not_a_tensor)?);
         }
         Ok(borrowed)
     }
 }
 
-fn borrow_tensor<'py>(py: Python<'py>, value: &'py Py<PyAny>) -> PyResult<PyRef<'py, PyTensor>> {
-    let bound = value.bind(py);
-    if let Ok(tensor) = bound.extract::<PyRef<PyTensor>>() {
-        return Ok(tensor);
-    }
-    let inner = bound
-        .getattr(intern!(py, "_tensor"))
-        .map_err(|_| PyTypeError::new_err("optimizer parameters must be Tensor instances"))?;
-    Ok(inner.extract::<PyRef<PyTensor>>()?)
+/// The refusal of a parameter that is no tensor.
+fn not_a_tensor() -> PyErr {
+    PyTypeError::new_err("optimizer parameters must be Tensor instances")
 }
 
 /// A saved optimizer state, as returned by `Optimizer.state_dict()`.
@@ -343,35 +339,9 @@ impl PyOptimizer {
 
 /// A parameter's identity, once it is known to be a tensor or to wrap one.
 fn parameter_identity(value: &Bound<PyAny>) -> PyResult<engine::autograd::TensorId> {
-    if let Ok(tensor) = value.extract::<PyRef<PyTensor>>() {
-        return Ok(tensor.tensor().id());
-    }
-
-    let py = value.py();
-    if let Ok(inner) = value.getattr(intern!(py, "_tensor"))
-        && let Ok(tensor) = inner.extract::<PyRef<PyTensor>>()
-    {
-        return Ok(tensor.tensor().id());
-    }
-
-    Err(PyTypeError::new_err(
-        "optimizer parameters must be Tensor instances",
-    ))
-}
-
-fn borrow_tensor_mut<'py>(
-    py: Python<'py>,
-    value: &'py Py<PyAny>,
-) -> PyResult<PyRefMut<'py, PyTensor>> {
-    let bound = value.bind(py);
-    if let Ok(tensor) = bound.extract::<PyRefMut<PyTensor>>() {
-        return Ok(tensor);
-    }
-
-    let inner = bound
-        .getattr(intern!(py, "_tensor"))
-        .map_err(|_| PyTypeError::new_err("optimizer parameters must be Tensor instances"))?;
-    Ok(inner.extract::<PyRefMut<PyTensor>>()?)
+    borrow_wrapped_tensor(value)
+        .map(|tensor| tensor.tensor().id())
+        .ok_or_else(not_a_tensor)
 }
 
 fn collect_parameters(parameters: &Bound<PyAny>) -> PyResult<Vec<Py<PyAny>>> {

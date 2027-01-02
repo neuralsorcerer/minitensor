@@ -5,13 +5,12 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::error::_convert_error;
-use crate::nn::borrow_optional_tensor_mut;
 use crate::tensor::PyTensor;
-use crate::tensor::borrow_wrapped_tensor;
 use crate::tensor::normalize_indexed_axis;
 use crate::tensor::{
-    Selected, arithmetic_operand_from_py, comparison_pair_from_py, operands_from_py,
-    parse_norm_order, parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
+    Selected, arithmetic_operand_from_py, borrow_optional_tensor, borrow_running_buffer,
+    borrow_tensor, comparison_pair_from_py, operands_from_py, parse_norm_order,
+    parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
 };
 use engine::ops::reduction::{Limit, QuantileRule};
 use engine::tensor::{Shape, TensorData};
@@ -21,22 +20,6 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyInt, PyList, PyTuple};
 use std::sync::Arc;
-
-/// [`borrow_wrapped_tensor`] with a message, for the free functions that want
-/// a `TypeError` rather than an option. The extraction rule lives in one place
-/// so the two spellings cannot drift apart.
-pub(crate) fn borrow_tensor<'py>(value: &'py Bound<'py, PyAny>) -> PyResult<PyRef<'py, PyTensor>> {
-    borrow_wrapped_tensor(value).ok_or_else(|| PyTypeError::new_err("expected a minitensor Tensor"))
-}
-
-fn borrow_optional_tensor<'py>(
-    value: Option<&'py Bound<'py, PyAny>>,
-) -> PyResult<Option<PyRef<'py, PyTensor>>> {
-    match value {
-        None => Ok(None),
-        Some(v) => borrow_tensor(v).map(Some),
-    }
-}
 
 /// The trailing dimensions a layer or RMS norm runs over: one int, or a
 /// non-empty sequence of them. A negative size is a `ValueError`, not a
@@ -990,8 +973,8 @@ pub fn instance_running_rounded(
     momentum: f64,
 ) -> PyResult<()> {
     let input = borrow_tensor(input)?;
-    let mut mean = borrow_optional_tensor_mut(running_mean)?;
-    let mut var = borrow_optional_tensor_mut(running_var)?;
+    let mut mean = borrow_running_buffer(running_mean)?;
+    let mut var = borrow_running_buffer(running_var)?;
     engine::ops::normalization::instance_running(
         input.tensor(),
         mean.as_mut().map(|t| t.tensor_mut()),

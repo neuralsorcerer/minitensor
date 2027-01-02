@@ -20,7 +20,7 @@ use crate::device::{PyDevice, resolve_device};
 use crate::dtype;
 use crate::error::_convert_error;
 use crate::serialization::PyStateDict;
-use crate::tensor::PyTensor;
+use crate::tensor::{PyTensor, borrow_optional_tensor, borrow_running_buffer, borrow_tensor};
 use engine::nn::{
     BCELoss, BCEWithLogitsLoss, CrossEntropyLoss, DenseLayer, FocalLoss, HuberLoss, Layer,
     LogCoshLoss, MAELoss, MSELoss, ReLU, Sequential, Sigmoid, SmoothL1Loss, Softmax, Tanh,
@@ -64,22 +64,9 @@ use engine::ops::pooling::{
 use engine::serialization::{ModelMetadata, ModelSerializer, SerializedModel};
 use pyo3::PyClassInitializer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyModule as Pyo3Module, PyTuple};
 use std::sync::Arc;
-
-fn borrow_tensor<'py>(value: &'py Bound<'py, PyAny>) -> PyResult<PyRef<'py, PyTensor>> {
-    if let Ok(tensor) = value.extract::<PyRef<PyTensor>>() {
-        return Ok(tensor);
-    }
-
-    let py = value.py();
-    let inner = value
-        .getattr(intern!(py, "_tensor"))
-        .map_err(|_| PyTypeError::new_err("expected a minitensor Tensor or core Tensor"))?;
-    Ok(inner.extract::<PyRef<PyTensor>>()?)
-}
 
 /// The operands of a loss as tensors: a tensor as it stands, and a Python
 /// number or list read beside the tensors among them, as an operator reads it
@@ -110,30 +97,6 @@ fn difference_loss_operands(
 /// integers whatever the scores beside them are.
 fn class_operand(value: &Bound<'_, PyAny>) -> PyResult<engine::Tensor> {
     crate::tensor::operand_from_py(value)
-}
-
-fn borrow_optional_tensor<'py>(
-    value: Option<&'py Bound<'py, PyAny>>,
-) -> PyResult<Option<PyRef<'py, PyTensor>>> {
-    value.map(borrow_tensor).transpose()
-}
-
-fn borrow_tensor_mut<'py>(value: &'py Bound<'py, PyAny>) -> PyResult<PyRefMut<'py, PyTensor>> {
-    if let Ok(tensor) = value.extract::<PyRefMut<PyTensor>>() {
-        return Ok(tensor);
-    }
-
-    let py = value.py();
-    let inner = value
-        .getattr(intern!(py, "_tensor"))
-        .map_err(|_| PyTypeError::new_err("expected a minitensor Tensor or core Tensor"))?;
-    Ok(inner.extract::<PyRefMut<PyTensor>>()?)
-}
-
-pub(crate) fn borrow_optional_tensor_mut<'py>(
-    value: Option<&'py Bound<'py, PyAny>>,
-) -> PyResult<Option<PyRefMut<'py, PyTensor>>> {
-    value.map(borrow_tensor_mut).transpose()
 }
 
 /// Affine map `input @ weight.T + bias`, with the weight stored `[out_features, in_features]`.
@@ -744,8 +707,8 @@ fn batch_norm(
     eps: f64,
 ) -> PyResult<PyTensor> {
     let input_tensor = borrow_tensor(input)?;
-    let mut running_mean_tensor = borrow_optional_tensor_mut(running_mean)?;
-    let mut running_var_tensor = borrow_optional_tensor_mut(running_var)?;
+    let mut running_mean_tensor = borrow_running_buffer(running_mean)?;
+    let mut running_var_tensor = borrow_running_buffer(running_var)?;
     let weight_tensor = borrow_optional_tensor(weight)?;
     let bias_tensor = borrow_optional_tensor(bias)?;
 

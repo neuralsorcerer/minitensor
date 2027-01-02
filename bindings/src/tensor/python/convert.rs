@@ -803,28 +803,38 @@ pub(crate) fn arithmetic_operand_from_py(
     }
 }
 
-/// The body every element-wise operator and function of two operands shares:
-/// `op` of `tensor` and the Python value read beside it, the value first where
-/// `reverse`. Each keeps its own dtype, as [`arithmetic_operand_from_py`]
-/// says, and `op` promotes them and refuses what it does not take.
+/// An element-wise operation of two tensors, which promotes them itself and
+/// refuses what it does not take.
+type BinaryOp = fn(&Tensor, &Tensor) -> engine::Result<Tensor>;
+
+/// `op` of `tensor` and the Python value `other`, each in its own dtype; see
+/// [`arithmetic_operand_from_py`].
 ///
-/// This is a free function rather than a macro around `#[pymethods]`: pyo3's
-/// generated dispatch loses its `unsafe` context when it expands inside a
-/// `macro_rules!` body, which costs an `unsafe_op_in_unsafe_fn` warning per
-/// generated dunder.
-pub(crate) fn beside(
+/// This and [`apply_reflected`] are what every operator and function of two
+/// operands comes down to. They are free functions rather than a macro around
+/// `#[pymethods]`: pyo3's generated dispatch loses its `unsafe` context when it
+/// expands inside a `macro_rules!` body, which costs an
+/// `unsafe_op_in_unsafe_fn` warning per generated dunder.
+pub(crate) fn apply_binary(
     tensor: &Tensor,
     other: &Bound<PyAny>,
-    reverse: bool,
-    op: fn(&Tensor, &Tensor) -> engine::Result<Tensor>,
+    op: BinaryOp,
 ) -> PyResult<PyTensor> {
     let other = arithmetic_operand_from_py(tensor, other)?;
-    let result = if reverse {
-        op(&other, tensor)
-    } else {
-        op(tensor, &other)
-    };
-    Ok(PyTensor::from_tensor(result.map_err(_convert_error)?))
+    let result = op(tensor, &other).map_err(_convert_error)?;
+    Ok(PyTensor::from_tensor(result))
+}
+
+/// [`apply_binary`] for the reflected operators, `__rsub__` and its kind:
+/// `other` is the first operand, and `tensor` the second.
+pub(crate) fn apply_reflected(
+    tensor: &Tensor,
+    other: &Bound<PyAny>,
+    op: BinaryOp,
+) -> PyResult<PyTensor> {
+    let other = arithmetic_operand_from_py(tensor, other)?;
+    let result = op(&other, tensor).map_err(_convert_error)?;
+    Ok(PyTensor::from_tensor(result))
 }
 
 /// A Python int, or a list of them, beside a float tensor whose dtype does

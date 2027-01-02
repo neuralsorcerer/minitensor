@@ -136,6 +136,42 @@ pub(crate) fn borrow_wrapped_tensor<'py>(
     None
 }
 
+/// [`borrow_wrapped_tensor`] to write into: a parameter, its gradient, or a
+/// running buffer. None as well for a tensor that is borrowed already, as one
+/// given twice is.
+pub(crate) fn borrow_wrapped_tensor_mut<'py>(
+    value: &'py Bound<'py, PyAny>,
+) -> Option<PyRefMut<'py, PyTensor>> {
+    if let Ok(py_tensor) = value.cast::<PyTensor>() {
+        return py_tensor.try_borrow_mut().ok();
+    }
+    let inner = value.getattr(intern!(value.py(), "_tensor")).ok()?;
+    inner.extract::<PyRefMut<PyTensor>>().ok()
+}
+
+/// [`borrow_wrapped_tensor`] with a message, for the free functions that want
+/// a `TypeError` rather than an option. The extraction rule lives in one place
+/// so the two spellings cannot drift apart.
+pub(crate) fn borrow_tensor<'py>(value: &'py Bound<'py, PyAny>) -> PyResult<PyRef<'py, PyTensor>> {
+    borrow_wrapped_tensor(value).ok_or_else(|| PyTypeError::new_err("expected a minitensor Tensor"))
+}
+
+pub(crate) fn borrow_optional_tensor<'py>(
+    value: Option<&'py Bound<'py, PyAny>>,
+) -> PyResult<Option<PyRef<'py, PyTensor>>> {
+    value.map(borrow_tensor).transpose()
+}
+
+/// A running buffer, if one is given, to move in place.
+pub(crate) fn borrow_running_buffer<'py>(
+    value: Option<&'py Bound<'py, PyAny>>,
+) -> PyResult<Option<PyRefMut<'py, PyTensor>>> {
+    let refusal = "expected a minitensor Tensor for each running buffer, no two the same";
+    value
+        .map(|value| borrow_wrapped_tensor_mut(value).ok_or_else(|| PyTypeError::new_err(refusal)))
+        .transpose()
+}
+
 /// Run `body` on integer indices taken from an integer tensor or any Python
 /// sequence of ints (list, tuple, numpy array, ...).
 ///

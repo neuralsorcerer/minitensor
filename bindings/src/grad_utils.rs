@@ -14,7 +14,7 @@
 //! and rescale by hand.
 
 use crate::error::_convert_error;
-use crate::tensor::PyTensor;
+use crate::tensor::{PyTensor, borrow_wrapped_tensor_mut};
 use engine::optim::GradientUtils;
 use engine::tensor::Tensor;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -49,17 +49,6 @@ fn collect(parameters: &Bound<PyAny>) -> PyResult<Vec<Py<PyAny>>> {
         .collect())
 }
 
-fn borrow_mut<'py>(py: Python<'py>, value: &'py Py<PyAny>) -> PyResult<PyRefMut<'py, PyTensor>> {
-    let bound = value.bind(py);
-    if let Ok(tensor) = bound.extract::<PyRefMut<PyTensor>>() {
-        return Ok(tensor);
-    }
-    let inner = bound
-        .getattr(intern!(py, "_tensor"))
-        .map_err(|_| PyTypeError::new_err("parameters must be Tensor instances"))?;
-    Ok(inner.extract::<PyRefMut<PyTensor>>()?)
-}
-
 /// Run `body` with every parameter borrowed mutably at once, which is what the
 /// engine's slice-taking API needs.
 fn with_parameters<R>(
@@ -71,7 +60,7 @@ fn with_parameters<R>(
     let mut borrowed: Vec<PyRefMut<PyTensor>> = Vec::with_capacity(collected.len());
     let mut first_seen = std::collections::HashMap::new();
     for (index, value) in collected.iter().enumerate() {
-        let tensor = borrow_mut(py, value).map_err(|error| {
+        let tensor = borrow_wrapped_tensor_mut(value.bind(py)).ok_or_else(|| {
             // A tensor listed twice is already borrowed by its first entry,
             // which the refusal below names; say so rather than calling the
             // repeat something other than a tensor.
@@ -81,7 +70,7 @@ fn with_parameters<R>(
                      gradient is clipped once"
                 ))
             } else {
-                error
+                PyTypeError::new_err("parameters must be Tensor instances")
             }
         })?;
         // Listed twice, a gradient counts twice toward the norm and is scaled
