@@ -1507,6 +1507,18 @@ pub(crate) fn product_operands<'a>(
     Ok((cast(lhs)?, cast(rhs)?))
 }
 
+/// The matrices of `operand` at each batch of `batch`, contiguous: broadcast over
+/// those axes, or `operand` itself where they are its own.
+pub(crate) fn across_batches<'a>(operand: &'a Tensor, batch: &[usize]) -> Result<Cow<'a, Tensor>> {
+    let dims = operand.shape().dims();
+    let (own, matrix) = dims.split_at(dims.len() - 2);
+    if own == batch {
+        return Ok(Cow::Borrowed(operand));
+    }
+    let target = batch.iter().chain(matrix).map(|&d| d as isize).collect();
+    Ok(Cow::Owned(operand.detach().expand(target)?.contiguous()?))
+}
+
 /// Matrix multiplication with gradient support
 pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     // Check device compatibility
@@ -1586,32 +1598,18 @@ pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
         return reshape(&product, Shape::new(out_dims));
     }
 
-    // Broadcast batch dimensions when they differ, e.g.
-    // [2, 3, 4] @ [4, 5] or [1, 3, 4] @ [7, 4, 5]. The expanded operands are
-    // materialized contiguously; expand/contiguous are grad-aware so the
-    // gradient reduces back over the broadcast batch dimensions.
-    if lhs_shape[..lhs_shape.len() - 2] != rhs_shape[..rhs_shape.len() - 2] {
-        let lhs_batch = Shape::new(lhs_shape[..lhs_shape.len() - 2].to_vec());
-        let rhs_batch = Shape::new(rhs_shape[..rhs_shape.len() - 2].to_vec());
-        let batch = lhs_batch
-            .broadcast_with(&rhs_batch)
-            .map_err(|_| MinitensorError::shape_mismatch(lhs_shape.to_vec(), rhs_shape.to_vec()))?;
-
-        let mut lhs_target: Vec<isize> = batch.dims().iter().map(|&d| d as isize).collect();
-        lhs_target.extend_from_slice(&[
-            lhs_shape[lhs_shape.len() - 2] as isize,
-            lhs_shape[lhs_shape.len() - 1] as isize,
-        ]);
-        let mut rhs_target: Vec<isize> = batch.dims().iter().map(|&d| d as isize).collect();
-        rhs_target.extend_from_slice(&[
-            rhs_shape[rhs_shape.len() - 2] as isize,
-            rhs_shape[rhs_shape.len() - 1] as isize,
-        ]);
-
-        let lhs_b = lhs.expand(lhs_target)?;
-        let rhs_b = rhs.expand(rhs_target)?;
-        return matmul(&lhs_b, &rhs_b);
-    }
+    // Batch axes that differ are broadcast, as in `[3, 4] @ [2, 4, 5]` or
+    // `[1, 3, 4] @ [7, 4, 5]`. The node holds the operands as they are: the
+    // gradient of one that is shared along an axis gathers every batch of it in
+    // its one rounding.
+    let batch_of = |dims: &[usize]| Shape::new(dims[..dims.len() - 2].to_vec());
+    let batch = batch_of(lhs_shape)
+        .broadcast_with(&batch_of(rhs_shape))
+        .map_err(|_| MinitensorError::shape_mismatch(lhs_shape.to_vec(), rhs_shape.to_vec()))?;
+    let (lhs_read, rhs_read) = (
+        across_batches(lhs, batch.dims())?,
+        across_batches(rhs, batch.dims())?,
+    );
 
     // Get the last two dimensions for matrix multiplication
     let lhs_rows = lhs_shape[lhs_shape.len() - 2];
@@ -1632,7 +1630,7 @@ pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     }
 
     // Compute output shape
-    let mut output_shape = lhs_shape[..lhs_shape.len() - 2].to_vec();
+    let mut output_shape = batch.dims().to_vec();
     output_shape.push(lhs_rows);
     output_shape.push(rhs_cols);
     let output_shape_obj = Shape::new(output_shape);
@@ -1650,9 +1648,11 @@ pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     if output_shape_obj.numel() != 0 && lhs_cols != 0 {
         // Perform matrix multiplication based on data type
         match lhs.dtype() {
-            DataType::Float32 | DataType::Float64 => matmul_float(lhs, rhs, &mut output_data)?,
-            DataType::Int32 => matmul_i32(lhs, rhs, &mut output_data)?,
-            DataType::Int64 => matmul_i64(lhs, rhs, &mut output_data)?,
+            DataType::Float32 | DataType::Float64 => {
+                matmul_float(&lhs_read, &rhs_read, &mut output_data)?
+            }
+            DataType::Int32 => matmul_i32(&lhs_read, &rhs_read, &mut output_data)?,
+            DataType::Int64 => matmul_i64(&lhs_read, &rhs_read, &mut output_data)?,
             DataType::Bool => unreachable!("bool dtype checked above"),
         }
     }

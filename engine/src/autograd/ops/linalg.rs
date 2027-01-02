@@ -383,8 +383,9 @@ impl GradientFunction for AffineProductBackward {
     }
 }
 
-/// Gradient function for matrix multiplication
+/// Gradient function for [`crate::ops::linalg::matmul`].
 pub struct MatMulBackward {
+    /// The operands as they were given, their batch axes not broadcast.
     pub lhs: Tensor,
     pub rhs: Tensor,
     pub input_ids: [TensorId; 2],
@@ -393,129 +394,81 @@ pub struct MatMulBackward {
 }
 
 impl MatMulBackward {
-    /// Both gradients as products that read the forward operands where they
-    /// lie, `g @ rhs^T` and `lhs^T @ g`; `None` for operands that are not
-    /// float matrices of one dtype on the CPU with the same batch axes, which
-    /// take the general path.
+    /// The gradient of the left operand, `g @ rhs^T`, for `side` 0 and of the
+    /// right one, `lhs^T @ g`, for 1, as a product that reads the others where
+    /// they lie.
     ///
-    /// The general path transposes each operand into a copy and multiplies
-    /// that, so a backward through `x @ w` copied all of `w` and all of `x`
-    /// on every pass: half again the products' own cost for a weight matrix.
-    fn stored_backward(&self, grad_output: &Tensor) -> Result<Option<FxHashMap<TensorId, Tensor>>> {
-        use crate::ops::provider::Storage;
-        use crate::tensor::{DataType, TensorData};
-        use std::sync::Arc;
-
-        let dtype = grad_output.dtype();
-        let all = [&self.lhs, &self.rhs, grad_output];
-        if !matches!(dtype, DataType::Float32 | DataType::Float64)
-            || all
-                .iter()
-                .any(|t| t.dtype() != dtype || !t.device().is_cpu())
-        {
-            return Ok(None);
+    /// An operand shared along a batch axis was read at each of its batches, and
+    /// its gradient is the sum over them: the axis moves beside the one the
+    /// product contracts, which leaves each entry one dot, rounded once.
+    fn gradient(&self, grad_output: &Tensor, side: usize) -> Result<Tensor> {
+        use crate::ops::{linalg::across_batches, provider::Storage};
+        let (operand, other) = [(&self.lhs, &self.rhs), (&self.rhs, &self.lhs)][side];
+        let (rows, columns) = (grad_output.ndim() - 2, grad_output.ndim() - 1);
+        let (batch, matrix) = grad_output.shape().dims().split_at(rows);
+        let dims = operand.shape().dims();
+        let absent = grad_output.ndim() - dims.len();
+        let (own, shared): (Vec<usize>, Vec<usize>) = (0..rows).partition(|&axis| {
+            batch[axis] == 1 || (axis >= absent && dims[axis - absent] == batch[axis])
+        });
+        let order: Vec<isize> = if side == 0 {
+            [&own[..], &[rows], &shared, &[columns]].concat()
+        } else {
+            [&own[..], &shared, &[rows, columns]].concat()
         }
-        let (lhs_dims, rhs_dims, grad_dims) = (
-            self.lhs.shape().dims(),
-            self.rhs.shape().dims(),
-            grad_output.shape().dims(),
+        .into_iter()
+        .map(|axis| axis as isize)
+        .collect();
+        let arranged = |tensor: &Tensor| tensor.permute(order.clone())?.contiguous();
+        let (grad, other) = (
+            arranged(grad_output)?,
+            arranged(across_batches(other, batch)?.as_ref())?,
         );
-        let rank = lhs_dims.len();
-        if rank < 2 || rhs_dims.len() != rank || grad_dims.len() != rank {
-            return Ok(None);
-        }
-        let batch_axes = &lhs_dims[..rank - 2];
-        if &rhs_dims[..rank - 2] != batch_axes || &grad_dims[..rank - 2] != batch_axes {
-            return Ok(None);
-        }
-        let (m, k, n) = (lhs_dims[rank - 2], lhs_dims[rank - 1], rhs_dims[rank - 1]);
-        if rhs_dims[rank - 2] != k || grad_dims[rank - 2] != m || grad_dims[rank - 1] != n {
-            return Ok(None);
-        }
-        let batch: usize = batch_axes.iter().product();
 
-        let mut gradients = FxHashMap::default();
-        // The lhs gradient is `(m, k)`, from `g` and the rhs read transposed;
-        // the rhs one is `(k, n)`, from the lhs read transposed and `g`.
-        let product = |lhs_side: bool| -> Result<Tensor> {
-            let (rows, inner, cols) = if lhs_side { (m, n, k) } else { (k, m, n) };
-            let mut data =
-                TensorData::zeros_on_device(batch * rows * cols, dtype, grad_output.device());
-            let (lhs, rhs) = if lhs_side {
-                (
-                    (&**grad_output.data(), Storage::RowMajor),
-                    (&**self.rhs.data(), Storage::Transposed),
-                )
-            } else {
-                (
-                    (&**self.lhs.data(), Storage::Transposed),
-                    (&**grad_output.data(), Storage::RowMajor),
-                )
-            };
-            crate::ops::linalg::rounded_products(
-                (batch, rows, inner, cols),
-                lhs,
-                rhs,
-                None,
-                &mut data,
-            )?;
-            let shape = if lhs_side {
-                self.lhs.shape()
-            } else {
-                self.rhs.shape()
-            };
-            Ok(Tensor::new(
-                Arc::new(data),
-                shape.clone(),
-                dtype,
-                grad_output.device(),
-                false,
-            ))
-        };
-        if self.lhs_requires_grad {
-            accumulate_grad(&mut gradients, self.input_ids[0], product(true)?)?;
-        }
-        if self.rhs_requires_grad {
-            accumulate_grad(&mut gradients, self.input_ids[1], product(false)?)?;
-        }
-        Ok(Some(gradients))
+        let count = |axes: &[usize]| axes.iter().map(|&axis| batch[axis]).product::<usize>();
+        let sizes = (
+            count(&own),
+            dims[dims.len() - 2],
+            count(&shared) * matrix[1 - side],
+            dims[dims.len() - 1],
+        );
+        let factors = [
+            (&**grad.data(), Storage::RowMajor),
+            (&**other.data(), Storage::Transposed),
+        ];
+        let (dtype, device) = (operand.dtype(), operand.device());
+        let mut data = crate::tensor::TensorData::zeros_on_device(operand.numel(), dtype, device);
+        crate::ops::linalg::rounded_products(
+            sizes,
+            factors[side],
+            factors[1 - side],
+            None,
+            &mut data,
+        )?;
+        let shape = operand.shape().clone();
+        Ok(Tensor::new(
+            std::sync::Arc::new(data),
+            shape,
+            dtype,
+            device,
+            false,
+        ))
     }
 }
 
 impl GradientFunction for MatMulBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        if let Some(gradients) = self.stored_backward(grad_output)? {
-            return Ok(gradients);
-        }
         let mut gradients = FxHashMap::default();
-        gradients.reserve((self.lhs_requires_grad as usize) + (self.rhs_requires_grad as usize));
-
-        if self.lhs.ndim() < 2 || self.rhs.ndim() < 2 {
-            return Err(MinitensorError::invalid_operation(
-                "MatMulBackward requires tensors with at least 2 dimensions",
-            ));
+        gradients.reserve(2);
+        for (side, wanted) in [self.lhs_requires_grad, self.rhs_requires_grad]
+            .into_iter()
+            .enumerate()
+        {
+            if wanted {
+                let grad = self.gradient(grad_output, side)?;
+                accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
+            }
         }
-
-        if self.lhs_requires_grad {
-            let rhs_t = crate::ops::linalg::transpose(
-                &self.rhs,
-                (self.rhs.ndim() - 2) as isize,
-                (self.rhs.ndim() - 1) as isize,
-            )?;
-            let lhs_grad = crate::ops::linalg::matmul(grad_output, &rhs_t)?;
-            accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
-        }
-
-        if self.rhs_requires_grad {
-            let lhs_t = crate::ops::linalg::transpose(
-                &self.lhs,
-                (self.lhs.ndim() - 2) as isize,
-                (self.lhs.ndim() - 1) as isize,
-            )?;
-            let rhs_grad = crate::ops::linalg::matmul(&lhs_t, grad_output)?;
-            accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
-        }
-
         Ok(gradients)
     }
 
