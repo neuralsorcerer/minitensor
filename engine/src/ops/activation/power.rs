@@ -14,10 +14,10 @@ use crate::{
     ops::{
         arithmetic::{
             exact_product::{float32_powers, integer_power_of, is_whole, whole_exponent},
-            exact_sum::{Activation, Summed},
+            exact_sum::{Activation, Summed, pow_slope_base, pow_slope_exponent, pow_slope_f32},
         },
         binary::{BinaryOpKind, coerce_binary_operands},
-        binary_math::{POW_SLOPES, Slopes, recorded},
+        binary_math::{ChainedPartials, Slopes, recorded},
         util::widened_pair,
     },
     tensor::{DataType, Tensor, TensorData},
@@ -759,6 +759,16 @@ pub fn pow(base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
     let slopes = Slopes::Summed(POW_SLOPES, Summed::Pow);
     recorded([base, exponent], read, values, slopes)
 }
+
+/// The slopes of `b ** e` times an incoming gradient `g`, at both widths: in the
+/// base `g e b^(e - 1)` and in the exponent `g b^e log b`, each the float nearest
+/// the exact product -- a float32's taken in float64 and narrowed once, or beside
+/// a halfway point rounded from the exact product. See `exact_sum::pow_slope_base`
+/// for the conventions at the zeros and infinities.
+pub(crate) const POW_SLOPES: ChainedPartials = [
+    (|b, e, g| pow_slope_f32(b, e, g, false), pow_slope_base),
+    (|b, e, g| pow_slope_f32(b, e, g, true), pow_slope_exponent),
+];
 
 /// How [`powers`] meets its operands: of one shape, or one of them a single
 /// element against the other.

@@ -342,8 +342,9 @@ def binary_cross_entropy_with_logits(
     the logits so large scores do not saturate.
 
     `pos_weight` scales the positive term of each class; `weight` scales each
-    element's whole loss and broadcasts against it, read in the logits'
-    dtype. A weighted mean still divides by the element count.
+    element's whole loss and broadcasts against it. Both are read in the loss's
+    dtype, the wider float of the logits and the targets. A weighted mean still
+    divides by the element count.
     """
 
     if reduction not in ("none", "mean", "sum"):

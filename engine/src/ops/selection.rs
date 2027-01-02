@@ -127,7 +127,9 @@ pub fn where_op(condition: &Tensor, input: &Tensor, other: &Tensor) -> Result<Te
     Ok(output)
 }
 
-/// Fill elements of `input` where `mask` is `True` with values from `value`.
+/// Fill elements of `input` where `mask` is `True` with values from `value`. The
+/// result has the dtype the two promote to, as [`where_op`]'s has: an integer
+/// tensor filled with a float is a float one.
 pub fn masked_fill(input: &Tensor, mask: &Tensor, value: &Tensor) -> Result<Tensor> {
     if mask.dtype() != DataType::Bool {
         return Err(MinitensorError::invalid_operation(

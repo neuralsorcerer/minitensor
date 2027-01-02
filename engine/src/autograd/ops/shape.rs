@@ -488,10 +488,10 @@ pub fn record_assignment(
     let target_id = target.requires_grad().then(|| target.id());
     let value_part = value
         .requires_grad()
-        .then(|| (value.id(), value.shape().clone(), value.dtype()));
+        .then(|| (value.id(), value.shape().clone()));
     let input_ids = target_id
         .into_iter()
-        .chain(value_part.as_ref().map(|(id, _, _)| *id))
+        .chain(value_part.as_ref().map(|(id, _)| *id))
         .collect();
     let grad_fn = Arc::new(AssignBackward {
         input_ids,
@@ -513,7 +513,7 @@ pub fn record_assignment(
 pub struct AssignBackward {
     input_ids: SmallVec<[TensorId; 2]>,
     target: Option<TensorId>,
-    value: Option<(TensorId, Shape, DataType)>,
+    value: Option<(TensorId, Shape)>,
     shape: Shape,
     /// `(position in the result, element of the value it holds)` for every
     /// position the assignment wrote.
@@ -542,7 +542,7 @@ impl GradientFunction for AssignBackward {
                     let kept = tensor(TensorData::from_vec(kept, dtype, device), &self.shape);
                     accumulate_grad(&mut gradients, target, kept)?;
                 }
-                if let Some((value, shape, value_dtype)) = &self.value {
+                if let Some((value, shape)) = &self.value {
                     // An element broadcast to several positions receives the
                     // sum of their gradients, rounded once.
                     let mut received = vec![0.0 as $ty; shape.numel()];
@@ -558,7 +558,7 @@ impl GradientFunction for AssignBackward {
                         (element, flowing[position])
                     });
                     let received = tensor(TensorData::from_vec(received, dtype, device), shape);
-                    accumulate_grad(&mut gradients, *value, received.astype(*value_dtype)?)?;
+                    accumulate_grad(&mut gradients, *value, received.astype(value.dtype())?)?;
                 }
             }};
         }
@@ -1005,7 +1005,6 @@ impl GradientFunction for ReshapeBackward {
 /// producing a tensor that claims to and then delivers nothing.
 pub struct AstypeBackward {
     pub input_id: TensorId,
-    pub input_dtype: DataType,
 }
 impl GradientFunction for AstypeBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
@@ -1014,7 +1013,7 @@ impl GradientFunction for AstypeBackward {
         accumulate_grad(
             &mut gradients,
             self.input_id,
-            grad_output.astype(self.input_dtype)?,
+            grad_output.astype(self.input_id.dtype())?,
         )?;
         Ok(gradients)
     }

@@ -145,7 +145,7 @@ pub fn cross_entropy_with(
 enum Targets {
     /// A class for each row.
     Classes(RowClasses),
-    /// A score for each class of each row, in the logits' dtype, and the label
+    /// A score for each class of each row, in the loss's dtype, and the label
     /// smoothing.
     Scores { scores: Tensor, smoothing: f64 },
 }
@@ -165,7 +165,7 @@ struct RowClasses {
 }
 
 /// What each row takes part with (see [`RowClasses`]) as `settings` have it, its
-/// class's weight read at the dtype of the `logits`.
+/// class's weight read at the dtype of the `logits`, the loss's.
 fn row_classes(
     targets: &Tensor,
     settings: CrossEntropySettings<'_>,
@@ -204,7 +204,7 @@ fn row_classes(
     })
 }
 
-/// The `weight` of each of the `classes`, at the logits' `dtype`.
+/// The `weight` of each of the `classes`, at the loss's `dtype`.
 fn class_weights(weight: &Tensor, classes: usize, dtype: DataType) -> Result<Vec<f64>> {
     if weight.ndim() != 1 || weight.numel() != classes {
         return Err(MinitensorError::invalid_argument(format!(

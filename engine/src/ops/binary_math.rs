@@ -167,22 +167,6 @@ const LOGADDEXP2_SLOPES: ChainedPartials = [
     ),
 ];
 
-// --- pow -------------------------------------------------------------------
-
-/// The slopes of `b ** e` times an incoming gradient `g`, at both widths:
-/// in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each the
-/// float nearest the exact product -- a float32's taken in float64 and
-/// narrowed once, or beside a halfway point rounded from the exact product.
-/// See `exact_sum::pow_slope_base` for the conventions at the zeros and
-/// infinities.
-pub(crate) const POW_SLOPES: ChainedPartials = {
-    use crate::ops::arithmetic::exact_sum::{pow_slope_base, pow_slope_exponent, pow_slope_f32};
-    [
-        (|b, e, g| pow_slope_f32(b, e, g, false), pow_slope_base),
-        (|b, e, g| pow_slope_f32(b, e, g, true), pow_slope_exponent),
-    ]
-};
-
 // --- fmax and fmin ---------------------------------------------------------
 
 float_kernel!(

@@ -204,7 +204,6 @@ pub fn diagonal(tensor: &Tensor, offset: isize, dim1: isize, dim2: isize) -> Res
         let grad_fn = Arc::new(crate::autograd::DiagonalBackward {
             input_shape: dims.to_vec(),
             input_strides: strides.to_vec(),
-            input_dtype: dtype,
             dim1,
             dim2,
             offset,

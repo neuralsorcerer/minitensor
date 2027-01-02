@@ -584,7 +584,7 @@ pub(crate) fn reduce_gradient_for_broadcasting(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::binary_math::POW_SLOPES;
+    use crate::ops::activation::POW_SLOPES;
     use crate::{tensor::TensorElement, test_support::tensor_of};
 
     /// `2^-24`: half the gap between one and the float32 above it.

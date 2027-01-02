@@ -569,7 +569,6 @@ mod tests {
         let backward_fn = crate::autograd::DiagonalBackward {
             input_shape: tensor.shape().dims().to_vec(),
             input_strides: tensor.strides().as_slice().to_vec(),
-            input_dtype: DataType::Float32,
             dim1: 0,
             dim2: 1,
             offset: 0,

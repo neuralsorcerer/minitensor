@@ -3377,7 +3377,6 @@ impl Tensor {
         if track {
             let grad_fn = Arc::new(autograd::AstypeBackward {
                 input_id: self.id(),
-                input_dtype: self.dtype,
             });
             output = autograd::with_grad_fn(output, grad_fn)?;
         }

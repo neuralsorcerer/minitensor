@@ -623,7 +623,7 @@ pub fn kl_div_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> R
 /// FL = -α * (1 - p_t)^γ * log(p_t)
 /// where p_t is the predicted probability for the true class, summed over the
 /// classes against a distribution target. Each value -- a sample's loss, or
-/// their sum or mean -- is the one of the logits' dtype nearest the exact one;
+/// their sum or mean -- is the one of the loss's dtype nearest the exact one;
 /// see [`focal_values`].
 ///
 /// # Arguments
@@ -1144,7 +1144,7 @@ pub(crate) use crate::ops::arithmetic::exact_sum::Focal;
 /// the classes along the last axis, `up` one incoming gradient for every
 /// sample or one for each, and `divisor` what the values are over -- the
 /// samples' count for a mean, and otherwise one. Each value is the one of
-/// the logits' dtype nearest the exact one; see
+/// that dtype nearest the exact one; see
 /// [`crate::ops::arithmetic::exact_sum::focal_values`].
 pub(crate) fn focal_values(
     logits: &Tensor,

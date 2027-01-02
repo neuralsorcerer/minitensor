@@ -917,7 +917,6 @@ impl GradientFunction for DiagEmbedBackward {
 pub struct DiagonalBackward {
     pub input_shape: Vec<usize>,
     pub input_strides: Vec<usize>,
-    pub input_dtype: DataType,
     pub dim1: usize,
     pub dim2: usize,
     pub offset: isize,
@@ -933,10 +932,11 @@ impl GradientFunction for DiagonalBackward {
             return Ok(gradients);
         }
 
-        if grad_output.dtype() != self.input_dtype {
+        let dtype = self.input_id.dtype();
+        if grad_output.dtype() != dtype {
             return Err(MinitensorError::type_mismatch(
                 format!("{:?}", grad_output.dtype()),
-                format!("{:?}", self.input_dtype),
+                format!("{dtype:?}"),
             ));
         }
 
@@ -956,89 +956,20 @@ impl GradientFunction for DiagonalBackward {
         }
 
         let numel = self.input_shape.iter().product();
-        let mut grad_data =
-            TensorData::zeros_on_device(numel, self.input_dtype, grad_output.device());
-
-        match self.input_dtype {
-            DataType::Float32 => {
-                let grad_out = grad_output.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice for diagonal backward")
-                })?;
-                let grad_in = grad_data.as_f32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f32 slice for diagonal backward",
-                    )
-                })?;
-                linalg::diagonal_scatter(
-                    grad_out,
-                    grad_in,
-                    &self.input_shape,
-                    &self.input_strides,
-                    &spec,
-                );
-            }
-            DataType::Float64 => {
-                let grad_out = grad_output.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice for diagonal backward")
-                })?;
-                let grad_in = grad_data.as_f64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable f64 slice for diagonal backward",
-                    )
-                })?;
-                linalg::diagonal_scatter(
-                    grad_out,
-                    grad_in,
-                    &self.input_shape,
-                    &self.input_strides,
-                    &spec,
-                );
-            }
-            DataType::Int32 => {
-                let grad_out = grad_output.data().as_i32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i32 slice for diagonal backward")
-                })?;
-                let grad_in = grad_data.as_i32_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable i32 slice for diagonal backward",
-                    )
-                })?;
-                linalg::diagonal_scatter(
-                    grad_out,
-                    grad_in,
-                    &self.input_shape,
-                    &self.input_strides,
-                    &spec,
-                );
-            }
-            DataType::Int64 => {
-                let grad_out = grad_output.data().as_i64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i64 slice for diagonal backward")
-                })?;
-                let grad_in = grad_data.as_i64_slice_mut().ok_or_else(|| {
-                    MinitensorError::internal_error(
-                        "Failed to get mutable i64 slice for diagonal backward",
-                    )
-                })?;
-                linalg::diagonal_scatter(
-                    grad_out,
-                    grad_in,
-                    &self.input_shape,
-                    &self.input_strides,
-                    &spec,
-                );
-            }
-            DataType::Bool => {
-                return Err(MinitensorError::invalid_operation(
-                    "diagonal backward is not defined for bool tensors",
-                ));
-            }
-        }
+        let mut data = TensorData::zeros_on_device(numel, dtype, grad_output.device());
+        with_float_type!(dtype, T => {
+            let along = grad_output.values::<T>()?;
+            let whole = data.as_slice_mut::<T>().ok_or_else(|| {
+                MinitensorError::internal_error("Failed to write a diagonal's gradient")
+            })?;
+            linalg::diagonal_scatter(along, whole, &self.input_shape, &self.input_strides, &spec);
+            Ok(())
+        })?;
 
         let grad_tensor = Tensor::new(
-            Arc::new(grad_data),
+            Arc::new(data),
             Shape::new(self.input_shape.clone()),
-            self.input_dtype,
+            dtype,
             grad_output.device(),
             false,
         );
