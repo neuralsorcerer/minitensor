@@ -151,6 +151,33 @@ impl<'a> Floats<'a> {
         }
     }
 
+    /// Room for [`Floats::held`] to read `len` values into: none where they
+    /// lie as float64s.
+    pub(super) fn room(self, len: usize) -> Vec<f64> {
+        match self {
+            Self::Narrow(_) => vec![0.0; len],
+            Self::Wide(_) => Vec::new(),
+        }
+    }
+
+    /// The values at `places` in float64, read into `room` where they are
+    /// float32s: [`Floats::span`] for a caller that takes one stretch after
+    /// another.
+    pub(super) fn held<'b>(self, places: Range<usize>, room: &'b mut [f64]) -> &'b [f64]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Narrow(values) => {
+                for (slot, &value) in room.iter_mut().zip(&values[places]) {
+                    *slot = f64::from(value);
+                }
+                room
+            }
+            Self::Wide(values) => &values[places],
+        }
+    }
+
     /// Every value in float64, float64s as they lie.
     pub(crate) fn all(self) -> Cow<'a, [f64]> {
         self.span(0..self.len())

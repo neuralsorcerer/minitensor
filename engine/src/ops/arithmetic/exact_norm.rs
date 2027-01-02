@@ -18,7 +18,7 @@
 
 use super::entries::{CrossedRow, Other, difference};
 use super::nearest::{Nearest, Root, root_rounding};
-use super::wide::{LIMBS, Wide, inverse_root};
+use super::roots::Roots;
 use super::{
     Carried, Element, Output, Total, binary_exponent, distance_part, over_norm, product_error,
     root_parts, squares_lack, two_sum,
@@ -508,111 +508,25 @@ pub(super) fn euclidean_slope_sums(
             (nearest.settle)(value, rest, total.slack)
         };
         *slot = settled.unwrap_or_else(|| {
-            let roots = roots.get_or_insert_with(|| Roots::new(x, others, &factors));
-            roots.slope(crossed, places, count, nearest)
+            let roots = roots.get_or_insert_with(|| Roots::of(squares_of(x, others, &factors)));
+            let over = |j: usize| {
+                let Other { g, .. } = others[j];
+                let parts = places.iter().flat_map(|&k| parts_at(x, &others[j], k));
+                Total::of_products(parts.map(|part| (part, g))).expect("finite factors")
+            };
+            roots.sum(&over, count, nearest)
         });
     }
 }
 
-/// What [`euclidean_slope_sums`] falls back on for one row: the exact sums of
-/// the squares of its differences from each of the others whose terms are
-/// pairs or too far out for them, and their inverse roots, to as many limbs
-/// as each level has asked for.
-struct Roots {
-    squares: Vec<Option<Total>>,
-    levels: Vec<Vec<Wide>>,
-}
-
-impl Roots {
-    #[cold]
-    #[inline(never)]
-    fn new(x: &[f64], others: &[Other], factors: &[Factor]) -> Self {
-        let squares = (others.iter().zip(factors))
-            .map(|(other, f)| {
-                matches!(f, Factor::Pair(..) | Factor::Far)
-                    .then(|| squares_total(x.len(), &|k| parts_at(x, other, k)))
-            })
-            .collect();
-        Self {
-            squares,
-            levels: Vec::new(),
-        }
-    }
-
-    /// The sum `Σ_j g_j D_j / N_j` over `count` of the float at `places`, at
-    /// more limbs until both ends of what a level leaves round alike: each
-    /// term the exact `g_j D_j` times the inverse root, within a relative
-    /// `2^-(64 l - 6)` of itself, the positive and the negative ones added
-    /// apart. Past the last level, which only an exact halfway point or zero
-    /// needs, the value nearest the middle of the two ends, a tie going to
-    /// the even value, and `+0` between zeros.
-    #[cold]
-    #[inline(never)]
-    fn slope(
-        &mut self,
-        CrossedRow { x, others, .. }: CrossedRow<'_>,
-        places: &[usize],
-        count: u64,
-        nearest: Nearest,
-    ) -> f64 {
-        let terms = i64::from(usize::BITS - others.len().leading_zeros());
-        // Each exact difference's sign and magnitude, none where it is zero.
-        let differences: Vec<_> = (others.iter().zip(&self.squares))
-            .map(|(other, square)| {
-                square.as_ref()?;
-                let total = Total::of_wide(places.iter().flat_map(|&k| parts_at(x, other, k)));
-                let (negative, limbs, least) = total.expect("finite parts").difference();
-                limbs
-                    .iter()
-                    .any(|&limb| limb != 0)
-                    .then_some((negative, limbs, least))
-            })
-            .collect();
-        let (mut low, mut high) = (0.0, 0.0);
-        for (level, &l) in LIMBS.iter().enumerate() {
-            if self.levels.len() == level {
-                let roots = self.squares.iter().map(|square| match square {
-                    Some(square) => inverse_root(square, l),
-                    None => Wide::of(0.0),
-                });
-                self.levels.push(roots.collect());
-            }
-            let (mut up, mut down) = (Wide::of(0.0), Wide::of(0.0));
-            for (j, (other, difference)) in others.iter().zip(&differences).enumerate() {
-                let Some((negative, limbs, least)) = difference else {
-                    continue;
-                };
-                let magnitude = Wide::cut(limbs, i64::from(*least), l + 1);
-                let term = (Wide::of(other.g.abs()).times(&magnitude, l + 1))
-                    .times(&self.levels[level][j], l + 1);
-                if (other.g < 0.0) != *negative {
-                    down = down.plus(&term, false, l + 1);
-                } else {
-                    up = up.plus(&term, false, l + 1);
-                }
-            }
-            if count > 1 {
-                (up, down) = (up.over(count, l + 1), down.over(count, l + 1));
-            }
-            // What the sums' and their terms' cuts may leave out.
-            let reach = 64 * (l as i64 - 1) - 8 - terms;
-            [low, high] = [-1.0, 1.0].map(|side| {
-                let parts: Vec<_> = (up.parts(1.0, 0))
-                    .chain(down.parts(-1.0, 0))
-                    .chain(up.parts(side, -reach))
-                    .chain(down.parts(side, -reach))
-                    .map(|(part, power)| ([part, 1.0, 1.0, 1.0], power))
-                    .collect();
-                (nearest.exact)(Total::of_scaled(&parts), 1)
-            });
-            if low.to_bits() == high.to_bits() {
-                return low;
-            }
-        }
-        if low == 0.0 && high == 0.0 {
-            return 0.0;
-        }
-        // The two values either side of a halfway point: the even one.
-        nearest.even(low, high)
-    }
+/// The exact sum of the squares of the differences of `x` from each of the
+/// others whose [`Factor`] is a pair, or too far out to be one: what the terms
+/// of [`euclidean_slope_sums`] stand over the roots of.
+#[cold]
+#[inline(never)]
+fn squares_of(x: &[f64], others: &[Other], factors: &[Factor]) -> Vec<Option<Total>> {
+    let total = |other: &Other| squares_total(x.len(), &|k| parts_at(x, other, k));
+    (others.iter().zip(factors))
+        .map(|(other, f)| matches!(f, Factor::Pair(..) | Factor::Far).then(|| total(other)))
+        .collect()
 }

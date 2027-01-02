@@ -15,7 +15,6 @@ use crate::{
             broadcast_binary_map, maximum_f32_direct, maximum_f64_direct, minimum_f32_direct,
             minimum_f64_direct,
         },
-        selection,
     },
     tensor::{DataType, Tensor, TensorData},
 };
@@ -168,12 +167,4 @@ pub(crate) fn maximum_backward_mask(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor
 
 pub(crate) fn minimum_backward_mask(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     comparison::le(lhs, rhs)
-}
-
-pub(crate) fn select_with_mask(
-    mask: &Tensor,
-    when_true: &Tensor,
-    when_false: &Tensor,
-) -> Result<Tensor> {
-    selection::where_op(mask, when_true, when_false)
 }

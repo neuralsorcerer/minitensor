@@ -52,7 +52,6 @@ Tensor = _C.Tensor
 _F = _C.functional
 # The engine's kernels, taken before the functions below replace them in `nn`.
 _cross_entropy_kernel = _C.nn.cross_entropy
-_cross_entropy_rows = _C.nn._cross_entropy_rows
 _avg_pool3d_kernel = _C.nn.avg_pool3d
 _max_pool3d_kernel = _C.nn.max_pool3d
 _conv3d_kernel = _C.nn.conv3d
@@ -101,6 +100,7 @@ def nll_loss(
             f"of rank {scores.ndim()}, got {indices.ndim()}"
         )
 
+    indices = _whole_classes(indices, "nll_loss")
     classes = scores.shape[1]
     keep = indices != ignore_index
     kept = keep.astype(scores.dtype)
@@ -145,6 +145,18 @@ def nll_loss(
         return _NllReduced.apply(picked, scale, mean)
     weighted = -picked * scale
     return _F.sum(weighted) / _F.sum(scale) if mean else _F.sum(weighted)
+
+
+def _whole_classes(labels: Tensor, op: str) -> Tensor:
+    """The class indices `labels`, read as integers where they are floats, each
+    of which has to be a whole number."""
+
+    if str(labels.dtype) not in ("float32", "float64"):
+        return labels
+    whole = labels.astype("int64")
+    if not bool(_F.all(whole == labels)):
+        raise ValueError(f"{op} takes whole numbers for class indices")
+    return whole
 
 
 def _weighed(values, weights):
@@ -260,28 +272,22 @@ def cross_entropy(
         )
     scores = _atleast_tensor(input)
     labels = _atleast_tensor(target)
-    if labels.dtype not in ("int32", "int64"):
-        if weight is not None:
-            raise ValueError(
-                "cross_entropy weight applies to class-index targets; for "
-                "per-class scores, scale the target instead"
-            )
-        # The kernel smooths the scores itself: `(1 - ε) t + ε / C` is never
-        # rounded, in the loss or in either gradient.
-        return _cross_entropy_kernel(scores, labels, reduction, dim, smoothing)
-    if not smoothing and weight is None and not bool(_F.any(labels == ignore_index)):
-        return _cross_entropy_kernel(scores, labels, reduction, dim)
     per_class = None if weight is None else _atleast_tensor(weight)
+    if per_class is not None and labels.ndim() == scores.ndim():
+        raise ValueError(
+            "cross_entropy weight applies to class-index targets; for "
+            "per-class scores, scale the target instead"
+        )
     if per_class is None or not per_class.requires_grad:
-        # The kernel's own slopes, each row's weighed by its class, smoothed,
-        # and an ignored row's left out; none where the weights' total is not
-        # exact, which the composition below takes.
-        loss = _cross_entropy_rows(
+        # None where the weights' total is not exact, which the composition
+        # below takes, as it does a weight that asks for a gradient.
+        loss = _cross_entropy_kernel(
             scores, labels, reduction, dim, per_class, ignore_index, smoothing
         )
         if loss is not None:
             return loss
 
+    labels = _whole_classes(labels, "cross_entropy")
     axis = dim + scores.ndim() if dim < 0 else dim
     if not 0 <= axis < scores.ndim():
         raise IndexError(
@@ -1235,43 +1241,6 @@ def affine_grid(theta: object, size: object, align_corners: bool = False) -> Ten
 # --- normalizing over something other than the batch ------------------------
 
 
-def _feature_shape(channels: int, rank: int) -> list[int]:
-    """`(1, channels, 1, 1, ...)`: a per-channel vector lined up with a batch."""
-
-    return [1, channels] + [1] * (rank - 2)
-
-
-def _affine(
-    normalized: Tensor, weight: object | None, bias: object | None, op: str
-) -> Tensor:
-    """Scale and shift by one value per channel, if either was given."""
-
-    if weight is None and bias is None:
-        return normalized
-    channels = int(normalized.shape[1])
-    shape = _feature_shape(channels, normalized.ndim())
-    parameters = {}
-    for name, value in (("weight", weight), ("bias", bias)):
-        if value is None:
-            continue
-        parameter = _atleast_tensor(value)
-        if int(parameter.reshape(-1).shape[0]) != channels:
-            raise ValueError(
-                f"{op} expects one {name} per channel ({channels}), got "
-                f"{int(parameter.reshape(-1).shape[0])}"
-            )
-        parameters[name] = parameter.reshape(shape)
-    if len(parameters) == 2:
-        # Scaled and shifted with one rounding, where a product and then a
-        # sum took two.
-        return _C.functional._addcmul(
-            parameters["bias"], normalized, parameters["weight"], 1.0
-        )
-    if "weight" in parameters:
-        return normalized * parameters["weight"]
-    return normalized + parameters["bias"]
-
-
 def _check_norm_args(op: str, eps: float, momentum: float | None = None) -> None:
     """The same checks the engine's normalizations make, under this op's name.
 
@@ -1302,10 +1271,10 @@ def _normalized_groups(
     owns -- some channels and all of their positions -- is the whole
     difference between this, `layer_norm` and `batch_norm`. The engine's
     `_group_norm` standardizes each and applies the weight and bias inside
-    the one rounding of each output. Standardized first and then scaled, the
-    rounding of the standardized value was all that was left wherever the
-    bias all but cancels the product. A weight or bias of another dtype meets
-    the standardized values as arithmetic meets them.
+    the one rounding of each output, whatever the dtypes of the three.
+    Standardized first and then scaled, the rounding of the standardized
+    value was all that was left wherever the bias all but cancels the
+    product.
     """
 
     sizes = [int(size) for size in tensor.shape]
@@ -1315,23 +1284,16 @@ def _normalized_groups(
             f"{op} needs the channel count ({channels}) to divide by the number "
             f"of groups ({groups})"
         )
-    tensor = _require_float(tensor, op)
     parameters = []
     for name, value in (("weight", weight), ("bias", bias)):
-        if value is None:
-            parameters.append(None)
-            continue
-        parameter = _atleast_tensor(value).reshape(-1)
-        if int(parameter.shape[0]) != channels:
+        parameter = None if value is None else _atleast_tensor(value)
+        if parameter is not None and parameter.numel() != channels:
             raise ValueError(
                 f"{op} expects one {name} per channel ({channels}), got "
-                f"{int(parameter.shape[0])}"
+                f"{parameter.numel()}"
             )
         parameters.append(parameter)
-    if all(p is None or p.dtype == tensor.dtype for p in parameters):
-        return _F._group_norm(tensor, groups, parameters[0], parameters[1], float(eps))
-    normalized = _F._group_norm(tensor, groups, None, None, float(eps))
-    return _affine(normalized, weight, bias, op)
+    return _F._group_norm(_require_float(tensor, op), groups, *parameters, float(eps))
 
 
 def group_norm(
@@ -1397,6 +1359,7 @@ def instance_norm(
             "instance_norm expects a batch, a channel and at least one position "
             f"axis, got {tensor.ndim()} dimensions"
         )
+    tensor = _require_float(tensor, "instance_norm")
     sizes = [int(size) for size in tensor.shape]
     channels = sizes[1]
     positions = _math.prod(sizes[2:])
@@ -1439,54 +1402,13 @@ def instance_norm(
     normalized = _normalized_groups(
         "instance_norm", tensor, channels, eps, weight, bias
     )
-    # An empty batch says nothing about the distribution, and its statistics
-    # are the NaN of an average over nothing, so the buffers keep what they had.
-    if (running_mean is not None or running_var is not None) and tensor.numel():
-        _update_running(
-            tensor.reshape(sizes[0], channels, positions),
-            running_mean,
-            running_var,
-            float(momentum),
-        )
+    # In place, because a buffer is what the caller keeps, and outside the
+    # graph: a running average of past batches is not something the loss should
+    # differentiate through. Each value left there is the one nearest
+    # `(1 - m) old + m new`; composed from means, a variance and a blend, it
+    # was up to an ulp out.
+    _F._instance_running(tensor, running_mean, running_var, float(momentum))
     return normalized
-
-
-def _update_running(
-    flat: Tensor,
-    running_mean: object | None,
-    running_var: object | None,
-    momentum: float,
-) -> None:
-    """Move the running buffers towards this batch's per-channel statistics.
-
-    Written in place, because a buffer is what the caller keeps -- and outside
-    the graph, because a running average of past batches is not something the
-    loss should differentiate through.
-    """
-
-    with _C.no_grad():
-        buffers = [
-            None if value is None else _atleast_tensor(value)
-            for value in (running_mean, running_var)
-        ]
-        if flat.dtype in ("float32", "float64") and all(
-            buffer is None or buffer.dtype == flat.dtype for buffer in buffers
-        ):
-            # Each buffer value the one nearest `(1 - m) old + m new`, the
-            # variance the samples' mean over its positions less one.
-            # Composed from means, a variance and a blend, it was up to an ulp
-            # out.
-            moved = _F._instance_running(flat, buffers[0], buffers[1], momentum)
-            for buffer, value in zip(buffers, moved):
-                if buffer is not None:
-                    buffer.copy_(value)
-            return
-        if buffers[0] is not None:
-            batch_mean = _F.mean(_F.mean(flat, -1), 0).detach()
-            buffers[0].copy_(buffers[0] * (1.0 - momentum) + batch_mean * momentum)
-        if buffers[1] is not None:
-            batch_var = _F.mean(_F.var(flat, -1, True), 0).detach()
-            buffers[1].copy_(buffers[1] * (1.0 - momentum) + batch_var * momentum)
 
 
 def local_response_norm(

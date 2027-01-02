@@ -177,7 +177,7 @@ def _exact_affine(base, left, right, beta, alpha) -> list:
 
     left, right = np.asarray(left), np.asarray(right)
     out = np.broadcast_to(np.asarray(base), left.shape[:-1] + right.shape[-1:])
-    exact = lambda v: Fraction(float(v))  # noqa: E731
+    exact = lambda v: Fraction(v if isinstance(v, int) else float(v))  # noqa: E731
     total = np.matmul(
         np.vectorize(exact, otypes=[object])(left),
         np.vectorize(exact, otypes=[object])(right),
@@ -220,6 +220,30 @@ def test_addmm_and_baddbmm(beta, alpha):
             mt.Tensor(base), mt.Tensor(left), mt.Tensor(right), beta=beta, alpha=alpha
         )
         assert got.tolist() == _exact_affine(base, left, right, beta, alpha), base.shape
+
+
+@pytest.mark.parametrize(
+    "beta, alpha",
+    [(0.1, 0.3), (True, -0.7), (2**24 + 1, 1), (1, 2**30 + 3), (3 - 2**40, 1 - 2**53)],
+)
+def test_scales_are_read_as_beside_a_tensor(beta, alpha):
+    # A float at the tensors' width, and a whole number as itself, whether or
+    # not a float32 is it.
+    read = [s if isinstance(s, int) else float(np.float32(s)) for s in (beta, alpha)]
+    rng = np.random.default_rng(1009)
+    a, b, base = _draw(rng, (7, 45)), _draw(rng, (45, 5)), _draw(rng, (7, 5))
+    upstream = _draw(rng, (7, 5))
+    left, right, bias = (mt.Tensor(v, requires_grad=True) for v in (a, b, base))
+    got = mt.addmm(bias, left, right, beta=beta, alpha=alpha)
+    assert got.tolist() == _exact_affine(base, a, b, *read)
+    got.backward(mt.Tensor(upstream))
+    for grad, one, other, scale in (
+        (left.grad, upstream, b.T, read[1]),
+        (right.grad, a.T, upstream, read[1]),
+        (bias.grad, upstream, np.eye(5), read[0]),
+    ):
+        want = _exact_affine(np.zeros(grad.shape), one, other, 0, scale)
+        assert grad.tolist() == want
 
 
 def test_gradients_of_addmm():

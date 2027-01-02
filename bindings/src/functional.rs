@@ -5,6 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::error::_convert_error;
+use crate::nn::borrow_optional_tensor_mut;
 use crate::tensor::PyTensor;
 use crate::tensor::borrow_wrapped_tensor;
 use crate::tensor::normalize_indexed_axis;
@@ -944,7 +945,7 @@ pub fn normalized_rounded(
 /// Group normalization: each sample's channels in `groups` runs, each run
 /// standardized over itself, then each value times its channel's weight
 /// plus its bias, each output the value nearest its exact one. `weight` and
-/// `bias` hold one value a channel and share the input's dtype.
+/// `bias` hold one value a channel.
 #[pyfunction]
 #[pyo3(name = "_group_norm", signature = (input, groups, weight=None, bias=None, eps=1e-5))]
 pub fn group_norm_rounded(
@@ -968,9 +969,9 @@ pub fn group_norm_rounded(
     .map_err(_convert_error)
 }
 
-/// What a training step of `instance_norm` leaves in its running buffers:
-/// each channel's `(1 - m) old + m new`, the value nearest its exact one,
-/// and None for a buffer not given. The buffers share the input's dtype.
+/// Moves the running buffers of `instance_norm` that are given, in place, by a
+/// training step over `input`: each channel's to `(1 - m) old + m new`, the
+/// value nearest its exact one.
 #[pyfunction]
 #[pyo3(name = "_instance_running", signature = (input, running_mean, running_var, momentum))]
 pub fn instance_running_rounded(
@@ -978,21 +979,17 @@ pub fn instance_running_rounded(
     running_mean: Option<&Bound<PyAny>>,
     running_var: Option<&Bound<PyAny>>,
     momentum: f64,
-) -> PyResult<(Option<PyTensor>, Option<PyTensor>)> {
+) -> PyResult<()> {
     let input = borrow_tensor(input)?;
-    let mean = borrow_optional_tensor(running_mean)?;
-    let var = borrow_optional_tensor(running_var)?;
-    let [mean, var] = engine::ops::normalization::instance_running(
+    let mut mean = borrow_optional_tensor_mut(running_mean)?;
+    let mut var = borrow_optional_tensor_mut(running_var)?;
+    engine::ops::normalization::instance_running(
         input.tensor(),
-        mean.as_deref().map(|t| t.tensor()),
-        var.as_deref().map(|t| t.tensor()),
+        mean.as_mut().map(|t| t.tensor_mut()),
+        var.as_mut().map(|t| t.tensor_mut()),
         momentum,
     )
-    .map_err(_convert_error)?;
-    Ok((
-        mean.map(PyTensor::from_tensor),
-        var.map(PyTensor::from_tensor),
-    ))
+    .map_err(_convert_error)
 }
 
 /// The gradient of `_normalized`'s quotients in their input at `grad`.

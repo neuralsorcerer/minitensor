@@ -82,8 +82,10 @@ fn test_cross_entropy_soft_target_backward_accounts_for_target_mass() {
     assert_relative_eq!(values[1], 1.0, epsilon = 1e-6);
 }
 
+/// The loss is of the float the two promote to, and the gradient of the logits
+/// of their own dtype.
 #[test]
-fn test_cross_entropy_soft_targets_are_normalized_to_logits_dtype() {
+fn test_cross_entropy_of_wider_soft_targets_keeps_the_logits_gradient_dtype() {
     autograd::clear_graph().unwrap();
     let logits = create_test_tensor_f32(vec![0.0, 0.0], vec![1, 2], true);
     let targets = Tensor::new(
@@ -95,7 +97,8 @@ fn test_cross_entropy_soft_targets_are_normalized_to_logits_dtype() {
     );
     let loss = loss::cross_entropy_loss(&logits, &targets, "sum").unwrap();
 
-    assert_eq!(loss.dtype(), DataType::Float32);
+    assert_eq!(loss.dtype(), DataType::Float64);
+    assert_eq!(loss.data().as_f64_slice().unwrap(), &[2f64.ln()]);
     autograd::backward(&loss, None).unwrap();
     let grad = autograd::get_gradient(&logits).unwrap();
     assert_eq!(grad.dtype(), DataType::Float32);

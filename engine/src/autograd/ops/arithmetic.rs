@@ -9,8 +9,8 @@ use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic,
     ops::arithmetic::exact_sum::{Activation, activation_slope_f32},
-    ops::binary_math::float_binary_tensor,
-    ops::map::{binary_map, outputs_per_task, par_out_chunks, ternary_map},
+    ops::binary_math::{Slopes, float_binary_tensor},
+    ops::map::{binary_map, outputs_per_task, par_out_chunks},
     ops::simd::narrowed_near,
     ops::util::{create_scalar_tensor, sign_of},
     tensor::{DataType, Shape, Tensor, TensorData},
@@ -536,41 +536,7 @@ impl GradientFunction for ErfBackward {
     }
 }
 
-/// Gradient function for logaddexp: each slope the incoming gradient times
-/// the operand's share of the sum, `e^a / (e^a + e^b)`, the float nearest
-/// it -- see [`crate::ops::binary_math::LOGADDEXP_SLOPES`]. A sigmoid of the
-/// rounded difference, times `g`, rounded more than once, and a fifth of
-/// float32's slopes were an ulp off. At the infinities the limits hold: an
-/// operand at `+inf` takes the whole slope, half of it each when both are,
-/// and two at `-inf` take none. An operand broadcast gathers the sum of its
-/// slopes over the positions it was read at, rounded once.
-pub struct LogAddExpBackward {
-    /// The operands at the output dtype.
-    pub lhs: Tensor,
-    pub rhs: Tensor,
-    pub input_ids: [TensorId; 2],
-    pub input_shapes: [Vec<usize>; 2],
-    /// Which inputs actually need a gradient; a frozen input's slope is never
-    /// evaluated.
-    pub input_requires_grad: [bool; 2],
-}
-
-impl GradientFunction for LogAddExpBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        use crate::ops::arithmetic::exact_sum::Summed;
-        use crate::ops::binary_math::{LOGADDEXP_SLOPES, Slopes};
-        let slopes = Slopes::Summed(LOGADDEXP_SLOPES, Summed::Share(true));
-        let operands = (&self.lhs, &self.rhs);
-        let inputs = (self.input_ids, &self.input_shapes, self.input_requires_grad);
-        binary_gradients(grad_output, operands, inputs, slopes)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        &self.input_ids
-    }
-}
-
-/// Gradient function for every op in [`crate::ops::binary_math`].
+/// Gradient function for `pow` and every op in [`crate::ops::binary_math`].
 ///
 /// Those ops differ only in their two partial derivatives, so this holds them
 /// as kernels rather than there being one struct per op: the chain rule, the
@@ -580,22 +546,32 @@ impl GradientFunction for LogAddExpBackward {
 /// is why they are kernels and not compositions of tensor ops -- `atan2`'s
 /// would otherwise be four temporaries wide.
 pub struct FloatBinaryBackward {
+    /// The operands as the op read them, in one float dtype: the output's, or
+    /// for an integer beside a float32 the float64 that holds both.
     pub lhs: Tensor,
     pub rhs: Tensor,
+    /// The operands' own identifiers, and their shapes.
     pub input_ids: [TensorId; 2],
     pub input_shapes: [Vec<usize>; 2],
     /// Which inputs actually need a gradient; a frozen input's partial is
     /// never evaluated.
     pub input_requires_grad: [bool; 2],
     /// How each operand's gradient is formed from the incoming one.
-    pub slopes: crate::ops::binary_math::Slopes,
+    pub slopes: Slopes,
 }
 
 impl GradientFunction for FloatBinaryBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let operands = (&self.lhs, &self.rhs);
-        let inputs = (self.input_ids, &self.input_shapes, self.input_requires_grad);
-        binary_gradients(grad_output, operands, inputs, self.slopes)
+        let mut gradients = FxHashMap::default();
+        gradients.reserve(2);
+        for side in 0..2 {
+            if self.input_requires_grad[side] {
+                let id = self.input_ids[side];
+                let grad = self.gradient(grad_output, side)?;
+                accumulate_grad(&mut gradients, id, grad)?;
+            }
+        }
+        Ok(gradients)
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -603,120 +579,37 @@ impl GradientFunction for FloatBinaryBackward {
     }
 }
 
-/// Each operand's gradient that `slopes` forms from `grad_output`, for the
-/// inputs' ids and shapes and which of them need one: for an operand
-/// broadcast, with summed slopes, the sum of its terms over the positions
-/// it was read at rounded once -- and with narrowed ones each element, so,
-/// to float32; and otherwise each slope at its position, summed where the
-/// operand was broadcast.
-fn binary_gradients(
-    grad_output: &Tensor,
-    (lhs, rhs): (&Tensor, &Tensor),
-    (ids, shapes, wanted): ([TensorId; 2], &[Vec<usize>; 2], [bool; 2]),
-    slopes: crate::ops::binary_math::Slopes,
-) -> Result<FxHashMap<TensorId, Tensor>> {
-    use crate::ops::binary_math::Slopes;
-    let mut gradients = FxHashMap::default();
-    gradients.reserve(2);
-    for side in 0..2 {
-        if !wanted[side] {
-            continue;
-        }
-        let shape = Shape::new(shapes[side].clone());
-        let summed = match slopes {
-            Slopes::Summed(_, summed) => Some((summed, false)),
-            Slopes::Narrowed(_, summed) => Some((summed, true)),
-            _ => None,
-        };
-        if let Some((summed, narrow)) = summed
-            && let Some(grad) =
-                summed_gradient(grad_output, (lhs, rhs), (summed, side == 1, narrow), &shape)?
-        {
-            accumulate_grad(&mut gradients, ids[side], grad)?;
-            continue;
-        }
-        let contribution = match slopes {
-            Slopes::Chained(chained)
-            | Slopes::Summed(chained, _)
-            | Slopes::Narrowed(chained, _) => {
-                chained_contribution(lhs, rhs, grad_output, chained[side])?
+impl FloatBinaryBackward {
+    /// The gradient of the first operand, or for a `side` of one of the
+    /// second.
+    fn gradient(&self, grad_output: &Tensor, side: usize) -> Result<Tensor> {
+        let shape = Shape::new(self.input_shapes[side].clone());
+        let dtype = self.input_ids[side].dtype();
+        match self.slopes {
+            Slopes::Summed(chained, over) => {
+                let slope = Gathered::Slope {
+                    operands: [&self.lhs, &self.rhs],
+                    second: side == 1,
+                    at: chained[side],
+                    over,
+                };
+                operand_gradient(grad_output, slope, &shape, dtype)
             }
+            // Partials of zero and one, or minus one: each product is exact.
             Slopes::Partials(partials, selecting) => {
-                let partial = float_binary_tensor(lhs, rhs, partials[side])?;
-                if selecting {
+                let partial = float_binary_tensor(&self.lhs, &self.rhs, partials[side])?;
+                let term = if selecting {
                     let zero =
                         create_scalar_tensor(0.0, grad_output.dtype(), grad_output.device())?;
                     let chosen = crate::ops::comparison::ne(&partial, &zero)?;
                     crate::ops::selection::where_op(&chosen, grad_output, &zero)?
                 } else {
                     arithmetic::mul(&partial, grad_output)?
-                }
+                };
+                operand_gradient(&term, Gathered::Term, &shape, dtype)
             }
-        };
-        let grad = reduce_gradient_for_broadcasting(&contribution, &shape)?;
-        accumulate_grad(&mut gradients, ids[side], grad)?;
+        }
     }
-    Ok(gradients)
-}
-
-/// `chained(lhs, rhs, g)` at each place of the incoming gradient, the
-/// operands broadcast to its shape, in the dtype's own width.
-fn chained_contribution(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    grad_output: &Tensor,
-    (narrow, wide): crate::ops::binary_math::ChainedPartial,
-) -> Result<Tensor> {
-    let dims: Vec<isize> = (grad_output.shape().dims().iter())
-        .map(|&d| d as isize)
-        .collect();
-    let spread = |t: &Tensor| -> Result<Tensor> {
-        if t.shape() == grad_output.shape() {
-            t.contiguous()
-        } else {
-            t.expand(dims.clone())?.contiguous()
-        }
-    };
-    let (a, b, g) = (spread(lhs)?, spread(rhs)?, grad_output.contiguous()?);
-    let missing = || MinitensorError::internal_error("chained partials over mismatched dtypes");
-    let data = match grad_output.dtype() {
-        DataType::Float64 => {
-            let (Some(a), Some(b), Some(g)) = (
-                a.data().as_f64_slice(),
-                b.data().as_f64_slice(),
-                g.data().as_f64_slice(),
-            ) else {
-                return Err(missing());
-            };
-            TensorData::from_vec::<f64>(
-                ternary_map(a, b, g, wide),
-                DataType::Float64,
-                grad_output.device(),
-            )
-        }
-        DataType::Float32 => {
-            let (Some(a), Some(b), Some(g)) = (
-                a.data().as_f32_slice(),
-                b.data().as_f32_slice(),
-                g.data().as_f32_slice(),
-            ) else {
-                return Err(missing());
-            };
-            TensorData::from_vec::<f32>(
-                ternary_map(a, b, g, narrow),
-                DataType::Float32,
-                grad_output.device(),
-            )
-        }
-        _ => return Err(missing()),
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        grad_output.shape().clone(),
-        grad_output.dtype(),
-        grad_output.device(),
-        false,
-    ))
 }
 
 /// Gradient function for nan_to_num.
@@ -938,68 +831,5 @@ impl GradientFunction for ClampBackward {
 
     fn input_ids(&self) -> &[TensorId] {
         std::slice::from_ref(&self.input_id)
-    }
-}
-
-/// The slopes of `b ** e` times an incoming gradient `g`, at both widths:
-/// in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each the
-/// float nearest the exact product -- a float32's taken in float64 and
-/// narrowed once, or beside a halfway point rounded from the exact product.
-/// See `exact_sum::pow_slope_base` for the conventions at the zeros and
-/// infinities.
-const POW_SLOPES: crate::ops::binary_math::ChainedPartials = {
-    use crate::ops::arithmetic::exact_sum::{pow_slope_base, pow_slope_exponent, pow_slope_f32};
-    [
-        (|b, e, g| pow_slope_f32(b, e, g, false), pow_slope_base),
-        (|b, e, g| pow_slope_f32(b, e, g, true), pow_slope_exponent),
-    ]
-};
-
-/// How `pow` meets its operands: of one shape, or one of them a single
-/// element against the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PowBroadcast {
-    None,
-    BaseScalar,
-    ExponentScalar,
-}
-
-/// Gradient function for `pow`: each slope at its position, and for an
-/// operand broadcast -- a single element, or along any axis -- the sum of
-/// its terms over the positions it was read at, rounded once; see
-/// [`POW_SLOPES`].
-pub struct PowBackward {
-    pub base: Tensor,
-    pub exponent: Tensor,
-    pub input_ids: [TensorId; 2],
-    pub base_requires_grad: bool,
-    pub exp_requires_grad: bool,
-    /// Whether the operands are an integer widened to float64 beside a
-    /// float32, each gradient then rounded to float32.
-    pub narrowed: bool,
-}
-
-impl GradientFunction for PowBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        use crate::ops::arithmetic::exact_sum::Summed;
-        use crate::ops::binary_math::Slopes;
-        let operands = (&self.base, &self.exponent);
-        let shapes = [self.base.shape(), self.exponent.shape()].map(|s| s.dims().to_vec());
-        let wanted = [self.base_requires_grad, self.exp_requires_grad];
-        let slopes = if self.narrowed {
-            Slopes::Narrowed(POW_SLOPES, Summed::Pow)
-        } else {
-            Slopes::Summed(POW_SLOPES, Summed::Pow)
-        };
-        binary_gradients(
-            grad_output,
-            operands,
-            (self.input_ids, &shapes, wanted),
-            slopes,
-        )
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        &self.input_ids
     }
 }

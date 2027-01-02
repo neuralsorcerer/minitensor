@@ -192,7 +192,7 @@ def test_operands_of_two_widths_gather_exactly():
         assert w.grad.tolist()[j] == _nearest(want, "float64"), j
     for i in range(8):
         for j in range(3):
-            assert x.grad.tolist()[i][j] == _nearest(1 / wf[j], "float64")
+            assert x.grad.tolist()[i][j] == _nearest(1 / wf[j], "float32")
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

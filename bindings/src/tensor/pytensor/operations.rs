@@ -247,7 +247,7 @@ impl PyTensor {
         let tensor = if comparison {
             comparison_operands_from_py(&self.inner, value, false)?.1
         } else if exact {
-            arithmetic_operands_from_py(&self.inner, value, false)?.1
+            arithmetic_operand_from_py(&self.inner, value)?
         } else {
             tensor_from_py_value(&self.inner, value)?
         };

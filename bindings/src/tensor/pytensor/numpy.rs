@@ -188,7 +188,7 @@ impl PyTensor {
 
         let mut operands: Vec<Tensor> = Vec::with_capacity(inputs.len());
         for value in inputs.iter() {
-            match tensor_from_py_value(&self.inner, &value) {
+            match arithmetic_operand_from_py(&self.inner, &value) {
                 Ok(tensor) => operands.push(tensor),
                 Err(_) => return py_not_implemented(py),
             }
@@ -199,40 +199,27 @@ impl PyTensor {
         };
         let name = name_obj.str()?.to_str()?.to_ascii_lowercase();
 
-        let result = match (name.as_str(), operands.len()) {
-            ("add", 2) => {
-                apply_binary_ufunc(&operands, BinaryOpKind::Add, |lhs, rhs| lhs.add(rhs))?
-            }
-            ("subtract", 2) => apply_binary_ufunc(&operands, BinaryOpKind::Sub, |lhs, rhs| {
-                engine::ops::arithmetic::sub(lhs, rhs)
-            })?,
-            ("multiply", 2) => apply_binary_ufunc(&operands, BinaryOpKind::Mul, |lhs, rhs| {
-                engine::ops::arithmetic::mul(lhs, rhs)
-            })?,
-            ("true_divide", 2) | ("divide", 2) => {
-                apply_binary_ufunc(&operands, BinaryOpKind::Div, |lhs, rhs| {
-                    engine::ops::arithmetic::div(lhs, rhs)
-                })?
-            }
-            ("power", 2) => {
-                apply_binary_ufunc(&operands, BinaryOpKind::Mul, |lhs, rhs| lhs.pow(rhs))?
-            }
-            ("maximum", 2) => apply_binary_ufunc(&operands, BinaryOpKind::Maximum, |lhs, rhs| {
-                lhs.maximum(rhs)
-            })?,
-            ("minimum", 2) => apply_binary_ufunc(&operands, BinaryOpKind::Minimum, |lhs, rhs| {
-                lhs.minimum(rhs)
-            })?,
-            ("negative", 1) => apply_unary_ufunc(&operands, engine::ops::arithmetic::neg)?,
-            ("absolute", 1) | ("abs", 1) => apply_unary_ufunc(&operands, |tensor| tensor.abs())?,
-            ("exp", 1) => apply_unary_ufunc(&operands, |tensor| tensor.exp())?,
-            ("log", 1) => apply_unary_ufunc(&operands, |tensor| tensor.log())?,
-            ("sin", 1) => apply_unary_ufunc(&operands, |tensor| tensor.sin())?,
-            ("cos", 1) => apply_unary_ufunc(&operands, |tensor| tensor.cos())?,
-            ("tan", 1) => apply_unary_ufunc(&operands, |tensor| tensor.tan())?,
-            ("sqrt", 1) => apply_unary_ufunc(&operands, |tensor| tensor.sqrt())?,
+        use engine::ops::arithmetic;
+        // Each promotes the operands itself, as the operators do.
+        let result = match (name.as_str(), operands.as_slice()) {
+            ("add", [lhs, rhs]) => arithmetic::add(lhs, rhs),
+            ("subtract", [lhs, rhs]) => arithmetic::sub(lhs, rhs),
+            ("multiply", [lhs, rhs]) => arithmetic::mul(lhs, rhs),
+            ("true_divide" | "divide", [lhs, rhs]) => arithmetic::div(lhs, rhs),
+            ("power", [lhs, rhs]) => lhs.pow(rhs),
+            ("maximum", [lhs, rhs]) => lhs.maximum(rhs),
+            ("minimum", [lhs, rhs]) => lhs.minimum(rhs),
+            ("negative", [tensor]) => arithmetic::neg(tensor),
+            ("absolute" | "abs", [tensor]) => tensor.abs(),
+            ("exp", [tensor]) => tensor.exp(),
+            ("log", [tensor]) => tensor.log(),
+            ("sin", [tensor]) => tensor.sin(),
+            ("cos", [tensor]) => tensor.cos(),
+            ("tan", [tensor]) => tensor.tan(),
+            ("sqrt", [tensor]) => tensor.sqrt(),
             _ => return py_not_implemented(py),
-        };
+        }
+        .map_err(_convert_error)?;
 
         let py_tensor = Py::new(py, PyTensor::from_tensor(result))?;
         Ok(py_tensor.into_any())

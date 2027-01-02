@@ -218,6 +218,7 @@ pub fn execute_backward_plan(
             if let Some(grad_fn) = &step.grad_fn {
                 let input_grads = grad_fn.backward(&grad_output)?;
                 for (input_id, grad) in input_grads {
+                    let grad = input_id.takes(grad)?;
                     match gradients.entry(input_id) {
                         Entry::Occupied(mut e) => {
                             arithmetic::add_inplace(e.get_mut(), &grad)?;
@@ -789,12 +790,12 @@ impl Default for ComputationGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autograd::AddBackward;
+    use crate::{autograd::AddBackward, tensor::DataType};
 
     #[test]
     fn test_tensor_id() {
-        let id1 = TensorId::new();
-        let id2 = TensorId::new();
+        let id1 = TensorId::new(DataType::Float32);
+        let id2 = TensorId::new(DataType::Float32);
 
         assert_ne!(id1, id2);
     }
@@ -802,7 +803,7 @@ mod tests {
     #[test]
     fn test_computation_graph_basic() {
         let mut graph = ComputationGraph::new();
-        let tensor_id = TensorId::new();
+        let tensor_id = TensorId::new(DataType::Float32);
 
         assert_eq!(graph.num_nodes(), 0);
         assert!(!graph.contains_tensor(tensor_id));
@@ -819,13 +820,13 @@ mod tests {
         let mut graph = ComputationGraph::new();
 
         // Create leaf nodes
-        let leaf1 = TensorId::new();
-        let leaf2 = TensorId::new();
+        let leaf1 = TensorId::new(DataType::Float32);
+        let leaf2 = TensorId::new(DataType::Float32);
         graph.add_tensor(leaf1, None);
         graph.add_tensor(leaf2, None);
 
         // Create operation node that depends on leaves
-        let result = TensorId::new();
+        let result = TensorId::new(DataType::Float32);
         let add_fn = Arc::new(AddBackward {
             input_shapes: [vec![2, 3], vec![2, 3]],
             input_ids: [leaf1, leaf2],
@@ -851,9 +852,9 @@ mod tests {
         let mut graph = ComputationGraph::new();
 
         // Create a simple computation: c = a + b
-        let a = TensorId::new();
-        let b = TensorId::new();
-        let c = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
+        let c = TensorId::new(DataType::Float32);
 
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
@@ -888,12 +889,12 @@ mod tests {
     fn test_graph_stats() {
         let mut graph = ComputationGraph::new();
 
-        let leaf1 = TensorId::new();
-        let leaf2 = TensorId::new();
+        let leaf1 = TensorId::new(DataType::Float32);
+        let leaf2 = TensorId::new(DataType::Float32);
         graph.add_tensor(leaf1, None);
         graph.add_tensor(leaf2, None);
 
-        let result = TensorId::new();
+        let result = TensorId::new(DataType::Float32);
         let add_fn = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [leaf1, leaf2],
@@ -910,7 +911,7 @@ mod tests {
 
     #[test]
     fn test_graph_node() {
-        let tensor_id = TensorId::new();
+        let tensor_id = TensorId::new(DataType::Float32);
         let node = GraphNode::new(tensor_id, None, true);
 
         assert_eq!(node.tensor_id, tensor_id);
@@ -925,7 +926,7 @@ mod tests {
     #[test]
     fn test_remove_tensor() {
         let mut graph = ComputationGraph::new();
-        let tensor_id = TensorId::new();
+        let tensor_id = TensorId::new(DataType::Float32);
 
         graph.add_tensor(tensor_id, None);
         assert!(graph.contains_tensor(tensor_id));
@@ -940,12 +941,12 @@ mod tests {
         let mut graph = ComputationGraph::new();
 
         // Valid graph should pass validation
-        let leaf = TensorId::new();
+        let leaf = TensorId::new(DataType::Float32);
         graph.add_tensor(leaf, None);
         assert!(graph.validate().is_ok());
 
         // Test with proper dependencies
-        let result = TensorId::new();
+        let result = TensorId::new(DataType::Float32);
         let add_fn = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [leaf, leaf], // Self-dependency is ok
@@ -958,8 +959,8 @@ mod tests {
     #[test]
     fn test_cycle_detection() {
         let mut graph = ComputationGraph::new();
-        let a = TensorId::new();
-        let b = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
 
         let add_a = Arc::new(AddBackward {
             input_shapes: [vec![1], vec![1]],
@@ -989,13 +990,13 @@ mod tests {
         let mut graph = ComputationGraph::new();
 
         // Create leaf tensors
-        let a = TensorId::new();
-        let b = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
 
         // Create operation: c = a + b
-        let c = TensorId::new();
+        let c = TensorId::new(DataType::Float32);
         let add_fn = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [a, b],
@@ -1026,15 +1027,15 @@ mod tests {
 
         // Create a more complex graph: d = (a + b) + (a + c)
         // This should accumulate gradients for 'a'
-        let a = TensorId::new();
-        let b = TensorId::new();
-        let c = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
+        let c = TensorId::new(DataType::Float32);
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
         graph.add_tensor(c, None);
 
         // First addition: temp1 = a + b
-        let temp1 = TensorId::new();
+        let temp1 = TensorId::new(DataType::Float32);
         let add_fn1 = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [a, b],
@@ -1043,7 +1044,7 @@ mod tests {
         graph.add_tensor(temp1, Some(add_fn1));
 
         // Second addition: temp2 = a + c
-        let temp2 = TensorId::new();
+        let temp2 = TensorId::new(DataType::Float32);
         let add_fn2 = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [a, c],
@@ -1052,7 +1053,7 @@ mod tests {
         graph.add_tensor(temp2, Some(add_fn2));
 
         // Final addition: d = temp1 + temp2
-        let d = TensorId::new();
+        let d = TensorId::new(DataType::Float32);
         let add_fn3 = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [temp1, temp2],
@@ -1082,9 +1083,9 @@ mod tests {
         let mut graph = ComputationGraph::new();
 
         // Graph 1: c = a + b
-        let a = TensorId::new();
-        let b = TensorId::new();
-        let c = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
+        let c = TensorId::new(DataType::Float32);
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
         graph.add_tensor(
@@ -1097,9 +1098,9 @@ mod tests {
         );
 
         // Unrelated graph 2: z = x + y
-        let x = TensorId::new();
-        let y = TensorId::new();
-        let z = TensorId::new();
+        let x = TensorId::new(DataType::Float32);
+        let y = TensorId::new(DataType::Float32);
+        let z = TensorId::new(DataType::Float32);
         graph.add_tensor(x, None);
         graph.add_tensor(y, None);
         graph.add_tensor(
@@ -1126,9 +1127,9 @@ mod tests {
         use crate::tensor::{DataType, Shape, Tensor};
 
         let mut graph = ComputationGraph::new();
-        let a = TensorId::new();
-        let b = TensorId::new();
-        let c = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
+        let c = TensorId::new(DataType::Float32);
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
         graph.add_tensor(
@@ -1162,12 +1163,12 @@ mod tests {
         use crate::tensor::{DataType, Shape, Tensor};
 
         let mut graph = ComputationGraph::new();
-        let a = TensorId::new();
-        let b = TensorId::new();
+        let a = TensorId::new(DataType::Float32);
+        let b = TensorId::new(DataType::Float32);
         graph.add_tensor(a, None);
         graph.add_tensor(b, None);
 
-        let c = TensorId::new();
+        let c = TensorId::new(DataType::Float32);
         let add_fn = Arc::new(AddBackward {
             input_shapes: [vec![2], vec![2]],
             input_ids: [a, b],

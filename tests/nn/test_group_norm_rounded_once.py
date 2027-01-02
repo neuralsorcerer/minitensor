@@ -138,11 +138,15 @@ def test_a_constant_upstream_gradient_leaves_nothing(dtype):
     assert np.all(grad == 0.0) and not np.any(np.signbit(grad))
 
 
-def test_a_weight_of_another_dtype_is_promoted_as_arithmetic_is():
+def test_a_wider_weight_scales_the_exact_standardized_values():
     x = np.random.default_rng(51).standard_normal((2, 4, 3)).astype("float32")
     w = np.random.default_rng(52).uniform(0.5, 2.0, 4)
-    out = F.group_norm(mt.Tensor(x, dtype="float32"), 2, mt.Tensor(w, dtype="float64"))
-    plain = F.group_norm(mt.Tensor(x, dtype="float32"), 2).numpy()
-    np.testing.assert_allclose(
-        out.numpy(), plain.astype("float64") * w.reshape(1, 4, 1), rtol=1e-12
+    out = F.group_norm(
+        mt.Tensor(x, dtype="float32"), 2, mt.Tensor(w, dtype="float64"), None, _EPS
     )
+    assert out.dtype == "float64"
+    with decimal.localcontext(prec=80):
+        ys, _, _ = _exact(x, np.zeros_like(x), w, 2)
+        for idx in np.ndindex(x.shape):
+            want = Decimal(float(w[idx[1]])) * ys[idx]
+            assert _ulps(out.numpy()[idx], want, "float64") <= 0.5, idx

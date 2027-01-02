@@ -14,12 +14,19 @@ two dtypes to match, which refused a float32 prediction against float64
 targets and every integer target -- `binary_cross_entropy(p, [1, 0])` among
 them -- and the margin losses failed on an integer label. The casts are
 differentiable, so a gradient still reaches each operand at its own dtype.
+
+A score for each class meets the logits as any other target does: `cross_entropy`
+and `focal_loss` read it at the logits' dtype instead, which rounded a float64
+one beside float32 logits. A class index is one whatever its dtype, and weighed,
+left out and smoothed alike: as a float it could be neither the first nor the
+second, and `nll_loss` took 1.5 for the class 1 and a NaN for the class 0.
 """
 
 from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 
 import minitensor as mt
@@ -82,6 +89,123 @@ def test_an_integer_prediction_is_still_refused(name):
     # The other side of the line: a prediction is an activation.
     with pytest.raises(ValueError, match="floating point"):
         getattr(F, name)(_t([1, 0], "int64"), _t([0.5, 0.25], "float32"))
+
+
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize(
+    "first,second,common",
+    [
+        ("float32", "float64", "float64"),
+        ("float64", "float32", "float64"),
+        ("float32", "int64", "float32"),
+        ("float64", "int32", "float64"),
+        ("float32", "bool", "float32"),
+    ],
+)
+@pytest.mark.parametrize("name", ["cross_entropy", "focal_loss"])
+def test_a_score_for_each_class_meets_the_logits_so_too(
+    name, first, second, common, reduction
+):
+    fn = getattr(F, name)
+    rng = np.random.default_rng(5)
+    logits = rng.standard_normal((4, 3)).astype(first)
+    if second.startswith("float"):
+        scores = rng.dirichlet(np.ones(3), 4).astype(second)
+    else:
+        scores = np.eye(3, dtype=second)[[0, 2, 1, 1]]
+    flow = rng.standard_normal(4)
+    taken = {}
+    for dtypes in ((first, second), (common, common)):
+        p, t = (
+            mt.Tensor(v.astype(d), dtype=d, requires_grad=d.startswith("float"))
+            for v, d in zip((logits, scores), dtypes)
+        )
+        loss = fn(p, t, reduction=reduction)
+        assert loss.dtype == common
+        upstream = _t(flow, common) if reduction == "none" else _t(1.0, common)
+        loss.backward(upstream)
+        assert p.grad.dtype == dtypes[0]
+        by_t = None
+        if t.requires_grad:
+            assert t.grad.dtype == dtypes[1]
+            by_t = t.grad.numpy()
+        taken[dtypes == (common, common)] = loss.numpy(), p.grad.numpy(), by_t
+    # Every value is a float of either width, so the two are one calculation,
+    # each gradient of it rounded to the dtype of what it is for.
+    (loss, by_p, by_t), (want, wide_p, wide_t) = taken[False], taken[True]
+    np.testing.assert_array_equal(loss, want)
+    np.testing.assert_array_equal(by_p, wide_p.astype(first))
+    if by_t is not None:
+        np.testing.assert_array_equal(by_t, wide_t.astype(second))
+
+
+INDEXED = {
+    "plain": {},
+    "weighted": {"weight": [0.1, 2.5, 0.75]},
+    "smoothed": {"label_smoothing": 0.1},
+    "both": {"weight": [0.1, 2.5, 0.75], "label_smoothing": 0.1},
+    "left out": {"ignore_index": 7, "weight": [0.1, 2.5, 0.75]},
+}
+
+
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize("width", ["float32", "float64"])
+@pytest.mark.parametrize("options", INDEXED, ids=str)
+def test_a_class_index_is_one_whatever_its_dtype(options, width, reduction):
+    logits = np.random.default_rng(7).standard_normal((5, 3))
+    options = dict(INDEXED[options], reduction=reduction)
+    if "weight" in options:
+        options["weight"] = _t(options["weight"], "float64")
+    classes = [2, 0, options.get("ignore_index", -100), 1, 1]
+    taken = {}
+    for dtype in ("int64", "int32", "float32", "float64"):
+        x = _t(logits, width).requires_grad_(True)
+        loss = F.cross_entropy(x, _t(classes, dtype), **options)
+        assert loss.dtype == width
+        loss.sum().backward()
+        taken[dtype] = [loss.numpy(), x.grad.numpy()]
+        if "label_smoothing" not in options:
+            y = _t(logits, width).requires_grad_(True)
+            picked = F.nll_loss(y, _t(classes, dtype), **options)
+            picked.sum().backward()
+            taken[dtype] += [picked.numpy(), y.grad.numpy()]
+    want = taken.pop("int64")
+    assert np.all(np.isfinite(want[1])) and np.any(want[1] != 0)
+    for dtype, got in taken.items():
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(a, b, err_msg=dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("name", ["cross_entropy", "focal_loss", "nll_loss"])
+def test_a_class_index_that_is_no_whole_number_is_refused(name, dtype):
+    fn = getattr(F, name)
+    logits = _t([[0.5, 0.25], [1.0, -1.0]], "float32")
+    assert (
+        fn(logits, _t([1.0, 0.0], dtype)).item()
+        == fn(logits, _t([1, 0], "int64")).item()
+    )
+    for index in (0.5, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            fn(logits, _t([1.0, index], dtype))
+
+
+def test_a_target_of_floats_that_holds_class_indices_takes_no_gradient():
+    # A class index has no slope, whether its tensor asks for one or not.
+    logits = _t([[0.5, 0.25], [1.0, -1.0]], "float32").requires_grad_(True)
+    classes = _t([1.0, 0.0], "float32").requires_grad_(True)
+    F.cross_entropy(logits, classes).backward()
+    assert logits.grad is not None and classes.grad is None
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64", "bool"])
+def test_scores_of_whole_numbers_are_smoothed_as_floats_are(dtype):
+    logits = _t([[0.5, 0.25, -1.0], [1.0, -1.0, 2.0]], "float32")
+    one_hot = np.array([[0, 1, 0], [1, 0, 0]])
+    got = F.cross_entropy(logits, _t(one_hot, dtype), label_smoothing=0.1)
+    want = F.cross_entropy(logits, _t(one_hot, "float32"), label_smoothing=0.1)
+    index = F.cross_entropy(logits, _t([1, 0], "int64"), label_smoothing=0.1)
+    assert got.item() == want.item() == index.item()
 
 
 @pytest.mark.parametrize("name", LABELLED)

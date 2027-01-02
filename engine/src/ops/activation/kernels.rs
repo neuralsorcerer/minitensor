@@ -19,7 +19,7 @@ use crate::ops::arithmetic::rounded_once::two_sum;
 use crate::ops::simd::F32Kernel;
 use crate::{
     error::{MinitensorError, Result},
-    tensor::{DataType, Shape, Tensor, TensorData},
+    tensor::{DataType, Tensor, TensorData},
 };
 use std::mem::MaybeUninit;
 
@@ -412,68 +412,6 @@ pub(crate) fn atanh_f64(tensor: &Tensor) -> Result<TensorData> {
     activation_f64(tensor, Activation::Atanh)
 }
 
-pub(crate) fn logaddexp_f32(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    output_shape: &Shape,
-) -> Result<TensorData> {
-    let lhs_data = lhs.data().as_f32_slice().ok_or_else(|| {
-        MinitensorError::internal_error("Failed to get f32 slice from lhs tensor")
-    })?;
-    let rhs_data = rhs.data().as_f32_slice().ok_or_else(|| {
-        MinitensorError::internal_error("Failed to get f32 slice from rhs tensor")
-    })?;
-
-    // The vectorized kernel, broadcast or not, which took a million pairs from
-    // 5.1ms of scalar `exp` and `ln_1p` to 1.15ms and rounds once from float64.
-    let kernel = crate::ops::simd::F32Kernel::select();
-    // SAFETY: the block closure is one `F32Kernel` method call, which writes
-    // every element of the block it is handed.
-    let out = unsafe {
-        crate::ops::kernels::broadcast_binary_blocks(
-            lhs_data,
-            rhs_data,
-            lhs.shape(),
-            rhs.shape(),
-            output_shape,
-            crate::ops::map::VECTOR_F32_PAR_THRESHOLD,
-            move |a, b, out| kernel.logaddexp(a, b, out),
-        )
-    };
-    Ok(TensorData::from_vec::<f32>(
-        out,
-        DataType::Float32,
-        lhs.device(),
-    ))
-}
-
-pub(crate) fn logaddexp_f64(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    output_shape: &Shape,
-) -> Result<TensorData> {
-    let lhs_data = lhs.data().as_f64_slice().ok_or_else(|| {
-        MinitensorError::internal_error("Failed to get f64 slice from lhs tensor")
-    })?;
-    let rhs_data = rhs.data().as_f64_slice().ok_or_else(|| {
-        MinitensorError::internal_error("Failed to get f64 slice from rhs tensor")
-    })?;
-
-    let out = crate::ops::kernels::broadcast_binary_map(
-        lhs_data,
-        rhs_data,
-        lhs.shape(),
-        rhs.shape(),
-        output_shape,
-        |a, b| crate::ops::arithmetic::exact_sum::logaddexp_of::<f64>(a, b, true),
-    )?;
-    Ok(TensorData::from_vec::<f64>(
-        out,
-        DataType::Float64,
-        lhs.device(),
-    ))
-}
-
 pub(crate) fn tanh_f32(tensor: &Tensor) -> Result<TensorData> {
     // Vectorized, each value the float32 nearest the exact one -- see
     // `ops::simd::transcendental`.
@@ -672,7 +610,7 @@ pub(crate) fn leaky_relu_f32(
             if v > 0.0 {
                 v
             } else {
-                crate::ops::util::product_f32(v, negative_slope)
+                crate::ops::util::product_f32(v.into(), negative_slope)
             }
         },
     );

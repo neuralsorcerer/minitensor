@@ -11,8 +11,8 @@ use std::borrow::Cow;
 use crate::ops::arithmetic::exact_sum::Slope;
 use crate::{
     autograd::{
-        BCELossBackward, BCEWithLogitsLossBackward, CrossEntropyLossBackward, FocalLossBackward,
-        KLDivLossBackward, NoGradGuard, RegressionLossBackward, RowWeights, manual_backward_needed,
+        BCELossBackward, BCEWithLogitsLossBackward, FocalLossBackward, KLDivLossBackward,
+        NoGradGuard, RegressionLossBackward, manual_backward_needed,
     },
     error::{MinitensorError, Result},
     ops::{
@@ -103,541 +103,6 @@ pub fn mae_loss(predictions: &Tensor, targets: &Tensor, reduction: &str) -> Resu
     }
     regression_backward(loss, (predictions, targets), Slope::Absolute, reduction)
 }
-/// Cross entropy's loss against the class indices `targets` from the logits
-/// themselves, each row's `-log p_t` weighed by `rows` where there are any,
-/// and smoothed: each loss for `none`, and otherwise their sum, over the
-/// weights' total for a mean -- the row count without weights -- the float
-/// nearest its exact value (see [`entropy_losses`]). An index outside the
-/// classes is refused.
-///
-/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
-fn index_entropy(
-    predictions: &Tensor,
-    targets: &Tensor,
-    rows: Option<&RowWeights>,
-    reduction: &str,
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::Mass;
-    check_reduction(reduction, false)?;
-    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
-    let classes = predictions.size(predictions.ndim() - 1)?;
-    let owned: Vec<usize>;
-    let (indices, weights, total, smoothing) = match rows {
-        Some(rows) => (
-            &rows.targets[..],
-            &rows.weights[..],
-            rows.total,
-            rows.smoothing.as_ref(),
-        ),
-        None => {
-            let targets = targets.contiguous()?;
-            let raw: Vec<i64> = match targets.dtype() {
-                DataType::Int32 => (targets.data().as_i32_slice().ok_or_else(missing)?)
-                    .iter()
-                    .map(|&index| i64::from(index))
-                    .collect(),
-                _ => targets.data().as_i64_slice().ok_or_else(missing)?.to_vec(),
-            };
-            owned = raw
-                .into_iter()
-                .map(|index| checked_index_from_i64(index, classes))
-                .collect::<Result<_>>()?;
-            (&owned[..], &[][..], (owned.len() as f64, 0.0), None)
-        }
-    };
-    let mass = match smoothing {
-        Some(smoothing) => Mass::Smoothed(indices, smoothing),
-        None => Mass::Index(indices, weights),
-    };
-    entropy_tensor(predictions, classes, &mass, reduction, total)
-}
-
-/// Cross entropy's loss against a score per class `targets`, in the logits'
-/// dtype, from the logits themselves: each row's `Σ_c τ_c (log S - d_c)`,
-/// `τ_c = (1 - ε) t_c + ε / C` for the label smoothing `ε`, over the rows
-/// for a mean (see [`entropy_losses`]).
-///
-/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
-fn dense_entropy(
-    predictions: &Tensor,
-    targets: &Tensor,
-    reduction: &str,
-    smoothing: f64,
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::Mass;
-    check_reduction(reduction, false)?;
-    let classes = predictions.size(predictions.ndim() - 1)?;
-    let rows = predictions.numel().checked_div(classes).unwrap_or(0);
-    if classes == 0 || rows == 0 {
-        // Each row's loss a sum of nothing, and the mean of no rows NaN.
-        let value = if reduction == "mean" && rows == 0 {
-            f64::NAN
-        } else {
-            0.0
-        };
-        let count = if reduction == "none" { rows } else { 1 };
-        let shape = if reduction == "none" {
-            vec![rows]
-        } else {
-            Vec::new()
-        };
-        let like = (predictions.dtype(), predictions.device());
-        return float_tensor(vec![value; count], Shape::new(shape), like);
-    }
-    let targets = targets.contiguous()?;
-    let scores = Floats::of(&targets)?.all();
-    let mass = Mass::Dense(&scores, classes, smoothing);
-    entropy_tensor(predictions, classes, &mass, reduction, (rows as f64, 0.0))
-}
-
-/// The loss [`entropy_losses`] takes of `predictions` against `mass`, as a
-/// tensor of the logits' dtype: a row's each for `"none"`, and otherwise
-/// their sum, over `total` for a mean.
-///
-/// [`entropy_losses`]: crate::ops::arithmetic::exact_sum::entropy_losses
-fn entropy_tensor(
-    predictions: &Tensor,
-    classes: usize,
-    mass: &crate::ops::arithmetic::exact_sum::Mass<'_>,
-    reduction: &str,
-    total: (f64, f64),
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::{Reduce, entropy_losses};
-    let reduce = match reduction {
-        "none" => Reduce::None,
-        "sum" => Reduce::Sum,
-        _ => Reduce::Mean(total),
-    };
-    let z = predictions.contiguous()?;
-    let (dtype, device) = (z.dtype(), z.device());
-    let nearest = nearest_for(dtype);
-    let values = entropy_losses(Floats::of(&z)?, classes, mass, reduce, &nearest);
-    let shape = match reduction {
-        "none" => vec![values.len()],
-        _ => Vec::new(),
-    };
-    float_tensor(values, Shape::new(shape), (dtype, device))
-}
-
-/// Cross Entropy loss function for classification
-///
-/// Computes the cross entropy loss between predictions (logits) and targets:
-/// CE = -Σ(targets * log_tensor(softmax(predictions)))
-///
-/// # Arguments
-/// * `predictions` - Model predictions (logits) tensor
-/// * `targets` - Ground truth targets tensor (class indices or one-hot)
-/// * `reduction` - How to reduce the loss ("mean", "sum", or "none")
-///
-/// # Returns
-/// * `Result<Tensor>` - The computed cross entropy loss
-pub fn cross_entropy_loss(
-    predictions: &Tensor,
-    targets: &Tensor,
-    reduction: &str,
-) -> Result<Tensor> {
-    cross_entropy_loss_with(predictions, targets, reduction, None, 0.0)
-}
-
-/// [`cross_entropy_loss`] with each row weighed by `rows`, where its targets
-/// are class indices.
-#[inline(never)]
-fn cross_entropy_loss_with(
-    predictions: &Tensor,
-    targets: &Tensor,
-    reduction: &str,
-    rows: Option<RowWeights>,
-    smoothing: f64,
-) -> Result<Tensor> {
-    // Validate inputs
-    validate_classification_inputs(predictions, targets, false)?;
-
-    // Class-index targets take a gather instead of the dense one-hot path; the
-    // one-hot is still needed for the analytical backward, so it is built only
-    // when a gradient will actually be taken.
-    // Only integer indices take the fast path. Float-typed class indices are
-    // accepted by the dense path too, and keeping them on it means this change
-    // cannot alter any result it does not also speed up.
-    let index_targets = targets.ndim() + 1 == predictions.ndim()
-        && matches!(targets.dtype(), DataType::Int32 | DataType::Int64);
-    let grad_enabled = crate::autograd::is_grad_enabled();
-    let predictions_need_grad = predictions.requires_grad() && grad_enabled;
-    // Dense targets are scores, and a score can be learned -- a soft label
-    // produced by another model, say. The loss is linear in them, so their
-    // gradient is cheap; it is taken whenever they ask for one, since leaving
-    // it out would read to an optimizer as "this target was never used".
-    let targets_need_grad = !index_targets && targets.requires_grad() && grad_enabled;
-    let needs_grad = predictions_need_grad || targets_need_grad;
-    // The backward takes indices directly, so the one-hot is only ever needed
-    // for soft/dense targets now -- never materialized for class indices.
-    let targets_one_hot = if index_targets {
-        None
-    } else {
-        Some(prepare_classification_targets(predictions, targets)?)
-    };
-    // The tensor the target gradient is recorded against: the targets in the
-    // logits' dtype, through a recorded cast when they arrived in another.
-    let tracked_targets = if targets_need_grad {
-        Some(targets.astype(predictions.dtype())?)
-    } else {
-        None
-    };
-
-    // Cross-entropy owns an analytical backward node. Do not record the
-    // primitive log-softmax/multiply/reduction graph as well: those nodes are
-    // unreachable after the final grad_fn is replaced and would retain saved
-    // tensors until the whole graph is cleared. Outputs still propagate
-    // `requires_grad`, so the custom node below remains correctly enabled.
-    let loss = {
-        let _guard = NoGradGuard::new();
-        // Both gradients are taken from the logits themselves (see
-        // `entropy_slopes` and `dense_entropy_slopes`), which the backward
-        // keeps in place of the probabilities; so is the loss, against class
-        // indices and against a score per class (see `entropy_losses`).
-        if index_targets {
-            index_entropy(predictions, targets, rows.as_ref(), reduction)?
-        } else {
-            let one_hot = targets_one_hot
-                .as_ref()
-                .expect("dense targets prepared above");
-            dense_entropy(predictions, one_hot, reduction, smoothing)?
-        }
-    };
-
-    // Set up gradient function if needed
-    if needs_grad {
-        let targets_shape = targets_one_hot
-            .as_ref()
-            .map(|t| t.shape().dims().to_vec())
-            .unwrap_or_else(|| predictions.shape().dims().to_vec());
-        let predictions_id = predictions_need_grad.then(|| predictions.id());
-        let targets_id = tracked_targets.as_ref().map(|t| t.id());
-        let grad_fn = Arc::new(CrossEntropyLossBackward {
-            predictions_shape: predictions.shape().dims().to_vec(),
-            targets_shape,
-            input_ids: predictions_id.into_iter().chain(targets_id).collect(),
-            predictions_id,
-            targets_id,
-            reduction: reduction.to_string(),
-            logits: Some(predictions.detach()),
-            targets: targets_one_hot.map(|t| t.detach()),
-            target_indices: index_targets.then(|| targets.detach()),
-            rows,
-            smoothing,
-        });
-
-        let mut loss_with_grad = loss.requires_grad_(true);
-        loss_with_grad = with_grad_fn(loss_with_grad, grad_fn)?;
-
-        Ok(loss_with_grad)
-    } else {
-        Ok(loss)
-    }
-}
-
-/// Cross entropy loss for tensors with arbitrary shapes and class dimension.
-///
-/// This wrapper permutes and flattens the input so that the core
-/// `cross_entropy_loss` implementation can operate on ``[N, C]`` shaped
-/// tensors entirely in Rust.
-/// Check the target against the input before anything reshapes either of them.
-///
-/// The forward below flattens both operands down to two dimensions and lets
-/// the reshape fail if they disagree, which reported a mismatch between two
-/// element *counts*: 4 predictions against 5 class indices came out as
-/// "Shape mismatch: expected [5], got [4]", naming the target count as the
-/// expectation and mentioning neither tensor's actual shape. With the class
-/// axis anywhere but last the numbers stop resembling the input at all --
-/// `(2, 3, 10)` against `(2, 4)` reported "expected [8], got [20]".
-fn check_cross_entropy_target(input: &Tensor, target: &Tensor, dim: usize) -> Result<()> {
-    let input_dims = input.shape().dims();
-    let target_dims = target.shape().dims();
-    let classes = input_dims[dim];
-
-    // Dense targets carry a score per class and match the input exactly.
-    if target.ndim() == input.ndim() {
-        if target_dims == input_dims {
-            return Ok(());
-        }
-        return Err(MinitensorError::invalid_argument_with_suggestion(
-            format!(
-                "cross_entropy: a target with the same rank as the input holds one \
-                 score per class and must match it exactly, but the input is \
-                 {input_dims:?} and the target is {target_dims:?}"
-            ),
-            format!(
-                "Give a target of shape {input_dims:?}, or one rank lower holding class indices"
-            ),
-        ));
-    }
-
-    // Class-index targets carry one entry per prediction, so they are the
-    // input's shape with the class axis taken out.
-    let expected: Vec<usize> = input_dims
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &d)| (i != dim).then_some(d))
-        .collect();
-    if target.ndim() + 1 == input.ndim() && target_dims == expected.as_slice() {
-        return Ok(());
-    }
-    Err(MinitensorError::invalid_argument_with_suggestion(
-        format!(
-            "cross_entropy: the input is {input_dims:?} with {classes} classes on \
-             dim {dim}, so class-index targets must have shape {expected:?}, but the \
-             target is {target_dims:?}"
-        ),
-        format!(
-            "Pass one class index per prediction (shape {expected:?}), or a full score \
-             per class (shape {input_dims:?}). `dim` selects the class axis and \
-             defaults to 1"
-        ),
-    ))
-}
-
-pub fn cross_entropy(
-    input: &Tensor,
-    target: &Tensor,
-    reduction: &str,
-    dim: usize,
-) -> Result<Tensor> {
-    cross_entropy_smoothed(input, target, reduction, dim, 0.0)
-}
-
-/// [`cross_entropy`] against a score per class `t`, trained against `(1 -
-/// label_smoothing) t_c + label_smoothing / C` over the `C` classes: the
-/// loss and both gradients from the logits, each the float nearest its
-/// exact value, the smoothed targets never rounded. Class indices are
-/// smoothed by [`cross_entropy_rows`].
-pub fn cross_entropy_smoothed(
-    input: &Tensor,
-    target: &Tensor,
-    reduction: &str,
-    dim: usize,
-    label_smoothing: f64,
-) -> Result<Tensor> {
-    if !(0.0..=1.0).contains(&label_smoothing) {
-        return Err(MinitensorError::invalid_argument(format!(
-            "cross_entropy label_smoothing must be in [0, 1], got {label_smoothing}"
-        )));
-    }
-    let indices = matches!(target.dtype(), DataType::Int32 | DataType::Int64);
-    if label_smoothing != 0.0 && indices {
-        return Err(MinitensorError::invalid_operation(
-            "cross_entropy smooths class indices through cross_entropy_rows",
-        ));
-    }
-    let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
-    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, None, label_smoothing)?;
-    restored(loss, input, dim, reduction)
-}
-
-/// Cross entropy against class indices with `weight` per class, the
-/// positions whose target is `ignore_index` left out whole, and
-/// `label_smoothing` of each target spread evenly over the classes, as
-/// [`cross_entropy`] takes it without them: each slope in the logits rounded
-/// once, and the loss the float nearest its exact value from the logits,
-/// over the weights' total for a mean.
-///
-/// None where the weights' total is not the exact sum of a pair of floats,
-/// which the caller composes instead.
-pub fn cross_entropy_rows(
-    input: &Tensor,
-    target: &Tensor,
-    reduction: &str,
-    dim: usize,
-    weight: Option<&Tensor>,
-    ignore_index: i64,
-    label_smoothing: f64,
-) -> Result<Option<Tensor>> {
-    if !matches!(target.dtype(), DataType::Int32 | DataType::Int64)
-        || target.ndim() + 1 != input.ndim()
-    {
-        return Err(MinitensorError::invalid_operation(
-            "cross_entropy weighs rows against class indices only",
-        ));
-    }
-    check_reduction(reduction, false)?;
-    let (pred_2d, tgt_flat) = class_rows(input, target, dim)?;
-    let classes = pred_2d.shape().dims()[1];
-    let Some(mut rows) = row_weights(&tgt_flat, weight, ignore_index, classes, input.dtype())?
-    else {
-        return Ok(None);
-    };
-    if label_smoothing != 0.0 {
-        let Some(smoothing) = smoothing_of(weight, label_smoothing, classes, input.dtype())? else {
-            return Ok(None);
-        };
-        rows.smoothing = Some(smoothing);
-    }
-    let loss = cross_entropy_loss_with(&pred_2d, &tgt_flat, reduction, Some(rows), 0.0)?;
-    restored(loss, input, dim, reduction).map(Some)
-}
-
-/// Each row's class, weight and their total for [`cross_entropy_rows`]: a
-/// row whose target is `ignore_index` one past the classes and weighed by
-/// nothing, and any other the weight of its class, in the logits' `dtype`;
-/// None where the total is not the exact sum of a pair of floats, as one of
-/// weights a NaN or an infinity is not. An index outside the classes that is
-/// not the one ignored is refused.
-fn row_weights(
-    targets: &Tensor,
-    weight: Option<&Tensor>,
-    ignore_index: i64,
-    classes: usize,
-    dtype: DataType,
-) -> Result<Option<RowWeights>> {
-    let missing = || MinitensorError::internal_error("cross_entropy: bad operands");
-    let targets = targets.contiguous()?;
-    let indices: Vec<i64> = match targets.dtype() {
-        DataType::Int32 => (targets.data().as_i32_slice().ok_or_else(missing)?)
-            .iter()
-            .map(|&index| i64::from(index))
-            .collect(),
-        _ => targets.data().as_i64_slice().ok_or_else(missing)?.to_vec(),
-    };
-    let per_class = match weight {
-        None => None,
-        Some(weight) => {
-            if weight.ndim() != 1 || weight.numel() != classes {
-                return Err(MinitensorError::invalid_argument(format!(
-                    "cross_entropy expects one weight per class ({classes}), got {:?}",
-                    weight.shape().dims()
-                )));
-            }
-            // In the logits' dtype, as the loss weighs by them.
-            let weight = weight
-                .astype(dtype)?
-                .astype(DataType::Float64)?
-                .contiguous()?;
-            Some(weight.data().as_f64_slice().ok_or_else(missing)?.to_vec())
-        }
-    };
-    use crate::ops::arithmetic::rounded_once::two_sum;
-    let (mut targets, mut weights) = (Vec::new(), Vec::new());
-    // The total as a pair whose sum it is, while each addition's error adds
-    // to the trailing part exactly.
-    let (mut high, mut low, mut exact) = (0.0f64, 0.0f64, true);
-    for &index in &indices {
-        let (class, w) = if index == ignore_index {
-            (classes, 0.0)
-        } else {
-            let class = checked_index_from_i64(index, classes)?;
-            (class, per_class.as_ref().map_or(1.0, |w| w[class]))
-        };
-        let (sum, error) = two_sum(high, w);
-        let (trailing, lost) = two_sum(low, error);
-        exact &= lost == 0.0;
-        (high, low) = (sum, trailing);
-        targets.push(class);
-        weights.push(w);
-    }
-    Ok(exact.then(|| RowWeights {
-        targets,
-        weights,
-        total: two_sum(high, low),
-        smoothing: None,
-    }))
-}
-
-/// Label smoothing's targets over `classes` classes, `epsilon` of each spread
-/// evenly, weighed by `weight` in the logits' `dtype`; None where the
-/// weights' total is not the exact sum of a pair.
-fn smoothing_of(
-    weight: Option<&Tensor>,
-    epsilon: f64,
-    classes: usize,
-    dtype: DataType,
-) -> Result<Option<crate::ops::arithmetic::exact_sum::Smoothing>> {
-    use crate::ops::arithmetic::rounded_once::two_sum;
-    let weights = match weight {
-        None => None,
-        Some(weight) => {
-            let weight = weight
-                .astype(dtype)?
-                .astype(DataType::Float64)?
-                .contiguous()?;
-            let values = weight
-                .data()
-                .as_f64_slice()
-                .ok_or_else(|| MinitensorError::internal_error("cross_entropy: bad weights"))?;
-            Some(values.to_vec())
-        }
-    };
-    let (mut high, mut low, mut exact) = (0.0f64, 0.0f64, true);
-    for c in 0..classes {
-        let w = weights.as_ref().map_or(1.0, |w| w[c]);
-        let (sum, error) = two_sum(high, w);
-        let (trailing, lost) = two_sum(low, error);
-        exact &= lost == 0.0;
-        (high, low) = (sum, trailing);
-    }
-    Ok(exact.then(|| {
-        crate::ops::arithmetic::exact_sum::Smoothing::new(
-            epsilon,
-            classes,
-            weights,
-            two_sum(high, low),
-        )
-    }))
-}
-
-/// `input` with its class axis `dim` moved last and the rest flattened into
-/// rows, and `target` flattened to match.
-#[inline(never)]
-fn class_rows(input: &Tensor, target: &Tensor, dim: usize) -> Result<(Tensor, Tensor)> {
-    let ndim = input.ndim();
-    if dim >= ndim {
-        return Err(MinitensorError::dim_out_of_range_with_context(
-            dim as isize,
-            ndim,
-            "cross_entropy: dim (the class axis)",
-        ));
-    }
-    check_cross_entropy_target(input, target, dim)?;
-
-    // Move class dimension to the end using successive transposes
-    let mut pred = input.clone();
-    let mut tgt = target.clone();
-    if dim != ndim - 1 {
-        for i in dim..(ndim - 1) {
-            pred = pred.transpose(i as isize, (i + 1) as isize)?;
-            if target.ndim() == ndim {
-                tgt = tgt.transpose(i as isize, (i + 1) as isize)?;
-            }
-        }
-    }
-
-    // Flatten all but the class dimension
-    let flat_size: usize = pred.shape().dims().iter().take(ndim - 1).product();
-    let classes = pred.shape().dims()[ndim - 1];
-    let pred_2d = pred.reshape(Shape::new(vec![flat_size, classes]))?;
-    let tgt_flat = if tgt.ndim() == ndim {
-        tgt.reshape(Shape::new(vec![flat_size, classes]))?
-    } else {
-        tgt.reshape(Shape::new(vec![flat_size]))?
-    };
-    Ok((pred_2d, tgt_flat))
-}
-
-/// A loss over [`class_rows`]' rows in `input`'s shape without its class
-/// axis, where it is one a row.
-fn restored(loss: Tensor, input: &Tensor, dim: usize, reduction: &str) -> Result<Tensor> {
-    if reduction == "none" {
-        // Restore the original shape without the class dimension
-        let out_shape: Vec<usize> = input
-            .shape()
-            .dims()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &d)| if i != dim { Some(d) } else { None })
-            .collect();
-        loss.reshape(Shape::new(out_shape))
-    } else {
-        Ok(loss)
-    }
-}
-
 /// Refuse a value outside `[0, 1]` where binary cross entropy reads a
 /// probability. A NaN is let through: it makes the loss NaN, which is how a
 /// diverged model shows up in every loss here.
@@ -723,12 +188,12 @@ pub fn binary_cross_entropy_loss(
     binary_cross_entropy_weighted(predictions, targets, None, reduction)
 }
 
-/// [`binary_cross_entropy_loss`] with each term times `weight`, a tensor of
-/// the predictions' dtype that broadcasts to their shape: each weighted term,
-/// and for a sum or a mean their total, the float nearest its exact value,
-/// the weight taken inside the kernel rather than times the term rounded; so
-/// is each gradient, the weight's too -- over the terms each of its values
-/// scales, where it broadcasts.
+/// [`binary_cross_entropy_loss`] with each term times `weight`, a tensor
+/// that broadcasts to the predictions' shape (see [`spread_weight`]): each
+/// weighted term, and for a sum or a mean their total, the float nearest its
+/// exact value, the weight taken inside the kernel rather than times the term
+/// rounded; so is each gradient, the weight's too -- over the terms each of
+/// its values scales, where it broadcasts, and in its own dtype.
 pub fn binary_cross_entropy_weighted(
     predictions: &Tensor,
     targets: &Tensor,
@@ -741,24 +206,7 @@ pub fn binary_cross_entropy_weighted(
     ensure_probabilities(predictions, "prediction")?;
     ensure_probabilities(targets, "target")?;
     let spread = weight
-        .map(|weight| {
-            let fits = weight.dtype() == predictions.dtype()
-                && weight.shape().broadcast_with(predictions.shape()).ok()
-                    == Some(predictions.shape().clone());
-            if !fits {
-                return Err(MinitensorError::invalid_argument(
-                    "binary_cross_entropy takes a weight of the predictions' dtype that \
-                     broadcasts to their shape",
-                ));
-            }
-            let dims: Vec<isize> = predictions
-                .shape()
-                .dims()
-                .iter()
-                .map(|&d| d as isize)
-                .collect();
-            weight.detach().expand(dims)?.contiguous()
-        })
+        .map(|weight| spread_weight("binary_cross_entropy", "weight", weight, predictions))
         .transpose()?;
 
     let mut grads = vec![predictions, targets];
@@ -895,12 +343,12 @@ pub fn binary_cross_entropy_with_logits_loss(
 }
 
 /// [`binary_cross_entropy_with_logits_loss`] with a `weight` as well, which
-/// scales each element's whole term, in the logits' dtype and broadcasting
-/// to their shape: each weighted term, and each sum and mean, is the float
+/// scales each element's whole term and broadcasts to the logits' shape (see
+/// [`spread_weight`]): each weighted term, and each sum and mean, is the float
 /// nearest its exact value, the weight taken inside the kernel -- a mean
 /// still divides by the count of terms. So are the gradients, in the
 /// weight's the terms it scales times their incoming gradients over the
-/// count; see `BCEWithLogitsLossBackward`.
+/// count, in its own dtype; see `BCEWithLogitsLossBackward`.
 pub fn binary_cross_entropy_with_logits_weighted(
     logits: &Tensor,
     targets: &Tensor,
@@ -909,47 +357,14 @@ pub fn binary_cross_entropy_with_logits_weighted(
 ) -> Result<Tensor> {
     let (logits, targets) = loss_operands(logits, targets)?;
     let (logits, targets) = (logits.as_ref(), targets.as_ref());
-    let dims: Vec<isize> = logits.shape().dims().iter().map(|&d| d as isize).collect();
-
-    // Broadcast pos_weight up front so both the forward kernel and the backward
-    // see one flat, aligned buffer rather than re-deriving the mapping.
-    let pos_weight = match pos_weight {
-        Some(w) => {
-            // `logits` is the reference the weight has to match, so it
-            // is the one named as expected.
-            if w.device() != logits.device() {
-                return Err(MinitensorError::device_mismatch(
-                    format!("{:?}", logits.device()),
-                    format!("{:?}", w.device()),
-                ));
-            }
-            // A coefficient of the loss, as `delta` and `beta` are elsewhere,
-            // so it is read at the dtype the loss is computed in rather than
-            // refused for having another.
-            let w = &w.detach().astype(logits.dtype())?;
-            let expanded = w.expand(dims.clone()).map_err(|_| {
-                MinitensorError::shape_mismatch(
-                    w.shape().dims().to_vec(),
-                    logits.shape().dims().to_vec(),
-                )
-            })?;
-            Some(expanded.contiguous()?)
-        }
-        None => None,
-    };
+    let op = "binary_cross_entropy_with_logits";
+    // Spread up front, so that the forward kernel and the backward both see
+    // flat, aligned buffers rather than re-deriving the mapping.
+    let pos_weight = pos_weight
+        .map(|w| spread_weight(op, "pos_weight", w, logits))
+        .transpose()?;
     let spread = weight
-        .map(|weight| {
-            let fits = weight.dtype() == logits.dtype()
-                && weight.shape().broadcast_with(logits.shape()).ok()
-                    == Some(logits.shape().clone());
-            if !fits {
-                return Err(MinitensorError::invalid_argument(
-                    "binary_cross_entropy_with_logits takes a weight of the logits' dtype \
-                     that broadcasts to their shape",
-                ));
-            }
-            weight.detach().expand(dims.clone())?.contiguous()
-        })
+        .map(|w| spread_weight(op, "weight", w, logits))
         .transpose()?;
 
     let divisor = match reduction {
@@ -1230,22 +645,20 @@ pub fn focal_loss(
     gamma: f64,
     reduction: &str,
 ) -> Result<Tensor> {
-    // Validate inputs
-    validate_classification_inputs(predictions, targets, false)?;
-
-    let targets_one_hot = prepare_classification_targets(predictions, targets)?;
+    let (predictions, targets) = classification_operands(predictions, targets)?;
+    let (predictions, targets) = (predictions.as_ref(), targets.as_ref());
+    let targets_one_hot = class_scores(targets, predictions)?;
 
     check_focal_parameters(alpha, gamma)?;
 
-    let needs_grad = manual_backward_needed(&[predictions, targets]);
-    // A distribution target that asks for a gradient gets one, recorded
-    // against its cast to the logits' dtype as `cross_entropy_loss` records it.
-    let tracked_targets =
-        if needs_grad && targets.requires_grad() && targets.ndim() == predictions.ndim() {
-            Some(targets.astype(predictions.dtype())?)
-        } else {
-            None
-        };
+    // A distribution target that asks for a gradient gets one, as
+    // `cross_entropy_with` gives it.
+    let dense = targets.ndim() == predictions.ndim();
+    let input_requires_grad = [
+        predictions.requires_grad(),
+        dense && targets.requires_grad(),
+    ];
+    let needs_grad = crate::autograd::is_grad_enabled() && input_requires_grad.contains(&true);
 
     // Analytical backward below, so the primitive graph is not recorded as
     // well -- see [`manual_backward_needed`].
@@ -1276,16 +689,13 @@ pub fn focal_loss(
         let grad_fn = Arc::new(FocalLossBackward {
             predictions_shape: predictions.shape().dims().to_vec(),
             targets_shape: targets_one_hot.shape().dims().to_vec(),
-            input_ids: [
-                predictions.id(),
-                tracked_targets.as_ref().map_or(targets.id(), |t| t.id()),
-            ],
-            input_requires_grad: [predictions.requires_grad(), tracked_targets.is_some()],
+            input_ids: [predictions.id(), targets.id()],
+            input_requires_grad,
             alpha,
             gamma,
             reduction: reduction.to_string(),
             logits: predictions.detach(),
-            targets: targets_one_hot.clone().detach(),
+            targets: targets_one_hot,
         });
 
         let mut loss_with_grad = loss.requires_grad_(true);
@@ -1859,7 +1269,7 @@ pub(crate) fn invalid_reduction(reduction: &str, batchmean: bool) -> MinitensorE
 /// every integer target -- `binary_cross_entropy(p, [1, 0])` included --
 /// though each is plain arithmetic. The casts are differentiable, so the
 /// gradient reaches each operand at its own dtype.
-fn loss_operands<'a>(
+pub(super) fn loss_operands<'a>(
     predictions: &'a Tensor,
     targets: &'a Tensor,
 ) -> Result<(Cow<'a, Tensor>, Cow<'a, Tensor>)> {
@@ -1922,230 +1332,26 @@ fn operands<'a>(
     Ok((cast(predictions)?, targets))
 }
 
-/// Validate that classification loss function inputs are compatible
-fn validate_classification_inputs(
-    predictions: &Tensor,
-    targets: &Tensor,
-    require_same_dtype: bool,
-) -> Result<()> {
-    // Check device compatibility
-    if predictions.device() != targets.device() {
+/// A `weight` of a loss's terms -- `op`'s, `what` it calls it -- spread over
+/// `terms`, the predictions: a coefficient of the loss, as `delta` and `beta`
+/// are elsewhere, so that it may be of any dtype and is read at the one the
+/// loss is computed in.
+fn spread_weight(op: &str, what: &str, weight: &Tensor, terms: &Tensor) -> Result<Tensor> {
+    if weight.device() != terms.device() {
         return Err(MinitensorError::device_mismatch(
-            format!("{:?}", predictions.device()),
-            format!("{:?}", targets.device()),
+            format!("{:?}", terms.device()),
+            format!("{:?}", weight.device()),
         ));
     }
-
-    // Optionally enforce data type equality
-    if require_same_dtype && predictions.dtype() != targets.dtype() {
-        return Err(MinitensorError::type_mismatch(
-            format!("{:?}", predictions.dtype()),
-            format!("{:?}", targets.dtype()),
-        ));
+    let dims = terms.shape().dims();
+    if weight.shape().broadcast_with(terms.shape()).ok().as_ref() != Some(terms.shape()) {
+        return Err(MinitensorError::invalid_argument(format!(
+            "{op} takes a {what} that broadcasts to the predictions' shape {dims:?}, got \
+             one of shape {:?}",
+            weight.shape().dims()
+        )));
     }
-
-    // Predictions must be at least 2D (batch_size, num_classes)
-    if predictions.ndim() < 2 {
-        return Err(MinitensorError::invalid_operation(
-            "Classification predictions must be at least 2D (batch_size, num_classes)",
-        ));
-    }
-
-    // Predictions must be floating point
-    match predictions.dtype() {
-        DataType::Float32 | DataType::Float64 => {}
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "Classification loss functions require floating point tensors",
-            ));
-        }
-    }
-
-    // Class-index targets carry one entry per prediction row, so their shape
-    // must be the predictions' shape without the class axis. Nothing checked
-    // this: a `[4, 10]` prediction against 5 targets got as far as the
-    // one-hot expansion and then failed a broadcast downstream, reporting
-    // "Shape mismatch: expected [5], got [4]" -- which names the *target*
-    // count as the expectation and never mentions either tensor's shape.
-    if targets.ndim() + 1 == predictions.ndim() {
-        let batch = &predictions.shape().dims()[..predictions.ndim() - 1];
-        if targets.shape().dims() != batch {
-            return Err(MinitensorError::invalid_argument_with_suggestion(
-                format!(
-                    "Classification loss: predictions have shape {:?} ({:?} rows over \
-                     {} classes), but the class-index targets have shape {:?}",
-                    predictions.shape().dims(),
-                    batch,
-                    predictions.shape().dims()[predictions.ndim() - 1],
-                    targets.shape().dims()
-                ),
-                format!(
-                    "Class-index targets need one entry per prediction row, so their \
-                     shape must be {batch:?}"
-                ),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn prepare_classification_targets(predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
-    if targets.ndim() + 1 == predictions.ndim() {
-        let num_classes = predictions.size(predictions.ndim() - 1)?;
-        let total = targets.numel();
-        let mut data = TensorData::zeros_on_device(
-            total * num_classes,
-            predictions.dtype(),
-            predictions.device(),
-        );
-        match (targets.dtype(), predictions.dtype()) {
-            (DataType::Int32, DataType::Float32) => {
-                let idx = targets.data().as_i32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i32 slice from targets")
-                })?;
-                let out = data.as_f32_slice_mut().unwrap();
-                fill_one_hot_f32(idx, out, num_classes, |val| {
-                    checked_index_from_i64(i64::from(*val), num_classes)
-                })?;
-            }
-            (DataType::Int64, DataType::Float32) => {
-                let idx = targets.data().as_i64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i64 slice from targets")
-                })?;
-                let out = data.as_f32_slice_mut().unwrap();
-                fill_one_hot_f32(idx, out, num_classes, |val| {
-                    checked_index_from_i64(*val, num_classes)
-                })?;
-            }
-            (DataType::Int32, DataType::Float64) => {
-                let idx = targets.data().as_i32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i32 slice from targets")
-                })?;
-                let out = data.as_f64_slice_mut().unwrap();
-                fill_one_hot_f64(idx, out, num_classes, |val| {
-                    checked_index_from_i64(i64::from(*val), num_classes)
-                })?;
-            }
-            (DataType::Int64, DataType::Float64) => {
-                let idx = targets.data().as_i64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get i64 slice from targets")
-                })?;
-                let out = data.as_f64_slice_mut().unwrap();
-                fill_one_hot_f64(idx, out, num_classes, |val| {
-                    checked_index_from_i64(*val, num_classes)
-                })?;
-            }
-            (DataType::Float32, DataType::Float32) => {
-                let idx = targets.data().as_f32_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f32 slice from targets")
-                })?;
-                let out = data.as_f32_slice_mut().unwrap();
-                fill_one_hot_f32(idx, out, num_classes, |val| {
-                    checked_index_from_f32(*val, num_classes)
-                })?;
-            }
-            (DataType::Float64, DataType::Float64) => {
-                let idx = targets.data().as_f64_slice().ok_or_else(|| {
-                    MinitensorError::internal_error("Failed to get f64 slice from targets")
-                })?;
-                let out = data.as_f64_slice_mut().unwrap();
-                fill_one_hot_f64(idx, out, num_classes, |val| {
-                    checked_index_from_f64(*val, num_classes)
-                })?;
-            }
-            _ => {
-                return Err(MinitensorError::invalid_operation(
-                    "Unsupported target dtype for classification loss",
-                ));
-            }
-        }
-        let mut dims = targets.shape().dims().to_vec();
-        dims.push(num_classes);
-        Ok(Tensor::new(
-            Arc::new(data),
-            Shape::new(dims),
-            predictions.dtype(),
-            predictions.device(),
-            false,
-        ))
-    } else if targets.ndim() == predictions.ndim() {
-        if targets.shape().dims() != predictions.shape().dims() {
-            return Err(MinitensorError::shape_mismatch(
-                predictions.shape().dims().to_vec(),
-                targets.shape().dims().to_vec(),
-            ));
-        }
-        // Probability/one-hot targets participate in the same element-wise
-        // kernels as the logits and must therefore use the logits dtype.
-        // Normalizing here also keeps the saved target and analytical
-        // backward gradient in the prediction dtype. This is the saved value
-        // only, so it is detached; a target gradient, when one is needed, is
-        // recorded by the caller against a cast of its own.
-        Ok(targets.astype(predictions.dtype())?.detach())
-    } else {
-        Err(MinitensorError::shape_mismatch(
-            predictions.shape().dims().to_vec(),
-            targets.shape().dims().to_vec(),
-        ))
-    }
-}
-
-fn checked_index_from_i64(value: i64, num_classes: usize) -> Result<usize> {
-    if value < 0 {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index must be non-negative",
-        ));
-    }
-    let index = value as usize;
-    if index >= num_classes {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index out of range",
-        ));
-    }
-    Ok(index)
-}
-
-fn checked_index_from_f32(value: f32, num_classes: usize) -> Result<usize> {
-    if !value.is_finite() || value.fract() != 0.0 {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index must be a finite integer",
-        ));
-    }
-    if value < 0.0 || value >= num_classes as f32 {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index out of range",
-        ));
-    }
-    Ok(value as usize)
-}
-
-fn checked_index_from_f64(value: f64, num_classes: usize) -> Result<usize> {
-    if !value.is_finite() || value.fract() != 0.0 {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index must be a finite integer",
-        ));
-    }
-    if value < 0.0 || value >= num_classes as f64 {
-        return Err(MinitensorError::invalid_operation(
-            "Target class index out of range",
-        ));
-    }
-    Ok(value as usize)
-}
-
-fn fill_one_hot_f32<T, F>(
-    indices: &[T],
-    out: &mut [f32],
-    num_classes: usize,
-    to_index: F,
-) -> Result<()>
-where
-    F: Fn(&T) -> Result<usize>,
-{
-    for (i, value) in indices.iter().enumerate() {
-        let class = to_index(value)?;
-        out[i * num_classes + class] = 1.0;
-    }
-    Ok(())
+    let dims = dims.iter().map(|&d| d as isize).collect();
+    let weight = weight.detach().astype(terms.dtype())?;
+    weight.expand(dims)?.contiguous()
 }

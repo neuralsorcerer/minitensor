@@ -13,9 +13,14 @@
 use crate::{
     device::Device,
     error::{MinitensorError, Result},
+    ops::{
+        arithmetic::exact_sum::halfway_f32,
+        map::{PAR_CHUNK, par_out_chunks},
+    },
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
 
 /// Whether reading the axes in `order` leaves the elements in the same linear
 /// order they are already in -- in which case the reordering is a relabelling
@@ -395,13 +400,14 @@ pub(crate) fn widen_integer_input(tensor: &Tensor) -> Result<Option<Tensor>> {
 /// Promoted to float32 first, the integer was rounded before the op saw it,
 /// so `hypot(16777217, 1)` came out `16777216` where the exact value rounds to
 /// `16777218`. In float64 the integer is exact, and the caller rounds the
-/// result to float32 once. An int64 beside a float32 is within half a
+/// result to float32 once, and records its gradient for the operands as given:
+/// these are outside the graph. An int64 beside a float32 is within half a
 /// float64 ulp there, far below where float32 rounds.
 pub(crate) fn widened_pair(
     lhs: &Tensor,
     rhs: &Tensor,
     kind: crate::ops::binary::BinaryOpKind,
-) -> Result<Option<(Tensor, Tensor)>> {
+) -> Result<Option<[Tensor; 2]>> {
     let integral = |dtype: DataType| matches!(dtype, DataType::Int32 | DataType::Int64);
     if !(integral(lhs.dtype()) || integral(rhs.dtype()))
         || crate::ops::binary::result_dtype_for_binary_op(lhs.dtype(), rhs.dtype(), kind)?
@@ -409,10 +415,8 @@ pub(crate) fn widened_pair(
     {
         return Ok(None);
     }
-    Ok(Some((
-        lhs.astype(DataType::Float64)?,
-        rhs.astype(DataType::Float64)?,
-    )))
+    let wide = |operand: &Tensor| operand.detach().astype(DataType::Float64);
+    Ok(Some([wide(lhs)?, wide(rhs)?]))
 }
 
 /// `result`, of an op on `input` as [`widen_integer_input`] widened it, at
@@ -496,52 +500,78 @@ fn narrowed_beside(
     if input.dtype() != DataType::Int32 || result.dtype() != DataType::Float64 {
         return Ok(result);
     }
-    let (widened, wide) = (widened.contiguous()?, result.contiguous()?);
-    let (Some(x), Some(values)) = (widened.data().as_f64_slice(), wide.data().as_f64_slice())
-    else {
-        return result.astype(DataType::Float32);
-    };
-    let mut narrow = vec![0f32; values.len()];
-    crate::ops::map::par_out_chunks(&mut narrow, crate::ops::map::PAR_CHUNK, &|start, block| {
-        let values = &values[start..][..block.len()];
-        // Apart from the few that lie halfway, so that the rest go several
-        // to an instruction.
-        for (out, &v) in block.iter_mut().zip(values) {
+    let (widened, result) = (widened.contiguous()?, result.contiguous()?);
+    let (x, wide) = (widened.values::<f64>()?, result.values::<f64>()?);
+    let (mut narrow, halfway) = narrowed_values(wide);
+    if halfway {
+        decide_halfway(&mut narrow, wide, &|place| beside(x[place], wide[place]));
+    }
+    let shape = result.shape().clone();
+    Ok(Tensor::from_vec(narrow, shape, result.device()))
+}
+
+/// The float32s nearest the values of `wide`, and whether any of those lies
+/// halfway between two float32s.
+///
+/// Where each is the float64 nearest an exact value, its float32 is the one
+/// nearest that value too, but at such a place: there the value may lie on
+/// either side, and [`decide_halfway`] asks for it again.
+pub(crate) fn narrowed_values(wide: &[f64]) -> (Vec<f32>, bool) {
+    let found = AtomicBool::new(false);
+    let mut narrow = vec![0f32; wide.len()];
+    par_out_chunks(&mut narrow, PAR_CHUNK, &|start, block| {
+        let wide = &wide[start..][..block.len()];
+        // Two plain passes, several values to an instruction each: the few
+        // that may lie halfway, by their last bits or below the normal
+        // float32s, are looked at one by one only where there are any.
+        let mut suspect = false;
+        for (out, &v) in block.iter_mut().zip(wide) {
             *out = v as f32;
         }
-        for (place, (out, &v)) in block.iter_mut().zip(values).enumerate() {
-            if crate::ops::arithmetic::exact_sum::halfway_f32(v) {
-                *out = beside(x[start + place], v);
+        for &v in wide {
+            let small = (v != 0.0) & (v.abs() < f64::from(f32::MIN_POSITIVE));
+            suspect |= small | ((v.to_bits() & 0x1fff_ffff) == 0x1000_0000);
+        }
+        if suspect && wide.iter().any(|&v| halfway_f32(v)) {
+            found.store(true, atomic::Ordering::Relaxed);
+        }
+    });
+    (narrow, found.into_inner())
+}
+
+/// Puts into `narrow`, the [`narrowed_values`] of `wide`, what `exactly` gives
+/// for each place where the float64 lies halfway between two float32s: the
+/// float32 nearest the exact value there.
+pub(crate) fn decide_halfway(
+    narrow: &mut [f32],
+    wide: &[f64],
+    exactly: &(dyn Fn(usize) -> f32 + Sync),
+) {
+    par_out_chunks(narrow, PAR_CHUNK, &|start, block| {
+        for (k, out) in block.iter_mut().enumerate() {
+            if halfway_f32(wide[start + k]) {
+                *out = exactly(start + k);
             }
         }
     });
-    let data = TensorData::from_vec(narrow, DataType::Float32, wide.device());
-    let (data, shape) = (std::sync::Arc::new(data), wide.shape().clone());
-    Ok(Tensor::new(
-        data,
-        shape,
-        DataType::Float32,
-        wide.device(),
-        false,
-    ))
 }
 
-/// `a b` of a float32 `a` and a float64 `b`, rounded to float32 once: the
-/// float64 product, within half its own ulp of the exact one, narrowed --
-/// but where it lies halfway between two float32s, the neighbour on the side
-/// its rounding error says, which a cast would have left to the even one.
+/// `a b` rounded to float32 once: the float64 product, within half its own
+/// ulp of the exact one, narrowed -- but where it lies halfway between two
+/// float32s, the neighbour on the side its rounding error says, which a cast
+/// would have left to the even one.
 #[inline(always)]
-pub(crate) fn product_f32(a: f32, b: f64) -> f32 {
-    let product = f64::from(a) * b;
+pub(crate) fn product_f32(a: f64, b: f64) -> f32 {
+    let product = a * b;
     let narrow = product as f32;
     // A tie has its low 29 bits `1000...0` among the normal float32s; below
     // them the cold check takes the subnormals' grid.
     let suspect = (product.to_bits() & 0x1fff_ffff) == 0x1000_0000
         || product.abs() < f64::from(f32::MIN_POSITIVE);
-    if !suspect || !crate::ops::arithmetic::exact_sum::halfway_f32(product) {
+    if !suspect || !halfway_f32(product) {
         return narrow;
     }
-    let order = product_order(f64::from(a), b, product);
+    let order = product_order(a, b, product);
     let toward = match order {
         std::cmp::Ordering::Greater => f32::INFINITY,
         std::cmp::Ordering::Less => f32::NEG_INFINITY,

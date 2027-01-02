@@ -125,6 +125,8 @@ def test_an_infinite_incoming_gradient(dtype):
         ("int64", "float32", "float32"),
         ("int64", "float64", "float64"),
         ("float32", "int32", "float32"),
+        ("float32", "float64", "float64"),
+        ("float64", "float32", "float64"),
     ],
 )
 def test_operands_of_two_dtypes(x_dtype, w_dtype, result):

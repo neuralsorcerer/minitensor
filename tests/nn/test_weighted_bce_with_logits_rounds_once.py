@@ -11,7 +11,9 @@ a sum or a mean was of those products, rounded again: some weighted terms in
 four were not the float nearest the exact one. Each weighted term, each sum
 and mean, and each gradient -- in the logit, the target and the weight, over
 every term a broadcast weight scales -- is now the float nearest its exact
-value, `pos_weight` beside it or not.
+value, `pos_weight` beside it or not, at the wider float of the logit and the
+target, where both weights are read too, and each gradient in the dtype of what it
+is for.
 """
 
 from __future__ import annotations
@@ -77,14 +79,25 @@ def _slopes(x, t, w):
     return by_x, by_t
 
 
-def _check(x, t, v, reduction, dtype, pos_weight=None, grad=None):
-    X = mt.Tensor(x, dtype=dtype, requires_grad=True)
-    T = mt.Tensor(t, dtype=dtype, requires_grad=True)
-    V = mt.Tensor(v, dtype=dtype, requires_grad=True)
-    P = None if pos_weight is None else mt.Tensor(pos_weight, dtype=dtype)
+def _check(x, t, v, reduction, dtypes, pos_weight=None, grad=None):
+    """The loss and its gradients against their exact values, for a logit, a
+    target and a weight of `dtypes`, or all of one."""
+
+    if isinstance(dtypes, str):
+        dtypes = (dtypes,) * 3
+    dtype = "float64" if "float64" in dtypes[:2] else "float32"
+    X, T, V = (
+        mt.Tensor(a, dtype=d, requires_grad=True) for a, d in zip((x, t, v), dtypes)
+    )
+    P = None
+    if pos_weight is not None:
+        P = mt.Tensor(pos_weight, dtype=str(pos_weight.dtype))
+        pos_weight = pos_weight.astype(dtype)
     loss = F.binary_cross_entropy_with_logits(
         X, T, pos_weight=P, reduction=reduction, weight=V
     )
+    assert loss.dtype == dtype
+    v = v.astype(dtype)
     spread = np.broadcast_to(v, x.shape).reshape(-1)
     positive = (
         np.ones(x.size)
@@ -113,8 +126,9 @@ def _check(x, t, v, reduction, dtype, pos_weight=None, grad=None):
         flows = [Fraction(1)] * x.size
         loss.backward()
     shares = [f * w / count for f, w in zip(flows, weights)]
-    want_x = [_nearest(s * by_x, dtype) for s, (by_x, _) in zip(shares, slopes)]
-    want_t = [_nearest(s * by_t, dtype) for s, (_, by_t) in zip(shares, slopes)]
+    assert (X.grad.dtype, T.grad.dtype, V.grad.dtype) == tuple(dtypes)
+    want_x = [_nearest(s * by_x, dtypes[0]) for s, (by_x, _) in zip(shares, slopes)]
+    want_t = [_nearest(s * by_t, dtypes[1]) for s, (_, by_t) in zip(shares, slopes)]
     np.testing.assert_array_equal(X.grad.numpy().astype(np.float64).reshape(-1), want_x)
     np.testing.assert_array_equal(T.grad.numpy().astype(np.float64).reshape(-1), want_t)
     # The weight's: each value's terms, times their incoming gradients.
@@ -123,7 +137,7 @@ def _check(x, t, v, reduction, dtype, pos_weight=None, grad=None):
     index = np.broadcast_to(np.arange(v.size).reshape(v.shape), x.shape).reshape(-1)
     for i, at in enumerate(index):
         by_v[at] += terms[i] * flows[i] / count
-    want_v = np.array([_nearest(value, dtype) for value in by_v]).reshape(v.shape)
+    want_v = np.array([_nearest(a, dtypes[2]) for a in by_v]).reshape(v.shape)
     np.testing.assert_array_equal(V.grad.numpy().astype(np.float64), want_v)
 
 
@@ -155,6 +169,43 @@ def test_weighted_with_a_positive_weight(dtype, reduction):
     x, t, v = _case(rng, (3, 4), (3, 1), dtype)
     pos_weight = rng.uniform(0.5, 4.0, (4,)).astype(dtype)
     _check(x, t, v, reduction, dtype, pos_weight, grad=rng.standard_normal((3, 4)))
+
+
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize(
+    "dtypes",
+    [
+        ("float32", "float32", "float64", "float64"),
+        ("float64", "float64", "float32", "float32"),
+        ("float32", "float64", "float32", "float64"),
+        ("float64", "float32", "float64", "float32"),
+        ("float32", "float64", "float64", "float32"),
+        ("float64", "float32", "float32", "float64"),
+    ],
+    ids="-".join,
+)
+def test_operands_of_two_dtypes(dtypes, reduction):
+    rng = np.random.default_rng(47)
+    for weight_shape in ((4, 5), (4, 1), (1,)):
+        case = _case(rng, (4, 5), weight_shape, "float64")
+        x, t, v = (values.astype(dtype) for values, dtype in zip(case, dtypes))
+        grad = rng.standard_normal((4, 5))
+        _check(x, t, v, reduction, dtypes[:3], grad=grad)
+        positive = rng.uniform(0.5, 4.0, (5,)).astype(dtypes[3])
+        _check(x, t, v, reduction, dtypes[:3], positive, grad=grad)
+
+
+@pytest.mark.parametrize("target", DTYPES)
+def test_weights_of_integers_or_booleans(target):
+    x = mt.Tensor([0.3, -0.6, 2.0], dtype="float32")
+    t = mt.Tensor([1.0, 0.25, 0.0], dtype=target)
+    for given in (mt.Tensor([3, 0, 2], dtype="int64"), mt.Tensor([True, False, True])):
+        for name in ("weight", "pos_weight"):
+            got, want = (
+                F.binary_cross_entropy_with_logits(x, t, reduction="none", **{name: w})
+                for w in (given, given.astype(target))
+            )
+            assert got.dtype == target and got.tolist() == want.tolist()
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -216,10 +267,11 @@ def test_weights_that_are_not_finite(dtype):
 
 def test_a_weight_that_does_not_broadcast_raises():
     x = mt.Tensor(np.zeros((2, 3)), dtype="float32")
-    with pytest.raises(ValueError):
-        F.binary_cross_entropy_with_logits(
-            x, x, weight=mt.Tensor(np.ones(2), dtype="float32")
-        )
+    narrow = mt.Tensor(np.ones(2), dtype="float32")
+    with pytest.raises(ValueError, match="a weight that broadcasts to the predictions"):
+        F.binary_cross_entropy_with_logits(x, x, weight=narrow)
+    with pytest.raises(ValueError, match="a pos_weight that broadcasts to the predict"):
+        F.binary_cross_entropy_with_logits(x, x, pos_weight=narrow)
     with pytest.raises(ValueError):
         F.binary_cross_entropy_with_logits(
             x, x, reduction="avg", weight=mt.Tensor([1.0])

@@ -76,7 +76,6 @@ use pyo3::types::{
     PySlice, PyString, PyTuple,
 };
 use pyo3::{Py, PyRefMut};
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::convert::TryFrom;
 use std::panic::{self, AssertUnwindSafe};

@@ -899,14 +899,15 @@ def test_cross_entropy_soft_target_backward_uses_total_target_mass():
     )
 
 
-def test_cross_entropy_soft_targets_follow_logits_dtype():
+def test_cross_entropy_of_wider_soft_targets_is_taken_at_their_dtype():
     logits = mt.Tensor([[0.0, 0.0]], dtype="float32", requires_grad=True)
     target = mt.Tensor([[1.0, 0.0]], dtype="float64")
 
     loss = F.cross_entropy(logits, target, reduction="sum")
     loss.backward()
 
-    assert loss.dtype == "float32"
+    assert loss.dtype == "float64"
+    assert loss.item() == np.log(2.0)
     assert logits.grad.dtype == "float32"
     np.testing.assert_allclose(
         logits.grad.numpy(), np.array([[-0.5, 0.5]], dtype=np.float32), rtol=1e-6

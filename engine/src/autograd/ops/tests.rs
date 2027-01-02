@@ -146,19 +146,22 @@ mod tests {
 
     #[test]
     fn test_tensor_id_generation() {
-        let id1 = TensorId::new();
-        let id2 = TensorId::new();
+        let id1 = TensorId::new(DataType::Float32);
+        let id2 = TensorId::new(DataType::Float32);
         assert_ne!(id1, id2);
     }
 
     #[test]
     fn test_computation_graph() {
         let mut graph = ComputationGraph::new();
-        let tensor_id = TensorId::new();
+        let tensor_id = TensorId::new(DataType::Float32);
 
         let grad_fn = Arc::new(AddBackward {
             input_shapes: [vec![2, 2], vec![2, 2]],
-            input_ids: [TensorId::new(), TensorId::new()],
+            input_ids: [
+                TensorId::new(DataType::Float32),
+                TensorId::new(DataType::Float32),
+            ],
             input_requires_grad: [true, true],
         });
 
@@ -170,7 +173,10 @@ mod tests {
     fn test_add_backward() {
         let grad_fn = AddBackward {
             input_shapes: [vec![2, 2], vec![2, 2]],
-            input_ids: [TensorId::new(), TensorId::new()],
+            input_ids: [
+                TensorId::new(DataType::Float32),
+                TensorId::new(DataType::Float32),
+            ],
             input_requires_grad: [true, true],
         };
 
@@ -189,7 +195,7 @@ mod tests {
     fn test_add_backward_same_input_accumulates() {
         // `x + x`: both operands are the same tensor. The two gradient
         // contributions must be summed (2), not overwritten (1).
-        let shared = TensorId::new();
+        let shared = TensorId::new(DataType::Float32);
         let grad_fn = AddBackward {
             input_shapes: [vec![3], vec![3]],
             input_ids: [shared, shared],
@@ -211,7 +217,7 @@ mod tests {
     fn test_mul_backward_same_input_accumulates() {
         // `x * x`: d/dx(x^2) = 2x. With shared operands the backward emits the
         // same id twice (grad*rhs and grad*lhs); both must accumulate.
-        let shared = TensorId::new();
+        let shared = TensorId::new(DataType::Float32);
         let x = Tensor::new(
             Arc::new(TensorData::from_vec_f32(vec![1.0, 2.0, 3.0], Device::cpu())),
             Shape::new(vec![3]),
@@ -444,7 +450,10 @@ mod tests {
             Device::cpu(),
             false,
         );
-        let input_ids = [TensorId::new(), TensorId::new()];
+        let input_ids = [
+            TensorId::new(DataType::Float32),
+            TensorId::new(DataType::Float32),
+        ];
         let grad_fn = MatMulBackward {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
@@ -487,7 +496,10 @@ mod tests {
             Device::cpu(),
             false,
         );
-        let input_ids = [TensorId::new(), TensorId::new()];
+        let input_ids = [
+            TensorId::new(DataType::Float32),
+            TensorId::new(DataType::Float32),
+        ];
         let grad_fn = MatMulBackward {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
@@ -552,7 +564,10 @@ mod tests {
             Device::cpu(),
             false,
         );
-        let ids = [TensorId::new(), TensorId::new()];
+        let ids = [
+            TensorId::new(DataType::Float32),
+            TensorId::new(DataType::Float32),
+        ];
         let grad_fn = MatMulBackward {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
@@ -586,7 +601,7 @@ mod tests {
         let dims = vec![1, 2, 0];
         let grad_fn = TransposeBackward {
             dims: dims.clone(),
-            input_id: TensorId::new(),
+            input_id: TensorId::new(DataType::Float32),
         };
         let grad_output = Tensor::ones(
             Shape::new(vec![3, 4, 2]),

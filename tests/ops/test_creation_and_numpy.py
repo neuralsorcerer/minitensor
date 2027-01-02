@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import importlib.util
+import operator
 import sys
 import types
 from pathlib import Path
@@ -147,6 +148,36 @@ def test_np_add_dtype_promotion():
     assert isinstance(result, Tensor)
     assert result.dtype == "float64"
     np.testing.assert_allclose(result.numpy(), np.array([2, 4, 6], dtype=np.float64))
+
+
+BINARY_UFUNCS = {
+    "add": operator.add,
+    "subtract": operator.sub,
+    "multiply": operator.mul,
+    "divide": operator.truediv,
+    "power": operator.pow,
+    "maximum": lambda a, b: mt.maximum(mt.as_tensor(a), b),
+    "minimum": lambda a, b: mt.minimum(mt.as_tensor(a), b),
+}
+
+
+@pytest.mark.parametrize("name", BINARY_UFUNCS)
+def test_a_binary_ufunc_reads_its_operands_as_the_operator_does(name):
+    # An integer beside a float32 is read exactly and the result rounded once.
+    ufunc, op = getattr(np, name), BINARY_UFUNCS[name]
+    rng = np.random.default_rng(17)
+    exponents = name == "power"
+    whole = rng.integers(1, 9 if exponents else 2**45, 200)
+    real = rng.uniform(0.1, 2.0, 200) * (1.0 if exponents else 2.0**40)
+    values = {"int32": whole % 2**31, "int64": whole, "float32": real, "float64": real}
+    for left in values:
+        for right in values:
+            a, b = Tensor(values[left], dtype=left), Tensor(values[right], dtype=right)
+            got, want = ufunc(a, b), op(a, b)
+            assert got.dtype == want.dtype
+            np.testing.assert_array_equal(got.numpy(), want.numpy(), f"{left} {right}")
+    x = Tensor([1.0, 2.0], dtype="float32")
+    np.testing.assert_array_equal(ufunc(x, 2**24 + 1).numpy(), op(x, 2**24 + 1).numpy())
 
 
 def test_operator_add_with_numpy_array():

@@ -165,6 +165,15 @@ def test_far_apart_rows(dtype, reduction):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_rows_of_no_classes(dtype):
+    # Each row's loss is a sum of nothing, and so is their mean.
+    nothing = mt.zeros((2, 0), dtype=dtype)
+    for reduction, want in (("none", [0.0, 0.0]), ("sum", 0.0), ("mean", 0.0)):
+        got = F.cross_entropy(nothing, nothing, reduction=reduction)
+        assert got.dtype == dtype and got.tolist() == want
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_special_values(dtype):
     inf, nan = math.inf, math.nan
 

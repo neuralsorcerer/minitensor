@@ -23,7 +23,6 @@ pub mod activation;
 pub mod affine_grid;
 pub mod arithmetic;
 pub mod attention;
-mod batch_norm;
 pub mod binary;
 pub mod binary_math;
 pub mod bitwise;

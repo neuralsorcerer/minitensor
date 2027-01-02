@@ -9,14 +9,16 @@
 
 use super::*;
 use crate::{
-    autograd::{PowBackward, PowBroadcast, RsqrtBackward, SqrtBackward, with_grad_fn},
+    autograd::{RsqrtBackward, SqrtBackward, with_grad_fn},
     error::{MinitensorError, Result},
     ops::{
         arithmetic::{
             exact_product::{float32_powers, integer_power_of, is_whole, whole_exponent},
-            exact_sum::Activation,
+            exact_sum::{Activation, Summed},
         },
-        binary::BinaryOpKind,
+        binary::{BinaryOpKind, coerce_binary_operands},
+        binary_math::{POW_SLOPES, Slopes, recorded},
+        util::widened_pair,
     },
     tensor::{DataType, Tensor, TensorData},
 };
@@ -728,8 +730,13 @@ fn square_root_power<T: num_traits::Float>(x: T) -> T {
 }
 
 /// Element-wise power with tensor exponent and gradient support
+///
+/// Mixed dtypes promote as they do for `+`, `*` and the rest: `**` is
+/// arithmetic, and the documented rule covers all of it. An integer beside a
+/// float32 is read in float64 and the power rounded straight to float32, a
+/// whole one included; see `ops::util::widened_pair`. Two integers keep an
+/// integer power.
 pub fn pow(base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
-    // Check device and dtype compatibility
     if base.device() != exponent.device() {
         return Err(MinitensorError::device_mismatch(
             format!("{:?}", base.device()),
@@ -737,28 +744,34 @@ pub fn pow(base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
         ));
     }
 
-    // An integer beside a float32 result is evaluated with it in float64;
-    // see `ops::util::widened_pair`. Its whole powers are rounded straight
-    // to float32. Two integers keep an integer power.
-    if let Some((base, exponent)) =
-        crate::ops::util::widened_pair(base, exponent, BinaryOpKind::Pow)?
-    {
-        return powers(&base, &exponent, Rounding::Float32)?.astype(DataType::Float32);
-    }
-    powers(base, exponent, Rounding::Own)
+    let (read, values) = match widened_pair(base, exponent, BinaryOpKind::Pow)? {
+        Some([left, right]) => {
+            let values = powers(&left, &right, Rounding::Float32)?.astype(DataType::Float32)?;
+            ([left, right], values)
+        }
+        None => {
+            let (left, right) = (base.detach(), exponent.detach());
+            let (left, right, _) = coerce_binary_operands(&left, &right, BinaryOpKind::Pow)?;
+            let values = powers(&left, &right, Rounding::Own)?;
+            ([left.into_owned(), right.into_owned()], values)
+        }
+    };
+    let slopes = Slopes::Summed(POW_SLOPES, Summed::Pow);
+    recorded([base, exponent], read, values, slopes)
 }
 
-/// [`pow`] of two operands on one device, its whole powers rounded as
-/// `rounding` says.
-fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor> {
-    // Mixed dtypes promote here as they do for `+`, `*` and the rest: `**` is
-    // arithmetic and the documented rule covers all of it. Refusing the pair
-    // instead made `x ** y` the one operator that would not take an integer
-    // beside a float.
-    let (base, exponent, _) =
-        crate::ops::binary::coerce_binary_operands(base, exponent, BinaryOpKind::Pow)?;
-    let (base, exponent) = (base.as_ref(), exponent.as_ref());
+/// How [`powers`] meets its operands: of one shape, or one of them a single
+/// element against the other.
+#[derive(Clone, Copy)]
+enum PowBroadcast {
+    None,
+    BaseScalar,
+    ExponentScalar,
+}
 
+/// The values of [`pow`] for two operands of one dtype on one device, outside
+/// the graph, its whole powers rounded as `rounding` says.
+fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor> {
     let base_shape = base.shape().clone();
     let exponent_shape = exponent.shape().clone();
     let base_numel = base_shape.numel();
@@ -778,13 +791,11 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         PowBroadcast::BaseScalar
     } else {
         // General broadcasting: the powers of both operands laid out at the
-        // broadcast shape, and the gradient taken from the operands as they
-        // are, each broadcast one's the sum of its terms rounded once.
+        // broadcast shape.
         let out_shape = base_shape.broadcast_with(&exponent_shape)?;
         let dims: Vec<isize> = out_shape.dims().iter().map(|&d| d as isize).collect();
-        let spread = |t: &Tensor| t.detach().expand(dims.clone())?.contiguous();
-        let values = powers(&spread(base)?, &spread(exponent)?, rounding)?;
-        return with_pow_grad(values, (base, exponent), rounding);
+        let spread = |t: &Tensor| t.expand(dims.clone())?.contiguous();
+        return powers(&spread(base)?, &spread(exponent)?, rounding);
     };
 
     let output_shape = match broadcast {
@@ -832,9 +843,7 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
                     // float32 result computed in float64 they would round
                     // twice, and take the whole power instead. `x**3` is
                     // two operations; it is in `pow_by_scalar`, with the
-                    // other exponents that have a cheaper exact form. The
-                    // gradient is produced separately by `PowBackward`, so
-                    // it is unchanged.
+                    // other exponents that have a cheaper exact form.
                     //
                     // `-1` matters beyond `x ** -1` being written directly:
                     // `reciprocal` is defined as `powf(x, -1.0)`, so every call
@@ -955,43 +964,13 @@ fn powers(base: &Tensor, exponent: &Tensor, rounding: Rounding) -> Result<Tensor
         }
     };
 
-    let output = Tensor::new(
+    Ok(Tensor::new(
         Arc::new(output_data),
         output_shape,
         base.dtype(),
         base.device(),
         false,
-    );
-    with_pow_grad(output, (base, exponent), rounding)
-}
-
-/// `values`, the powers of `base` and `exponent`, with their gradient where
-/// either operand asks for one: each rounded to float32 where `rounding`
-/// says the operands are an integer widened beside a float32.
-fn with_pow_grad(
-    values: Tensor,
-    (base, exponent): (&Tensor, &Tensor),
-    rounding: Rounding,
-) -> Result<Tensor> {
-    if !(base.requires_grad() || exponent.requires_grad()) {
-        return Ok(values);
-    }
-    let output = Tensor::new(
-        values.data().clone(),
-        values.shape().clone(),
-        values.dtype(),
-        values.device(),
-        true,
-    );
-    let grad_fn = Arc::new(PowBackward {
-        base: base.detach(),
-        exponent: exponent.detach(),
-        input_ids: [base.id(), exponent.id()],
-        base_requires_grad: base.requires_grad(),
-        exp_requires_grad: exponent.requires_grad(),
-        narrowed: rounding == Rounding::Float32,
-    });
-    with_grad_fn(output, grad_fn)
+    ))
 }
 
 /// Element-wise power with a float scalar exponent, and gradient support.

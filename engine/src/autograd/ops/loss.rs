@@ -65,92 +65,34 @@ impl GradientFunction for RegressionLossBackward {
         }
     }
 }
-/// Each row's part in a cross entropy against class indices with class
-/// weights or an ignored index: its class, or one past the classes for a row
-/// whose target is the one ignored, which takes no part at all, whatever its
-/// logits hold; its target's weight, zero for an ignored row; and the
-/// weights' total, the exact sum of a pair.
-pub(crate) struct RowWeights {
-    pub targets: Vec<usize>,
-    pub weights: Vec<f64>,
-    pub total: (f64, f64),
-    /// Label smoothing's targets, where it spreads some of each row's.
-    pub smoothing: Option<crate::ops::arithmetic::exact_sum::Smoothing>,
-}
 
-/// Gradient function for Cross Entropy loss
-pub struct CrossEntropyLossBackward {
-    pub predictions_shape: Vec<usize>,
-    pub targets_shape: Vec<usize>,
-    /// The inputs a gradient is produced for: the logits when they require
-    /// one, and dense targets when they do. Class indices never do.
+/// Gradient function for cross entropy; see
+/// [`crate::ops::loss::cross_entropy_gradients`].
+pub(crate) struct CrossEntropyLossBackward {
+    /// Which of the logits and the scores per class need a gradient; class
+    /// indices never do.
+    pub wanted: [bool; 2],
+    /// The ids of those `wanted`, in that order.
     pub input_ids: Vec<TensorId>,
-    pub predictions_id: Option<TensorId>,
-    pub targets_id: Option<TensorId>,
-    pub reduction: String,
-    /// The logits themselves, kept whenever a gradient is taken: both are
-    /// formed from them, rounded once (see [`entropy_slopes`] and
-    /// [`dense_entropy_slopes`]).
-    ///
-    /// [`entropy_slopes`]: crate::ops::arithmetic::exact_sum::entropy_slopes
-    /// [`dense_entropy_slopes`]: crate::ops::arithmetic::exact_sum::dense_entropy_slopes
-    pub logits: Option<Tensor>,
-    /// Dense targets: scores per class, or a one-hot of the float class
-    /// indices that take the dense path.
-    pub targets: Option<Tensor>,
-    /// Class indices, when that is what the caller passed: the gradient is
-    /// then `softmax - one_hot` times the incoming gradient, taken from
-    /// `logits` row by row and rounded once, without a one-hot or the five
-    /// full-size passes -- a class-axis sum, a broadcast multiply, a
-    /// subtract, a scalar multiply and the incoming gradient's -- the general
-    /// formula takes.
-    pub target_indices: Option<Tensor>,
-    /// Each row's weight, where the classes are weighted or one is ignored.
-    pub(crate) rows: Option<RowWeights>,
-    /// The label smoothing of dense targets, `ε`: each row trained against
-    /// `(1 - ε) t_c + ε / C`.
-    pub(crate) smoothing: f64,
+    /// Whether the loss is the rows' mean.
+    pub mean: bool,
+    /// The logits, in rows, from which each gradient is taken.
+    pub logits: Tensor,
+    pub targets: crate::ops::loss::EntropyTargets,
 }
 
 impl GradientFunction for CrossEntropyLossBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
-        gradients.reserve(self.input_ids.len());
-
-        let Some(logits) = &self.logits else {
-            return Ok(gradients);
-        };
-        if let Some(indices) = &self.target_indices {
-            let Some(predictions_id) = self.predictions_id else {
-                return Ok(gradients);
-            };
-            let grad = index_cross_entropy_slopes(
-                logits,
-                indices,
-                grad_output,
-                &self.predictions_shape,
-                &self.reduction,
-                self.rows.as_ref(),
-            )?;
-            accumulate_grad(&mut gradients, predictions_id, grad)?;
-            return Ok(gradients);
-        }
-        let targets = self.targets.as_ref().ok_or_else(|| {
-            MinitensorError::internal_error("cross_entropy backward: no targets saved")
-        })?;
-        let ids = [self.predictions_id, self.targets_id];
-        let grads = dense_cross_entropy_slopes(
-            logits,
-            targets,
+        let grads = crate::ops::loss::cross_entropy_gradients(
+            &self.logits,
+            &self.targets,
             grad_output,
-            (&self.predictions_shape, &self.reduction),
-            ids.map(|id| id.is_some()),
-            self.smoothing,
+            self.mean,
+            self.wanted,
         )?;
-        for (id, grad) in ids.into_iter().zip(grads) {
-            if let (Some(id), Some(grad)) = (id, grad) {
-                accumulate_grad(&mut gradients, id, grad)?;
-            }
+        for (&id, grad) in self.input_ids.iter().zip(grads.into_iter().flatten()) {
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         Ok(gradients)
     }
@@ -158,207 +100,6 @@ impl GradientFunction for CrossEntropyLossBackward {
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
-}
-/// Cross entropy's gradient in its logits against class indices: each row's
-/// `softmax(z) - one_hot(index)` times its incoming gradient, over the batch
-/// for a mean, rounded once (see [`entropy_slopes`]). An index outside the
-/// classes takes no part.
-///
-/// With `rows`, each row's incoming gradient is times its weight, and a mean
-/// is over the weights' total, both exactly, NaN where the total is zero; an
-/// ignored row's gradient is `+0 · g`.
-///
-/// [`entropy_slopes`]: crate::ops::arithmetic::exact_sum::entropy_slopes
-fn index_cross_entropy_slopes(
-    logits: &Tensor,
-    indices: &Tensor,
-    grad_output: &Tensor,
-    shape: &[usize],
-    reduction: &str,
-    rows: Option<&RowWeights>,
-) -> Result<Tensor> {
-    use crate::ops::arithmetic::exact_sum::entropy_slopes;
-    let missing = || MinitensorError::internal_error("cross_entropy backward: bad operands");
-    let classes = *shape.last().unwrap_or(&1);
-    let indices = indices.contiguous()?;
-    let place = |index: i64| {
-        usize::try_from(index)
-            .ok()
-            .filter(|&index| index < classes)
-            .unwrap_or(classes)
-    };
-    let targets: Vec<usize> = match indices.dtype() {
-        _ if rows.is_some() => rows.map_or_else(Vec::new, |rows| rows.targets.clone()),
-        DataType::Int32 => indices
-            .data()
-            .as_i32_slice()
-            .ok_or_else(missing)?
-            .iter()
-            .map(|&index| place(i64::from(index)))
-            .collect(),
-        DataType::Int64 => indices
-            .data()
-            .as_i64_slice()
-            .ok_or_else(missing)?
-            .iter()
-            .map(|&index| place(index))
-            .collect(),
-        other => {
-            return Err(MinitensorError::invalid_operation(format!(
-                "cross_entropy backward: class indices of {other:?}"
-            )));
-        }
-    };
-    // `mean` averages over the rows; the incoming gradient is one for all of
-    // them, or one a row for `none`.
-    let mean = reduction == "mean";
-    let mut count = if mean {
-        (shape.first().copied().unwrap_or(1).max(1) as f64, 0.0)
-    } else {
-        (1.0, 0.0)
-    };
-    let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
-    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
-    let flows = if flows.is_empty() { &[0.0][..] } else { flows };
-    let incoming = |r: usize| flows[if flows.len() == 1 { 0 } else { r }];
-    // Each row's weight beside its incoming gradient, a factor of its own,
-    // or under label smoothing within its targets.
-    let smoothing = rows.and_then(|rows| rows.smoothing.as_ref());
-    let weights: &[f64] = match rows {
-        Some(rows) => {
-            if mean {
-                count = rows.total;
-            }
-            if smoothing.is_some() {
-                &[]
-            } else {
-                &rows.weights
-            }
-        }
-        None => &[],
-    };
-    let z = logits.contiguous()?;
-    let (dtype, device) = (z.dtype(), z.device());
-    let data = match dtype {
-        DataType::Float32 => {
-            let z = z.data().as_f32_slice().ok_or_else(missing)?;
-            let mut values =
-                entropy_slopes(z, classes, &targets, (flows, weights), count, smoothing);
-            set_aside(&mut values, classes, rows, mean, incoming);
-            TensorData::from_vec(values, dtype, device)
-        }
-        DataType::Float64 => {
-            let z = z.data().as_f64_slice().ok_or_else(missing)?;
-            let mut values =
-                entropy_slopes(z, classes, &targets, (flows, weights), count, smoothing);
-            set_aside(&mut values, classes, rows, mean, incoming);
-            TensorData::from_vec(values, dtype, device)
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "CrossEntropy backward only supports floating point tensors",
-            ));
-        }
-    };
-    Ok(Tensor::new(
-        Arc::new(data),
-        Shape::new(shape.to_vec()),
-        dtype,
-        device,
-        false,
-    ))
-}
-
-/// An ignored row's slopes, `+0 · g`, whatever its logits made of them; and
-/// over a total weight of zero a mean's, NaN, for each row that is kept.
-fn set_aside<T: crate::ops::arithmetic::exact_sum::Output>(
-    values: &mut [T],
-    classes: usize,
-    rows: Option<&RowWeights>,
-    mean: bool,
-    incoming: impl Fn(usize) -> f64,
-) {
-    let Some(rows) = rows else {
-        return;
-    };
-    for (r, slopes) in values.chunks_mut(classes.max(1)).enumerate() {
-        let value = if rows.targets[r] >= classes {
-            0.0 * incoming(r)
-        } else if mean && rows.total.0 == 0.0 {
-            f64::NAN
-        } else {
-            continue;
-        };
-        slopes.fill(T::narrow(value));
-    }
-}
-
-/// Cross entropy's gradients against dense targets, from the logits: in the
-/// logits `(T p_c - t_c) g` for `T` a row's sum of targets, in the targets
-/// `-log p_c g`, over the batch for a mean, each rounded once (see
-/// [`dense_entropy_slopes`]); a gradient not `wanted` is not taken.
-///
-/// [`dense_entropy_slopes`]: crate::ops::arithmetic::exact_sum::dense_entropy_slopes
-fn dense_cross_entropy_slopes(
-    logits: &Tensor,
-    targets: &Tensor,
-    grad_output: &Tensor,
-    (shape, reduction): (&[usize], &str),
-    wanted: [bool; 2],
-    smoothing: f64,
-) -> Result<[Option<Tensor>; 2]> {
-    use crate::ops::arithmetic::exact_sum::dense_entropy_slopes;
-    let missing = || MinitensorError::internal_error("cross_entropy backward: bad operands");
-    let classes = *shape.last().unwrap_or(&1);
-    // `mean` averages over the samples; the incoming gradient is one for all
-    // of them, or one a sample for `none`.
-    let count = if reduction == "mean" {
-        shape.first().copied().unwrap_or(1).max(1) as f64
-    } else {
-        1.0
-    };
-    let flows = grad_output.astype(DataType::Float64)?.contiguous()?;
-    let flows = flows.data().as_f64_slice().ok_or_else(missing)?;
-    let flows = if flows.is_empty() { &[0.0][..] } else { flows };
-    let z = logits.contiguous()?;
-    let t = targets.astype(z.dtype())?.contiguous()?;
-    let (dtype, device) = (z.dtype(), z.device());
-    let grads = match dtype {
-        DataType::Float32 => {
-            let (z, t) = (
-                z.data().as_f32_slice().ok_or_else(missing)?,
-                t.data().as_f32_slice().ok_or_else(missing)?,
-            );
-            dense_entropy_slopes(z, t, classes, flows, count, wanted, smoothing)
-                .map(|values| TensorData::from_vec(values, dtype, device))
-        }
-        DataType::Float64 => {
-            let (z, t) = (
-                z.data().as_f64_slice().ok_or_else(missing)?,
-                t.data().as_f64_slice().ok_or_else(missing)?,
-            );
-            dense_entropy_slopes(z, t, classes, flows, count, wanted, smoothing)
-                .map(|values| TensorData::from_vec(values, dtype, device))
-        }
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "CrossEntropy backward only supports floating point tensors",
-            ));
-        }
-    };
-    let mut grads = grads.into_iter();
-    Ok(wanted.map(|want| {
-        let data = grads.next().expect("two gradients");
-        want.then(|| {
-            Tensor::new(
-                Arc::new(data),
-                Shape::new(shape.to_vec()),
-                dtype,
-                device,
-                false,
-            )
-        })
-    }))
 }
 
 /// Gradient function for Binary Cross Entropy loss
@@ -401,9 +142,11 @@ impl GradientFunction for BCELossBackward {
             accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
         }
         if let (true, Some((_, shape))) = (by_weight, &self.weight) {
-            let grad =
-                bce_weight_gradient(&self.predictions, &self.targets, grad_output, count, shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[2], grad)?;
+            let id = self.input_ids[2];
+            let wide = weight_gradient_dtype(id, &self.predictions);
+            let (p, t) = (self.predictions.astype(wide)?, self.targets.astype(wide)?);
+            let grad = bce_weight_gradient(&p, &t, grad_output, count, shape)?;
+            accumulate_grad(&mut gradients, id, grad.astype(id.dtype())?)?;
         }
         Ok(gradients)
     }
@@ -411,6 +154,13 @@ impl GradientFunction for BCELossBackward {
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// The dtype that the gradient of a loss's weight `id` is taken at: the wider of
+/// its own and that of the loss's `operand`s, which the weight was read at, so
+/// that the gradient of a float64 weight beside float32s is rounded once.
+fn weight_gradient_dtype(id: TensorId, operand: &Tensor) -> DataType {
+    crate::ops::binary::promote_arithmetic_dtype(id.dtype(), operand.dtype())
 }
 
 /// The gradient of a binary cross entropy's weight, of `shape`: for each of
@@ -726,8 +476,16 @@ impl GradientFunction for BCEWithLogitsLossBackward {
             }
         }
         if let (true, Some((_, shape))) = (by_weight, &self.weight) {
-            let grad = logit_weight_gradient(operands, grad_output, count, shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[2], grad)?;
+            let id = self.input_ids[2];
+            let wide = weight_gradient_dtype(id, &self.logits);
+            let (x, t) = (self.logits.astype(wide)?, self.targets.astype(wide)?);
+            let w = self
+                .pos_weight
+                .as_ref()
+                .map(|w| w.astype(wide))
+                .transpose()?;
+            let grad = logit_weight_gradient((&x, &t, w.as_ref()), grad_output, count, shape)?;
+            accumulate_grad(&mut gradients, id, grad.astype(id.dtype())?)?;
         }
         Ok(gradients)
     }
@@ -998,8 +756,9 @@ impl GradientFunction for CosineSimilarityBackward {
                 self.floor,
                 which,
             )?;
-            let grad = reduce_gradient_for_broadcasting(&full, &self.shapes[which])?;
-            accumulate_grad(&mut gradients, self.input_ids[which], grad)?;
+            let (id, shape) = (self.input_ids[which], &self.shapes[which]);
+            let grad = operand_gradient(&full, Gathered::Term, shape, id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         Ok(gradients)
     }

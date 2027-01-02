@@ -177,8 +177,9 @@ fn attach_grad(
 /// `beta · input + alpha · (mat1 @ mat2)` for float operands of one width,
 /// each entry the float nearest its exact value, with its gradient: `addmm`
 /// for two matrices and `baddbmm` for two stacks of them of one depth,
-/// `input` broadcasting to the product's shape. The scales are floats of
-/// the operands' width.
+/// `input` broadcasting to the product's shape. The scales are finite, of a
+/// size the operands' width has numbers of, and need not be floats of it: an
+/// integer past 2^24 scales float32s as itself.
 ///
 /// Composed of a product, two scalings and a sum, an entry was rounded at
 /// each; here the product's exact dot is scaled and the addend added to it
@@ -192,6 +193,17 @@ pub fn affine_product(
 ) -> Result<Tensor> {
     use crate::ops::provider::Storage;
     let dtype = input.dtype();
+    let sizes = match dtype {
+        DataType::Float32 => f64::from(f32::from_bits(1))..=f64::from(f32::MAX),
+        _ => f64::from_bits(1)..=f64::MAX,
+    };
+    let within = |scale: &f64| *scale == 0.0 || sizes.contains(&scale.abs());
+    if ![alpha, beta].iter().all(within) {
+        return Err(MinitensorError::invalid_argument(format!(
+            "an affine product of {dtype} operands takes scales within its range, got \
+             beta {beta} and alpha {alpha}"
+        )));
+    }
     if !matches!(dtype, DataType::Float32 | DataType::Float64)
         || [mat1, mat2]
             .iter()

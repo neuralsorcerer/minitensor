@@ -6,7 +6,7 @@
 
 //! Element-wise binary functions whose answer is a float.
 //!
-//! `atan2`, `hypot`, `copysign` and `xlogy` differ only in three kernels each
+//! `logaddexp`, `atan2`, `hypot` and `copysign` differ only in three kernels each
 //! -- the function and, for each operand, its partial derivative or the
 //! incoming gradient times it rounded once -- so that is all each one writes
 //! here. The promotion, the broadcast, the graph bookkeeping and the backward
@@ -16,15 +16,16 @@
 //! integers, and float64 only when an operand already is.
 
 use crate::{
-    autograd::{FloatBinaryBackward, with_grad_fn},
+    autograd::{FloatBinaryBackward, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{
         Output, Summed, hypot_slope, logaddexp_of, share_slope, xlogy_of,
     },
     ops::arithmetic::rounded_once::two_sum,
     ops::binary::{BinaryOpKind, coerce_and_broadcast},
-    ops::kernels::broadcast_binary_arm,
+    ops::kernels::{broadcast_binary_arm, broadcast_binary_map},
     ops::simd::narrowed_near,
+    ops::util::widened_pair,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -68,17 +69,14 @@ pub enum Slopes {
     /// selected rather than multiplied: the side not chosen takes nothing,
     /// an infinite or NaN gradient included, as with `maximum`, where the
     /// product made it `0 · inf`, NaN.
+    ///
+    /// Only for partials of zero and one, or minus one, whose products with
+    /// the gradient are exact.
     Partials([FloatBinaryKernel; 2], bool),
-    /// The incoming gradient times each partial, rounded once.
-    Chained(ChainedPartials),
-    /// [`Slopes::Chained`], and for an operand broadcast the sum of its
-    /// terms rounded once: see `arithmetic::exact_sum::summed_slopes`.
-    Summed(ChainedPartials, crate::ops::arithmetic::exact_sum::Summed),
-    /// [`Slopes::Summed`] for operands an integer widened to float64 beside
-    /// a float32: every operand's gradient, broadcast or not, the sum of its
-    /// terms rounded once to float32 and held in float64, which the cast
-    /// back to float32 then keeps.
-    Narrowed(ChainedPartials, crate::ops::arithmetic::exact_sum::Summed),
+    /// The incoming gradient times each partial, rounded once, and for an
+    /// operand broadcast the sum of those terms rounded once: see
+    /// `arithmetic::exact_sum::summed_slopes`.
+    Summed(ChainedPartials, Summed),
 }
 
 /// Defines a forward kernel as two named functions, one per width, from a
@@ -125,7 +123,7 @@ macro_rules! float_pair {
     };
 }
 
-// --- logaddexp2 ------------------------------------------------------------
+// --- logaddexp and logaddexp2 ----------------------------------------------
 
 /// `g b^x / (b^x + b^y)` rounded to float32, `b` being `e` where
 /// `natural` and `2` elsewhere: the float64 one from `exp` or `exp2` of the
@@ -153,7 +151,7 @@ fn share_slope_f32(x: f64, y: f64, g: f64, natural: bool) -> f32 {
 /// `g e^a / (e^a + e^b)` and `g e^b / (e^a + e^b)`, `logaddexp`'s slopes
 /// times `g`, each the value nearest it: see `arithmetic::exact_sum::
 /// share_slope`.
-pub(crate) const LOGADDEXP_SLOPES: ChainedPartials = [
+const LOGADDEXP_SLOPES: ChainedPartials = [
     (
         |a, b, g| share_slope_f32(a.into(), b.into(), g.into(), true),
         |a, b, g| share_slope::<f64>(a, b, g, true),
@@ -163,79 +161,6 @@ pub(crate) const LOGADDEXP_SLOPES: ChainedPartials = [
         |a, b, g| share_slope::<f64>(b, a, g, true),
     ),
 ];
-
-/// [`LOGADDEXP_SLOPES`] for operands an integer widened to float64 beside a
-/// float32: each slope the float32 nearest it, held in float64.
-const LOGADDEXP_SLOPES_NARROWED: ChainedPartials = [
-    (LOGADDEXP_SLOPES[0].0, |a, b, g| {
-        f64::from(share_slope::<f32>(a, b, g, true))
-    }),
-    (LOGADDEXP_SLOPES[1].0, |a, b, g| {
-        f64::from(share_slope::<f32>(b, a, g, true))
-    }),
-];
-
-/// [`LOGADDEXP_SLOPES_NARROWED`] in base 2.
-const LOGADDEXP2_SLOPES_NARROWED: ChainedPartials = [
-    (LOGADDEXP2_SLOPES[0].0, |a, b, g| {
-        f64::from(share_slope::<f32>(a, b, g, false))
-    }),
-    (LOGADDEXP2_SLOPES[1].0, |a, b, g| {
-        f64::from(share_slope::<f32>(b, a, g, false))
-    }),
-];
-
-/// `atan2`'s slopes for operands an integer widened to float64 beside a
-/// float32: each the float32 nearest it, held in float64.
-const ATAN2_SLOPES_NARROWED: ChainedPartials = [
-    (
-        crate::ops::arithmetic::exact_sum::atan2_slope_y_f32,
-        |y, x, g| {
-            f64::from(crate::ops::arithmetic::exact_sum::atan2_slope_narrow(
-                (y, x, g),
-                true,
-            ))
-        },
-    ),
-    (
-        crate::ops::arithmetic::exact_sum::atan2_slope_x_f32,
-        |y, x, g| {
-            f64::from(crate::ops::arithmetic::exact_sum::atan2_slope_narrow(
-                (y, x, g),
-                false,
-            ))
-        },
-    ),
-];
-
-/// An op of an integer beside a float32, both read exactly in float64: each
-/// value `value` gives, and each gradient, is the float32 nearest it, held
-/// in float64 until the cast, which is then exact -- an operand's gradient
-/// the sum of `summed`'s terms over the positions it was read at, one where
-/// it was not broadcast. Computed in float64 and narrowed, each was rounded
-/// twice, and a broadcast operand's sum at each term as well.
-fn widened(
-    (lhs, rhs): (&Tensor, &Tensor),
-    (slopes, summed): (ChainedPartials, Summed),
-    value: fn(f64, f64) -> f64,
-) -> Result<Tensor> {
-    let unused: fn(f32, f32) -> f32 = |a, _| a;
-    let narrowed = Slopes::Narrowed(slopes, summed);
-    let values = float_binary_with(lhs, rhs, narrowed, |l, r, dtype, shape| {
-        float_binary_data_with(l, r, dtype, shape, unused, value)
-    })?;
-    values.astype(DataType::Float32)
-}
-
-/// [`crate::ops::activation::logaddexp`] of an integer beside a float32: see
-/// [`widened`].
-pub(crate) fn logaddexp_widened(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    widened(
-        (lhs, rhs),
-        (LOGADDEXP_SLOPES_NARROWED, Summed::Share(true)),
-        |a, b| f64::from(logaddexp_of::<f32>(a, b, true)),
-    )
-}
 
 /// [`LOGADDEXP_SLOPES`] in base 2, `logaddexp2`'s.
 const LOGADDEXP2_SLOPES: ChainedPartials = [
@@ -248,6 +173,22 @@ const LOGADDEXP2_SLOPES: ChainedPartials = [
         |a, b, g| share_slope::<f64>(b, a, g, false),
     ),
 ];
+
+// --- pow -------------------------------------------------------------------
+
+/// The slopes of `b ** e` times an incoming gradient `g`, at both widths:
+/// in the base `g e b^(e - 1)` and in the exponent `g b^e log b`, each the
+/// float nearest the exact product -- a float32's taken in float64 and
+/// narrowed once, or beside a halfway point rounded from the exact product.
+/// See `exact_sum::pow_slope_base` for the conventions at the zeros and
+/// infinities.
+pub(crate) const POW_SLOPES: ChainedPartials = {
+    use crate::ops::arithmetic::exact_sum::{pow_slope_base, pow_slope_exponent, pow_slope_f32};
+    [
+        (|b, e, g| pow_slope_f32(b, e, g, false), pow_slope_base),
+        (|b, e, g| pow_slope_f32(b, e, g, true), pow_slope_exponent),
+    ]
+};
 
 // --- fmax and fmin ---------------------------------------------------------
 
@@ -289,6 +230,7 @@ float_kernel!(
         }
     }
 );
+
 float_kernel!(
     /// The smaller of two values, ignoring a NaN in either. See [`FMAX`], and
     /// note that the tie goes the other way: `fmin(-0.0, +0.0)` is `-0.0`.
@@ -305,6 +247,7 @@ float_kernel!(
         }
     }
 );
+
 float_pair!(
     /// `d/dx fmax(x, y)`: one where `x` is what came out, zero where `y` was.
     ///
@@ -324,6 +267,7 @@ float_pair!(
         }
     }
 );
+
 float_pair!(
     /// `d/dy fmax(x, y)`, the complement of [`FMAX_D_X`].
     FMAX_D_Y,
@@ -337,6 +281,7 @@ float_pair!(
         }
     }
 );
+
 float_pair!(
     /// `d/dx fmin(x, y)`. See [`FMAX_D_X`].
     FMIN_D_X,
@@ -350,6 +295,7 @@ float_pair!(
         }
     }
 );
+
 float_pair!(
     /// `d/dy fmin(x, y)`, the complement of [`FMIN_D_X`].
     FMIN_D_Y,
@@ -389,17 +335,6 @@ const HYPOT_SLOPES: ChainedPartials = [
     ),
 ];
 
-/// [`HYPOT_SLOPES`] for operands an integer widened to float64 beside a
-/// float32: each slope the float32 nearest it, held in float64.
-const HYPOT_SLOPES_NARROWED: ChainedPartials = [
-    (HYPOT_SLOPES[0].0, |x, y, g| {
-        f64::from(hypot_slope_f32(x, y, g))
-    }),
-    (HYPOT_SLOPES[1].0, |x, y, g| {
-        f64::from(hypot_slope_f32(y, x, g))
-    }),
-];
-
 // --- copysign --------------------------------------------------------------
 
 float_kernel!(
@@ -409,12 +344,14 @@ float_kernel!(
     copysign_f64,
     |x, y| x.copysign(y)
 );
+
 float_pair!(
     /// `d/dx copysign(x, y)` is `+1` where the sign is kept and `-1` where it
     /// is flipped. `signum` reads the sign bit, so `-0.0` counts as negative.
     COPYSIGN_D_X,
     |x, y| x.signum() * y.signum()
 );
+
 float_pair!(
     /// `copysign` does not vary with the *magnitude* of `y`, only with its
     /// sign bit, which no derivative can see.
@@ -528,17 +465,6 @@ const XLOGY_SLOPES: ChainedPartials = [
     ),
 ];
 
-/// [`XLOGY_SLOPES`] for operands an integer widened to float64 beside a
-/// float32: each slope the float32 nearest it, held in float64.
-const XLOGY_SLOPES_NARROWED: ChainedPartials = [
-    (XLOGY_SLOPES[0].0, |x, y, g| {
-        f64::from(xlogy_slope_x_f32(x, y, g))
-    }),
-    (XLOGY_SLOPES[1].0, |x, y, g| {
-        f64::from(xlogy_slope_y_f32(x, y, g))
-    }),
-];
-
 // --- heaviside -------------------------------------------------------------
 
 float_kernel!(
@@ -561,6 +487,7 @@ float_kernel!(
         }
     }
 );
+
 float_pair!(
     /// The step is flat wherever it is defined, so the gradient with respect
     /// to the input is zero everywhere the derivative exists -- and the
@@ -568,6 +495,7 @@ float_pair!(
     HEAVISIDE_D_X,
     |_x, _at_zero| 0.0
 );
+
 float_pair!(
     /// The second operand is the value taken at exactly zero, so it reaches
     /// the output there and nowhere else.
@@ -614,6 +542,7 @@ macro_rules! next_after_fn {
 }
 
 next_after_fn!(next_after_f32, f32);
+
 next_after_fn!(next_after_f64, f64);
 
 float_pair!(
@@ -623,6 +552,7 @@ float_pair!(
     NEXTAFTER_D_FROM,
     |_x, _y| 1.0
 );
+
 float_pair!(
     /// Only the *direction* of the second operand reaches the answer, and no
     /// derivative can see a direction.
@@ -913,20 +843,13 @@ fn float_binary_with<D>(lhs: &Tensor, rhs: &Tensor, slopes: Slopes, data: D) -> 
 where
     D: FnOnce(&Tensor, &Tensor, DataType, &Shape) -> Result<TensorData>,
 {
-    let (lhs_cast, rhs_cast, dtype, output_shape) =
-        coerce_and_broadcast(lhs, rhs, BinaryOpKind::Div)?;
-    let lhs_tensor = lhs_cast.into_owned();
-    let rhs_tensor = rhs_cast.into_owned();
-
-    let output_data = data(&lhs_tensor, &rhs_tensor, dtype, &output_shape)?;
-    attach_float_binary_grad(
-        lhs,
-        rhs,
-        lhs_tensor,
-        rhs_tensor,
-        dtype,
-        output_shape,
-        output_data,
+    let (left, right, dtype, shape) = coerce_and_broadcast(lhs, rhs, BinaryOpKind::Div)?;
+    let data = Arc::new(data(&left, &right, dtype, &shape)?);
+    let values = Tensor::new(data, shape, dtype, lhs.device(), false);
+    recorded(
+        [lhs, rhs],
+        [left.into_owned(), right.into_owned()],
+        values,
         slopes,
     )
 }
@@ -1001,54 +924,58 @@ where
             wide
         )
     };
-    attach_float_binary_grad(
-        lhs,
-        rhs,
-        lhs_tensor,
-        rhs_tensor,
-        dtype,
-        output_shape,
-        output_data,
-        slopes,
-    )
-}
-
-/// Wrap one of these kernels' output as a tensor and record its chain rule.
-#[allow(clippy::too_many_arguments)]
-fn attach_float_binary_grad(
-    lhs: &Tensor,
-    rhs: &Tensor,
-    lhs_tensor: Tensor,
-    rhs_tensor: Tensor,
-    dtype: DataType,
-    output_shape: Shape,
-    output_data: TensorData,
-    slopes: Slopes,
-) -> Result<Tensor> {
-    let requires_grad = lhs.requires_grad() || rhs.requires_grad();
-    let output = Tensor::new(
+    let values = Tensor::new(
         Arc::new(output_data),
         output_shape,
         dtype,
         lhs.device(),
-        requires_grad,
+        false,
     );
+    recorded([lhs, rhs], [lhs_tensor, rhs_tensor], values, slopes)
+}
 
-    if requires_grad {
-        return with_grad_fn(
-            output,
-            Arc::new(FloatBinaryBackward {
-                lhs: lhs_tensor.detach(),
-                rhs: rhs_tensor.detach(),
-                input_ids: [lhs.id(), rhs.id()],
-                input_shapes: [lhs.shape().dims().to_vec(), rhs.shape().dims().to_vec()],
-                input_requires_grad: [lhs.requires_grad(), rhs.requires_grad()],
-                slopes,
-            }),
-        );
+/// An op of an integer beside a float32: `value` of `wide`, the two operands
+/// as [`widened_pair`] reads them exactly in float64, each rounded once to
+/// float32. The gradients are taken of the same float64s, for `operands` as
+/// they were given.
+fn widened(
+    operands: [&Tensor; 2],
+    wide: [Tensor; 2],
+    slopes: Slopes,
+    value: fn(f64, f64) -> f32,
+) -> Result<Tensor> {
+    let [left, right] = &wide;
+    let (.., shape) = coerce_and_broadcast(left, right, BinaryOpKind::Div)?;
+    let slices = (left.values::<f64>()?, right.values::<f64>()?);
+    let shapes = (left.shape(), right.shape());
+    let values = broadcast_binary_map(slices.0, slices.1, shapes.0, shapes.1, &shape, value)?;
+    let values = Tensor::from_vec(values, shape, left.device());
+    recorded(operands, wide, values, slopes)
+}
+
+/// `values` as the result of an op on the operands `given`, which it took of
+/// the ones `read` in their place, with its chain rule recorded.
+pub(crate) fn recorded(
+    given: [&Tensor; 2],
+    read: [Tensor; 2],
+    values: Tensor,
+    slopes: Slopes,
+) -> Result<Tensor> {
+    if !manual_backward_needed(&given) {
+        return Ok(values);
     }
-
-    Ok(output)
+    let [lhs, rhs] = read.map(|operand| operand.detach());
+    with_grad_fn(
+        values.requires_grad_(true),
+        Arc::new(FloatBinaryBackward {
+            lhs,
+            rhs,
+            input_ids: given.map(Tensor::id),
+            input_shapes: given.map(|operand| operand.shape().dims().to_vec()),
+            input_requires_grad: given.map(Tensor::requires_grad),
+            slopes,
+        }),
+    )
 }
 
 /// Applies `kernel` element-wise over two operands already promoted to
@@ -1117,15 +1044,17 @@ pub(crate) fn float_binary_tensor(
 
 /// Declares one public op from its forward kernel and its two partials. An
 /// integer beside a float32 result is evaluated with it in float64; see
-/// [`crate::ops::util::widened_pair`].
+/// [`widened_pair`].
 macro_rules! float_binary_op {
     ($name:ident, $narrow:ident, $wide:ident, $d_lhs:ident, $d_rhs:ident, $doc:literal) => {
         #[doc = $doc]
         pub fn $name(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-            if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-                return $name(&lhs, &rhs)?.astype(DataType::Float32);
+            let partials = [$d_lhs, $d_rhs];
+            if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+                let slopes = Slopes::Partials(partials, false);
+                return widened([lhs, rhs], wide, slopes, |a, b| $wide(a, b) as f32);
             }
-            float_binary_mono(lhs, rhs, $narrow, $wide, [$d_lhs, $d_rhs])
+            float_binary_mono(lhs, rhs, $narrow, $wide, partials)
         }
     };
 }
@@ -1141,11 +1070,15 @@ macro_rules! float_binary_op {
 /// the float nearest the exact angle.
 pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum;
-    if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        let slopes = (ATAN2_SLOPES_NARROWED, Summed::Atan2);
-        return widened((&lhs, &rhs), slopes, |y, x| {
-            f64::from(exact_sum::atan2_narrow(y, x))
-        });
+    let slopes = Slopes::Summed(
+        [
+            (exact_sum::atan2_slope_y_f32, exact_sum::atan2_slope_y),
+            (exact_sum::atan2_slope_x_f32, exact_sum::atan2_slope_x),
+        ],
+        Summed::Atan2,
+    );
+    if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+        return widened([lhs, rhs], wide, slopes, exact_sum::atan2_narrow);
     }
     let kernel = crate::ops::simd::F32Kernel::select();
     // SAFETY: the block closure is one `F32Kernel` method call.
@@ -1155,26 +1088,43 @@ pub fn atan2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
             rhs,
             exact_sum::atan2_of,
             move |y, x, out| kernel.atan2(y, x, out),
-            Slopes::Summed(
-                [
-                    (exact_sum::atan2_slope_y_f32, exact_sum::atan2_slope_y),
-                    (exact_sum::atan2_slope_x_f32, exact_sum::atan2_slope_x),
-                ],
-                exact_sum::Summed::Atan2,
-            ),
+            slopes,
         )
     }
 }
 
-/// `log2(2**lhs + 2**rhs)`, without forming either power.
+/// `log(exp(lhs) + exp(rhs))`, without forming either exponential.
 ///
 /// Float32 goes through `ops::simd::transcendental`, which computes it in
-/// float64 and rounds once; float64 is `exact_sum::logaddexp_of`'s.
+/// float64 and rounds once: a million pairs took 5.1ms of scalar `exp` and
+/// `ln_1p` and take 1.15ms. Float64 is `exact_sum::logaddexp_of`'s.
+pub fn logaddexp(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    let slopes = Slopes::Summed(LOGADDEXP_SLOPES, Summed::Share(true));
+    if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+        return widened([lhs, rhs], wide, slopes, |a, b| {
+            logaddexp_of::<f32>(a, b, true)
+        });
+    }
+    let kernel = crate::ops::simd::F32Kernel::select();
+    // SAFETY: the block closure is one `F32Kernel` method call.
+    unsafe {
+        float_binary_blocked(
+            lhs,
+            rhs,
+            |a, b| logaddexp_of::<f64>(a, b, true),
+            move |a, b, out| kernel.logaddexp(a, b, out),
+            slopes,
+        )
+    }
+}
+
+/// `log2(2**lhs + 2**rhs)`, without forming either power: [`logaddexp`] in
+/// base 2.
 pub fn logaddexp2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        let slopes = (LOGADDEXP2_SLOPES_NARROWED, Summed::Share(false));
-        return widened((&lhs, &rhs), slopes, |a, b| {
-            f64::from(logaddexp_of::<f32>(a, b, false))
+    let slopes = Slopes::Summed(LOGADDEXP2_SLOPES, Summed::Share(false));
+    if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+        return widened([lhs, rhs], wide, slopes, |a, b| {
+            logaddexp_of::<f32>(a, b, false)
         });
     }
     let kernel = crate::ops::simd::F32Kernel::select();
@@ -1185,7 +1135,7 @@ pub fn logaddexp2(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
             rhs,
             |a, b| logaddexp_of::<f64>(a, b, false),
             move |a, b, out| kernel.logaddexp2(a, b, out),
-            Slopes::Summed(LOGADDEXP2_SLOPES, Summed::Share(false)),
+            slopes,
         )
     }
 }
@@ -1221,24 +1171,16 @@ pub fn fmin(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
 /// past a float32 halfway point could land on it and go to the even side.
 pub fn hypot(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     use crate::ops::arithmetic::exact_sum::{hypot_f32, hypot_f64, hypot_of};
-    if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        return widened(
-            (&lhs, &rhs),
-            (HYPOT_SLOPES_NARROWED, Summed::Hypot),
-            |x, y| f64::from(hypot_of::<f32>(x, y)),
-        );
+    let slopes = Slopes::Summed(HYPOT_SLOPES, Summed::Hypot);
+    if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+        return widened([lhs, rhs], wide, slopes, hypot_of::<f32>);
     }
-    float_binary_with(
-        lhs,
-        rhs,
-        Slopes::Summed(HYPOT_SLOPES, Summed::Hypot),
-        |l, r, dtype, shape| {
-            if dtype == DataType::Float64 {
-                return hypot_data_f64(l, r, shape);
-            }
-            float_binary_data_with(l, r, dtype, shape, hypot_f32, hypot_f64::<NATIVE_FMA>)
-        },
-    )
+    float_binary_with(lhs, rhs, slopes, |l, r, dtype, shape| {
+        if dtype == DataType::Float64 {
+            return hypot_data_f64(l, r, shape);
+        }
+        float_binary_data_with(l, r, dtype, shape, hypot_f32, hypot_f64::<NATIVE_FMA>)
+    })
 }
 
 /// Whether a fused multiply-add is an instruction on every CPU of the
@@ -1340,22 +1282,20 @@ float_binary_op!(
     COPYSIGN_D_Y,
     "The magnitude of `input` with the sign of `other`, signed zeros included."
 );
+
 /// `input * log(other)`, taken as `0` wherever `input` is zero rather than
 /// as the `0 * -inf` the plain product would give: each value, and each
 /// gradient, the float nearest its exact value.
 pub fn xlogy(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        return widened(
-            (&lhs, &rhs),
-            (XLOGY_SLOPES_NARROWED, Summed::Xlogy),
-            |x, y| f64::from(xlogy_narrow(x, y)),
-        );
-    }
     let slopes = Slopes::Summed(XLOGY_SLOPES, Summed::Xlogy);
+    if let Some(wide) = widened_pair(lhs, rhs, BinaryOpKind::Div)? {
+        return widened([lhs, rhs], wide, slopes, xlogy_narrow);
+    }
     float_binary_with(lhs, rhs, slopes, |l, r, dtype, shape| {
         float_binary_data_with(l, r, dtype, shape, xlogy_f32, xlogy_f64)
     })
 }
+
 float_binary_op!(
     heaviside,
     heaviside_f32,
@@ -1364,6 +1304,7 @@ float_binary_op!(
     HEAVISIDE_D_AT_ZERO,
     "The unit step of `input`, taking the value `other` at exactly zero."
 );
+
 /// The next representable value after `input` in the direction of `other`.
 ///
 /// Unlike the rest of this family, an integer is converted to the result's

@@ -7,7 +7,7 @@
 pub mod examples;
 
 use crate::{
-    autograd::{GradientFunction, NoGradGuard, TensorId, with_grad_fn},
+    autograd::{GradientFunction, NoGradGuard, TensorId, accumulate_grad, with_grad_fn},
     device::Device,
     error::{MinitensorError, Result},
     tensor::{DataType, Tensor},
@@ -39,8 +39,10 @@ pub struct BackwardContext<'a> {
     /// The value the forward pass produced. Useful when a derivative is cheaper
     /// in terms of the output, as in `sigmoid'(x) = y(1 - y)`.
     pub output: &'a Tensor,
-    /// Identifier of each input, in the same order as `inputs`. Returned
-    /// gradients are keyed by these.
+    /// An identifier for each input, in the same order as `inputs`. Returned
+    /// gradients are keyed by these, each of its input's shape and dtype. No
+    /// two are the same, so a tensor given twice takes both its gradients,
+    /// added.
     pub input_ids: &'a [TensorId],
 }
 
@@ -338,9 +340,11 @@ pub fn is_custom_op_registered(name: &str) -> Result<bool> {
 /// Gradient function for custom operations
 pub struct CustomOpBackward {
     pub op_name: String,
-    /// Every input's identifier, in order, as the backward is handed them: it
-    /// keys its answers by these, and the positions have to line up with
-    /// [`inputs`](Self::inputs) whether or not a gradient flows anywhere.
+    /// An identifier for every input, in order, as the backward is handed
+    /// them: it keys its answers by these, and the positions have to line up
+    /// with [`inputs`](Self::inputs) whether or not a gradient flows anywhere.
+    /// Each is the input's own, or for a tensor given again one made for that
+    /// position, so that it takes an answer for each.
     pub saved_input_ids: Vec<TensorId>,
     /// The subset of `saved_input_ids` whose tensors asked for a gradient --
     /// the operation's edges in the graph, and the filter on what its backward
@@ -362,14 +366,37 @@ pub struct CustomOpBackward {
 
 impl GradientFunction for CustomOpBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = (self.backward_fn)(&BackwardContext {
+        let mut answers = (self.backward_fn)(&BackwardContext {
             grad_output,
             inputs: &self.inputs,
             output: &self.output,
             input_ids: &self.saved_input_ids,
         })?;
-        if gradients.len() != self.input_ids.len() {
-            gradients.retain(|id, _| self.input_ids.contains(id));
+        let mut gradients = FxHashMap::default();
+        gradients.reserve(self.input_ids.len());
+        for (position, input) in self.saved_input_ids.iter().zip(&self.inputs) {
+            let Some(gradient) = answers.remove(position) else {
+                continue;
+            };
+            let name = &self.op_name;
+            if gradient.shape() != input.shape() {
+                return Err(MinitensorError::invalid_operation(format!(
+                    "custom op '{name}': its backward returned a gradient of shape {:?} \
+                     for an input of shape {:?}",
+                    gradient.shape().dims(),
+                    input.shape().dims()
+                )));
+            }
+            if gradient.dtype() != input.dtype() {
+                return Err(MinitensorError::invalid_operation(format!(
+                    "custom op '{name}': its backward returned a {} gradient for a {} input",
+                    gradient.dtype(),
+                    input.dtype()
+                )));
+            }
+            if self.input_ids.contains(&input.id()) {
+                accumulate_grad(&mut gradients, input.id(), gradient)?;
+            }
         }
         Ok(gradients)
     }
@@ -510,7 +537,14 @@ impl CustomOp for BuiltCustomOp {
         output: &Tensor,
     ) -> Option<Arc<dyn GradientFunction>> {
         if let Some(backward_fn) = &self.backward_fn {
-            let saved_input_ids: Vec<TensorId> = inputs.iter().map(|t| t.id()).collect();
+            let mut saved_input_ids: Vec<TensorId> = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let mut id = input.id();
+                while saved_input_ids.contains(&id) {
+                    id = TensorId::new(input.dtype());
+                }
+                saved_input_ids.push(id);
+            }
             let input_ids: Vec<TensorId> = inputs
                 .iter()
                 .filter(|t| t.requires_grad())
@@ -541,7 +575,10 @@ impl CustomOp for BuiltCustomOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Shape;
+    use crate::{
+        tensor::Shape,
+        test_support::{tensor_of, vector},
+    };
 
     /// A forward with a backward of its own must not record what it composes.
     ///
@@ -823,6 +860,53 @@ mod tests {
         let grad = crate::autograd::get_gradient(&learned).expect("learned gradient");
         assert_eq!(grad.data().as_f32_slice().unwrap(), &[1.0, 2.0]);
         assert!(crate::autograd::get_gradient(&frozen).is_none());
+    }
+
+    #[test]
+    fn a_tensor_given_twice_takes_the_answers_for_both_positions() {
+        let op = CustomOpBuilder::new("times", 2)
+            .forward(|inputs| crate::ops::arithmetic::mul(inputs[0], inputs[1]))
+            .backward(|ctx| {
+                let mut gradients = FxHashMap::default();
+                for (slot, &id) in ctx.input_ids.iter().enumerate() {
+                    let other = ctx.input(1 - slot).expect("both inputs saved");
+                    gradients.insert(id, crate::ops::arithmetic::mul(ctx.grad_output, other)?);
+                }
+                Ok(gradients)
+            })
+            .build()
+            .unwrap();
+        let x = tensor_of(vec![3.0f32, -0.5], vec![2], true);
+        let square = execute_op(op.as_ref(), &[&x, &x]).unwrap();
+        let ones = Some(vector(vec![1.0f32; 2]));
+        let gradients = crate::autograd::backward_collect(&square, ones).unwrap();
+        assert_eq!(gradients[&x.id()].values::<f32>().unwrap(), [6.0, -1.0]);
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_or_dtype_is_refused() {
+        for (answer, said) in [
+            (vector(vec![1.0f32; 3]), "a gradient of shape [3]"),
+            (
+                vector(vec![1.0f64; 2]),
+                "a float64 gradient for a float32 input",
+            ),
+        ] {
+            let op = CustomOpBuilder::new("answers", 1)
+                .forward(|inputs| Ok(inputs[0].clone()))
+                .backward(move |ctx| {
+                    let mut gradients = FxHashMap::default();
+                    gradients.insert(ctx.input_ids[0], answer.clone());
+                    Ok(gradients)
+                })
+                .build()
+                .unwrap();
+            let x = tensor_of(vec![3.0f32, -0.5], vec![2], true);
+            let y = execute_op(op.as_ref(), &[&x]).unwrap();
+            let ones = Some(vector(vec![1.0f32; 2]));
+            let refused = crate::autograd::backward_collect(&y, ones).unwrap_err();
+            assert!(refused.to_string().contains(said), "{refused}");
+        }
     }
 
     #[test]

@@ -259,9 +259,7 @@ impl PyTensor {
 
     /// The angle of the point `(other, input)` from the positive x-axis, in `(-pi, pi]`, keeping the quadrant that `atan(input / other)` loses.
     pub fn atan2(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.atan2(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::atan2)
     }
 
     /// Element-wise larger of two tensors, ignoring a NaN in either operand. NaN only where both are.
@@ -270,18 +268,12 @@ impl PyTensor {
     /// exact dtype has no NaN to skip, so two integers answer an integer,
     /// where `/`-style promotion would make it a float.
     pub fn fmax(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) =
-            prepare_binary_operands_from_py(&self.inner, other, false, BinaryOpKind::Maximum)?;
-        let result = lhs.fmax(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::fmax)
     }
 
     /// Element-wise smaller of two tensors, ignoring a NaN in either operand. NaN only where both are.
     pub fn fmin(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) =
-            prepare_binary_operands_from_py(&self.inner, other, false, BinaryOpKind::Minimum)?;
-        let result = lhs.fmin(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::fmin)
     }
 
     /// `input * 2**other`. An integer `other` is applied to the exponent, exactly: one rounding, and only where the answer is subnormal. A float `input` keeps its dtype and an integer one is read as float64. A float `other` may be fractional and is the product `input * exp2(other)`, in float64.
@@ -312,45 +304,32 @@ impl PyTensor {
 
     /// `log2(2**input + 2**other)`, shifted so neither power overflows, and in float64 for a float32 pair so the answer rounds once.
     pub fn logaddexp2(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.logaddexp2(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::logaddexp2)
     }
 
     /// `sqrt(input^2 + other^2)`, computed without forming either square, so it answers where the squares would overflow.
     pub fn hypot(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.hypot(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::hypot)
     }
 
     /// The unit step of `input`: 0 below zero, 1 above it, and `other` at exactly zero.
     pub fn heaviside(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.heaviside(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::heaviside)
     }
 
     /// The next representable value after each element, in the direction of `other`.
     pub fn nextafter(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) =
-            prepare_binary_operands_from_py(&self.inner, other, false, BinaryOpKind::Div)?;
-        let result = lhs.nextafter(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::nextafter)
     }
 
     /// The magnitude of `input` with the sign of `other`, signed zeros included.
     pub fn copysign(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.copysign(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::copysign)
     }
 
     /// `input * log(other)`, taken as `0` wherever `input` is zero rather than as the `0 * -inf` the plain product would give.
     pub fn xlogy(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.xlogy(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::xlogy)
     }
 
     /// Replace NaN with `nan` and the infinities with `posinf`/`neginf`, defaulting to the dtype's finite extremes.

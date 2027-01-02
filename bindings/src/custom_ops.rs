@@ -269,26 +269,11 @@ fn python_backward(
 
         let mut gradients = FxHashMap::default();
         gradients.reserve(per_input.len());
-        for ((value, id), input) in per_input.into_iter().zip(ctx.input_ids).zip(ctx.inputs) {
+        for (value, id) in per_input.into_iter().zip(ctx.input_ids) {
             // `None` means this input takes no gradient, which is a real
             // answer -- an index operand, say -- and not an omission.
             let Some(value) = value else { continue };
             let gradient = tensor_from_result(name, "backward", &value)?;
-            if gradient.shape() != input.shape() {
-                return Err(MinitensorError::invalid_operation(format!(
-                    "custom op '{name}': its backward returned a gradient of shape {:?} \
-                     for an input of shape {:?}",
-                    gradient.shape().dims(),
-                    input.shape().dims()
-                )));
-            }
-            if gradient.dtype() != input.dtype() {
-                return Err(MinitensorError::invalid_operation(format!(
-                    "custom op '{name}': its backward returned a {} gradient for a {} input",
-                    gradient.dtype(),
-                    input.dtype()
-                )));
-            }
             gradients.insert(*id, gradient.detach());
         }
         Ok(gradients)

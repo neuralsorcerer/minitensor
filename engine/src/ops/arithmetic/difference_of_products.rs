@@ -18,7 +18,9 @@ use rustc_hash::FxHashMap;
 
 use super::exact_sum::{difference_of_products_f32, difference_of_products_f64};
 use crate::{
-    autograd::{GradientFunction, TensorId, accumulate_grad, with_grad_fn},
+    autograd::{
+        Gathered, GradientFunction, TensorId, accumulate_grad, operand_gradient, with_grad_fn,
+    },
     error::{MinitensorError, Result},
     ops::arithmetic,
     tensor::{DataType, Tensor, TensorData},
@@ -135,15 +137,15 @@ impl GradientFunction for DifferenceOfProductsBackward {
             if !self.input_requires_grad[index] {
                 continue;
             }
-            let term = arithmetic::mul(grad_output, partner)?;
-            let term = if negated {
-                arithmetic::neg(&term)?
+            let (id, shape) = (self.input_ids[index], self.operands[index].shape());
+            let gathered = Gathered::Factor(partner);
+            let grad = operand_gradient(grad_output, gathered, shape, id.dtype())?;
+            let grad = if negated {
+                arithmetic::neg(&grad)?
             } else {
-                term
+                grad
             };
-            let shape = self.operands[index].shape();
-            let grad = crate::autograd::reduce_gradient_for_broadcasting(&term, shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[index], grad)?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         Ok(gradients)
     }

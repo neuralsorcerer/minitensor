@@ -15,7 +15,9 @@ be nothing came out a fifth of themselves off, at the median. Each entry is
 that float now, for `matmul`, `mm`, `bmm` and the `@` operator, batched or
 broadcast, for operands read transposed where they lie, for the gradients a
 product hands back, and -- the product scaled and an addend added before the
-one rounding -- for a dense layer with a bias, `addmm` and `baddbmm`.
+one rounding -- for a dense layer with a bias, `addmm` and `baddbmm`. The
+base of those two may be of another width than the matrices: the entries are
+the float64s nearest their exact values then too.
 """
 
 from __future__ import annotations
@@ -327,6 +329,36 @@ def test_gradients_of_addmm():
         bias.grad.tolist()
         == _exact_affine(np.zeros((1, 24)), ones, upstream, 0, 0.75)[0]
     )
+
+
+@pytest.mark.parametrize(
+    "base_width, width", [("float32", "float64"), ("float64", "float32")]
+)
+def test_a_base_of_another_width_than_the_matrices(base_width, width):
+    rng = np.random.default_rng(1091)
+    a, b = _draw(rng, (6, 45)).astype(width), _draw(rng, (45, 5)).astype(width)
+    base, upstream = _draw(rng, (6, 1)).astype(base_width), _draw(rng, (6, 5))
+    bias, left, right = (
+        mt.Tensor(v, dtype=str(v.dtype), requires_grad=True) for v in (base, a, b)
+    )
+    got = mt.addmm(bias, left, right, beta=0.1, alpha=0.3)
+    assert str(got.dtype) == "float64"
+    assert got.tolist() == _exact_affine(base, a, b, 0.1, 0.3)
+    got.backward(_tensor(upstream))
+    ones = np.ones((5, 1))
+    for operand, rows, columns, scale in (
+        (left, upstream, b.T, 0.3),
+        (right, a.T, upstream, 0.3),
+        (bias, upstream, ones, 0.1),
+    ):
+        want = _exact_affine(np.zeros(operand.shape), rows, columns, 0, scale)
+        assert operand.grad.dtype == operand.dtype
+        # Of the float64s nearest the exact slopes, the nearest float32s.
+        assert operand.grad.tolist() == np.asarray(want, dtype=operand.dtype).tolist()
+    stacked = mt.baddbmm(
+        bias, left.unsqueeze(0), right.unsqueeze(0), beta=0.1, alpha=0.3
+    )
+    assert stacked.dtype == "float64" and stacked[0].tolist() == got.tolist()
 
 
 def test_a_scale_float64_does_not_hold_takes_the_composed_form():

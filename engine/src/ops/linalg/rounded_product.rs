@@ -79,11 +79,12 @@ fn rounded_products_f32(
 /// What each entry `dot` of a product is taken to before it is rounded:
 /// `alpha · dot + beta · c`, with `c` the addend of entry `(b, i, j)` at
 /// `strides[0] · b + strides[1] · i + strides[2] · j` in `values` -- a stride
-/// of zero broadcasting it along that axis.
+/// of zero broadcasting it along that axis. Each scale is a finite float64, of
+/// a size that `T` has numbers of: an integer that float32 rounds is one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Affine<'a, T = f32> {
-    pub(crate) alpha: T,
-    pub(crate) beta: T,
+    pub(crate) alpha: f64,
+    pub(crate) beta: f64,
     pub(crate) values: &'a [T],
     pub(crate) strides: [usize; 3],
 }
@@ -95,11 +96,12 @@ pub(crate) struct Affine<'a, T = f32> {
 /// bias added and a product scaled, rounded once rather than at each step.
 /// `out` need not arrive zeroed.
 ///
-/// The float64 value is `alpha · dot` rounded, plus `beta · c`, exact for
-/// two float32s, rounded: off the exact one by `|alpha|` times the dot's
-/// bound, and the roundings of the two, which the margin [`settles`] keeps
-/// for its own covers. An entry left open is the exact sum of `(alpha ·
-/// a_l) · b_l`, each first factor exact, and `beta · c`.
+/// The float64 value is `alpha · dot` plus `beta · c`, each rounded, and
+/// their sum rounded: off the exact one by `|alpha|` times the dot's bound,
+/// the roundings of the two products, and that of the sum, which the margin
+/// [`settles`] keeps for its own covers. An entry left open is the exact sum
+/// of the `(alpha · a_l) · b_l`, `alpha` in two parts where its products with
+/// float32s are not exact, and `beta · c`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rounded_affine_products_f32(
     batch: usize,
@@ -190,11 +192,7 @@ fn rounded_affine_products_with(
             *slot = match affine {
                 None => 0.0,
                 Some(affine) => exact_dot_to::<f32>(
-                    [
-                        (f64::from(affine.alpha), 0.0),
-                        (f64::from(affine.beta), addend(product, i, j)),
-                    ]
-                    .into_iter(),
+                    [(affine.alpha, 0.0), (affine.beta, addend(product, i, j))].into_iter(),
                 ),
             };
         }
@@ -254,9 +252,19 @@ fn rounded_affine_products_with(
     let whole = 2f64.powi(53) * (1.0 - 2f64.powi(-18));
     let column_grains: Vec<std::sync::OnceLock<f64>> =
         (0..batch * n).map(|_| std::sync::OnceLock::new()).collect();
-    let (alpha, beta) = affine.map_or((1.0, 0.0), |affine| {
-        (f64::from(affine.alpha), f64::from(affine.beta))
-    });
+    let (alpha, beta) = affine.map_or((1.0, 0.0), |affine| (affine.alpha, affine.beta));
+    // An entry's `alpha · dot + beta · c`, and what its products' roundings
+    // may have left out.
+    let scaled = |dot: f64, c: f64| {
+        let (scaled, added) = (alpha * dot, beta * c);
+        let rounding = (scaled.abs() + added.abs()) * 2f64.powi(-52);
+        (scaled + added, rounding)
+    };
+    // `alpha` as floats of its sign that add up to it, each times a float32
+    // exact: itself, or its leading 24 bits and the rest.
+    let leading = f64::from_bits(alpha.to_bits() & !((1 << 29) - 1));
+    let parts = [leading, alpha - leading];
+    let parts = &parts[..if parts[1] == 0.0 { 1 } else { 2 }];
     let decide = |start: usize, part: &mut [f32]| {
         let mut taken = vec![0.0f64; if affine.is_some() { n } else { 0 }];
         for (offset, row) in part.chunks_mut(n).enumerate() {
@@ -277,10 +285,10 @@ fn rounded_affine_products_with(
                     .zip(dots.iter().zip(norms))
                     .enumerate()
                 {
-                    let scaled = alpha * dot;
-                    *value = scaled + beta * addend(product, i, j);
-                    *slot = *value as f32;
-                    open |= !settles(*value, row_scale * norm + scaled.abs() * 2f64.powi(-52));
+                    let (taken, rounding) = scaled(dot, addend(product, i, j));
+                    *value = taken;
+                    *slot = taken as f32;
+                    open |= !settles(taken, row_scale * norm + rounding);
                 }
                 &taken
             } else {
@@ -300,12 +308,10 @@ fn rounded_affine_products_with(
             let row_grain = whole * grain_of(lhs_row.iter().copied());
             let mut column = Vec::with_capacity(k);
             for (j, slot) in row.iter_mut().enumerate() {
-                let bound = row_scale * alpha.abs() * norms[j]
-                    + if affine.is_some() {
-                        (alpha * dots[j]).abs() * 2f64.powi(-52)
-                    } else {
-                        0.0
-                    };
+                let mut bound = row_scale * alpha.abs() * norms[j];
+                if affine.is_some() {
+                    bound += scaled(dots[j], addend(product, i, j)).1;
+                }
                 if settles(values[j], bound) {
                     continue;
                 }
@@ -332,7 +338,10 @@ fn rounded_affine_products_with(
                         lhs_row
                             .iter()
                             .zip(&column)
-                            .map(|(&a, &b)| (alpha * f64::from(a), f64::from(b)))
+                            .flat_map(|(&a, &b)| {
+                                let (a, b) = (f64::from(a), f64::from(b));
+                                parts.iter().map(move |&part| (part * a, b))
+                            })
                             .chain(std::iter::once((beta, addend(product, i, j)))),
                     ),
                 };
@@ -662,7 +671,16 @@ mod tests {
             let rhs = values(43 + n as u64, batch * k * n);
             let bias = values(47, n);
             let full = values(53, batch * m * n);
-            for (alpha, beta) in [(1.0f32, 1.0f32), (-0.7, 2.5), (3.0, 0.0), (0.0, 1.0)] {
+            let wide = f64::from((1u32 << 30) + 1);
+            for (alpha, beta) in [
+                (1.0, 1.0),
+                (f64::from(-0.7f32), 2.5),
+                (3.0, 0.0),
+                (0.0, 1.0),
+                (-wide, 1.0),
+                (1.0, wide),
+                (wide, -wide),
+            ] {
                 for (addend, strides) in [
                     (&bias[..], [0, 0, 1]),
                     (&full[..], [m * n, n, 1]),
@@ -691,17 +709,26 @@ mod tests {
                             for j in 0..n {
                                 let c =
                                     addend[strides[0] * product + strides[1] * i + strides[2] * j];
-                                let want: f32 = exact_dot_to(
-                                    (0..k)
-                                        .map(|l| {
-                                            (
-                                                f64::from(alpha)
-                                                    * f64::from(lhs[product * m * k + i * k + l]),
-                                                f64::from(rhs[product * k * n + j * k + l]),
-                                            )
-                                        })
-                                        .chain([(f64::from(beta), f64::from(c))]),
-                                );
+                                // `wide` is `2^30 + 1`, so each of its
+                                // products here is the sum of two exact ones.
+                                let halves = |scale: f64| {
+                                    let high = if scale.abs() == wide {
+                                        2f64.powi(30).copysign(scale)
+                                    } else {
+                                        scale
+                                    };
+                                    [high, scale - high]
+                                };
+                                let dot = halves(alpha).into_iter().flat_map(|alpha| {
+                                    let (lhs, rhs) = (&lhs, &rhs);
+                                    (0..k).map(move |l| {
+                                        (
+                                            alpha * f64::from(lhs[product * m * k + i * k + l]),
+                                            f64::from(rhs[product * k * n + j * k + l]),
+                                        )
+                                    })
+                                });
+                                let want: f32 = exact_dot_to(dot.chain([(beta, f64::from(c))]));
                                 let got = out[product * m * n + i * n + j];
                                 assert_eq!(
                                     got.to_bits(),

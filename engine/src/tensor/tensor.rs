@@ -465,7 +465,7 @@ impl Tensor {
             requires_grad: requires_grad && dtype.is_float() && autograd::is_grad_enabled(),
             grad_fn: None,
             grad: None,
-            tensor_id: TensorId::new(),
+            tensor_id: TensorId::new(dtype),
         }
     }
 
@@ -769,7 +769,7 @@ impl Tensor {
     /// Assign a fresh tensor identifier and clear autograd metadata.
     #[inline(always)]
     pub(crate) fn refresh_autograd_metadata(&mut self) {
-        self.tensor_id = TensorId::new();
+        self.tensor_id = TensorId::new(self.dtype);
         self.grad_fn = None;
         self.grad = None;
     }
@@ -3198,8 +3198,7 @@ impl Tensor {
     /// Numerically stable logaddexp
     #[inline(always)]
     pub fn logaddexp(&self, other: &Tensor) -> Result<Self> {
-        use crate::ops::activation::logaddexp;
-        logaddexp(self, other)
+        crate::ops::binary_math::logaddexp(self, other)
     }
 
     /// Element-wise power with another tensor

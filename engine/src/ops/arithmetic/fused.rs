@@ -25,7 +25,9 @@ use super::exact_sum::{
 };
 use super::extended::Pair;
 use crate::{
-    autograd::{GradientFunction, TensorId, accumulate_grad, with_grad_fn},
+    autograd::{
+        Gathered, GradientFunction, TensorId, accumulate_grad, operand_gradient, with_grad_fn,
+    },
     error::{MinitensorError, Result},
     ops::arithmetic,
     ops::binary::{promote_arithmetic_dtype, promote_division_dtype},
@@ -341,9 +343,9 @@ impl GradientFunction for AddScaledBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
         if self.input_requires_grad[0] {
-            let term =
-                crate::autograd::reduce_gradient_for_broadcasting(grad_output, &self.shapes[0])?;
-            accumulate_grad(&mut gradients, self.input_ids[0], term)?;
+            let (id, shape) = (self.input_ids[0], &self.shapes[0]);
+            let grad = operand_gradient(grad_output, Gathered::Term, shape, id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         if self.input_requires_grad[1] {
             let alpha = crate::ops::util::create_scalar_tensor(
@@ -351,9 +353,10 @@ impl GradientFunction for AddScaledBackward {
                 grad_output.dtype(),
                 grad_output.device(),
             )?;
-            let term = arithmetic::mul(grad_output, &alpha)?;
-            let term = crate::autograd::reduce_gradient_for_broadcasting(&term, &self.shapes[1])?;
-            accumulate_grad(&mut gradients, self.input_ids[1], term)?;
+            let (id, shape) = (self.input_ids[1], &self.shapes[1]);
+            let gathered = Gathered::Factor(&alpha);
+            let grad = operand_gradient(grad_output, gathered, shape, id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         Ok(gradients)
     }
@@ -886,10 +889,9 @@ impl GradientFunction for FusedBackward {
                     arithmetic::mul(&quotient, &scalar(-self.value)?)?
                 }
             };
-            let term = arithmetic::mul(&grad, &partial)?;
-            let shape = self.operands[index].shape();
-            let term = crate::autograd::reduce_gradient_for_broadcasting(&term, shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[index], term)?;
+            let (id, shape) = (self.input_ids[index], self.operands[index].shape());
+            let grad = operand_gradient(&grad, Gathered::Factor(&partial), shape, id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
         Ok(gradients)
     }

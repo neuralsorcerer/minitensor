@@ -193,7 +193,8 @@ pub fn parameter_gradient(param: &Tensor) -> Option<Tensor> {
     ))
 }
 
-/// Reject a gradient that cannot be applied to its parameter elementwise.
+/// Reject a gradient that cannot be applied to its parameter elementwise: one
+/// of another device, shape or dtype.
 ///
 /// Every per-parameter update below indexes the two buffers in lockstep, so a
 /// mismatch here would be a wrong answer rather than a slow one.
@@ -208,6 +209,12 @@ pub fn check_param_grad_match(param: &Tensor, grad: &Tensor) -> Result<()> {
         return Err(crate::error::MinitensorError::shape_mismatch(
             param.shape().dims().to_vec(),
             grad.shape().dims().to_vec(),
+        ));
+    }
+    if param.dtype() != grad.dtype() {
+        return Err(crate::error::MinitensorError::type_mismatch(
+            param.dtype().to_string(),
+            grad.dtype().to_string(),
         ));
     }
     Ok(())
@@ -558,10 +565,10 @@ pub trait Optimizer: Send + Sync {
 #[cfg(test)]
 mod param_groups_tests {
     use super::*;
-    use crate::autograd::TensorId;
+    use crate::{autograd::TensorId, tensor::DataType};
 
     fn ids(n: usize) -> Vec<TensorId> {
-        (0..n).map(|_| TensorId::new()).collect()
+        (0..n).map(|_| TensorId::new(DataType::Float32)).collect()
     }
 
     /// A parameter's group decides its rate and decay; one in no group falls

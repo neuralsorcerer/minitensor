@@ -149,13 +149,6 @@ pub fn masked_fill(input: &Tensor, mask: &Tensor, value: &Tensor) -> Result<Tens
         ));
     }
 
-    if input.dtype() != value.dtype() {
-        return Err(MinitensorError::type_mismatch(
-            format!("{:?}", input.dtype()),
-            format!("{:?}", value.dtype()),
-        ));
-    }
-
     where_op(mask, value, input)
 }
 

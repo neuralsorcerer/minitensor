@@ -10,7 +10,7 @@ use engine::optim::{
     Adadelta, Adagrad, Adam, AdamW, Adamax, Lion, NAdam, Optimizer, RAdam, RMSprop, Rprop, SGD,
 };
 use engine::serialization::{OptimizerState, SerializationFormat};
-use engine::{DataType, autograd, tensor::Tensor};
+use engine::{autograd, tensor::Tensor};
 use pyo3::Py;
 use pyo3::PyClassInitializer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -341,18 +341,17 @@ impl PyOptimizer {
     }
 }
 
-/// A parameter's identity and dtype, once it is known to be a tensor or to
-/// wrap one.
-fn parameter_identity(value: &Bound<PyAny>) -> PyResult<(engine::autograd::TensorId, DataType)> {
+/// A parameter's identity, once it is known to be a tensor or to wrap one.
+fn parameter_identity(value: &Bound<PyAny>) -> PyResult<engine::autograd::TensorId> {
     if let Ok(tensor) = value.extract::<PyRef<PyTensor>>() {
-        return Ok((tensor.tensor().id(), tensor.tensor().dtype()));
+        return Ok(tensor.tensor().id());
     }
 
     let py = value.py();
     if let Ok(inner) = value.getattr(intern!(py, "_tensor"))
         && let Ok(tensor) = inner.extract::<PyRef<PyTensor>>()
     {
-        return Ok((tensor.tensor().id(), tensor.tensor().dtype()));
+        return Ok(tensor.tensor().id());
     }
 
     Err(PyTypeError::new_err(
@@ -384,8 +383,9 @@ fn collect_parameters(parameters: &Bound<PyAny>) -> PyResult<Vec<Py<PyAny>>> {
         // Only a float tensor can have a gradient, so any other would never
         // be stepped -- refused here, by position, rather than skipped in
         // silence at every step.
-        let (id, dtype) = parameter_identity(&value)?;
-        if !dtype.is_float() {
+        let id = parameter_identity(&value)?;
+        if !id.dtype().is_float() {
+            let dtype = id.dtype();
             return Err(PyValueError::new_err(format!(
                 "optimizer parameters must be floating point tensors; parameter {index} is {dtype}"
             )));

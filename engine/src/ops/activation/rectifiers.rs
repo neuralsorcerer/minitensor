@@ -4,14 +4,14 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! `relu` and the units shaped like it, their smooth forms, and `logaddexp`,
-//! which is one of a difference: each with a gradient of its own.
+//! `relu` and the units shaped like it, and their smooth forms: each with a
+//! gradient of its own.
 
 use super::*;
 use crate::{
     autograd::{
-        EluBackward, GeluBackward, HardshrinkBackward, LeakyReluBackward, LogAddExpBackward,
-        NoGradGuard, PreluBackward, ReluBackward, SeluBackward, SiluBackward, SoftplusBackward,
+        EluBackward, GeluBackward, HardshrinkBackward, LeakyReluBackward, NoGradGuard,
+        PreluBackward, ReluBackward, SeluBackward, SiluBackward, SoftplusBackward,
         SoftsignBackward, manual_backward_needed, with_grad_fn,
     },
     error::{MinitensorError, Result},
@@ -21,7 +21,6 @@ use crate::{
             exact_sum::{Activation, SELU_ALPHA, SELU_SCALE},
             extended::Pair,
         },
-        binary::BinaryOpKind,
         comparison,
         floats::takes_numbers,
         selection::where_op,
@@ -29,69 +28,6 @@ use crate::{
     tensor::{DataType, Shape, Tensor},
 };
 use std::sync::Arc;
-
-/// Numerically stable logaddexp with gradient support
-pub fn logaddexp(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    // An integer beside a float32 result is evaluated with it in float64;
-    // see `ops::util::widened_pair`.
-    if let Some((lhs, rhs)) = crate::ops::util::widened_pair(lhs, rhs, BinaryOpKind::Div)? {
-        return crate::ops::binary_math::logaddexp_widened(&lhs, &rhs);
-    }
-    if lhs.device() != rhs.device() {
-        return Err(MinitensorError::device_mismatch(
-            format!("{:?}", lhs.device()),
-            format!("{:?}", rhs.device()),
-        ));
-    }
-
-    let requires_grad = lhs.requires_grad() || rhs.requires_grad();
-    use crate::ops::binary::coerce_binary_operands;
-    // A log of a sum of exponentials is a float whatever the operands were, so
-    // the promotion is division's -- the same one `hypot`, `atan2` and the rest
-    // of the float-valued binary family take. Promoting like `+` instead left
-    // two integers landing on an integer dtype, which the kernel then had to
-    // refuse: `logaddexp` was the only one of them that would not take a pair
-    // of integers.
-    let (lhs_cast, rhs_cast, result_dtype) = coerce_binary_operands(lhs, rhs, BinaryOpKind::Div)?;
-
-    let lhs_tensor = match lhs_cast {
-        std::borrow::Cow::Borrowed(t) => t.clone(),
-        std::borrow::Cow::Owned(t) => t,
-    };
-    let rhs_tensor = match rhs_cast {
-        std::borrow::Cow::Borrowed(t) => t.clone(),
-        std::borrow::Cow::Owned(t) => t,
-    };
-
-    let output_shape = lhs_tensor.shape().broadcast_with(rhs_tensor.shape())?;
-    let output_data = match result_dtype {
-        DataType::Float32 => logaddexp_f32(&lhs_tensor, &rhs_tensor, &output_shape)?,
-        DataType::Float64 => logaddexp_f64(&lhs_tensor, &rhs_tensor, &output_shape)?,
-        _ => unreachable!(),
-    };
-
-    let output = Tensor::new(
-        Arc::new(output_data),
-        output_shape.clone(),
-        result_dtype,
-        lhs.device(),
-        requires_grad,
-    );
-
-    if requires_grad {
-        let grad_fn = Arc::new(LogAddExpBackward {
-            lhs: lhs_tensor.detach(),
-            rhs: rhs_tensor.detach(),
-            input_ids: [lhs.id(), rhs.id()],
-            input_shapes: [lhs.shape().dims().to_vec(), rhs.shape().dims().to_vec()],
-            input_requires_grad: [lhs.requires_grad(), rhs.requires_grad()],
-        });
-
-        with_grad_fn(output, grad_fn)
-    } else {
-        Ok(output)
-    }
-}
 
 /// Softplus activation function with gradient support
 pub fn softplus(tensor: &Tensor, beta: f64, threshold: f64) -> Result<Tensor> {

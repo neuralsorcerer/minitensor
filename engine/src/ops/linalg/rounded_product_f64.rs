@@ -134,9 +134,7 @@ macro_rules! wide {
 
 /// A float dtype whose matrix products are rounded once, for what is
 /// written once for both.
-trait Rounded: Copy {
-    /// The float of this width that `value` is.
-    fn of(value: f64) -> Self;
+trait Rounded: Copy + Default {
     fn slice(data: &TensorData) -> Option<&[Self]>;
     fn slice_mut(data: &mut TensorData) -> Option<&mut [Self]>;
     /// `batch` products of `(m, k)` by `(k, n)`, each entry taken to
@@ -157,10 +155,6 @@ trait Rounded: Copy {
 macro_rules! rounded {
     ($ty:ty, $slice:ident, $slice_mut:ident, $products:path) => {
         impl Rounded for $ty {
-            fn of(value: f64) -> Self {
-                value as $ty
-            }
-
             fn slice(data: &TensorData) -> Option<&[Self]> {
                 data.$slice()
             }
@@ -199,9 +193,9 @@ rounded!(
 );
 
 /// What a product's entries are taken to before their one rounding,
-/// whatever their width: `alpha · dot + beta · c`, the scales floats of
-/// that width, with `c` the addend at `strides[0] · b + strides[1] · i +
-/// strides[2] · j` of `addend`'s values, or zero where there is none.
+/// whatever their width: `alpha · dot + beta · c`, with `c` the addend at
+/// `strides[0] · b + strides[1] · i + strides[2] · j` of `addend`'s values, or
+/// zero where there is none. See [`Affine`] for the scales.
 #[derive(Clone, Copy)]
 pub(crate) struct Taken<'a> {
     pub(crate) alpha: f64,
@@ -228,12 +222,12 @@ pub(crate) fn rounded_products(
         out: &mut TensorData,
     ) -> Result<()> {
         let missing = || MinitensorError::internal_error("a product's operands of one float");
-        let zero = [T::of(0.0)];
+        let zero = [T::default()];
         let affine = match taken {
             None => None,
             Some(taken) => Some(Affine {
-                alpha: T::of(taken.alpha),
-                beta: T::of(taken.beta),
+                alpha: taken.alpha,
+                beta: taken.beta,
                 values: match taken.addend {
                     Some((data, _)) => T::slice(data).ok_or_else(missing)?,
                     None => &zero[..],

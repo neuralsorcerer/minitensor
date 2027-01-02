@@ -387,7 +387,7 @@ pub(crate) fn atan2_slope_x_f32(y: f32, x: f32, g: f32) -> f32 {
 /// [`atan2_slope_y`], or [`atan2_slope_x`] where not `wrt_y`, rounded once
 /// to float32: the float64 product narrowed, unless that lies on a float32
 /// halfway point, where the exact quotient decides.
-pub(crate) fn atan2_slope_narrow((y, x, g): (f64, f64, f64), wrt_y: bool) -> f32 {
+fn atan2_slope_narrow((y, x, g): (f64, f64, f64), wrt_y: bool) -> f32 {
     let wide = atan2_slope(y, x, g, wrt_y);
     if halfway_f32(wide) {
         return exact_atan2_slope(y, x, g, wrt_y, nearest_f32) as f32;

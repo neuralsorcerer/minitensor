@@ -656,9 +656,15 @@ mod tests {
     fn test_parameter_groups() {
         use crate::autograd::TensorId;
 
-        let param_group1 = ParameterGroup::new(vec![TensorId::new(), TensorId::new()], 0.01)
-            .with_weight_decay(1e-4);
-        let param_group2 = ParameterGroup::new(vec![TensorId::new()], 0.001);
+        let param_group1 = ParameterGroup::new(
+            vec![
+                TensorId::new(DataType::Float32),
+                TensorId::new(DataType::Float32),
+            ],
+            0.01,
+        )
+        .with_weight_decay(1e-4);
+        let param_group2 = ParameterGroup::new(vec![TensorId::new(DataType::Float32)], 0.001);
 
         let mut sgd = SGD::with_param_groups(vec![param_group1, param_group2], 0.9);
 
@@ -669,7 +675,7 @@ mod tests {
         assert_eq!(sgd.param_groups()[1].weight_decay, 0.0);
 
         // Test adding a new parameter group
-        let param_group3 = ParameterGroup::new(vec![TensorId::new()], 0.1);
+        let param_group3 = ParameterGroup::new(vec![TensorId::new(DataType::Float32)], 0.1);
         sgd.add_param_group(param_group3).unwrap();
         assert_eq!(sgd.param_groups().len(), 3);
     }

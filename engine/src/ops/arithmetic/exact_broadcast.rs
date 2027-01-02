@@ -740,7 +740,12 @@ type Run = (Carried, f64, bool, bool, bool);
 
 /// One run of [`summed_slopes`]; a run of none sums to `+0`.
 #[inline(never)]
-fn summed_slope(g: &[f64], (a, b): (&[f64], &[f64]), how: (Summed, bool), nearest: Nearest) -> f64 {
+pub(crate) fn summed_slope(
+    g: &[f64],
+    (a, b): (&[f64], &[f64]),
+    how: (Summed, bool),
+    nearest: Nearest,
+) -> f64 {
     if g.is_empty() {
         return 0.0;
     }
@@ -958,10 +963,16 @@ fn limiting_ratio(terms: Vec<(f64, f64)>, (y, z): (f64, f64)) -> f64 {
     -dot / y / z
 }
 
-/// [`negated_ratio`] in whole numbers.
+/// `-(Σ g x) / (y z)` in whole numbers, for finite values and a divisor that
+/// is not zero: one element of [`divisor_slopes`], rounded to either dtype
+/// whatever the terms' own is.
 #[cold]
 #[inline(never)]
-fn exact_negated_ratio<T: Element + Output>(g: &[T], x: &[T], (y, z): (f64, f64)) -> T {
+pub(crate) fn exact_negated_ratio<E: Element, T: Output>(
+    g: &[E],
+    x: &[E],
+    (y, z): (f64, f64),
+) -> T {
     let terms: Vec<(f64, f64, f64)> = g
         .iter()
         .zip(x)

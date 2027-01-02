@@ -243,7 +243,8 @@ let op = CustomOpBuilder::new("my_operation", 2)
 `backward` takes a closure receiving a `BackwardContext`, which carries the
 incoming gradient together with the inputs and output saved from the forward
 pass. Return one gradient per input, keyed by `ctx.input_ids`; omitting an
-input's entry means no gradient flows to it.
+input's entry means no gradient flows to it. There is an identifier for each
+position, so a tensor given at two of them takes the gradients of both.
 
 ```rust
 pub struct BackwardContext<'a> {

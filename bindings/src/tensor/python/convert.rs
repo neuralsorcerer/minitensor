@@ -246,49 +246,6 @@ fn build_tensor_from_python(
     )))
 }
 
-pub(crate) fn apply_binary_ufunc<F>(
-    operands: &[Tensor],
-    kind: BinaryOpKind,
-    op: F,
-) -> PyResult<Tensor>
-where
-    F: Fn(&Tensor, &Tensor) -> Result<Tensor, MinitensorError>,
-{
-    if operands.len() != 2 {
-        return Err(PyValueError::new_err(
-            "Binary ufuncs require exactly two operands",
-        ));
-    }
-
-    let (lhs_cast, rhs_cast, _) =
-        coerce_binary_operands(&operands[0], &operands[1], kind).map_err(_convert_error)?;
-
-    let lhs_tensor = match lhs_cast {
-        Cow::Borrowed(tensor) => tensor.clone(),
-        Cow::Owned(tensor) => tensor,
-    };
-    let rhs_tensor = match rhs_cast {
-        Cow::Borrowed(tensor) => tensor.clone(),
-        Cow::Owned(tensor) => tensor,
-    };
-
-    op(&lhs_tensor, &rhs_tensor).map_err(_convert_error)
-}
-
-pub(crate) fn apply_unary_ufunc<F>(operands: &[Tensor], op: F) -> PyResult<Tensor>
-where
-    F: Fn(&Tensor) -> Result<Tensor, MinitensorError>,
-{
-    if operands.len() != 1 {
-        return Err(PyValueError::new_err(
-            "Unary ufuncs require exactly one operand",
-        ));
-    }
-
-    let tensor = operands[0].clone();
-    op(&tensor).map_err(_convert_error)
-}
-
 pub(crate) fn py_not_implemented(py: Python) -> PyResult<Py<PyAny>> {
     Ok(py.NotImplemented())
 }
@@ -826,29 +783,48 @@ pub(crate) fn comparison_pair_from_py(
     Ok((operand_from_py(lhs)?, operand_from_py(rhs)?))
 }
 
-/// The operands of an arithmetic operator, `reference` and the Python value
-/// read beside it, in the order they are written and in their own dtypes.
+/// The Python value `other` as an operand beside `reference`, in its own
+/// dtype.
 ///
-/// The engine's arithmetic promotes them itself, and promoted here first an
-/// integer operand reached it already rounded to the float dtype of the
-/// result: the engine's kernels for an integer beside a float, which round
-/// the exact result once, never saw one from Python. A Python int beside a
-/// float tensor is read the same way when the tensor's dtype cannot hold it;
-/// see [`exact_integers_beside_float`].
-pub(crate) fn arithmetic_operands_from_py(
+/// The engine promotes the operands of its operations itself. Promoted here
+/// first, an integer operand reached it already rounded to the float dtype of
+/// the result, past the engine's kernels for an integer beside a float, which
+/// round the exact result once; and a float32 that asks for a gradient took it
+/// through a recorded cast, rounded to float64 and then again. A Python int
+/// beside a float tensor is an integer the same way when the tensor's dtype
+/// cannot hold it; see [`exact_integers_beside_float`].
+pub(crate) fn arithmetic_operand_from_py(
     reference: &Tensor,
     other: &Bound<PyAny>,
+) -> PyResult<Tensor> {
+    match exact_integers_beside_float(reference, other)? {
+        Some(integers) => Ok(integers),
+        None => tensor_from_py_value(reference, other),
+    }
+}
+
+/// The body every element-wise operator and function of two operands shares:
+/// `op` of `tensor` and the Python value read beside it, the value first where
+/// `reverse`. Each keeps its own dtype, as [`arithmetic_operand_from_py`]
+/// says, and `op` promotes them and refuses what it does not take.
+///
+/// This is a free function rather than a macro around `#[pymethods]`: pyo3's
+/// generated dispatch loses its `unsafe` context when it expands inside a
+/// `macro_rules!` body, which costs an `unsafe_op_in_unsafe_fn` warning per
+/// generated dunder.
+pub(crate) fn beside(
+    tensor: &Tensor,
+    other: &Bound<PyAny>,
     reverse: bool,
-) -> PyResult<(Tensor, Tensor)> {
-    let other = match exact_integers_beside_float(reference, other)? {
-        Some(integers) => integers,
-        None => tensor_from_py_value(reference, other)?,
-    };
-    Ok(if reverse {
-        (other, reference.clone())
+    op: fn(&Tensor, &Tensor) -> engine::Result<Tensor>,
+) -> PyResult<PyTensor> {
+    let other = arithmetic_operand_from_py(tensor, other)?;
+    let result = if reverse {
+        op(&other, tensor)
     } else {
-        (reference.clone(), other)
-    })
+        op(tensor, &other)
+    };
+    Ok(PyTensor::from_tensor(result.map_err(_convert_error)?))
 }
 
 /// A Python int, or a list of them, beside a float tensor whose dtype does
@@ -897,42 +873,6 @@ pub(crate) fn exact_integers_beside_float(
         return Ok(None);
     }
     convert_python_data_to_tensor(value, DataType::Int64, reference.device(), false).map(Some)
-}
-
-pub(crate) fn prepare_binary_operands_from_py(
-    reference: &Tensor,
-    other: &Bound<PyAny>,
-    reverse: bool,
-    kind: BinaryOpKind,
-) -> PyResult<(Tensor, Tensor)> {
-    let other = tensor_from_py_value(reference, other)?;
-    let (lhs_input, rhs_input) = if reverse {
-        (other, reference.clone())
-    } else {
-        (reference.clone(), other)
-    };
-
-    // Both `Cow`s are taken apart before either input is moved out, which is
-    // what ends their borrows. Spelled the other way round -- matching on one
-    // `Cow` and cloning the input in its `Borrowed` arm -- it cost a second
-    // clone of each operand in the ordinary case where the two dtypes already
-    // agree and the coercion had nothing to do. A `Tensor` clone allocates
-    // twice, so that was four allocations per binary op that reached Python.
-    let (lhs_cast, rhs_cast, _) =
-        coerce_binary_operands(&lhs_input, &rhs_input, kind).map_err(_convert_error)?;
-    let lhs_owned = match lhs_cast {
-        Cow::Owned(tensor) => Some(tensor),
-        Cow::Borrowed(_) => None,
-    };
-    let rhs_owned = match rhs_cast {
-        Cow::Owned(tensor) => Some(tensor),
-        Cow::Borrowed(_) => None,
-    };
-
-    Ok((
-        lhs_owned.unwrap_or(lhs_input),
-        rhs_owned.unwrap_or(rhs_input),
-    ))
 }
 
 /// The shape and values of a nested sequence, and the first int in it too

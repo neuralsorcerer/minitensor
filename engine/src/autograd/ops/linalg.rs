@@ -22,28 +22,41 @@ pub struct DotBackward {
     pub lhs_requires_grad: bool,
     pub rhs_requires_grad: bool,
 }
+
 impl GradientFunction for DotBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve((self.lhs_requires_grad as usize) + (self.rhs_requires_grad as usize));
-
-        if self.lhs_requires_grad {
-            let grad = crate::ops::arithmetic::mul(&self.rhs, grad_output)?;
-            accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
-        }
-
-        if self.rhs_requires_grad {
-            let grad = crate::ops::arithmetic::mul(&self.lhs, grad_output)?;
-            accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
-        }
-
-        Ok(gradients)
+        let wanted = [self.lhs_requires_grad, self.rhs_requires_grad];
+        product_gradients(grad_output, [&self.lhs, &self.rhs], self.input_ids, wanted)
     }
 
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
 }
+
+/// The gradients of sums of products of two `operands`, for those `wanted`:
+/// each is the other operand times `grad_output`, which is of a shape that
+/// broadcasts along the axis summed over, and for an operand that was itself
+/// broadcast the sum of that over the positions it was read at.
+fn product_gradients(
+    grad_output: &Tensor,
+    operands: [&Tensor; 2],
+    ids: [TensorId; 2],
+    wanted: [bool; 2],
+) -> Result<FxHashMap<TensorId, Tensor>> {
+    let mut gradients = FxHashMap::default();
+    gradients.reserve(2);
+    for side in 0..2 {
+        if wanted[side] {
+            let (operand, id) = (operands[side], ids[side]);
+            let gathered = Gathered::Factor(operands[1 - side]);
+            let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
+        }
+    }
+    Ok(gradients)
+}
+
 /// Gradient function for [`crate::ops::linalg::vecdot`].
 ///
 /// One dot product per position along every axis but `dim`, so the gradient
@@ -52,9 +65,8 @@ impl GradientFunction for DotBackward {
 /// operands' shape with `dim` taken out; putting a length-one axis back where
 /// it was is what lets the multiply broadcast it along the contracted axis.
 ///
-/// The operands have equal shapes here by construction -- the forward only
-/// takes this path when they do -- so no gradient has to be reduced back
-/// afterwards.
+/// An operand that is one vector shared by every run gathers the gradient of
+/// all of them, each of its elements rounded once.
 pub struct VecdotBackward {
     pub lhs: Tensor,
     pub rhs: Tensor,
@@ -66,24 +78,9 @@ pub struct VecdotBackward {
 
 impl GradientFunction for VecdotBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve((self.lhs_requires_grad as usize) + (self.rhs_requires_grad as usize));
-
-        // A side that was one vector shared by every run gets the gradient of
-        // all of them, summed back to its own shape.
         let spread = crate::ops::shape_ops::unsqueeze(grad_output, self.dim as isize)?;
-        if self.lhs_requires_grad {
-            let grad = crate::ops::arithmetic::mul(&self.rhs, &spread)?;
-            let grad = reduce_gradient_for_broadcasting(&grad, self.lhs.shape())?;
-            accumulate_grad(&mut gradients, self.input_ids[0], grad)?;
-        }
-        if self.rhs_requires_grad {
-            let grad = crate::ops::arithmetic::mul(&self.lhs, &spread)?;
-            let grad = reduce_gradient_for_broadcasting(&grad, self.rhs.shape())?;
-            accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
-        }
-
-        Ok(gradients)
+        let wanted = [self.lhs_requires_grad, self.rhs_requires_grad];
+        product_gradients(&spread, [&self.lhs, &self.rhs], self.input_ids, wanted)
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -380,6 +377,7 @@ pub struct MatMulBackward {
     pub lhs_requires_grad: bool,
     pub rhs_requires_grad: bool,
 }
+
 impl MatMulBackward {
     /// Both gradients as products that read the forward operands where they
     /// lie, `g @ rhs^T` and `lhs^T @ g`; `None` for operands that are not
@@ -511,6 +509,7 @@ impl GradientFunction for MatMulBackward {
         &self.input_ids
     }
 }
+
 /// Gradient function for solving linear systems.
 /// Gradient of [`crate::ops::linalg::det`].
 ///
@@ -1341,6 +1340,7 @@ pub struct SolveBackward {
     pub lhs_requires_grad: bool,
     pub rhs_requires_grad: bool,
 }
+
 impl GradientFunction for SolveBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();

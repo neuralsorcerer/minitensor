@@ -45,7 +45,6 @@ use engine::ops::conv2d as conv2d_op;
 use engine::ops::conv3d as conv3d_op;
 use engine::ops::grid_sample::{Padding as GridPadding, SampleMode, grid_sample as grid_sample_op};
 use engine::ops::interpolate::{InterpolateMode, interpolate as interpolate_op};
-use engine::ops::loss::cross_entropy_smoothed as cross_entropy_op;
 use engine::ops::loss::{
     cosine_embedding_loss as cosine_embedding_loss_op, ctc_loss as ctc_loss_op,
     focal_loss as focal_loss_op, hinge_embedding_loss as hinge_embedding_loss_op,
@@ -131,7 +130,7 @@ fn borrow_tensor_mut<'py>(value: &'py Bound<'py, PyAny>) -> PyResult<PyRefMut<'p
     Ok(inner.extract::<PyRefMut<PyTensor>>()?)
 }
 
-fn borrow_optional_tensor_mut<'py>(
+pub(crate) fn borrow_optional_tensor_mut<'py>(
     value: Option<&'py Bound<'py, PyAny>>,
 ) -> PyResult<Option<PyRefMut<'py, PyTensor>>> {
     value.map(borrow_tensor_mut).transpose()
@@ -766,49 +765,16 @@ fn batch_norm(
     Ok(PyTensor::from_tensor(result))
 }
 
-/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1. `label_smoothing`, for a score per class, trains against `(1 - label_smoothing) t + label_smoothing / classes`, the smoothed targets never rounded.
+/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1. Class indices are weighed by `weight` per class, the positions holding `ignore_index` are left out whole, and `label_smoothing` trains against `(1 - label_smoothing) t + label_smoothing / classes`, the smoothed targets never rounded. None where the weights' total may not be exact, for the caller to compose.
 #[pyfunction]
-#[pyo3(signature = (input, target, reduction="mean", dim=1, label_smoothing=0.0))]
+#[pyo3(signature = (input, target, reduction="mean", dim=1, weight=None, ignore_index=None, label_smoothing=0.0))]
 fn cross_entropy(
     input: &Bound<PyAny>,
     target: &Bound<PyAny>,
     reduction: &str,
     dim: isize,
-    label_smoothing: f64,
-) -> PyResult<PyTensor> {
-    let input_tensor = class_operand(input)?;
-    let target_tensor = class_operand(target)?;
-
-    let axis = engine::ops::normalize_dim_named(
-        dim,
-        input_tensor.ndim(),
-        "cross_entropy: dim (the class axis)",
-    )
-    .map_err(_convert_error)?;
-    let result = cross_entropy_op(
-        &input_tensor,
-        &target_tensor,
-        reduction,
-        axis,
-        label_smoothing,
-    )
-    .map_err(_convert_error)?;
-    Ok(PyTensor::from_tensor(result))
-}
-
-/// Cross entropy against class indices with `weight` per class and the positions holding `ignore_index` left out whole, each slope rounded once; None where a row's weight times an incoming gradient, or the weights' total, may not be exact, for the caller to compose.
-#[pyfunction]
-#[pyo3(
-    name = "_cross_entropy_rows",
-    signature = (input, target, reduction, dim, weight, ignore_index, label_smoothing = 0.0)
-)]
-fn cross_entropy_rows(
-    input: &Bound<PyAny>,
-    target: &Bound<PyAny>,
-    reduction: &str,
-    dim: isize,
     weight: Option<&Bound<PyAny>>,
-    ignore_index: i64,
+    ignore_index: Option<i64>,
     label_smoothing: f64,
 ) -> PyResult<Option<PyTensor>> {
     let input_tensor = class_operand(input)?;
@@ -820,14 +786,17 @@ fn cross_entropy_rows(
         "cross_entropy: dim (the class axis)",
     )
     .map_err(_convert_error)?;
-    let result = engine::ops::loss::cross_entropy_rows(
+    let settings = engine::ops::loss::TargetSettings {
+        weight: weight_tensor.as_ref(),
+        ignore_index,
+        label_smoothing,
+    };
+    let result = engine::ops::loss::cross_entropy_with(
         &input_tensor,
         &target_tensor,
         reduction,
         axis,
-        weight_tensor.as_ref(),
-        ignore_index,
-        label_smoothing,
+        settings,
     )
     .map_err(_convert_error)?;
     Ok(result.map(PyTensor::from_tensor))
@@ -1122,7 +1091,7 @@ fn log_cosh_loss_functional(
 }
 
 /// Binary cross-entropy, taking probabilities. Use the `_with_logits` form for raw scores.
-/// A `weight` scales each term, read in the predictions' dtype and broadcast to their shape.
+/// A `weight` scales each term, read at the dtype of the loss and broadcast to the predictions' shape.
 #[pyfunction(name = "binary_cross_entropy")]
 #[pyo3(signature = (input, target, reduction="mean", weight=None))]
 fn binary_cross_entropy_functional(
@@ -1136,7 +1105,6 @@ fn binary_cross_entropy_functional(
         None => BCELoss::new(reduction).forward(&prediction, &target_tensor),
         Some(weight) => {
             let weight = crate::tensor::tensor_from_py_value(&prediction, weight)?;
-            let weight = weight.astype(prediction.dtype()).map_err(_convert_error)?;
             engine::ops::loss::binary_cross_entropy_weighted(
                 &prediction,
                 &target_tensor,
@@ -1150,7 +1118,7 @@ fn binary_cross_entropy_functional(
 }
 
 /// Binary cross-entropy taking raw scores, fusing the sigmoid so large-magnitude logits do not saturate.
-/// A `weight` scales each term, read in the logits' dtype and broadcast to their shape.
+/// A `weight` scales each term, read at the dtype of the loss and broadcast to the logits' shape.
 #[pyfunction(name = "binary_cross_entropy_with_logits")]
 #[pyo3(signature = (input, target, pos_weight=None, reduction="mean", weight=None))]
 fn binary_cross_entropy_with_logits_functional(
@@ -1171,7 +1139,6 @@ fn binary_cross_entropy_with_logits_functional(
         (None, None) => BCEWithLogitsLoss::new(reduction).forward(&logits, &target_tensor),
         (Some(weight), pos_weight) => {
             let weight = crate::tensor::tensor_from_py_value(&logits, weight)?;
-            let weight = weight.astype(logits.dtype()).map_err(_convert_error)?;
             engine::ops::loss::binary_cross_entropy_with_logits_weighted(
                 &logits,
                 &target_tensor,

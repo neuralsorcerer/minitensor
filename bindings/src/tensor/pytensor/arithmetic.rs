@@ -5,95 +5,62 @@
 // LICENSE file in the root directory of this source tree.
 
 use super::*;
+use engine::ops::arithmetic;
+
 #[pymethods]
 impl PyTensor {
     // Arithmetic operations
     fn __neg__(&self) -> PyResult<Self> {
-        use engine::ops::arithmetic::neg;
-        let result = neg(&self.inner).map_err(_convert_error)?;
+        let result = arithmetic::neg(&self.inner).map_err(_convert_error)?;
         Ok(Self::from_tensor(result))
     }
 
     fn __add__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.add(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::add)
     }
 
     fn __radd__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = lhs.add(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::add)
     }
 
     fn __sub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::sub;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = sub(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::sub)
     }
 
     fn __rsub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::sub;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = sub(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::sub)
     }
 
     pub fn __mul__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::mul;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = mul(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::mul)
     }
 
     pub fn __rmul__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::mul;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = mul(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::mul)
     }
 
     fn __truediv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::div;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = div(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::div)
     }
 
     fn __rtruediv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::div;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = div(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::div)
     }
 
     fn __floordiv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::floor_div;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = floor_div(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::floor_div)
     }
 
     fn __rfloordiv__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::floor_div;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = floor_div(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::floor_div)
     }
 
     fn __mod__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::remainder;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = remainder(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::remainder)
     }
 
     fn __rmod__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::remainder;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, true)?;
-        let result = remainder(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, true, arithmetic::remainder)
     }
 
     /// Element-wise division rounded towards negative infinity, matching Python's `//`.
@@ -108,9 +75,6 @@ impl PyTensor {
 
     /// Element-wise modulo taking the sign of the dividend, matching C's `fmod`.
     pub fn fmod(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        use engine::ops::arithmetic::fmod;
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = fmod(&lhs, &rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, arithmetic::fmod)
     }
 }

@@ -306,21 +306,9 @@ impl PyTensor {
         let device = self.inner.device();
         let condition_tensor = tensor_bool_from_py(condition, device)?;
 
-        let other_input = tensor_from_py_value(&self.inner, other)?;
-        let (input_cast, other_cast, _) =
-            coerce_binary_operands(&self.inner, &other_input, BinaryOpKind::Add)
-                .map_err(_convert_error)?;
-
-        let input_tensor = match input_cast {
-            Cow::Borrowed(_) => self.inner.clone(),
-            Cow::Owned(tensor) => tensor,
-        };
-        let other_tensor = match other_cast {
-            Cow::Borrowed(_) => other_input,
-            Cow::Owned(tensor) => tensor,
-        };
-
-        let result = input_tensor
+        let other_tensor = tensor_from_py_value(&self.inner, other)?;
+        let result = self
+            .inner
             .where_select(&condition_tensor, &other_tensor)
             .map_err(_convert_error)?;
         Ok(Self::from_tensor(result))
@@ -338,21 +326,9 @@ impl PyTensor {
             tensor_value = tensor_value.to(device).map_err(_convert_error)?;
         }
 
-        let (input_cast, value_cast, _) =
-            coerce_binary_operands(&self.inner, &tensor_value, BinaryOpKind::Add)
-                .map_err(_convert_error)?;
-
-        let input_tensor = match input_cast {
-            Cow::Borrowed(_) => self.inner.clone(),
-            Cow::Owned(tensor) => tensor,
-        };
-        let value_tensor = match value_cast {
-            Cow::Borrowed(_) => tensor_value,
-            Cow::Owned(tensor) => tensor,
-        };
-
-        let result = input_tensor
-            .masked_fill(&mask_tensor, &value_tensor)
+        let result = self
+            .inner
+            .masked_fill(&mask_tensor, &tensor_value)
             .map_err(_convert_error)?;
         Ok(Self::from_tensor(result))
     }
@@ -384,64 +360,16 @@ impl PyTensor {
 
     /// Element-wise larger of two tensors.
     pub fn maximum(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) =
-            prepare_binary_operands_from_py(&self.inner, other, false, BinaryOpKind::Maximum)?;
-        let result = lhs.maximum(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::maximum)
     }
 
     /// Element-wise smaller of two tensors.
     pub fn minimum(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) =
-            prepare_binary_operands_from_py(&self.inner, other, false, BinaryOpKind::Minimum)?;
-        let result = lhs.minimum(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
+        beside(&self.inner, other, false, Tensor::minimum)
     }
 
     /// `log(exp(a) + exp(b))`, shifted so neither term overflows.
     pub fn logaddexp(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-        let (lhs, rhs) = arithmetic_operands_from_py(&self.inner, other, false)?;
-        let result = lhs.logaddexp(&rhs).map_err(_convert_error)?;
-        Ok(Self::from_tensor(result))
-    }
-
-    pub fn _coerce_binary_operands(
-        &self,
-        other: &PyTensor,
-        op: &str,
-    ) -> PyResult<(PyTensor, PyTensor)> {
-        let op_kind = match op {
-            "__add__" | "add" | "logaddexp" => BinaryOpKind::Add,
-            "__sub__" | "sub" => BinaryOpKind::Sub,
-            "__mul__" | "mul" => BinaryOpKind::Mul,
-            "__truediv__" | "div" => BinaryOpKind::Div,
-            "__floordiv__" | "floor_divide" => BinaryOpKind::FloorDiv,
-            "__mod__" | "remainder" => BinaryOpKind::Rem,
-            "maximum" => BinaryOpKind::Maximum,
-            "minimum" => BinaryOpKind::Minimum,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Unsupported binary operation for dtype coercion: {op}"
-                )));
-            }
-        };
-
-        let (lhs_cast, rhs_cast, _) =
-            coerce_binary_operands(self.tensor(), other.tensor(), op_kind)
-                .map_err(_convert_error)?;
-
-        let lhs_tensor = match lhs_cast {
-            Cow::Borrowed(_) => self.inner.clone(),
-            Cow::Owned(tensor) => tensor,
-        };
-        let rhs_tensor = match rhs_cast {
-            Cow::Borrowed(_) => other.inner.clone(),
-            Cow::Owned(tensor) => tensor,
-        };
-
-        Ok((
-            PyTensor::from_tensor(lhs_tensor),
-            PyTensor::from_tensor(rhs_tensor),
-        ))
+        beside(&self.inner, other, false, Tensor::logaddexp)
     }
 }

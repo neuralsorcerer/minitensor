@@ -161,6 +161,18 @@ def test_an_op_of_two_inputs_takes_a_gradient_for_each(name):
     mt.clear_autograd_graph()
 
 
+def test_a_tensor_given_twice_takes_the_gradients_of_both_positions(name):
+    mt.register_custom_op(
+        name,
+        lambda a, b: a * b,
+        lambda grad, inputs, output: (grad * inputs[1], grad * inputs[0]),
+        num_inputs=2,
+    )
+    x = _t([3.0, -0.5], requires_grad=True)
+    _run(name, x, x).sum().backward()
+    assert x.grad.tolist() == [6.0, -1.0]
+
+
 def test_none_means_an_input_takes_no_gradient(name):
     # A real answer, not an omission: an index operand has no gradient to take.
     mt.register_custom_op(

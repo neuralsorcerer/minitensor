@@ -4,49 +4,76 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+use super::{Gathered, modulus_gradient, operand_gradient};
 use crate::{
     error::{MinitensorError, Result},
-    ops::arithmetic::exact_sum::Summed,
-    ops::floats::{float_tensor, nearest_for, with_float_type},
+    ops::floats::with_float_type,
     ops::map::binary_map,
-    ops::{arithmetic, linalg, minmax, reduction, selection},
+    ops::util::create_scalar_tensor,
+    ops::{arithmetic, linalg, minmax, selection},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) use crate::ops::map::PAR_THRESHOLD;
 
-/// Unique identifier for tensors in the computation graph
+/// What the computation graph knows a tensor by: a number no other tensor
+/// has, and the dtype its values keep as long as it lives, which is the dtype
+/// its gradient takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TensorId(usize);
-
-impl TensorId {
-    /// Create a new unique tensor ID
-    pub fn new() -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
+pub struct TensorId {
+    serial: usize,
+    dtype: DataType,
 }
 
-impl Default for TensorId {
-    fn default() -> Self {
-        Self::new()
+impl TensorId {
+    /// A new identifier, for a tensor of `dtype`.
+    pub fn new(dtype: DataType) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            serial: COUNTER.fetch_add(1, Ordering::Relaxed),
+            dtype,
+        }
+    }
+
+    /// The dtype of the tensor, and so of its gradient.
+    pub fn dtype(self) -> DataType {
+        self.dtype
+    }
+
+    /// `grad`, a gradient of the tensor, in the tensor's own dtype.
+    ///
+    /// Every [`GradientFunction`] hands it over so already. One that did not
+    /// would be rounded here a second time, which is why the engine's own are
+    /// held to it wherever debug assertions are on.
+    pub(crate) fn takes(self, grad: Tensor) -> Result<Tensor> {
+        debug_assert_eq!(
+            grad.dtype(),
+            self.dtype,
+            "the dtype of a gradient of {self}"
+        );
+        if grad.dtype() == self.dtype {
+            Ok(grad)
+        } else {
+            grad.astype(self.dtype)
+        }
     }
 }
 
 impl std::fmt::Display for TensorId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "TensorId({})", self.0)
+        write!(f, "TensorId({})", self.serial)
     }
 }
 
 /// Trait for gradient functions in the computation graph
 pub trait GradientFunction: Send + Sync {
-    /// Compute gradients for inputs given the output gradient
+    /// Compute gradients for inputs given the output gradient, which has the
+    /// output's shape and dtype; each input's has that input's own, which its
+    /// identifier names ([`TensorId::dtype`]).
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>>;
 
     /// Get the input tensor IDs that this function depends on
@@ -390,72 +417,6 @@ pub fn is_graph_consumed() -> bool {
     GRAPH_CONSUMED.with(|flag| flag.get())
 }
 
-/// Helper function to reduce gradients for broadcasting
-pub(crate) fn reduce_gradient_for_broadcasting(
-    grad_output: &Tensor,
-    target_shape: &Shape,
-) -> Result<Tensor> {
-    if grad_output.shape() == target_shape {
-        return Ok(grad_output.clone());
-    }
-
-    let grad_dims = grad_output.shape().dims();
-    let target_dims = target_shape.dims();
-    if target_dims.len() > grad_dims.len() {
-        return Err(MinitensorError::BroadcastError {
-            shape1: grad_dims.to_vec(),
-            shape2: target_dims.to_vec(),
-            suggestion: Some(
-                "Ensure the target shape has no more dimensions than the gradient output."
-                    .to_string(),
-            ),
-            context: Some("reduce_gradient_for_broadcasting".to_string()),
-        });
-    }
-    let extra = grad_dims.len() - target_dims.len();
-
-    // Use a stack-allocated small vector and pre-allocate enough capacity to
-    // hold all potential broadcast axes. This avoids repeated reallocations for
-    // higher dimensional tensors.
-    let mut axes_to_sum: SmallVec<[usize; 8]> = SmallVec::with_capacity(grad_dims.len());
-    axes_to_sum.extend(0..extra);
-    for i in 0..target_dims.len() {
-        let gdim = grad_dims[extra + i];
-        let tdim = target_dims[i];
-        if tdim == 1 {
-            if gdim != 1 {
-                axes_to_sum.push(extra + i);
-            }
-        } else if gdim != tdim {
-            return Err(MinitensorError::BroadcastError {
-                shape1: grad_dims.to_vec(),
-                shape2: target_dims.to_vec(),
-                suggestion: Some(
-                    "Ensure each target dimension is 1 or matches the gradient dimension."
-                        .to_string(),
-                ),
-                context: Some("reduce_gradient_for_broadcasting".to_string()),
-            });
-        }
-    }
-
-    if axes_to_sum.is_empty() {
-        return Ok(grad_output.clone());
-    }
-
-    let mut axes = Vec::with_capacity(axes_to_sum.len());
-    for axis in axes_to_sum {
-        axes.push(axis as isize);
-    }
-    let mut grad = reduction::sum(grad_output, Some(axes), true)?;
-
-    if grad.shape() != target_shape {
-        grad = grad.view(target_shape.clone())?;
-    }
-
-    Ok(grad)
-}
-
 /// Build the gradient of a unary element-wise operation from one saved operand
 /// and the incoming gradient.
 ///
@@ -561,6 +522,7 @@ pub(crate) fn accumulate_grad(
     grad: Tensor,
 ) -> Result<()> {
     use std::collections::hash_map::Entry;
+    let grad = input_id.takes(grad)?;
     match gradients.entry(input_id) {
         Entry::Occupied(mut existing) => {
             arithmetic::add_inplace(existing.get_mut(), &grad)?;
@@ -615,20 +577,14 @@ impl GradientFunction for AddBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
-
-        // For addition, gradients flow through unchanged, but broadcasting must
-        // be undone. Inputs that do not require a gradient are skipped.
-        if self.input_requires_grad[0] {
-            let lhs_shape = Shape::new(self.input_shapes[0].clone());
-            let lhs_grad = reduce_gradient_for_broadcasting(grad_output, &lhs_shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
+        for side in 0..2 {
+            if self.input_requires_grad[side] {
+                let shape = Shape::new(self.input_shapes[side].clone());
+                let id = self.input_ids[side];
+                let grad = operand_gradient(grad_output, Gathered::Term, &shape, id.dtype())?;
+                accumulate_grad(&mut gradients, id, grad)?;
+            }
         }
-        if self.input_requires_grad[1] {
-            let rhs_shape = Shape::new(self.input_shapes[1].clone());
-            let rhs_grad = reduce_gradient_for_broadcasting(grad_output, &rhs_shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
-        }
-
         Ok(gradients)
     }
 
@@ -649,19 +605,17 @@ impl GradientFunction for SubBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
-
-        if self.input_requires_grad[0] {
-            let lhs_shape = Shape::new(self.input_shapes[0].clone());
-            let lhs_grad = reduce_gradient_for_broadcasting(grad_output, &lhs_shape)?;
-            accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
+        for side in 0..2 {
+            if self.input_requires_grad[side] {
+                let shape = Shape::new(self.input_shapes[side].clone());
+                let id = self.input_ids[side];
+                let mut grad = operand_gradient(grad_output, Gathered::Term, &shape, id.dtype())?;
+                if side == 1 {
+                    grad = arithmetic::neg(&grad)?;
+                }
+                accumulate_grad(&mut gradients, id, grad)?;
+            }
         }
-        if self.input_requires_grad[1] {
-            let rhs_shape = Shape::new(self.input_shapes[1].clone());
-            let rhs_base = reduce_gradient_for_broadcasting(grad_output, &rhs_shape)?;
-            let rhs_grad = arithmetic::neg(&rhs_base)?;
-            accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
-        }
-
         Ok(gradients)
     }
 
@@ -693,11 +647,13 @@ impl GradientFunction for MulBackward {
         // d/dx(x*y) = y and d/dy(x*y) = x; skip frozen inputs entirely.
         let sides = [(&self.lhs, &self.rhs), (&self.rhs, &self.lhs)];
         for (side, (operand, other)) in sides.into_iter().enumerate() {
-            if !self.input_requires_grad[side] {
-                continue;
+            if self.input_requires_grad[side] {
+                let id = self.input_ids[side];
+                let factor = other.detach();
+                let gathered = Gathered::Factor(&factor);
+                let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
+                accumulate_grad(&mut gradients, id, grad)?;
             }
-            let grad = factor_gradient(grad_output, &other.detach(), operand.shape())?;
-            accumulate_grad(&mut gradients, self.input_ids[side], grad)?;
         }
 
         Ok(gradients)
@@ -706,21 +662,6 @@ impl GradientFunction for MulBackward {
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
-}
-
-/// The gradient of a product in the factor of `shape` beside `other`: the
-/// incoming gradient times `other`, and for a factor broadcast the sum of
-/// that over the positions it was read at, each rounded once.
-pub(crate) fn factor_gradient(
-    grad_output: &Tensor,
-    other: &Tensor,
-    shape: &Shape,
-) -> Result<Tensor> {
-    if let Some(grad) = gathered_gradient(grad_output, other, Gathered::Factor, shape)? {
-        return Ok(grad);
-    }
-    let term = arithmetic::mul(grad_output, other)?;
-    reduce_gradient_for_broadcasting(&term, shape)
 }
 
 /// `2 x g`, the slope of `x * x` times the incoming gradient, rounded once:
@@ -741,263 +682,6 @@ fn square_slope(x: &Tensor, grad_output: &Tensor) -> Result<Tensor> {
     })
 }
 
-/// What an operand's gradient gathers in [`gathered_gradient`].
-#[derive(Clone, Copy)]
-enum Gathered<'a> {
-    /// A factor's: the dot of the incoming gradient with the other factor.
-    Factor,
-    /// A divisor's: minus that dot with the numerator over its square.
-    Divisor(&'a Tensor),
-    /// A modulus' divisor's: minus the incoming gradient times the whole
-    /// quotient, the floored one where the flag is set.
-    Modulus(&'a Tensor, bool),
-    /// A binary op's operand's, the other `other` beside this second one:
-    /// the sum of the op's slope in the second operand, where the first
-    /// flag is set, or in the first, times the incoming gradient -- rounded
-    /// to float32 where the second is, the op's float64 being that of an
-    /// integer widened beside a float32.
-    Summed(&'a Tensor, Summed, bool, bool),
-}
-
-/// The gradient of a binary op in the operand of `shape` -- the second
-/// where `second`, and otherwise the first -- that it broadcast: each
-/// element the sum of the op's slope times `grad_output` over the positions
-/// it was read at, rounded once, to float32 where `narrow` though held in
-/// the float64 of an integer widened beside a float32, and there for every
-/// element, broadcast or not. None where the gradient is not a float, and
-/// for an operand not broadcast otherwise.
-pub(crate) fn summed_gradient(
-    grad_output: &Tensor,
-    (lhs, rhs): (&Tensor, &Tensor),
-    (summed, second, narrow): (Summed, bool, bool),
-    shape: &Shape,
-) -> Result<Option<Tensor>> {
-    gathered_gradient(
-        grad_output,
-        lhs,
-        Gathered::Summed(rhs, summed, second, narrow),
-        shape,
-    )
-}
-
-/// The gradient of a product, a quotient, a modulus or a binary op in an
-/// operand of `shape` that they broadcast, each element of it gathered from
-/// the positions it was read at and rounded once: for a factor, the dot of
-/// `grad_output` with the `other` factor; for a divisor, which is one value
-/// at all of them, minus that dot with the numerator `other` over its
-/// square, or for a modulus minus the incoming gradient times the exact
-/// whole quotient of `other` by it; and for a binary op, the sum of its
-/// slope's terms.
-///
-/// The operands may be of any dtype the gradient's float holds: an integer,
-/// or a float32 beside a float64 gradient, is read exactly, and an integer
-/// too long for one float as the floats that sum to it -- a factor and a
-/// numerator as parts that each position gathers over too, a modulus'
-/// dividend as both at once, a divisor in whole numbers. None where the
-/// gradient is not a float, an operand is a float64 beside a float32
-/// gradient, a binary op's operand is an int64 past 2^53, and for a factor
-/// or a binary op's operand not broadcast, whose terms are each rounded once
-/// already.
-#[inline(never)]
-fn gathered_gradient(
-    grad_output: &Tensor,
-    other: &Tensor,
-    kind: Gathered<'_>,
-    shape: &Shape,
-) -> Result<Option<Tensor>> {
-    use crate::ops::arithmetic::exact_sum::{
-        divisor_slopes, dot_f32, dot_f64, group_dots, modulus_slopes, summed_slopes,
-    };
-    let third = match kind {
-        Gathered::Factor => None,
-        Gathered::Divisor(third) | Gathered::Modulus(third, _) | Gathered::Summed(third, ..) => {
-            Some(third)
-        }
-    };
-    // A divisor of either kind is one value at all the positions it gathers.
-    let divides = matches!(kind, Gathered::Divisor(_) | Gathered::Modulus(..));
-    let (dtype, device) = (grad_output.dtype(), grad_output.device());
-    let single = dtype == DataType::Float32;
-    let held = |tensor: &Tensor| !(single && tensor.dtype() == DataType::Float64);
-    let narrow = matches!(kind, Gathered::Summed(.., true));
-    let broadcast = grad_output.shape() != shape;
-    let mut dims = grad_output.shape().dims().to_vec();
-    if !(dtype.is_float() && shape.dims().len() <= dims.len() && held(other))
-        || !(third.is_none_or(held) && (broadcast || divides || narrow))
-    {
-        return Ok(None);
-    }
-    // A factor or a numerator of another dtype as floats of the gradient's
-    // that sum to each value: more than one, on an axis before the others
-    // that each element of `shape` gathers over as well.
-    let (other, parts) = match kind {
-        Gathered::Factor | Gathered::Divisor(_) if other.dtype() != dtype => {
-            exact_parts(other, dtype, dims.len())?
-        }
-        _ => (other.clone(), 1),
-    };
-    if parts > 1 {
-        dims.insert(0, parts);
-    }
-    // The axes `shape` keeps first, in their order, and those it broadcasts
-    // over last, so that each of its elements gathers from one run.
-    let extra = dims.len() - shape.dims().len();
-    let summed = |axis: usize| axis < extra || (shape.dims()[axis - extra] == 1 && dims[axis] != 1);
-    let axes = 0..dims.len();
-    let order: Vec<isize> = (axes.clone().filter(|&axis| !summed(axis)))
-        .chain(axes.clone().filter(|&axis| summed(axis)))
-        .map(|axis| axis as isize)
-        .collect();
-    let run = axes
-        .filter(|&axis| summed(axis))
-        .map(|axis| dims[axis])
-        .product();
-    let full: Vec<isize> = dims.iter().map(|&dim| dim as isize).collect();
-    let moved = order
-        .iter()
-        .enumerate()
-        .any(|(axis, &from)| from != axis as isize);
-    let lay = |tensor: &Tensor| {
-        let tensor = tensor.expand(full.clone())?;
-        if moved {
-            tensor.permute(order.clone())?.contiguous()
-        } else {
-            tensor.contiguous()
-        }
-    };
-    let groups = shape.numel();
-    let bad = || MinitensorError::internal_error("broadcast gradient: a float slice");
-    // A laid-out operand's float64s and how many parts they take.
-    let float64s = |tensor: &Tensor| exact_parts(&lay(tensor)?, DataType::Float64, 0);
-    let values = match kind {
-        Gathered::Factor | Gathered::Divisor(_) => {
-            let (g, b) = (lay(grad_output)?, lay(&other)?);
-            let y = match third {
-                Some(y) => Some(y.astype(dtype)?.contiguous()?),
-                None => None,
-            };
-            macro_rules! arm {
-                ($slice:ident, $dot:ident) => {{
-                    let (g, b) = (
-                        g.data().$slice().ok_or_else(bad)?,
-                        b.data().$slice().ok_or_else(bad)?,
-                    );
-                    let values = match &y {
-                        Some(y) => {
-                            divisor_slopes((g, b), (y.data().$slice().ok_or_else(bad)?, None), run)
-                        }
-                        None => group_dots((g, b), (run, groups), $dot),
-                    };
-                    TensorData::from_vec(values, dtype, device)
-                }};
-            }
-            let data = if single {
-                arm!(as_f32_slice, dot_f32)
-            } else {
-                arm!(as_f64_slice, dot_f64)
-            };
-            let gradient = Tensor::new(Arc::new(data), shape.clone(), dtype, device, false);
-            return Ok(Some(gradient));
-        }
-        Gathered::Modulus(divisor, floored) => {
-            let ((g, _), (x, _)) = (float64s(grad_output)?, float64s(&other)?);
-            let (y, _) = exact_parts(&divisor.contiguous()?, DataType::Float64, 0)?;
-            let (g, x, y) = (g.data(), x.data(), y.data());
-            let (Some(g), Some(x), Some(y)) =
-                (g.as_f64_slice(), x.as_f64_slice(), y.as_f64_slice())
-            else {
-                return Err(bad());
-            };
-            // A dividend past what a float64 holds is its float64 and, after
-            // those, the rest.
-            let dividends = x.split_at(g.len());
-            modulus_slopes((g, dividends), y, (run, floored), nearest_for(dtype))
-        }
-        Gathered::Summed(second_operand, summed, second, narrow) => {
-            let quotient = matches!(summed, Summed::Quotient(_));
-            let ((g, _), (b, split)) = (float64s(grad_output)?, float64s(second_operand)?);
-            // A quotient's slope reads its divisor alone: an int64 past 2^53
-            // as its float64 and the rest, the first operand's place.
-            let (a, whole) = if quotient {
-                (b.clone(), 1)
-            } else {
-                float64s(&other)?
-            };
-            let (g, a, b) = (g.data(), a.data(), b.data());
-            let (Some(g), Some(a), Some(b)) =
-                (g.as_f64_slice(), a.as_f64_slice(), b.as_f64_slice())
-            else {
-                return Err(bad());
-            };
-            let (a, b, summed) = match (whole, split) {
-                (1, 1) if quotient => (b, b, Summed::Quotient(false)),
-                (1, 1) => (a, b, summed),
-                (1, 2) if quotient => (&b[g.len()..], &b[..g.len()], Summed::Quotient(true)),
-                _ => return Ok(None),
-            };
-            let nearest = nearest_for(if narrow { DataType::Float32 } else { dtype });
-            summed_slopes((g, a, b), (run, groups), (summed, second), nearest)
-        }
-    };
-    // Each value the float of the gradient's width nearest it, or for one
-    // narrowed float32's.
-    float_tensor(values, shape.clone(), (dtype, device)).map(Some)
-}
-
-/// `tensor`'s values as floats of `dtype` that sum to each exactly, and how
-/// many parts that takes: a float as itself, which `dtype` holds, and an
-/// integer as the nearest float, then the nearest to what that lacks, and
-/// so on to nothing, at most three. Two or more parts are stacked on a new
-/// first axis, with axes of length one after it where the tensor's own are
-/// fewer than `rank`.
-fn exact_parts(tensor: &Tensor, dtype: DataType, rank: usize) -> Result<(Tensor, usize)> {
-    if tensor.dtype().is_float() {
-        return Ok((tensor.astype(dtype)?, 1));
-    }
-    let whole = tensor.astype(DataType::Int64)?.contiguous()?;
-    let values = (whole.data().as_i64_slice())
-        .ok_or_else(|| MinitensorError::internal_error("broadcast gradient: an integer slice"))?;
-    let mut rest: Vec<i128> = values.iter().map(|&value| i128::from(value)).collect();
-    let (mut parts, mut count) = (Vec::with_capacity(rest.len()), 0);
-    loop {
-        // Each the float nearest what is left, which it then takes out
-        // exactly: whole floats this size are whole numbers.
-        for left in &mut rest {
-            let part = if dtype == DataType::Float32 {
-                *left as f32 as f64
-            } else {
-                *left as f64
-            };
-            *left -= part as i128;
-            parts.push(part);
-        }
-        count += 1;
-        if rest.iter().all(|&left| left == 0) {
-            break;
-        }
-    }
-    let own = tensor.shape().dims();
-    let dims = if count == 1 {
-        own.to_vec()
-    } else {
-        let ones = std::iter::repeat_n(1, rank.saturating_sub(own.len()));
-        std::iter::once(count)
-            .chain(ones)
-            .chain(own.iter().copied())
-            .collect()
-    };
-    let device = tensor.device();
-    let data = TensorData::from_vec(parts, DataType::Float64, device);
-    let parts = Tensor::new(
-        Arc::new(data),
-        Shape::new(dims),
-        DataType::Float64,
-        device,
-        false,
-    );
-    Ok((parts.astype(dtype)?, count))
-}
-
 /// Gradient function for division operation
 pub struct DivBackward {
     pub lhs: Tensor,
@@ -1012,42 +696,18 @@ impl GradientFunction for DivBackward {
         let mut gradients = FxHashMap::default();
         gradients.reserve(2);
 
-        let rhs = self.rhs.detach();
-
-        // d/dx(x/y) = 1/y  =>  grad_x = grad / y, and where x broadcast the
-        // sum of those quotients over the positions it was read at, rounded
-        // once.
-        if self.input_requires_grad[0] {
-            let quotients = (Summed::Quotient(false), false, false);
-            let shape = self.lhs.shape();
-            let lhs_grad = match summed_gradient(grad_output, (&rhs, &rhs), quotients, shape)? {
-                Some(grad) => grad,
-                None => {
-                    let grad_over_rhs = arithmetic::div(grad_output, &rhs)?;
-                    reduce_gradient_for_broadcasting(&grad_over_rhs, shape)?
-                }
-            };
-            accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
-        }
-
-        // d/dy(x/y) = -x/y^2, rounded once however y broadcasts.
-        if self.input_requires_grad[1] {
-            let lhs = self.lhs.detach();
-            let rhs_grad = match gathered_gradient(
-                grad_output,
-                &lhs,
-                Gathered::Divisor(&rhs),
-                self.rhs.shape(),
-            )? {
-                Some(grad) => grad,
-                None => {
-                    let grad_over_rhs = arithmetic::div(grad_output, &rhs)?;
-                    let lhs_over_rhs = arithmetic::div(&lhs, &rhs)?;
-                    let term = arithmetic::neg(&arithmetic::mul(&grad_over_rhs, &lhs_over_rhs)?)?;
-                    reduce_gradient_for_broadcasting(&term, self.rhs.shape())?
-                }
-            };
-            accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
+        // d/dx(x/y) = 1/y and d/dy(x/y) = -x/y^2.
+        let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
+        let sides = [
+            (&lhs, Gathered::Numerator(&rhs)),
+            (&rhs, Gathered::Divisor(&lhs, &rhs)),
+        ];
+        for (side, (operand, gathered)) in sides.into_iter().enumerate() {
+            if self.input_requires_grad[side] {
+                let id = self.input_ids[side];
+                let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
+                accumulate_grad(&mut gradients, id, grad)?;
+            }
         }
 
         Ok(gradients)
@@ -1078,22 +738,15 @@ impl GradientFunction for RemainderBackward {
 
         // rem(x, y) = x - q(x/y) * y with the quotient locally constant, so
         // d/dx = 1 and d/dy = -q.
+        let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
         if self.input_requires_grad[0] {
-            let lhs_grad = reduce_gradient_for_broadcasting(grad_output, self.lhs.shape())?;
-            accumulate_grad(&mut gradients, self.input_ids[0], lhs_grad)?;
+            let id = self.input_ids[0];
+            let grad = operand_gradient(grad_output, Gathered::Term, lhs.shape(), id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
         }
-        // Each element of the divisor's gradient is minus the sum of the
-        // incoming gradient times the exact whole quotient, rounded once
-        // however the divisor broadcasts: the gradient has the output's
-        // dtype, a float that holds either operand's.
         if self.input_requires_grad[1] {
-            let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
-            let kind = Gathered::Modulus(&rhs, self.floored);
-            let rhs_grad = gathered_gradient(grad_output, &lhs, kind, self.rhs.shape())?
-                .ok_or_else(|| {
-                    MinitensorError::internal_error("modulus gradient: not the output's dtype")
-                })?;
-            accumulate_grad(&mut gradients, self.input_ids[1], rhs_grad)?;
+            let grad = modulus_gradient(grad_output, &lhs, &rhs, self.floored)?;
+            accumulate_grad(&mut gradients, self.input_ids[1], grad)?;
         }
 
         Ok(gradients)
@@ -1195,47 +848,47 @@ pub struct WhereBackward {
 
 impl GradientFunction for WhereBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(self.input_requires_grad as usize + self.other_requires_grad as usize);
-
-        let mut zero_tensor: Option<Tensor> = None;
-
-        if self.input_requires_grad {
-            let zeros = zero_tensor.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = selection::where_op(&self.condition, grad_output, zeros)?;
-            let reduced =
-                reduce_gradient_for_broadcasting(&selected, &Shape::new(self.input_shape.clone()))?;
-            accumulate_grad(&mut gradients, self.input_ids[0], reduced)?;
-        }
-
-        if self.other_requires_grad {
-            let zeros = zero_tensor.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = selection::where_op(&self.condition, zeros, grad_output)?;
-            let reduced =
-                reduce_gradient_for_broadcasting(&selected, &Shape::new(self.other_shape.clone()))?;
-            accumulate_grad(&mut gradients, self.input_ids[1], reduced)?;
-        }
-
-        Ok(gradients)
+        selected_gradients(
+            grad_output,
+            &self.condition,
+            self.input_ids,
+            [&self.input_shape, &self.other_shape],
+            [self.input_requires_grad, self.other_requires_grad],
+        )
     }
 
     fn input_ids(&self) -> &[TensorId] {
         &self.input_ids
     }
+}
+
+/// The gradients of an operation that takes its first operand where `chosen`
+/// is true and its second elsewhere, for those `wanted`: the incoming one at
+/// the positions an operand was taken at, and nothing at the others, whatever
+/// reaches them.
+fn selected_gradients(
+    grad_output: &Tensor,
+    chosen: &Tensor,
+    ids: [TensorId; 2],
+    shapes: [&[usize]; 2],
+    wanted: [bool; 2],
+) -> Result<FxHashMap<TensorId, Tensor>> {
+    let mut gradients = FxHashMap::default();
+    gradients.reserve(2);
+    let nothing = create_scalar_tensor(0.0, grad_output.dtype(), grad_output.device())?;
+    for side in 0..2 {
+        if wanted[side] {
+            let selected = if side == 0 {
+                selection::where_op(chosen, grad_output, &nothing)?
+            } else {
+                selection::where_op(chosen, &nothing, grad_output)?
+            };
+            let (id, shape) = (ids[side], Shape::new(shapes[side].to_vec()));
+            let grad = operand_gradient(&selected, Gathered::Term, &shape, id.dtype())?;
+            accumulate_grad(&mut gradients, id, grad)?;
+        }
+    }
+    Ok(gradients)
 }
 
 /// Gradient of [`crate::ops::linalg::diag_embed`].
@@ -1457,51 +1110,14 @@ pub struct MaximumBackward {
 
 impl GradientFunction for MaximumBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(self.input_requires_grad.iter().filter(|&&b| b).count());
-
-        if !self.input_requires_grad[0] && !self.input_requires_grad[1] {
-            return Ok(gradients);
-        }
-
-        let mask = minmax::maximum_backward_mask(&self.lhs, &self.rhs)?;
-        let mut zeros: Option<Tensor> = None;
-
-        if self.input_requires_grad[0] {
-            let zero = zeros.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = minmax::select_with_mask(&mask, grad_output, zero)?;
-            let reduced = reduce_gradient_for_broadcasting(
-                &selected,
-                &Shape::new(self.input_shapes[0].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[0], reduced)?;
-        }
-
-        if self.input_requires_grad[1] {
-            let zero = zeros.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = minmax::select_with_mask(&mask, zero, grad_output)?;
-            let reduced = reduce_gradient_for_broadcasting(
-                &selected,
-                &Shape::new(self.input_shapes[1].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[1], reduced)?;
-        }
-
-        Ok(gradients)
+        let [left, right] = &self.input_shapes;
+        selected_gradients(
+            grad_output,
+            &minmax::maximum_backward_mask(&self.lhs, &self.rhs)?,
+            self.input_ids,
+            [left, right],
+            self.input_requires_grad,
+        )
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -1520,51 +1136,14 @@ pub struct MinimumBackward {
 
 impl GradientFunction for MinimumBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(self.input_requires_grad.iter().filter(|&&b| b).count());
-
-        if !self.input_requires_grad[0] && !self.input_requires_grad[1] {
-            return Ok(gradients);
-        }
-
-        let mask = minmax::minimum_backward_mask(&self.lhs, &self.rhs)?;
-        let mut zeros: Option<Tensor> = None;
-
-        if self.input_requires_grad[0] {
-            let zero = zeros.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = minmax::select_with_mask(&mask, grad_output, zero)?;
-            let reduced = reduce_gradient_for_broadcasting(
-                &selected,
-                &Shape::new(self.input_shapes[0].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[0], reduced)?;
-        }
-
-        if self.input_requires_grad[1] {
-            let zero = zeros.get_or_insert_with(|| {
-                Tensor::zeros(
-                    grad_output.shape().clone(),
-                    grad_output.dtype(),
-                    grad_output.device(),
-                    false,
-                )
-            });
-            let selected = minmax::select_with_mask(&mask, zero, grad_output)?;
-            let reduced = reduce_gradient_for_broadcasting(
-                &selected,
-                &Shape::new(self.input_shapes[1].clone()),
-            )?;
-            accumulate_grad(&mut gradients, self.input_ids[1], reduced)?;
-        }
-
-        Ok(gradients)
+        let [left, right] = &self.input_shapes;
+        selected_gradients(
+            grad_output,
+            &minmax::minimum_backward_mask(&self.lhs, &self.rhs)?,
+            self.input_ids,
+            [left, right],
+            self.input_requires_grad,
+        )
     }
 
     fn input_ids(&self) -> &[TensorId] {

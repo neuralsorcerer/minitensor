@@ -111,6 +111,12 @@ def test_the_gradient_reaches_every_tensor_argument():
     np.testing.assert_allclose(q.grad.numpy(), [1.0, 2.0, 3.0])
 
 
+def test_a_tensor_given_twice_takes_the_gradients_of_both_positions():
+    x = _t([3.0, -0.5], requires_grad=True)
+    Mul.apply(x, x).sum().backward()
+    assert x.grad.tolist() == [6.0, -1.0]
+
+
 def test_a_function_composes_with_the_ops_around_it():
     x = _t([1.0, 2.0], requires_grad=True)
     (Triple.apply(x * 2.0) + 1.0).sum().backward()

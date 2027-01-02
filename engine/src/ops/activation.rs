@@ -12,7 +12,7 @@
 //! | `elementwise` | exponentials and logarithms, the error functions, circular and hyperbolic functions and their inverses, `sigmoid` and `glu` |
 //! | `power` | `pow` and `powf`, square roots and reciprocals |
 //! | `rounding` | magnitudes and signs, clipping, what stands in for a NaN, and rounding to a whole number or a decimal place |
-//! | `rectifiers` | `relu` and the units shaped like it, their smooth forms, and `logaddexp` |
+//! | `rectifiers` | `relu` and the units shaped like it, and their smooth forms |
 //! | `units` | the units that share one skeleton: `mish`, `hardtanh`, `celu` and others |
 //! | `kernels` | the values of the functions of `elementwise`, `rectifiers` and `units`, for a tensor of each dtype |
 //! | `softmax` | each entry's share of its slice's exponentials, and its logarithm |
