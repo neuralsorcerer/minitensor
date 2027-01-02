@@ -135,7 +135,7 @@ pub fn add_inplace(lhs: &mut Tensor, rhs: &Tensor) -> Result<()> {
             format!("{:?}", rhs.device()),
         ));
     }
-    if std::sync::Arc::strong_count(lhs.data()) > 1 {
+    if !lhs.is_alone_in_storage() {
         // Fallback to out-of-place addition if data is shared
         let tmp = add(lhs, rhs)?;
         *lhs = tmp;

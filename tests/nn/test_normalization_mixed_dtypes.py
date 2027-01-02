@@ -28,7 +28,7 @@ import minitensor as mt
 from minitensor import functional as F
 
 BOTH = ("float32", "float64")
-THREE, FIVE = (list(itertools.product(BOTH, repeat=count)) for count in (3, 5))
+TWO, THREE, FIVE = (list(itertools.product(BOTH, repeat=n)) for n in (2, 3, 5))
 
 #: Digits the references carry, and how near a halfway point one that lies on
 #: it is known to be.
@@ -139,9 +139,13 @@ def _check(kind, x, w, b, buffers, training, eps, rng):
     channels = x.shape[1]
     given = kind != "group" and not training
     formed = [x, w, b, *(buffers if given else ())]
-    wide = any(each is not None and each.dtype == np.float64 for each in formed)
+    # An int64 input is answered in float64, and an int32 in float32.
+    whole = x.dtype.kind == "i"
+    wide = x.dtype == np.int64 or any(
+        each is not None and each.dtype == np.float64 for each in formed
+    )
     dtype = BOTH[wide]
-    tensors = [_tensor(each, True) for each in (x, w, b)]
+    tensors = [_tensor(x, not whole), _tensor(w, True), _tensor(b, True)]
     out = _norm(kind, *tensors, [_tensor(b) for b in buffers], training, eps)
     g = _draw(rng, x.shape, dtype)
     out.backward(mt.Tensor(g, dtype=dtype))
@@ -167,14 +171,17 @@ def _check(kind, x, w, b, buffers, training, eps, rng):
         gs = [upstream[place] for place in places]
         for place, y in zip(places, row.outputs(ws, bs)):
             want_out[place] = _nearest(y, dtype)
-        for place, slope in zip(places, row.of_input(gs, ws)):
+        for place, slope in zip(places, [] if whole else row.of_input(gs, ws)):
             want_x[place] = _nearest(slope, str(x.dtype))
         for c in sorted(set(channel[places])):
             part = [g if channel[p] == c else Fraction(0) for p, g in zip(places, gs)]
             want_w[c] += row.of_weight(part)
     assert out.numpy().ravel().tolist() == want_out
-    assert tensors[0].grad.dtype == str(x.dtype)
-    assert tensors[0].grad.numpy().ravel().tolist() == want_x
+    if whole:
+        assert tensors[0].grad is None
+    else:
+        assert tensors[0].grad.dtype == str(x.dtype)
+        assert tensors[0].grad.numpy().ravel().tolist() == want_x
     if w is not None:
         assert tensors[1].grad.dtype == str(w.dtype)
         assert tensors[1].grad.numpy().tolist() == [
@@ -221,6 +228,57 @@ def test_an_evaluation_rounds_once_in_each_dtype(kind, dtypes):
     _check(kind, _draw(rng, shape, of_x), None, None, buffers, False, 0.0, rng)
 
 
+@pytest.mark.parametrize("least", [0, 2**24, 2**31 - 100])
+@pytest.mark.parametrize("of_x", ["int32", "int64"])
+@pytest.mark.parametrize("kind", ["instance", "group1", "group2"])
+def test_integers_are_taken_as_they_are(kind, of_x, least):
+    # An int32 was rounded to the float32 nearest it before its mean was taken
+    # from it: 2^24 and 2^24 + 1 were the same number, and standardized to zeros.
+    rng = np.random.default_rng(41)
+    x = (least + rng.integers(-9, 10, (3, 2, 5))).astype(of_x)
+    for of_w, of_b in TWO:
+        w, b = _draw(rng, 2, of_w), _draw(rng, 2, of_b)
+        _check(kind, x, w, b, (None, None), True, 1e-5, rng)
+    if kind == "instance":
+        for of_mean, of_var in TWO:
+            mean = _draw(rng, 2, of_mean, offset=float(least))
+            var = np.abs(_draw(rng, 2, of_var))
+            w, b = _draw(rng, 2, "float32"), _draw(rng, 2, "float32")
+            _check(kind, x, w, b, (mean, var), False, 1e-3, rng)
+
+
+def test_neighbouring_integers_standardize_to_ones():
+    for dtype, least in [("int32", 2**24), ("int64", 2**53 - 1)]:
+        x = mt.tensor([[[least + 1, least]]], dtype=dtype)
+        for got in (
+            F.group_norm(x, 1, eps=0.0),
+            F.instance_norm(x, eps=0.0),
+            F.instance_norm(x, [least], [0.25], use_input_stats=False, eps=0.0) - 1.0,
+        ):
+            assert got.tolist() == [[[1.0, -1.0]]]
+
+
+@pytest.mark.parametrize("of_w", BOTH)
+def test_a_huge_weight_lifts_no_value_lost_to_the_subnormals(of_w):
+    # `g / sqrt(var)` lies below every normal float64, and the weight brings it
+    # back: what the quotient lost there was the float32 gradient's to keep.
+    rng = np.random.default_rng(43)
+    x = _draw(rng, (4, 2, 3), "float32")
+    w = np.array([1.1, -1.7]) * (2.0**1000 if of_w == "float64" else 2.0**100)
+    mean, var = np.zeros(2), np.array([2.0**200, 3.0 * 2.0**300])
+    for least in (-900, -960, -985):
+        g = rng.standard_normal(x.shape) * 2.0**least
+        xs, ws = _tensor(x, True), _tensor(w.astype(of_w), True)
+        out = F.batch_norm(xs, _tensor(mean), _tensor(var), ws, None, False, 0.1, 0.0)
+        out.backward(mt.Tensor(g, dtype="float64"))
+        for c in range(2):
+            row = _Row(x[:, c], 0.0, (mean[c], var[c]))
+            scale = [Fraction(float(w.astype(of_w)[c]))] * 12
+            want = row.of_input(_exact(g[:, c]), scale)
+            got = xs.grad.numpy()[:, c].ravel().tolist()
+            assert got == [_nearest(each, "float32") for each in want]
+
+
 def _moved(x, old_mean, old_var, momentum, runs):
     """What a step leaves in the two buffers of the channel with values `x`."""
 
@@ -239,12 +297,20 @@ def _moved(x, old_mean, old_var, momentum, runs):
     )
 
 
-@pytest.mark.parametrize("kind", ["batch", "instance"])
-@pytest.mark.parametrize("dtypes", THREE)
+@pytest.mark.parametrize(
+    ("kind", "dtypes"),
+    [
+        *((kind, dtypes) for kind in ("batch", "instance") for dtypes in THREE),
+        *(("instance", (of_x, *of)) for of_x in ("int32", "int64") for of in TWO),
+    ],
+)
 def test_a_buffer_is_moved_in_its_own_dtype(kind, dtypes):
     rng = np.random.default_rng(17)
     of_x, of_mean, of_var = dtypes
-    x = _draw(rng, (5, 3, 4), of_x, offset=3.0)
+    x = _draw(rng, (5, 3, 4), "float64", offset=3.0)
+    if of_x.startswith("int"):
+        x = 2**24 + 7.0 * x
+    x = x.astype(of_x)
     old = _draw(rng, 3, of_mean), np.abs(_draw(rng, 3, of_var))
     want = [
         _moved(x[:, c], old[0][c], old[1][c], 0.3, 5 if kind == "instance" else 1)
@@ -254,7 +320,7 @@ def test_a_buffer_is_moved_in_its_own_dtype(kind, dtypes):
     for given in [(True, True), (True, False), (False, True)]:
         buffers = [_tensor(b) if g else None for b, g in zip(old, given)]
         out = _norm(kind, _tensor(x), None, None, buffers, True, 1e-5)
-        assert out.dtype == of_x
+        assert out.dtype == of_x.replace("int", "float")
         for nth, buffer in enumerate(buffers):
             if buffer is None:
                 continue
@@ -273,11 +339,17 @@ def test_an_integer_buffer_takes_the_input_dtype():
     assert (mean.dtype, mean.tolist()) == ("float32", [3.0, 4.25])
     assert (var.dtype, var.tolist()) == ("float32", [2.0, 8.25])
     # `instance_norm` kept the integers, and cut off what they cannot hold.
-    mean = mt.tensor([4, 4], dtype="int64")
-    var = mt.tensor([2, 4], dtype="int32")
-    F.instance_norm(mt.Tensor(x.reshape(1, 2, 2)), mean, var, momentum=0.5)
-    assert (mean.dtype, mean.tolist()) == ("float32", [2.75, 4.5])
-    assert (var.dtype, var.tolist()) == ("float32", [1.25, 6.0])
+    for of_x, want in [
+        ("float32", "float32"),
+        ("int32", "float32"),
+        ("int64", "float64"),
+    ]:
+        mean = mt.tensor([4, 4], dtype="int64")
+        var = mt.tensor([2, 4], dtype="int32")
+        stacked = mt.Tensor(x.reshape(1, 2, 2).astype(of_x))
+        F.instance_norm(stacked, mean, var, momentum=0.5)
+        assert (mean.dtype, mean.tolist()) == (want, [2.75, 4.5])
+        assert (var.dtype, var.tolist()) == (want, [1.25, 6.0])
 
 
 @pytest.mark.parametrize("dtype", BOTH)

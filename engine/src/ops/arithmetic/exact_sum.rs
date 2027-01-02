@@ -233,8 +233,8 @@ pub(crate) use self::softmax::{
 #[path = "exact_standard.rs"]
 mod standard;
 pub(crate) use self::standard::{
-    Given, given_values, given_weight_slope, running_update, spread_slopes, standardized_rows,
-    standardized_slopes,
+    Channel, Given, RowShape, Standardization, Standardized, given_values, given_weight_slope,
+    running_update, spread_slopes, standardized_rows, standardized_slopes,
 };
 
 #[path = "exact_small.rs"]

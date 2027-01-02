@@ -44,6 +44,7 @@ from ._shape import (
     _index_tensor,
     _normalize_axis,
     _operand_pair,
+    _operands,
     broadcast_to,
 )
 from .autograd import Function as _Function
@@ -1211,59 +1212,13 @@ def affine_grid(theta: object, size: object, align_corners: bool = False) -> Ten
 # --- normalizing over something other than the batch ------------------------
 
 
-def _check_norm_args(op: str, eps: float, momentum: float | None = None) -> None:
-    """The same checks the engine's normalizations make, under this op's name.
+def _norm_operands(*values: object | None) -> list[Tensor | None]:
+    """What a normalization is given, each that is a tensor or an array in its
+    own dtype, and a Python number or list read beside those (see `_operands`);
+    None where there is none."""
 
-    A negative `eps` takes the root of a negative variance wherever a group
-    varies less than it, and a `momentum` outside [0, 1] turns the running
-    average into a divergent sum.
-    """
-
-    eps = float(eps)
-    if not (_math.isfinite(eps) and eps >= 0.0):
-        raise ValueError(f"{op} requires eps to be finite and non-negative, got {eps}")
-    if momentum is not None and not (0.0 <= float(momentum) <= 1.0):
-        raise ValueError(f"{op} requires momentum to lie in [0, 1], got {momentum}")
-
-
-def _normalized_groups(
-    op: str,
-    tensor: Tensor,
-    groups: int,
-    eps: float,
-    weight: object | None = None,
-    bias: object | None = None,
-) -> Tensor:
-    """`tensor` with each group centred and scaled, then each channel times
-    its weight plus its bias.
-
-    The groups are `(batch, groups, everything else)`: which elements a group
-    owns -- some channels and all of their positions -- is the whole
-    difference between this, `layer_norm` and `batch_norm`. The engine's
-    `_group_norm` standardizes each and applies the weight and bias inside
-    the one rounding of each output, whatever the dtypes of the three.
-    Standardized first and then scaled, the rounding of the standardized
-    value was all that was left wherever the bias all but cancels the
-    product.
-    """
-
-    sizes = [int(size) for size in tensor.shape]
-    channels = sizes[1]
-    if channels % groups:
-        raise ValueError(
-            f"{op} needs the channel count ({channels}) to divide by the number "
-            f"of groups ({groups})"
-        )
-    parameters = []
-    for name, value in (("weight", weight), ("bias", bias)):
-        parameter = None if value is None else _atleast_tensor(value)
-        if parameter is not None and parameter.numel() != channels:
-            raise ValueError(
-                f"{op} expects one {name} per channel ({channels}), got "
-                f"{parameter.numel()}"
-            )
-        parameters.append(parameter)
-    return _F._group_norm(_require_float(tensor, op), groups, *parameters, float(eps))
+    given = iter(_operands([value for value in values if value is not None]))
+    return [None if value is None else next(given) for value in values]
 
 
 def group_norm(
@@ -1284,18 +1239,8 @@ def group_norm(
 
     `weight` and `bias` are one value per channel, not per group.
     """
-    _check_norm_args("group_norm", eps)
-
-    tensor = _atleast_tensor(input)
-    if tensor.ndim() < 2:
-        raise ValueError(
-            f"group_norm expects a batch and a channel axis, got {tensor.ndim()} "
-            "dimensions"
-        )
-    groups = _operator.index(num_groups)
-    if groups < 1:
-        raise ValueError(f"group_norm requires at least one group, got {num_groups}")
-    return _normalized_groups("group_norm", tensor, groups, eps, weight, bias)
+    tensor, weight, bias = _norm_operands(input, weight, bias)
+    return _F._group_norm(tensor, num_groups, weight, bias, eps)
 
 
 def instance_norm(
@@ -1310,75 +1255,20 @@ def instance_norm(
 ) -> Tensor:
     """Normalize each channel of each sample over its own positions.
 
-    `group_norm` with one group per channel, which is what it is -- so it is
-    written that way rather than twice. What it adds is the running statistics:
-    with buffers passed in and `use_input_stats`, they are updated from this
-    batch, and with `use_input_stats` false they are used instead of it, which
-    is how an evaluation pass reproduces training-time behaviour.
+    `group_norm` with one group per channel, which is what it is. What it adds
+    is the running statistics: with buffers passed in and `use_input_stats`,
+    they are updated from this batch, and with `use_input_stats` false they are
+    used instead of it, which is how an evaluation pass reproduces
+    training-time behaviour. Only a tensor can be updated, in place; a list or
+    an array is read, and what the batch would have left in it is not kept.
 
     The buffers are updated with the *unbiased* variance while the
     normalization uses the biased one, which is what `batch_norm` does here:
     the divisor that makes a good estimate of the population variance
     is not the one that makes this batch have unit variance.
     """
-    _check_norm_args("instance_norm", eps, momentum)
-
-    tensor = _atleast_tensor(input)
-    if tensor.ndim() < 3:
-        raise ValueError(
-            "instance_norm expects a batch, a channel and at least one position "
-            f"axis, got {tensor.ndim()} dimensions"
-        )
-    tensor = _require_float(tensor, "instance_norm")
-    sizes = [int(size) for size in tensor.shape]
-    channels = sizes[1]
-    positions = _math.prod(sizes[2:])
-
-    if not use_input_stats:
-        if running_mean is None or running_var is None:
-            raise ValueError(
-                "instance_norm without input statistics needs both running_mean "
-                "and running_var"
-            )
-
-        # Running statistics are per channel, as `batch_norm`'s are, and so is
-        # what it makes of them: each output the value nearest
-        # `w (x - mean) / sqrt(var + eps) + b`. Composed from a subtraction,
-        # a square root, a division and the affine part, an output was up to
-        # 15 ulps out, and where the bias all but cancels the product, 5e7 in
-        # float32 and 1.3e16 in float64.
-        def flat(value: object | None) -> Tensor | None:
-            return None if value is None else _atleast_tensor(value).reshape(-1)
-
-        return _C.nn.batch_norm(
-            tensor,
-            flat(running_mean),
-            flat(running_var),
-            flat(weight),
-            flat(bias),
-            False,
-            0.0,
-            float(eps),
-        )
-
-    if running_var is not None and positions == 1:
-        # One position has no spread, and its unbiased variance is `0 / 0`:
-        # folded into the buffer it was NaN for good. `batch_norm` refuses the
-        # same thing for the same reason.
-        raise ValueError(
-            "instance_norm needs more than one position per channel to update "
-            f"running_var, and this input of shape {tuple(sizes)} has one"
-        )
-    normalized = _normalized_groups(
-        "instance_norm", tensor, channels, eps, weight, bias
-    )
-    # In place, because a buffer is what the caller keeps, and outside the
-    # graph: a running average of past batches is not something the loss should
-    # differentiate through. Each value left there is the one nearest
-    # `(1 - m) old + m new`; composed from means, a variance and a blend, it
-    # was up to an ulp out.
-    _F._instance_running(tensor, running_mean, running_var, float(momentum))
-    return normalized
+    operands = _norm_operands(input, running_mean, running_var, weight, bias)
+    return _F._instance_norm(*operands, bool(use_input_stats), momentum, eps)
 
 
 def local_response_norm(

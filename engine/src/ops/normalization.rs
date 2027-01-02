@@ -10,23 +10,28 @@
 //! Each output is the value nearest its exact one, of the widest float dtype
 //! among the operands it is formed from; so is each gradient, of its own
 //! operand's dtype, and what a training step leaves in a running buffer, of the
-//! buffer's. An operand of another dtype than the input's is read as it is.
+//! buffer's. An operand of another dtype than the input's is read as it is,
+//! except by [`layer_norm`] and [`rms_norm`], which refuse one. [`group_norm`]
+//! and [`instance_norm`] take integers too, answered in float32 for an int32 and
+//! in float64 for an int64.
 //!
 //! | module | what it holds |
 //! |---|---|
+//! | `operands` | the input, the parameters and their checks, and which of them ask for a gradient |
 //! | `standardized` | rows of values standardized over themselves, and their gradient |
 //! | `running` | running statistics: moved by a batch, and taken in place of its own |
-//! | `operands` | operands of several dtypes, and which of them ask for a gradient |
 
 mod operands;
 mod running;
 mod standardized;
 
 use self::{
-    operands::samples_channels_positions,
+    operands::{Input, Parameters, exchanged},
+    running::Buffers,
     standardized::{Layout, Rows},
 };
 use crate::error::{MinitensorError, Result};
+use crate::ops::arithmetic::exact_sum::Standardization;
 use crate::tensor::Tensor;
 
 /// Refuse an `eps` that is negative or not finite.
@@ -61,22 +66,16 @@ pub fn check_momentum(op: &str, momentum: f64) -> Result<()> {
     }
 }
 
-/// Functional batch normalization.
+/// Batch normalization of a `[N, C, ...]` input: each channel standardized over
+/// the batch and every position, or by running statistics, then times its
+/// channel's weight and plus its bias.
 ///
-/// Normalizes the input tensor using batch statistics during training or
-/// running estimates during evaluation.
+/// * `running_mean`, `running_var` - a value to each channel, as `weight` and
+///   `bias` hold, in any shape. In `training` each that is given is moved to
+///   `(1 - momentum) old + momentum new` by the batch's own statistics, in
+///   place; an evaluation given both normalizes by them instead of by those.
+/// * `eps` - added to the variance under the root.
 ///
-/// * `input` - Input tensor of shape `[N, C, ...]` where the second dimension
-///   is interpreted as the feature/channel dimension.
-/// * `running_mean` - Optional running mean buffer updated during training.
-/// * `running_var` - Optional running variance buffer updated during training.
-/// * `weight` - Optional learnable scale parameter (gamma).
-/// * `bias` - Optional learnable shift parameter (beta).
-/// * `training` - When true, use batch statistics and update running stats.
-/// * `momentum` - Momentum factor for running statistics update.
-/// * `eps` - Small epsilon added to variance for numerical stability.
-///
-/// Evaluation without both buffers uses the batch's own statistics as well.
 /// `running_var` is moved by the *unbiased* variance, although the
 /// normalization itself takes the biased one: the divisor that makes a good
 /// estimate of the population's variance is not the one that makes this batch
@@ -97,45 +96,46 @@ pub fn batch_norm(
     momentum: f64,
     eps: f64,
 ) -> Result<Tensor> {
-    if input.ndim() < 2 {
-        return Err(MinitensorError::invalid_operation(
-            "batch_norm expects input with at least 2 dimensions",
-        ));
-    }
     check_eps("batch_norm", eps)?;
     check_momentum("batch_norm", momentum)?;
-    check_float("batch_norm", input)?;
-    let dims = samples_channels_positions(input);
+    let input = Input::of_floats("batch_norm", input)?;
+    let dims = input.samples_channels_positions()?;
     let [_, channels, _] = dims;
-    let buffers = [running_mean, running_var];
-    let [mean, var] = buffers.each_ref().map(|buffer| buffer.as_deref());
-    for operand in [weight, bias, mean, var].into_iter().flatten() {
-        check_shape(&[channels], operand)?;
-        check_device(input, operand)?;
-    }
-    if let (false, Some(mean), Some(var)) = (training, mean, var) {
-        return running::evaluated(input, [mean, var], [weight, bias], eps);
+    let parameters = Parameters { weight, bias };
+    let buffers = Buffers {
+        mean: running_mean,
+        var: running_var,
+    };
+    input.check_per_channel(channels, parameters.named())?;
+    input.check_per_channel(channels, buffers.named())?;
+    if let (false, Some(statistics)) = (training, buffers.both()) {
+        return running::evaluated(&input, dims, statistics, parameters, eps);
     }
     // One value per channel has no spread to normalize by: every output came
     // back exactly zero, whatever the input, and the running variance was
     // pulled toward zero, which inflates every later output in eval mode.
-    if channels > 0 && input.numel() == channels {
+    if channels > 0 && input.values.numel() == channels {
         return Err(MinitensorError::invalid_argument(format!(
             "batch_norm needs more than one value per channel to compute batch \
              statistics, and this input of shape {:?} has one; use a larger \
              batch, or evaluation mode with running statistics",
-            input.shape().dims()
+            input.values.shape().dims()
         )));
     }
-    let rows = Rows::of(input, Layout::by_channel(dims), (eps, true))?;
-    let output = rows.standardized(weight, bias)?;
-    if training {
-        running::update(rows.values(), channels, buffers, momentum, 1)?;
+    let by = Standardization::about_mean(eps);
+    let rows = Rows::of(&input, Layout::by_channel(dims), by)?;
+    if !training {
+        return rows.standardized(parameters);
     }
+    buffers.check_writable(input.op)?;
+    let output = rows.standardized(parameters)?;
+    buffers.update(rows.values(), 1, momentum, input.dtype)?;
     Ok(output)
 }
 
-/// Apply layer normalization to the input tensor.
+/// Layer normalization: the values along the last dimensions, which are to be
+/// `normalized_shape`, standardized together, then times `weight` and plus
+/// `bias`, each of that shape and of the input's dtype.
 pub fn layer_norm(
     input: &Tensor,
     normalized_shape: &[usize],
@@ -144,14 +144,17 @@ pub fn layer_norm(
     eps: f64,
 ) -> Result<Tensor> {
     check_eps("layer_norm", eps)?;
-    let layout = trailing("layer_norm", input, normalized_shape, &[weight, bias])?;
-    Rows::of(input, layout, (eps, true))?.standardized(weight, bias)
+    let input = Input::of_floats("layer_norm", input)?;
+    let parameters = Parameters { weight, bias };
+    let layout = trailing(&input, normalized_shape, parameters)?;
+    Rows::of(&input, layout, Standardization::about_mean(eps))?.standardized(parameters)
 }
 
 /// Group normalization of a `[N, C, ...]` input: each sample's channels in
 /// `groups` runs of `C / groups`, each run -- its channels at every position
 /// -- standardized over itself, and then each value times its channel's
-/// weight plus its bias. `instance_norm` is this with a group per channel.
+/// weight plus its bias. `weight` and `bias` hold a value to each channel, in
+/// any shape. [`instance_norm`] is this with a group per channel.
 ///
 /// It was `layer_norm` over each run and then the weight and bias as tensor
 /// operations, the standardized value rounded before they were applied:
@@ -166,62 +169,96 @@ pub fn group_norm(
     eps: f64,
 ) -> Result<Tensor> {
     check_eps("group_norm", eps)?;
-    check_float("group_norm", input)?;
-    if input.ndim() < 2 {
-        return Err(MinitensorError::invalid_argument(format!(
-            "group_norm expects a batch and a channel axis, got {} dimensions",
-            input.ndim()
-        )));
-    }
-    let dims = samples_channels_positions(input);
+    let input = Input::of_numbers("group_norm", input)?;
+    let dims = input.samples_channels_positions()?;
     let [_, channels, _] = dims;
-    if groups == 0 || !channels.is_multiple_of(groups) {
+    if groups == 0 {
+        return Err(MinitensorError::invalid_argument(
+            "group_norm requires at least one group, got 0",
+        ));
+    }
+    if !channels.is_multiple_of(groups) {
         return Err(MinitensorError::invalid_argument(format!(
             "group_norm needs the channel count ({channels}) to divide by the number of \
              groups ({groups})"
         )));
     }
-    for parameter in [weight, bias].into_iter().flatten() {
-        check_count(channels, parameter)?;
-        check_device(input, parameter)?;
-    }
-    Rows::of(input, Layout::grouped(dims, groups), (eps, true))?.standardized(weight, bias)
+    let parameters = Parameters { weight, bias };
+    input.check_per_channel(channels, parameters.named())?;
+    let by = Standardization::about_mean(eps);
+    Rows::of(&input, Layout::grouped(dims, groups), by)?.standardized(parameters)
 }
 
-/// Moves the running buffers of `instance_norm` that are given by a training
-/// step over a `[N, C, ...]` input: each channel's to `(1 - m) old + m new`,
-/// `new` the mean of its values for the mean and, for the variance, the mean
-/// over the samples of each one's variance over its positions less one.
-pub fn instance_running(
+/// Instance normalization of a `[N, C, ...]` input with an axis of positions or
+/// more: each channel of each sample standardized over its positions, or by
+/// running statistics, then times its channel's weight and plus its bias.
+///
+/// * `running_mean`, `running_var` - a value to each channel, as `weight` and
+///   `bias` hold, in any shape. With `use_input_stats` each that is given is moved
+///   in place to `(1 - momentum) old + momentum new`: `new` is the mean of the
+///   channel's values, and the mean over the samples of each one's *unbiased*
+///   variance. Without, both are needed, and the input is normalized by them.
+/// * `eps` - added to the variance under the root.
+#[allow(clippy::too_many_arguments)]
+pub fn instance_norm(
     input: &Tensor,
     running_mean: Option<&mut Tensor>,
     running_var: Option<&mut Tensor>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    use_input_stats: bool,
     momentum: f64,
-) -> Result<()> {
+    eps: f64,
+) -> Result<Tensor> {
+    check_eps("instance_norm", eps)?;
     check_momentum("instance_norm", momentum)?;
-    check_float("instance_norm", input)?;
-    if input.ndim() < 2 {
-        return Err(MinitensorError::invalid_operation(
-            "instance_norm's running statistics need an input with a batch and a channel axis",
-        ));
+    if input.ndim() < 3 {
+        return Err(MinitensorError::invalid_argument(format!(
+            "instance_norm expects a batch, a channel and at least one position axis, got {} \
+             dimensions",
+            input.ndim()
+        )));
     }
-    let dims = samples_channels_positions(input);
-    let [samples, channels, _] = dims;
-    let buffers = [running_mean, running_var];
-    for buffer in buffers.iter().flatten() {
-        check_count(channels, buffer)?;
-        check_device(input, buffer)?;
+    let input = Input::of_numbers("instance_norm", input)?;
+    let dims = input.samples_channels_positions()?;
+    let [samples, channels, positions] = dims;
+    let parameters = Parameters { weight, bias };
+    let buffers = Buffers {
+        mean: running_mean,
+        var: running_var,
+    };
+    input.check_per_channel(channels, parameters.named())?;
+    input.check_per_channel(channels, buffers.named())?;
+    if !use_input_stats {
+        let Some(statistics) = buffers.both() else {
+            return Err(MinitensorError::invalid_argument(
+                "instance_norm without input statistics needs both running_mean and running_var",
+            ));
+        };
+        return running::evaluated(&input, dims, statistics, parameters, eps);
     }
-    let rows = operands::exchanged(&input.detach(), dims)?;
-    running::update(&rows, channels, buffers, momentum, samples)
+    // One position has no spread, and its unbiased variance is `0 / 0`: folded
+    // into the buffer it was NaN for good.
+    if buffers.var.is_some() && positions == 1 {
+        return Err(MinitensorError::invalid_argument(format!(
+            "instance_norm needs more than one position per channel to update running_var, \
+             and this input of shape {:?} has one",
+            input.values.shape().dims()
+        )));
+    }
+    buffers.check_writable(input.op)?;
+    let by = Standardization::about_mean(eps);
+    let output = Rows::of(&input, Layout::grouped(dims, channels), by)?.standardized(parameters)?;
+    let by_channel = exchanged(&input.values, dims)?;
+    buffers.update(&by_channel, samples, momentum, input.dtype)?;
+    Ok(output)
 }
 
-/// Apply root-mean-square layer normalization (RMSNorm) to the input tensor.
+/// Root-mean-square normalization (RMSNorm): the values along the last
+/// dimensions, which are to be `normalized_shape`, over the root of their mean
+/// square, then times `weight`, of that shape and of the input's dtype.
 ///
-/// RMSNorm (Zhang & Sennrich, 2019) normalizes activations by their root mean
-/// square over the trailing `normalized_shape` dimensions — dropping LayerNorm's
-/// mean subtraction and bias term — then rescales by an optional learnable
-/// `weight`:
+/// RMSNorm (Zhang & Sennrich, 2019) drops LayerNorm's mean subtraction and bias:
 ///
 /// ```text
 /// rms_norm(x) = x / sqrt(mean(x², over normalized dims) + eps) * weight
@@ -237,91 +274,42 @@ pub fn rms_norm(
     eps: f64,
 ) -> Result<Tensor> {
     check_eps("rms_norm", eps)?;
-    let layout = trailing("rms_norm", input, normalized_shape, &[weight])?;
-    Rows::of(input, layout, (eps, false))?.standardized(weight, None)
+    let input = Input::of_floats("rms_norm", input)?;
+    let parameters = Parameters { weight, bias: None };
+    let layout = trailing(&input, normalized_shape, parameters)?;
+    Rows::of(&input, layout, Standardization::about_zero(eps))?.standardized(parameters)
 }
 
-/// How `op`, the layer or the RMS norm, takes a float `input`: the values along
-/// its last dimensions, which are to be `normalized_shape`, together. Its
-/// `parameters` are of that shape too, and of the input's dtype.
+/// How the layer and the RMS norm take an input: the values along its last
+/// dimensions, which are to be `normalized_shape`, together. Its parameters are
+/// of that shape too, and of the input's dtype.
 fn trailing(
-    op: &str,
-    input: &Tensor,
+    input: &Input<'_>,
     normalized_shape: &[usize],
-    parameters: &[Option<&Tensor>],
+    parameters: Parameters<'_>,
 ) -> Result<Layout> {
+    let (op, dims) = (input.op, input.values.shape().dims());
     if normalized_shape.is_empty() {
         return Err(MinitensorError::invalid_argument(format!(
-            "{op} requires at least one normalized dimension"
+            "{op} requires normalized_shape to contain at least one dimension"
         )));
     }
-    check_float(op, input)?;
-    let dims = input.shape().dims();
     let Some(leading) = dims.len().checked_sub(normalized_shape.len()) else {
-        return Err(MinitensorError::invalid_operation(format!(
-            "normalized_shape rank cannot exceed input rank for {op}"
+        return Err(MinitensorError::invalid_argument(format!(
+            "{op} takes a normalized_shape of at most the input's {} dimensions, got {}",
+            dims.len(),
+            normalized_shape.len()
         )));
     };
-    for (&expected, &actual) in normalized_shape.iter().zip(&dims[leading..]) {
-        if actual != expected {
-            return Err(MinitensorError::shape_mismatch(
-                vec![expected],
-                vec![actual],
-            ));
-        }
+    if dims[leading..] != *normalized_shape {
+        return Err(MinitensorError::shape_mismatch_with_context(
+            normalized_shape.to_vec(),
+            dims[leading..].to_vec(),
+            format!("the last dimensions of the input of {op}, which are to be normalized_shape"),
+        ));
     }
-    for parameter in parameters.iter().copied().flatten() {
-        if parameter.dtype() != input.dtype() {
-            return Err(MinitensorError::type_mismatch(
-                input.dtype().to_string(),
-                parameter.dtype().to_string(),
-            ));
-        }
-        check_shape(normalized_shape, parameter)?;
-        check_device(input, parameter)?;
-    }
+    input.check_alike(normalized_shape, parameters.named())?;
     Ok(Layout::trailing(normalized_shape.iter().product()))
-}
-
-/// Refuse an input of `op` that is not a tensor of floats.
-fn check_float(op: &str, input: &Tensor) -> Result<()> {
-    if input.dtype().is_float() {
-        return Ok(());
-    }
-    Err(MinitensorError::invalid_operation(format!(
-        "{op} only supports floating point tensors"
-    )))
-}
-
-/// Refuse an operand whose shape is not `expected`.
-fn check_shape(expected: &[usize], operand: &Tensor) -> Result<()> {
-    let actual = operand.shape().dims();
-    if actual == expected {
-        return Ok(());
-    }
-    Err(MinitensorError::shape_mismatch(
-        expected.to_vec(),
-        actual.to_vec(),
-    ))
-}
-
-/// Refuse an operand, of whatever shape, without one value a channel.
-fn check_count(channels: usize, operand: &Tensor) -> Result<()> {
-    if operand.numel() == channels {
-        return Ok(());
-    }
-    check_shape(&[channels], operand)
-}
-
-/// Refuse an operand on another device than the input's.
-fn check_device(input: &Tensor, operand: &Tensor) -> Result<()> {
-    if operand.device() == input.device() {
-        return Ok(());
-    }
-    Err(MinitensorError::device_mismatch(
-        input.device().to_string(),
-        operand.device().to_string(),
-    ))
 }
 
 #[cfg(test)]
@@ -409,7 +397,7 @@ mod tests {
         // By each sample's positions the variances are twice 2, and 18 and 2.
         let mut var = tensor_of(vec![1i32, 2], vec![2, 1], false);
         assert_eq!(var.dtype(), Int32);
-        instance_running(&input, None, Some(&mut var), 0.5).unwrap();
+        instance_norm(&input, None, Some(&mut var), None, None, true, 0.5, 1e-5).unwrap();
         assert_eq!(var.values::<f32>().unwrap(), [1.5, 6.0]);
         assert_eq!(var.shape().dims(), [2, 1]);
     }

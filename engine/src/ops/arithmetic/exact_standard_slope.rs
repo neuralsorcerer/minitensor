@@ -48,8 +48,10 @@
 
 use super::super::nearest::{Nearest, Root, root_rounding};
 use super::super::roots::Roots;
-use super::super::{BLOCK, Carried, Element, Floats, Output, Total, two_sum};
-use super::{Exactly, Given, Standard, Whole, alike, by_value, comfortable, generous, split};
+use super::super::{BLOCK, Carried, Element, Floats, Output, Total, carried_with, two_sum};
+use super::plain::{self, MARGIN, Statistics, UNIT};
+use super::whole::{Exactly, Whole};
+use super::{RowShape, Standard, Standardization, alike, comfortable, generous, split};
 use crate::ops::arithmetic::extended::{Pair, fused};
 use crate::ops::map::{outputs_per_task, par_map_indexed, par_out_chunks_mapped};
 use crate::ops::util::pairwise_fold;
@@ -66,8 +68,7 @@ struct Set<'a> {
     gain: f64,
     /// How many columns side by side a weight serves.
     run: usize,
-    eps: f64,
-    centred: bool,
+    by: Standardization,
 }
 
 /// What a row's pass leaves: the upstream gradient, times the weight where
@@ -157,7 +158,7 @@ impl Slots {
     fn settled(&self, nearest: Nearest) -> Vec<Option<f64>> {
         let settled = |total: Carried| {
             let (value, rest) = two_sum(total.sum, total.error);
-            let bound = total.slack * (1.0 + 2f64.powi(-20));
+            let bound = total.slack * MARGIN;
             let known = value.is_finite() && bound.is_finite();
             known.then(|| (nearest.settle)(value, rest, bound))?
         };
@@ -334,14 +335,14 @@ fn row_slopes<const FMA: bool>(
     let (head, tail) = (&parts.head[..len], &parts.tail[..len]);
     let ordinary = |values: &[f64]| values.iter().all(|&value| comfortable(value));
     let standard = (ordinary(g) && ordinary(weights) && ordinary(head))
-        .then(|| Standard::of::<FMA>(x, set.eps, set.centred))
+        .then(|| Standard::of::<FMA>(x, set.by))
         .flatten();
-    let n = len as f64;
+    let (n, centred) = (len as f64, set.by.centred);
     // The mean of the upstream gradient times the weight.
-    let mean = if set.centred && standard.is_some() {
-        let mut total = super::super::carried_with(head, false);
+    let mean = if centred && standard.is_some() {
+        let mut total = carried_with(head, false);
         if set.weight.is_some() {
-            total = total.merge(super::super::carried_with(tail, false));
+            total = total.merge(carried_with(tail, false));
         }
         over::<FMA>(total, n)
     } else {
@@ -356,14 +357,14 @@ fn row_slopes<const FMA: bool>(
     // Where every value of the upstream gradient is its mean, `u` is zero
     // throughout, and so, exactly, is every gradient of the input and the part
     // of a weight that serves the whole row.
-    let nothing = set.centred && alike(head) && alike(tail);
+    let nothing = centred && alike(head) && alike(tail);
     let whole = slots.is_some() && set.weight.is_none();
     let total = if nothing || !(input || whole) {
         Carried::default()
     } else {
         moment::<FMA>(len, |k| {
             [
-                upstream(head[k], tail[k], mean, set.centred),
+                upstream(head[k], tail[k], mean, centred),
                 standard.deviation(x[k]),
             ]
         })
@@ -407,7 +408,7 @@ fn row_slopes<const FMA: bool>(
             let last_relative = generous(relative + 2f64.powi(-100));
             for k in 0..len {
                 let (d, d_low, d_error) = standard.deviation(x[k]);
-                let (u, u_low, u_error) = upstream(head[k], tail[k], mean, set.centred);
+                let (u, u_low, u_error) = upstream(head[k], tail[k], mean, centred);
                 let along = t.mul::<FMA>(Pair(d, d_low));
                 let along_size = along.0.abs() + along.1.abs();
                 let along_bound = along_size * 2f64.powi(-100)
@@ -495,14 +496,14 @@ fn plain_row(set: &Set<'_>, parts: &mut Parts<'_>) {
     let len = set.x.len();
     let n = len as f64;
     let h = |k: usize| set.g[k] * set.weight.map_or(set.gain, |weight| weight[k]);
-    let mean = if set.centred {
+    let mean = if set.by.centred {
         set.x.iter().sum::<f64>() / n
     } else {
         0.0
     };
     let var = set.x.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / n;
-    let r = 1.0 / (var + set.eps).sqrt();
-    let upstream_mean = if set.centred {
+    let r = 1.0 / (var + set.by.eps).sqrt();
+    let upstream_mean = if set.by.centred {
         (0..len).map(h).sum::<f64>() / n
     } else {
         0.0
@@ -529,7 +530,7 @@ fn exact_slopes(
     out: &mut dyn FnMut(usize, f64),
 ) {
     let len = set.x.len();
-    let exactly = Exactly::of(set.x, set.eps, set.centred);
+    let exactly = Exactly::of(set.x, set.by);
     let n = Whole::float(exactly.count);
     let weight = |k: usize| set.weight.map_or(set.gain, |weight| weight[k]);
     let upstream = |k: usize| Whole::of(Total::of_terms(&[(set.g[k], weight(k), 1.0)]));
@@ -541,7 +542,7 @@ fn exact_slopes(
     let divisor = &exactly.divisor;
     let cube = divisor.times(divisor).times(divisor);
     // `n H - S G` centred, and `H` not.
-    let across = if set.centred {
+    let across = if set.by.centred {
         moment.times(&n).plus(&exactly.sum.times(&total).negated())
     } else {
         moment
@@ -551,7 +552,7 @@ fn exact_slopes(
             return f64::NAN;
         }
         let x = Whole::float(set.x[k]);
-        let numerator = if set.centred {
+        let numerator = if set.by.centred {
             let first = upstream(k)
                 .times(&n)
                 .plus(&total.clone().negated())
@@ -566,7 +567,7 @@ fn exact_slopes(
         }
         let negative = numerator.negative;
         let mut square = numerator.times(&numerator);
-        if !set.centred {
+        if !set.by.centred {
             square = square.times(&n);
         }
         let magnitude = root(square.total(), cube.clone().total());
@@ -639,60 +640,34 @@ fn plain_settled_body<T: Output>(
     let len = set.x.len();
     let (products, squares) = work[..2 * len].split_at_mut(len);
     let (x, g) = (&set.x[..len], &set.g[..len]);
-    let n = len as f64;
-    let unit = 2f64.powi(-53);
-    let margin = 1.0 + 2f64.powi(-20);
-    let block = <f64 as Element>::block;
-    // A mean as the quotient of a carried sum: the float64 nearest it and
-    // the pair's rest and bound, or zeros where not centred.
-    let mean_of = |values: &[f64]| -> Option<(f64, f64, f64)> {
-        if !set.centred {
-            return Some((0.0, 0.0, 0.0));
-        }
-        let (value, rest, bound, ordinary) = block(values).quotient_parts::<false>(n);
-        (ordinary || value == 0.0).then_some((value, rest, bound))
-    };
-    let Some((mean, mean_rest, mean_bound)) = mean_of(x) else {
+    let (n, centred) = (len as f64, set.by.centred);
+    let Some(Statistics {
+        mean,
+        scale: r,
+        relative,
+    }) = Statistics::of(x, set.by, squares)
+    else {
         return false;
     };
-    let mean_error = (mean_rest.abs() + mean_bound) * margin;
-    // The squares of the deviations off the float64 mean, each rounded twice
-    // -- within `3 2^-53` of itself -- and their carried sum; off the exact
-    // mean they sum to `n (m - μ)^2` less.
-    for (square, &x) in squares.iter_mut().zip(x) {
-        let d = x - mean;
-        *square = d * d;
-    }
-    let carried = block(squares);
-    let (squares, _) = two_sum(carried.sum, carried.error);
-    let q = squares / n + set.eps;
-    let q_error = (4.0 * unit * squares + carried.slack + n * mean_error * mean_error) / n * margin
-        + 2.0 * unit * q;
-    if !(q > 0.0 && q.is_finite() && q_error <= q * 2f64.powi(-30)) {
-        return false;
-    }
-    // `r` relative to the exact inverse root: half the variance's, and the
-    // root's and the quotient's roundings.
-    let r = 1.0 / q.sqrt();
-    let relative = (0.5 * (q_error / q) * (1.0 + q_error / q) + 2.0 * unit) * margin;
+    let mean_error = mean.error();
     // `Σ h (x - μ)` over some of the row's places, from the carried sums and
     // the mean's pair, each product of pairs within 2^-98 of its size: the
     // float64 nearest and how far the exact sum can be from it.
     let gathered = |h: &[f64], x: &[f64]| -> (f64, f64) {
         let across = <f64 as Element>::carried_dot(h, x);
         let (value, rest) = two_sum(across.sum, across.error);
-        if !set.centred {
-            return (value, (rest.abs() + across.slack) * margin);
+        if !centred {
+            return (value, (rest.abs() + across.slack) * MARGIN);
         }
-        let total = block(h);
+        let total = <f64 as Element>::block(h);
         let (sum, error) = two_sum(total.sum, total.error);
-        let along = Pair(sum, error).mul::<false>(Pair(-mean, -mean_rest));
+        let along = Pair(sum, error).mul::<false>(Pair(-mean.value, -mean.rest));
         let left = Pair(value, rest).add(along);
         let slack = across.slack
-            + mean.abs() * total.slack
-            + (sum.abs() + total.slack) * mean_bound
+            + mean.value.abs() * total.slack
+            + (sum.abs() + total.slack) * mean.bound
             + (value.abs() + along.0.abs()) * 2f64.powi(-98);
-        (left.0, (left.1.abs() + slack) * margin)
+        (left.0, (left.1.abs() + slack) * MARGIN)
     };
     let mut whole = None;
     if let Some(out) = out {
@@ -710,54 +685,49 @@ fn plain_settled_body<T: Output>(
         if !set.gain.is_finite() {
             return false;
         }
-        if (set.gain == 0.0 && known(h)) || (set.centred && alike(h)) {
+        if (set.gain == 0.0 && known(h)) || (centred && alike(h)) {
             // `u` is zero throughout, or its last factor is, and so, exactly,
             // is every gradient.
             out.fill(T::narrow(0.0));
         } else {
-            let Some((upstream, upstream_rest, upstream_bound)) = mean_of(h) else {
+            let Some(upstream) = set.by.mean(h) else {
                 return false;
             };
-            let upstream_error = (upstream_rest.abs() + upstream_bound) * margin;
             let (product, product_error) = gathered(h, x);
             if !product.is_finite() {
                 return false;
             }
             whole = Some((product, product_error));
             let c = product / n;
-            let c_error = (product_error / n + unit * c.abs()) * margin;
+            let c_error = (product_error / n + UNIT * c.abs()) * MARGIN;
             let square = r * r;
-            let square_relative = 2.0 * relative + relative * relative + unit;
+            let square_relative = 2.0 * relative + relative * relative + UNIT;
             let t = square * c;
             let t_error = (square * c_error
                 + (c.abs() + c_error) * square * square_relative
-                + unit * t.abs())
-                * margin;
+                + UNIT * t.abs())
+                * MARGIN;
             // `v = u - t d` is within `A0 + A1 |d| + A2 |v|` of the exact
             // value, and the slope, `v` times the inverse root and the gain,
             // within `B0 + B1 |d| + B2 |v|`.
-            let a0 = upstream_error + t.abs() * mean_error + mean_error * t_error;
-            let a1 = 3.0 * unit * t.abs() + t_error;
-            let a2 = 2.0 * unit;
-            let (last, relative) = (r * set.gain, (relative + unit) * margin);
-            let scaled = last.abs() * (1.0 + relative) * margin;
+            let a0 = upstream.error() + t.abs() * mean_error + mean_error * t_error;
+            let a1 = 3.0 * UNIT * t.abs() + t_error;
+            let a2 = 2.0 * UNIT;
+            let (last, relative) = (r * set.gain, (relative + UNIT) * MARGIN);
+            let scaled = last.abs() * (1.0 + relative) * MARGIN;
             let (b0, b1) = (scaled * a0, scaled * a1);
-            let b2 = last.abs() * ((1.0 + relative) * a2 + relative + 2.0 * unit) * margin;
-            // Settled where both ends of the interval round to the same
-            // value, so that every number between them does: rounding is
-            // monotonic. The ends, rounded themselves, are pushed out by
-            // twice what that can take from them, and a zero's sign counts.
-            let mut clear = true;
+            let b2 = last.abs() * ((1.0 + relative) * a2 + relative + 2.0 * UNIT) * MARGIN;
+            let mut open = false;
             for ((cell, &x), &h) in out.iter_mut().zip(x).zip(h) {
-                let d = x - mean;
-                let v = (h - upstream) - t * d;
+                let d = x - mean.value;
+                let v = (h - upstream.value) - t * d;
                 let slope = last * v;
-                let bound = b0 + b1 * d.abs() + b2 * v.abs() + 2f64.powi(-51) * slope.abs();
-                let (low, high) = (T::narrow(slope - bound), T::narrow(slope + bound));
-                *cell = high;
-                clear &= low.widen().to_bits() == high.widen().to_bits();
+                let bound = b0 + b1 * d.abs() + b2 * v.abs() + 4.0 * UNIT * slope.abs();
+                let (value, known) = plain::settled(slope, bound);
+                *cell = value;
+                open |= !known;
             }
-            if !clear {
+            if open {
                 return false;
             }
         }
@@ -767,28 +737,28 @@ fn plain_settled_body<T: Output>(
     };
     let part = |(sum, error): (f64, f64)| {
         let part = sum * r;
-        let slack = error * r * (1.0 + relative) + part.abs() * (relative + unit);
+        let slack = error * r * (1.0 + relative) + part.abs() * (relative + UNIT);
         Carried {
             sum: part,
             error: 0.0,
-            slack: slack * margin,
+            slack: slack * MARGIN,
         }
     };
     if set.weight.is_none() {
         // One weight serves the row, and an upstream gradient that is the same
         // everywhere moves none of it.
-        if !(set.centred && alike(g)) {
+        if !(centred && alike(g)) {
             slots.add(0, part(whole.unwrap_or_else(|| gathered(g, x))));
         }
     } else if set.run == 1 {
         // Each term's own roundings, and its sum's, which is added plainly.
-        let near = r * (1.0 + relative) * mean_error * margin;
-        let rounded = (relative + 3.1 * unit) * margin;
+        let near = r * (1.0 + relative) * mean_error * MARGIN;
+        let rounded = (relative + 3.1 * UNIT) * MARGIN;
         let (sums, slacks) = (&mut slots.sum[..len], &mut slots.slack[..len]);
         for (((sum, slack), &x), &g) in sums.iter_mut().zip(slacks).zip(x).zip(g) {
-            let term = g * ((x - mean) * r);
+            let term = g * ((x - mean.value) * r);
             let total = *sum + term;
-            *slack += g.abs() * near + term.abs() * rounded + unit * total.abs();
+            *slack += g.abs() * near + term.abs() * rounded + UNIT * total.abs();
             *sum = total;
         }
     } else {
@@ -835,107 +805,47 @@ fn round_row<T: Output>(
     }
 }
 
-/// The weight's gradient of a channel under statistics given rather than
-/// found, `Σ g y` with `y = (x - m) / sqrt(v + eps)`, as the value nearest it:
-/// the inverse root's pair is common to every term, and takes the carried
-/// `Σ g x - m Σ g`; one its bound leaves open is decided in whole numbers.
-pub(crate) fn given_weight_slope(
-    values: &[f64],
-    grad: &[f64],
-    given: &Given,
-    nearest: Nearest,
-) -> f64 {
-    let quick = || -> Option<f64> {
-        let mut all = values.iter().chain(grad);
-        if !(given.pairs && all.all(|&value| comfortable(value))) {
-            return None;
-        }
-        let along = super::super::carried_with(grad, false).times(-given.mean)?;
-        let moment = <f64 as Element>::carried_dot(grad, values).merge(along);
-        let (scale, scale_rest) = given.scale;
-        let scale = Carried {
-            sum: scale,
-            error: scale_rest,
-            slack: generous(scale * given.relative),
-        };
-        let total = scale.product(moment)?;
-        let (value, rest) = two_sum(total.sum, total.error);
-        let known = value.is_finite() && total.slack.is_finite();
-        known.then(|| (nearest.settle)(value, rest, total.slack))?
-    };
-    quick().unwrap_or_else(|| given_weight_exact(values, grad, given, nearest))
+/// Rows that were standardized and times a weight, and the gradient of what
+/// came of them: what [`standardized_slopes`] takes the operands' from.
+#[derive(Clone, Copy)]
+pub(crate) struct Standardized<'a> {
+    pub(crate) input: Floats<'a>,
+    /// The upstream gradient, a value to each of the input's.
+    pub(crate) grad: Floats<'a>,
+    /// The weight, if there was one: a value to each run of columns, for as many
+    /// rows as have their own.
+    pub(crate) weight: Option<Floats<'a>>,
+    pub(crate) rows: RowShape,
+    pub(crate) by: Standardization,
 }
 
-/// [`given_weight_slope`] in whole numbers. Statistics that are not finite or
-/// have no root take the formula, and a term that is no finite number, which
-/// no finite one beside it moves, takes the exact sign of its value.
-#[cold]
-#[inline(never)]
-fn given_weight_exact(values: &[f64], grad: &[f64], given: &Given, nearest: Nearest) -> f64 {
-    let pairs = || grad.iter().copied().zip(values.iter().copied());
-    if given.formula {
-        let term = |(g, x): (f64, f64)| g * ((x - given.mean) * given.root);
-        return (nearest.narrow)(pairs().map(term).fold(0.0, |sum, term| sum + term));
-    }
-    let endless = |(g, x): (f64, f64)| {
-        let side = |x: f64| f64::from(i8::from(x > given.mean) - i8::from(x < given.mean));
-        let side = if x.is_nan() { x } else { side(x) };
-        g * side * f64::INFINITY
-    };
-    let (mut finite, mut special) = (Vec::with_capacity(values.len()), 0.0);
-    for (g, x) in pairs() {
-        if g.is_finite() && x.is_finite() {
-            finite.push((g, x));
-        } else {
-            special += endless((g, x));
-        }
-    }
-    if special != 0.0 {
-        return special;
-    }
-    let exactly = Exactly::given(given.mean, given.var, given.eps);
-    let mut roots = Roots::of(vec![Some(exactly.square())]);
-    roots.sum(&|_| exactly.gathered(&finite), 1, nearest)
-}
-
-/// The operands of a call to [`standardized_slopes`] and how its rows and
-/// weights lie in them.
-struct Rows<'a> {
-    input: Floats<'a>,
-    grad: Floats<'a>,
-    norm: usize,
-    period: usize,
-    run: usize,
-    eps: f64,
-    centred: bool,
-}
-
-/// The gradients of each `norm`-wide row of `input` standardized -- less
-/// its mean where `centred` -- under the upstream gradient `grad` and the
-/// weight: the input's into `input_grad` where given, each the value nearest
-/// its exact one, and, returned where `weight_grad` says how they round, the
-/// weight's. The weight is `period` rows of a value for each run of `run`
-/// columns -- which divides `norm` -- row `r` taking row `r % period`, and
-/// each of its gradients sums the terms `g y` of every value it weighs.
+/// The gradients of the rows of `of`: the input's into `input_grad` where
+/// given, each the value of `T` nearest its exact one, and, returned where
+/// `weight_rounding` says how they round, which takes a weight, the weight's.
+/// Each of these sums the terms `g y` of every value its weight multiplies.
 ///
 /// A row holding a value that is not finite takes the formula's float64
 /// values for the input's gradients, and reaches only the weights that serve
 /// it: a term that is no finite number, which no finite one beside it moves,
 /// is what the exact sign of its `y` makes it.
 pub(crate) fn standardized_slopes<T: Output>(
-    (input, grad): (Floats<'_>, Floats<'_>),
-    weight: Option<Floats<'_>>,
-    (norm, period, run): (usize, usize, usize),
-    (eps, centred): (f64, bool),
+    of: &Standardized<'_>,
     input_grad: Option<&mut [T]>,
-    weight_grad: Option<Nearest>,
-) -> Vec<f64> {
+    weight_rounding: Option<Nearest>,
+) -> Option<Vec<f64>> {
+    let Standardized {
+        input,
+        grad,
+        weight,
+        rows: shape,
+        by,
+    } = *of;
+    let (norm, run) = (shape.width, shape.run);
     if norm == 0 {
-        return Vec::new();
+        return weight_rounding.map(|_| Vec::new());
     }
-    debug_assert!(weight.is_some() || weight_grad.is_none());
-    let (period, run) = (period.max(1), run.max(1));
-    let (rows, width) = (input.len() / norm, norm / run);
+    debug_assert!(weight.is_some() || weight_rounding.is_none());
+    let (rows, width, period) = (input.len() / norm, shape.parameters(), shape.period);
     let narrow = |floats: &Floats<'_>| matches!(floats, Floats::Narrow(_));
     let quick = T::PLAIN
         && [Some(input), Some(grad), weight]
@@ -943,36 +853,35 @@ pub(crate) fn standardized_slopes<T: Output>(
             .flatten()
             .all(narrow);
     let weights = weight.map(|weight| weight.all());
-    let weights = by_value(weights.as_deref(), norm, run);
+    let weights = shape.by_value(weights.as_deref());
     // Rows a task takes, from the shape alone; and few enough tasks that their
     // totals stay small beside the gradient.
     let per_task = outputs_per_task(norm * 16).max(rows.div_ceil(256)).max(1);
-    let slots = |rows: usize| Slots::new(if weight_grad.is_some() { rows } else { 0 }, width);
+    let slots = |rows: usize| Slots::new(if weight_rounding.is_some() { rows } else { 0 }, width);
     let task = |first: usize, count: usize, quick: bool, mut out: Option<&mut [T]>| -> Slots {
         // The rows' own totals: as many as there are rows, or weights' rows.
         let mut totals = slots(count.min(period));
-        let (mut x_room, mut g_room) = (input.room(norm), grad.room(norm));
+        let (mut x_room, mut g_room) = (Vec::new(), Vec::new());
         let mut work = vec![0.0f64; if quick { 2 * norm } else { 0 }];
         // The pairs' room, made for the first row that needs it.
         let mut pairs: Vec<f64> = Vec::new();
         let mut open = Vec::new();
         for nth in 0..count {
             let row = first + nth;
-            let (places, slot) = (row * norm..(row + 1) * norm, row % period);
+            let slot = shape.slot(row);
             let weights = weights.as_deref();
             let set = Set {
-                x: input.held(places.clone(), &mut x_room),
-                g: grad.held(places, &mut g_room),
+                x: input.row(row, norm).held(&mut x_room),
+                g: grad.row(row, norm).held(&mut g_room),
                 weight: weights
-                    .filter(|_| run < norm)
+                    .filter(|_| !shape.shares_one())
                     .map(|weights| &weights[slot * norm..][..norm]),
-                gain: weights.filter(|_| run == norm).map_or(1.0, |w| w[slot]),
+                gain: (weights.filter(|_| shape.shares_one())).map_or(1.0, |w| w[slot]),
                 run,
-                eps,
-                centred,
+                by,
             };
             let mut cells = (out.as_deref_mut()).map(|out| &mut out[nth * norm..][..norm]);
-            let mut row = weight_grad.map(|_| totals.row(nth % period));
+            let mut row = weight_rounding.map(|_| totals.row(nth % period));
             if quick && plain_settled(&set, &mut work, cells.as_deref_mut(), row.as_mut()) {
                 continue;
             }
@@ -1009,36 +918,25 @@ pub(crate) fn standardized_slopes<T: Output>(
         totals
     };
     let totals = pass(quick, input_grad);
-    let Some(nearest) = weight_grad else {
-        return Vec::new();
-    };
+    let nearest = weight_rounding?;
     let mut settled = totals.settled(nearest);
     if quick && settled.iter().any(Option::is_none) {
         // From the pairs alone, before anything is taken in whole numbers.
         settled = pass(false, None).settled(nearest);
     }
     if settled.iter().any(Option::is_none) {
-        let rows = Rows {
-            input,
-            grad,
-            norm,
-            period,
-            run,
-            eps,
-            centred,
-        };
-        rows.settle(&mut settled, nearest);
+        of.settle(&mut settled, nearest);
     }
-    settled.into_iter().flatten().collect()
+    Some(settled.into_iter().flatten().collect())
 }
 
-impl Rows<'_> {
+impl Standardized<'_> {
     /// Each of the weight's gradients that is open among `settled`, in whole
     /// numbers.
     #[cold]
     #[inline(never)]
     fn settle(&self, settled: &mut [Option<f64>], nearest: Nearest) {
-        let width = self.norm / self.run;
+        let width = self.rows.parameters();
         let open: Vec<(usize, Vec<usize>)> = settled
             .chunks(width)
             .map(|row| (0..width).filter(|&at| row[at].is_none()).collect())
@@ -1059,21 +957,22 @@ impl Rows<'_> {
     /// The gradients of the weights of row `slot` that serve the runs of
     /// columns `open`.
     fn exact(&self, slot: usize, open: &[usize], nearest: Nearest) -> Vec<f64> {
-        let norm = self.norm;
-        let rows = (slot..self.input.len() / norm).step_by(self.period);
+        let RowShape { width, period, run } = self.rows;
+        let Standardization { eps, centred } = self.by;
+        let rows = (slot..self.input.len() / width).step_by(period);
         // Each row's statistics; and for one that has none, the factor that
         // takes its values to their standardized ones: zero past an infinite
         // mean square, and NaN off a mean that is not finite, from a value that
         // is not a number, and over a spread of zero.
         let rows: Vec<(usize, Result<Exactly, f64>)> = rows
             .map(|row| {
-                let x = self.input.span(row * norm..(row + 1) * norm);
-                let flat = self.eps == 0.0 && alike(&x) && (self.centred || x[0] == 0.0);
+                let x = self.input.span(row * width..(row + 1) * width);
+                let flat = eps == 0.0 && alike(&x) && (centred || x[0] == 0.0);
                 let known = !flat && x.iter().all(|x| x.is_finite());
-                let number = !flat && !self.centred && !x.iter().any(|x| x.is_nan());
+                let number = !flat && !centred && !x.iter().any(|x| x.is_nan());
                 let factor = if number { 0.0 } else { f64::NAN };
-                let of = known.then(|| Exactly::of(&x, self.eps, self.centred));
-                (row * norm, of.ok_or(factor))
+                let of = known.then(|| Exactly::of(&x, self.by));
+                (row * width, of.ok_or(factor))
             })
             .collect();
         let squares = rows
@@ -1083,7 +982,7 @@ impl Rows<'_> {
         let one = |&at: &usize| -> f64 {
             // The run's upstream gradients and values in a row.
             let pairs = |row: usize| -> Vec<(f64, f64)> {
-                let places = row + at * self.run..row + (at + 1) * self.run;
+                let places = row + at * run..row + (at + 1) * run;
                 let (g, x) = (self.grad.span(places.clone()), self.input.span(places));
                 g.iter().copied().zip(x.iter().copied()).collect()
             };
@@ -1110,18 +1009,8 @@ impl Rows<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::generator;
     use super::*;
-
-    fn generator(mut state: u64) -> impl FnMut() -> f64 {
-        move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let unit = (state >> 11) as f64 / (1u64 << 53) as f64;
-            let exponent = ((state >> 3) % 17) as i32 - 8;
-            (unit - 0.5) * 2f64.powi(exponent)
-        }
-    }
 
     /// Every gradient the bound settles agrees with the one taken in whole
     /// numbers, which is the definition, whether the row is ordinary, sits
@@ -1155,8 +1044,7 @@ mod tests {
                     weight: each.then_some(weight.as_slice()),
                     gain: if each { 1.0 } else { weight[0] },
                     run: if each { 1 } else { width },
-                    eps,
-                    centred,
+                    by: Standardization { eps, centred },
                 };
                 let mut room = vec![0.0f64; 5 * width];
                 let mut parts = Parts::of(&mut room, width);
@@ -1182,20 +1070,20 @@ mod tests {
         }
     }
 
-    /// The weight's gradients of rows of `norm` values, a weight to every
-    /// `run` columns of each of `period` rows, in each dtype.
-    fn weights_of(x: &[f64], g: &[f64], shape: (usize, usize, usize), eps: f64) -> [Vec<f64>; 2] {
-        [Nearest::of::<f32>(), Nearest::of::<f64>()].map(|nearest| {
-            let weight = vec![1.0; shape.1 * (shape.0 / shape.2)];
-            standardized_slopes::<f64>(
-                (Floats::Wide(x), Floats::Wide(g)),
-                Some(Floats::Wide(&weight)),
-                shape,
-                (eps, true),
-                None,
-                Some(nearest),
-            )
-        })
+    const DTYPES: [fn() -> Nearest; 2] = [Nearest::of::<f32>, Nearest::of::<f64>];
+
+    /// The weight's gradients of `rows` standardized about their means, in each
+    /// dtype; the weight itself, which has no part in them, is one.
+    fn weights_of(x: &[f64], g: &[f64], rows: RowShape, eps: f64) -> [Vec<f64>; 2] {
+        let weight = vec![1.0; rows.period * rows.parameters()];
+        let of = Standardized {
+            input: Floats::Wide(x),
+            grad: Floats::Wide(g),
+            weight: Some(Floats::Wide(&weight)),
+            rows,
+            by: Standardization::about_mean(eps),
+        };
+        DTYPES.map(|nearest| standardized_slopes::<f64>(&of, None, Some(nearest())).unwrap())
     }
 
     /// Every one of the weight's gradients the bounds settle agrees with the
@@ -1205,8 +1093,12 @@ mod tests {
     fn the_settled_weight_gradients_are_the_exact_ones() {
         let mut next = generator(0x9e37_79b9_7f4a_7c15);
         for trial in 0..60 {
-            let run = [1, 2, 6][trial % 3];
-            let (norm, period, rows) = (6, 1 + trial % 2, [2, 4, 6][trial % 5 % 3]);
+            let shape = RowShape {
+                width: 6,
+                period: 1 + trial % 2,
+                run: [1, 2, 6][trial % 3],
+            };
+            let len = 6 * [2, 4, 6][trial % 5 % 3];
             let single = trial % 4 == 1;
             let mut value = || {
                 let value = next();
@@ -1216,40 +1108,36 @@ mod tests {
                     value
                 }
             };
-            let x: Vec<f64> = (0..rows * norm).map(|_| value()).collect();
-            let g: Vec<f64> = (0..rows * norm).map(|_| value()).collect();
-            let found = weights_of(&x, &g, (norm, period, run), 1e-5);
-            let whole = Rows {
+            let x: Vec<f64> = (0..len).map(|_| value()).collect();
+            let g: Vec<f64> = (0..len).map(|_| value()).collect();
+            let found = weights_of(&x, &g, shape, 1e-5);
+            let whole = Standardized {
                 input: Floats::Wide(&x),
                 grad: Floats::Wide(&g),
-                norm,
-                period,
-                run,
-                eps: 1e-5,
-                centred: true,
+                weight: None,
+                rows: shape,
+                by: Standardization::about_mean(1e-5),
             };
-            for (nearest, found) in [Nearest::of::<f32>(), Nearest::of::<f64>()]
-                .into_iter()
-                .zip(found)
-            {
+            for (nearest, found) in DTYPES.into_iter().zip(found) {
                 let mut exact = vec![None; found.len()];
-                whole.settle(&mut exact, nearest);
+                whole.settle(&mut exact, nearest());
                 let exact: Vec<f64> = exact.into_iter().flatten().collect();
-                assert_eq!(found, exact, "{x:?} {g:?} {run} {period}");
+                let shown = (&x, &g, shape.period, shape.run);
+                assert_eq!(found, exact, "{shown:?}");
                 if single {
                     let of = |values: &[f64]| values.iter().map(|&v| v as f32).collect::<Vec<_>>();
                     let (x, g) = (of(&x), of(&g));
                     let weight = vec![1.0f32; found.len()];
                     let mut slopes = vec![0.0f32; x.len()];
-                    let quick = standardized_slopes::<f32>(
-                        (Floats::Narrow(&x), Floats::Narrow(&g)),
-                        Some(Floats::Narrow(&weight)),
-                        (norm, period, run),
-                        (1e-5, true),
-                        Some(&mut slopes),
-                        Some(nearest),
-                    );
-                    assert_eq!(quick, exact, "{x:?} {g:?} {run} {period}");
+                    let narrow = Standardized {
+                        input: Floats::Narrow(&x),
+                        grad: Floats::Narrow(&g),
+                        weight: Some(Floats::Narrow(&weight)),
+                        ..whole
+                    };
+                    let quick =
+                        standardized_slopes::<f32>(&narrow, Some(&mut slopes), Some(nearest()));
+                    assert_eq!(quick, Some(exact), "{shown:?}");
                 }
             }
         }
@@ -1265,14 +1153,19 @@ mod tests {
         for run in [1, 5] {
             let weight = vec![1.0 / 3.0; 5 / run];
             let mut out = vec![1.0f64; 10];
-            let slopes = standardized_slopes::<f64>(
-                (Floats::Wide(&x), Floats::Wide(&g)),
-                Some(Floats::Wide(&weight)),
-                (5, 1, run),
-                (1e-5, true),
-                Some(&mut out),
-                Some(Nearest::of::<f64>()),
-            );
+            let of = Standardized {
+                input: Floats::Wide(&x),
+                grad: Floats::Wide(&g),
+                weight: Some(Floats::Wide(&weight)),
+                rows: RowShape {
+                    width: 5,
+                    period: 1,
+                    run,
+                },
+                by: Standardization::about_mean(1e-5),
+            };
+            let nearest = Some(Nearest::of::<f64>());
+            let slopes = standardized_slopes::<f64>(&of, Some(&mut out), nearest).unwrap();
             let nothing = |values: &[f64]| values.iter().all(|value| value.to_bits() == 0);
             assert!(nothing(&out), "{out:?}");
             assert_eq!((slopes.len(), nothing(&slopes)), (5 / run, run == 5));
@@ -1290,7 +1183,12 @@ mod tests {
             let x = [-1.0, 1.0, 3.0, 5.0, -2.0, 2.0];
             let sum = |rest: f64| {
                 let g = [0.0, 1.0, 0.0, half, 0.0, rest];
-                weights_of(&x, &g, (2, 1, 2), 0.0)[of].clone()
+                let rows = RowShape {
+                    width: 2,
+                    period: 1,
+                    run: 2,
+                };
+                weights_of(&x, &g, rows, 0.0)[of].clone()
             };
             assert_eq!(sum(0.0), [1.0]);
             assert_eq!(sum(2f64.powi(-200)), [1.0 + 2.0 * half]);
@@ -1307,24 +1205,27 @@ mod tests {
         let x = [1.0f32, 2.0, 4.0, 7.0];
         let of = |g: [f32; 4], weight: &[f32], centred: bool| {
             let wide = |values: &[f32]| values.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
-            let shape = (4, 1, 4 / weight.len());
+            let narrow = Standardized {
+                input: Floats::Narrow(&x),
+                grad: Floats::Narrow(&g),
+                weight: Some(Floats::Narrow(weight)),
+                rows: RowShape {
+                    width: 4,
+                    period: 1,
+                    run: 4 / weight.len(),
+                },
+                by: Standardization { eps: 1e-5, centred },
+            };
+            let (x, g, weight) = (wide(&x), wide(&g), wide(weight));
+            let of = Standardized {
+                input: Floats::Wide(&x),
+                grad: Floats::Wide(&g),
+                weight: Some(Floats::Wide(&weight)),
+                ..narrow
+            };
             let (mut quick, mut careful) = ([0.0f32; 4], [0.0f64; 4]);
-            standardized_slopes(
-                (Floats::Narrow(&x), Floats::Narrow(&g)),
-                Some(Floats::Narrow(weight)),
-                shape,
-                (1e-5, centred),
-                Some(&mut quick),
-                None,
-            );
-            standardized_slopes(
-                (Floats::Wide(&wide(&x)), Floats::Wide(&wide(&g))),
-                Some(Floats::Wide(&wide(weight))),
-                shape,
-                (1e-5, centred),
-                Some(&mut careful),
-                None,
-            );
+            assert!(standardized_slopes(&narrow, Some(&mut quick), None).is_none());
+            assert!(standardized_slopes(&of, Some(&mut careful), None).is_none());
             for (quick, careful) in quick.iter().zip(careful) {
                 assert_eq!(
                     quick.is_nan(),
@@ -1372,7 +1273,12 @@ mod tests {
             let mut g = [1.0, 0.0, 2.0, 0.0, 1.0, 0.0, 2.0, 0.0];
             x[place] = x_odd.unwrap_or(x[place]);
             g[place] = g_odd;
-            weights_of(&x, &g, (4, 2, 2), 1e-5)
+            let rows = RowShape {
+                width: 4,
+                period: 2,
+                run: 2,
+            };
+            weights_of(&x, &g, rows, 1e-5)
         };
         for of in 0..2 {
             let plain = &slopes(4, None, 1.0)[of];
@@ -1385,16 +1291,19 @@ mod tests {
             let odd = &slopes(5, None, nan)[of];
             assert!(kept(odd) && odd[2].is_nan() && odd[3] == plain[3]);
             // One that is the same everywhere is infinite on both sides.
-            let x = [1.0f32, 2.0, 4.0, 7.0];
-            let endless = standardized_slopes::<f32>(
-                (Floats::Narrow(&x), Floats::Narrow(&[f32::INFINITY; 4])),
-                Some(Floats::Narrow(&[1.0])),
-                (4, 1, 4),
-                (1e-5, true),
-                None,
-                Some([Nearest::of::<f32>(), Nearest::of::<f64>()][of]),
-            );
-            assert!(endless[0].is_nan());
+            let endless = Standardized {
+                input: Floats::Narrow(&[1.0, 2.0, 4.0, 7.0]),
+                grad: Floats::Narrow(&[f32::INFINITY; 4]),
+                weight: Some(Floats::Narrow(&[1.0])),
+                rows: RowShape {
+                    width: 4,
+                    period: 1,
+                    run: 4,
+                },
+                by: Standardization::about_mean(1e-5),
+            };
+            let endless = standardized_slopes::<f32>(&endless, None, Some(DTYPES[of]()));
+            assert!(endless.unwrap()[0].is_nan());
             // A row that has no mean has no standardized values.
             for value in [inf, -inf, nan] {
                 let lost = &slopes(5, Some(value), 0.0)[of];

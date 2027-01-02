@@ -1161,6 +1161,12 @@ impl TensorData {
         self.layout.device
     }
 
+    /// Whether the memory belongs to something outside this crate, which sees
+    /// what is written into it (see [`TensorData::from_foreign`]).
+    pub(crate) fn is_foreign(&self) -> bool {
+        matches!(self.buffer_ref(), TensorBuffer::Foreign { .. })
+    }
+
     /// Check if the data is contiguous
     #[inline(always)]
     pub fn is_contiguous(&self) -> bool {

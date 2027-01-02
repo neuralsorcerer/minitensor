@@ -8,9 +8,9 @@ use crate::error::_convert_error;
 use crate::tensor::PyTensor;
 use crate::tensor::normalize_indexed_axis;
 use crate::tensor::{
-    Selected, arithmetic_operand_from_py, borrow_optional_tensor, borrow_running_buffer,
-    borrow_tensor, comparison_pair_from_py, operands_from_py, parse_norm_order,
-    parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
+    RunningBuffer, Selected, arithmetic_operand_from_py, borrow_optional_tensor, borrow_tensor,
+    comparison_pair_from_py, operands_from_py, parse_norm_order, parse_quantile_interpolation,
+    tensor_from_py_value, wide_integer_pair,
 };
 use engine::ops::reduction::{Limit, QuantileRule};
 use engine::tensor::{Shape, TensorData};
@@ -22,8 +22,7 @@ use pyo3::types::{PyAny, PyInt, PyList, PyTuple};
 use std::sync::Arc;
 
 /// The trailing dimensions a layer or RMS norm runs over: one int, or a
-/// non-empty sequence of them. A negative size is a `ValueError`, not a
-/// "wrong type".
+/// sequence of them. A negative size is a `ValueError`, not a "wrong type".
 pub(crate) fn parse_normalized_shape(arg: &Bound<PyAny>) -> PyResult<Vec<usize>> {
     if arg.is_instance_of::<PyInt>() {
         return Ok(vec![arg.extract::<crate::Size>()?.get()]);
@@ -34,11 +33,6 @@ pub(crate) fn parse_normalized_shape(arg: &Bound<PyAny>) -> PyResult<Vec<usize>>
         ));
     }
     let seq: Vec<crate::Size> = arg.extract()?;
-    if seq.is_empty() {
-        return Err(PyValueError::new_err(
-            "normalized_shape must contain at least one dimension",
-        ));
-    }
     Ok(seq.into_iter().map(crate::Size::get).collect())
 }
 
@@ -939,10 +933,10 @@ pub fn normalized_rounded(
 /// plus its bias, each output the value nearest its exact one. `weight` and
 /// `bias` hold one value a channel.
 #[pyfunction]
-#[pyo3(name = "_group_norm", signature = (input, groups, weight=None, bias=None, eps=1e-5))]
+#[pyo3(name = "_group_norm", signature = (input, groups, weight, bias, eps))]
 pub fn group_norm_rounded(
     input: &Bound<PyAny>,
-    groups: usize,
+    groups: crate::Size,
     weight: Option<&Bound<PyAny>>,
     bias: Option<&Bound<PyAny>>,
     eps: f64,
@@ -952,7 +946,7 @@ pub fn group_norm_rounded(
     let bias = borrow_optional_tensor(bias)?;
     engine::ops::normalization::group_norm(
         input.tensor(),
-        groups,
+        groups.get(),
         weight.as_deref().map(|w| w.tensor()),
         bias.as_deref().map(|b| b.tensor()),
         eps,
@@ -961,26 +955,42 @@ pub fn group_norm_rounded(
     .map_err(_convert_error)
 }
 
-/// Moves the running buffers of `instance_norm` that are given, in place, by a
-/// training step over `input`: each channel's to `(1 - m) old + m new`, the
-/// value nearest its exact one.
+/// Instance normalization: each channel of each sample standardized over its
+/// positions, or without `use_input_stats` by the running buffers, then times
+/// its channel's weight plus its bias, each output the value nearest its exact
+/// one. With `use_input_stats` the buffers that are given are moved in place.
 #[pyfunction]
-#[pyo3(name = "_instance_running", signature = (input, running_mean, running_var, momentum))]
-pub fn instance_running_rounded(
+#[pyo3(
+    name = "_instance_norm",
+    signature = (input, running_mean, running_var, weight, bias, use_input_stats, momentum, eps)
+)]
+#[allow(clippy::too_many_arguments)]
+pub fn instance_norm_rounded(
     input: &Bound<PyAny>,
     running_mean: Option<&Bound<PyAny>>,
     running_var: Option<&Bound<PyAny>>,
+    weight: Option<&Bound<PyAny>>,
+    bias: Option<&Bound<PyAny>>,
+    use_input_stats: bool,
     momentum: f64,
-) -> PyResult<()> {
+    eps: f64,
+) -> PyResult<PyTensor> {
     let input = borrow_tensor(input)?;
-    let mut mean = borrow_running_buffer(running_mean)?;
-    let mut var = borrow_running_buffer(running_var)?;
-    engine::ops::normalization::instance_running(
+    let weight = borrow_optional_tensor(weight)?;
+    let bias = borrow_optional_tensor(bias)?;
+    let mut running_mean = RunningBuffer::borrow(running_mean, use_input_stats)?;
+    let mut running_var = RunningBuffer::borrow(running_var, use_input_stats)?;
+    engine::ops::normalization::instance_norm(
         input.tensor(),
-        mean.as_mut().map(|t| t.tensor_mut()),
-        var.as_mut().map(|t| t.tensor_mut()),
+        running_mean.as_mut().map(RunningBuffer::tensor_mut),
+        running_var.as_mut().map(RunningBuffer::tensor_mut),
+        weight.as_deref().map(|w| w.tensor()),
+        bias.as_deref().map(|b| b.tensor()),
+        use_input_stats,
         momentum,
+        eps,
     )
+    .map(PyTensor::from_tensor)
     .map_err(_convert_error)
 }
 
@@ -2650,7 +2660,7 @@ pub fn register_functional_module(_py: Python, parent: &Bound<PyModule>) -> PyRe
     parent.add_function(wrap_pyfunction!(normalized_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(normalized_backward_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(group_norm_rounded, parent)?)?;
-    parent.add_function(wrap_pyfunction!(instance_running_rounded, parent)?)?;
+    parent.add_function(wrap_pyfunction!(instance_norm_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(affine_grid_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(affine_grid_backward_rounded, parent)?)?;
     parent.add_function(wrap_pyfunction!(covariance_rounded, parent)?)?;

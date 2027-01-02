@@ -162,14 +162,37 @@ pub(crate) fn borrow_optional_tensor<'py>(
     value.map(borrow_tensor).transpose()
 }
 
-/// A running buffer, if one is given, to move in place.
-pub(crate) fn borrow_running_buffer<'py>(
-    value: Option<&'py Bound<'py, PyAny>>,
-) -> PyResult<Option<PyRefMut<'py, PyTensor>>> {
-    let refusal = "expected a minitensor Tensor for each running buffer, no two the same";
-    value
-        .map(|value| borrow_wrapped_tensor_mut(value).ok_or_else(|| PyTypeError::new_err(refusal)))
-        .transpose()
+/// A running buffer as a normalization takes it: to move in place, which no
+/// other argument may be the same tensor for, or only to read.
+pub(crate) enum RunningBuffer<'py> {
+    Moved(PyRefMut<'py, PyTensor>),
+    Read(Tensor),
+}
+
+impl<'py> RunningBuffer<'py> {
+    /// The buffer `value`, if one is given, to be `moved` or read.
+    pub(crate) fn borrow(
+        value: Option<&'py Bound<'py, PyAny>>,
+        moved: bool,
+    ) -> PyResult<Option<Self>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if !moved {
+            return Ok(Some(Self::Read(borrow_tensor(value)?.tensor().clone())));
+        }
+        let refusal = "expected for each running buffer a minitensor Tensor of its own";
+        borrow_wrapped_tensor_mut(value)
+            .map(|buffer| Some(Self::Moved(buffer)))
+            .ok_or_else(|| PyTypeError::new_err(refusal))
+    }
+
+    pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
+        match self {
+            Self::Moved(buffer) => buffer.tensor_mut(),
+            Self::Read(buffer) => buffer,
+        }
+    }
 }
 
 /// Run `body` on integer indices taken from an integer tensor or any Python

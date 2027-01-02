@@ -20,6 +20,7 @@ to the array when the last tensor holding it goes away.
 from __future__ import annotations
 
 import gc
+import operator
 import sys
 
 import numpy as np
@@ -36,6 +37,53 @@ def test_from_numpy_shared_shares():
 
     source[0, 0] = -5.0
     assert float(np.asarray(tensor)[0, 0]) == -5.0
+
+
+@pytest.mark.parametrize(
+    ("write", "left"),
+    [
+        (lambda t: operator.iadd(t, 1.0), [2.0, 3.0, 5.0]),
+        (lambda t: operator.isub(t, 1.0), [0.0, 1.0, 3.0]),
+        (lambda t: operator.imul(t, 3.0), [3.0, 6.0, 12.0]),
+        (lambda t: operator.itruediv(t, 2.0), [0.5, 1.0, 2.0]),
+        (lambda t: operator.ipow(t, 2.0), [1.0, 4.0, 16.0]),
+        (lambda t: operator.setitem(t, 1, 7.0), [1.0, 7.0, 4.0]),
+        (lambda t: t.fill_(7.0), [7.0, 7.0, 7.0]),
+        (lambda t: t.copy_(mt.tensor([5.0, 6.0, 7.0])), [5.0, 6.0, 7.0]),
+    ],
+    ids=["add", "sub", "mul", "div", "pow", "assign", "fill", "copy"],
+)
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_the_array_sees_what_is_written_in_place(write, left, requires_grad):
+    # An in-place operator took the storage of its result for the tensor's own,
+    # as only the one tensor held the array's, and the array stayed as it was.
+    source = np.array([1.0, 2.0, 4.0], dtype=np.float32)
+    tensor = mt.Tensor.from_numpy_shared(source, requires_grad=requires_grad)
+    with mt.no_grad():
+        write(tensor)
+    assert tensor.tolist() == source.tolist() == left
+    source[0] = -5.0
+    assert tensor.tolist()[0] == -5.0
+
+
+@pytest.mark.parametrize("norm", ["batch_norm", "instance_norm"])
+def test_the_array_behind_a_running_buffer_sees_a_training_step(norm):
+    mean, var = np.zeros(2, dtype=np.float32), np.ones(2, dtype=np.float64)
+    buffers = [mt.Tensor.from_numpy_shared(array) for array in (mean, var)]
+    x = mt.tensor([[[1.0, 3.0], [2.0, 6.0]]])
+    getattr(mt.functional, norm)(x, *buffers, momentum=0.5)
+    # Halfway to means of 2 and 4, and to variances, over one of two, of 2 and 8.
+    assert mean.tolist() == buffers[0].tolist() == [1.0, 2.0]
+    assert var.tolist() == buffers[1].tolist() == [1.5, 4.5]
+
+
+def test_a_tensor_written_from_a_shared_one_stays_its_own():
+    source = np.array([1.0, 2.0, 4.0], dtype=np.float32)
+    tensor = mt.zeros(3)
+    tensor.copy_(mt.Tensor.from_numpy_shared(source))
+    tensor += mt.Tensor.from_numpy_shared(source)
+    source[0] = -5.0
+    assert tensor.tolist() == [2.0, 4.0, 8.0]
 
 
 def test_from_numpy_copies():

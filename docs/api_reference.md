@@ -782,7 +782,8 @@ Shape([4, 4]) Shape([3, 3])
 
 `from_numpy_shared` is the zero-copy import, and the counterpart of
 `numpy.asarray(tensor)` going the other way. The tensor holds a reference to
-the array, so the buffer outlives it, and the two see each other's writes:
+the array, so the buffer outlives it, and the two see each other's writes, those
+of in-place operators and of a training step into a running buffer among them:
 
 ```python
 import numpy as np
@@ -803,8 +804,11 @@ print(float(np.asarray(shared)[0]), float(np.asarray(copied)[0]))
 
 That mutual visibility is the point of asking and also the hazard: writing to
 the array changes what every tensor derived from it reads, including operands a
-backward pass has saved. `from_numpy` is the one to reach for unless you have a
-reason.
+backward pass has saved. A write into the tensor spares those, as it does for
+any tensor: while another one shares the storage -- a `detach`, or an operand
+saved so -- a tensor that asks for no gradient is given storage of its own by
+it, and no longer shares the array's. `from_numpy` is the one to reach for
+unless you have a reason.
 
 Sharing across threads needs the same care as sharing one NumPy buffer between
 threads. NumPy releases the GIL inside its own kernels, so a NumPy operation
@@ -2406,13 +2410,13 @@ answer is an integer:
   `layer_norm`, `batch_norm`, `rms_norm`, the losses and
   `scaled_dot_product_attention` take model activations, which are float by
   construction; of the norms only `group_norm` and `instance_norm` take
-  integers, read exactly and answered at the width above. `matmul` is not one of
-  them: an integer matrix product is exact, and it stays integer. A loss's
-  *targets* are not activations: they may be integers, bools or a float of
-  another width, and meet the predictions as arithmetic meets them --
-  `binary_cross_entropy(p, [1, 0])` is computed at `p`'s width, and float32
-  predictions against float64 targets give a float64 loss whose gradient comes
-  back as float32.
+  integers, answered at the width above and read exactly, those past `2^53` as
+  the nearest `float64`. `matmul` is not one of them: an integer matrix product
+  is exact, and it stays integer. A loss's *targets* are not activations: they
+  may be integers, bools or a float of another width, and meet the predictions
+  as arithmetic meets them -- `binary_cross_entropy(p, [1, 0])` is computed at
+  `p`'s width, and float32 predictions against float64 targets give a float64
+  loss whose gradient comes back as float32.
 - **A `bool` is refused either way.** It has no width to widen to, and
   answering for a mask here while `mean` declines to would be worse than not
   answering at all.
@@ -3768,15 +3772,19 @@ given, and each input gradient there, `w g / sqrt(var + eps)`; and each value a
 training step leaves in the running buffers, `(1 - m) old + m new` with `new`
 the batch's mean, or its variance over `n - 1` -- for `instance_norm` the mean
 of each sample's. `batch_norm`, `group_norm` and `instance_norm` take operands
-of two widths: the output has the wider float of the input, the weight and the
-bias -- and of the running statistics, where those are what normalizes -- with
-every one of them read exactly, each gradient is rounded once to the dtype of
-what it is for, and each running buffer is moved in its own dtype, which decides
-nothing of the output's. A float32 output is taken in float64 with a bound on
-its roundings, and where the bound leaves it near a halfway point, as the
-float64 ones are. A zero output is signed as the formula signs it: a zero input
-keeps its sign, as `x - 0` and `x * r` do, a value equal to a mean that is not
-zero gives a positive zero, and `w * y + b` signs a zero product as float
+of two widths, each of one value a channel in any shape: the output has the
+wider float of the input, the weight and the bias -- and of the running
+statistics, where those are what normalizes -- with every one of them read
+exactly, each gradient is rounded once to the dtype of what it is for, and each
+running buffer is moved in its own dtype, which decides nothing of the output's.
+A buffer is written in place, so an array whose memory it shares sees the step;
+one of integers, which hold no such average, becomes a float tensor of the
+input's width. `layer_norm` and `rms_norm` take parameters of the normalized
+shape and of the input's own dtype. A float32 output is taken in float64 with a
+bound on its roundings, and where the bound leaves it near a halfway point, as
+the float64 ones are. A zero output is signed as the formula signs it: a zero
+input keeps its sign, as `x - 0` and `x * r` do, a value equal to a mean that is
+not zero gives a positive zero, and `w * y + b` signs a zero product as float
 arithmetic does. A missing weight or bias changes nothing, not even the sign of
 a zero.
 
@@ -3924,9 +3932,9 @@ constructor, rather than turning every loss into NaN or infinity. A norm order
 | `max_unpool2d(input, indices, kernel_size, stride=None, padding=0, output_size=None)` | Scatter a pooled image back to where `max_pool2d` found each maximum, zero elsewhere. A partial inverse in two ways, both deliberate: it cannot restore what pooling discarded -- an unpooling decoder wants the shape and the locations back, not the values -- and it cannot know the input's size, because a seven-wide input and a six-wide one pool to the same three columns. `output_size` is how the caller says which, read the way `kernel_size` and `stride` are: one integer means that size on every spatial axis. |
 | `max_pool3d(input, kernel_size, stride=None, padding=0)` | The largest value in each 3-D window; stride defaults to the window. The first of equal largest values in reading order -- by depth, then height, then width -- wins, a NaN in a window is its answer, and the padding never wins. The gradient goes to the cell that won, a cell that won several overlapping windows taking the float nearest the exact sum of their gradients, rounded once, as for `max_pool2d`. |
 | `avg_pool3d(input, kernel_size, stride=None, padding=0, count_include_pad=True)` | The mean of each 3-D window; stride defaults to the window. With `count_include_pad` the divisor is the whole window, and without it only the positions really there. Each mean is the float nearest the exact sum of its window over that divisor, rounded once, and so is each entry of its gradient, as for `avg_pool2d`. |
-| `batch_norm(input, running_mean=None, running_var=None, weight=None, bias=None, training=True, momentum=0.1, eps=1e-5)` | Batch normalization; updates the running buffers in place when `training=True`, whichever of the two is given and each in its own dtype. `eps` must be finite and non-negative and `momentum` in `[0, 1]`, here and in every normalization layer and function. Batch statistics need more than one value per channel, so a single sample with nothing else per channel raises where it would have normalized to all zeros; evaluation mode with running buffers takes it. |
+| `batch_norm(input, running_mean=None, running_var=None, weight=None, bias=None, training=True, momentum=0.1, eps=1e-5)` | Batch normalization; updates the running buffers in place when `training=True`, whichever of the two is given and each in its own dtype, one of integers in the input's. `eps` must be finite and non-negative and `momentum` in `[0, 1]`, here and in every normalization layer and function. Batch statistics need more than one value per channel, so a single sample with nothing else per channel raises where it would have normalized to all zeros; evaluation mode with running buffers takes it. |
 | `group_norm(input, num_groups, weight=None, bias=None, eps=1e-5)` | Normalize over each group of channels and all of their positions. Between `layer_norm`, which takes every channel together, and `instance_norm`, which takes each alone -- `num_groups` says how finely to divide them and those two are the ends of the range. The statistics never cross the batch, so a sample's result does not depend on which others it was computed with, which is what makes it work at a batch size of one. `weight` and `bias` are per channel, not per group. |
-| `instance_norm(input, running_mean=None, running_var=None, weight=None, bias=None, use_input_stats=True, momentum=0.1, eps=1e-5)` | Normalize each channel of each sample over its own positions -- `group_norm` with one group per channel, and written as that rather than twice. What it adds is the running buffers: updated from the batch when `use_input_stats`, used instead of it when not. The buffers take the *unbiased* variance while the normalization takes the biased one, as `batch_norm` does, so moving `running_var` takes more than one position a channel. |
+| `instance_norm(input, running_mean=None, running_var=None, weight=None, bias=None, use_input_stats=True, momentum=0.1, eps=1e-5)` | Normalize each channel of each sample over its own positions -- `group_norm` with one group per channel, and written as that rather than twice. What it adds is the running buffers: updated from the batch when `use_input_stats`, used instead of it when not. Only a tensor can be updated, in place; a list or an array is read, and what the step would leave in it is not kept. The buffers take the *unbiased* variance while the normalization takes the biased one, as `batch_norm` does, so moving `running_var` takes more than one position a channel. |
 | `local_response_norm(input, size, alpha=1e-4, beta=0.75, k=1.0)` | `x / (k + alpha * mean(x**2 over `size` neighbouring channels)) ** beta` -- AlexNet's normalization, where a strong response suppresses the same position in the channels beside it. An even window reaches one further below than above. Built as `avg_pool3d` with the channel axis in the depth slot, so no kernel averages over channels. |
 | `dropout(input, p=0.5, training=True)` | Zero each element with probability `p` and divide the rest by `1 - p`, which keeps the mean. A kept value is the float nearest the exact `x / (1 - p)`, and so is its gradient: times `1 / (1 - p)` it rounded that reciprocal and then the product -- and in float32 rounded `1 - p` to float32 first -- and over a quarter of the kept float32 values and over a third of the float64 ones were an ulp out. A dropped value is `x * 0`, NaN for an infinity or a NaN, and its gradient `g * 0`. |
 | `dropout2d(input, p)` | Channel-wise dropout: each channel of each sample kept or zeroed whole, a kept value divided by `1 - p` and rounded once as for `dropout`. |

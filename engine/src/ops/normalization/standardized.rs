@@ -10,12 +10,14 @@
 //! values share a parameter, which a [`Layout`] says; one forward and one
 //! gradient serve them all.
 
-use super::operands::{Recorded, Wanted, exchanged, in_float64, widest};
+use super::operands::{Input, Parameters, Recorded, Wanted, exchanged, in_float64};
 use crate::{
     autograd::{GradientFunction, TensorId, accumulate_grad, with_grad_fn},
     error::Result,
     ops::{
-        arithmetic::exact_sum::{Floats, standardized_rows, standardized_slopes},
+        arithmetic::exact_sum::{
+            Floats, RowShape, Standardization, Standardized, standardized_rows, standardized_slopes,
+        },
         floats::with_float_type,
     },
     tensor::{Shape, Tensor},
@@ -27,53 +29,50 @@ use std::sync::Arc;
 /// weight and a bias.
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
-    /// The values of a row.
-    norm: usize,
-    /// How many rows have parameters of their own: the one after them takes
-    /// the first's again.
-    period: usize,
-    /// How many of a row's values, side by side, share a parameter.
-    run: usize,
+    rows: RowShape,
     /// The input as samples, channels and positions, where a row is a channel
     /// over every sample; None where the rows lie one after the other.
     across: Option<[usize; 3]>,
 }
 
 impl Layout {
-    /// Every `norm` values in turn, a parameter to each of them.
-    pub(super) fn trailing(norm: usize) -> Self {
-        Self {
-            norm,
+    /// Every `width` values in turn, a parameter to each of them.
+    pub(super) fn trailing(width: usize) -> Self {
+        let rows = RowShape {
+            width,
             period: 1,
             run: 1,
-            across: None,
-        }
+        };
+        Self { rows, across: None }
     }
 
     /// Each sample's channels in `groups` rows of as many, a parameter to each
-    /// channel.
+    /// channel; no groups of no channels have rows of nothing.
     pub(super) fn grouped([_, channels, positions]: [usize; 3], groups: usize) -> Self {
-        Self {
-            norm: channels / groups * positions,
+        let rows = RowShape {
+            width: channels.checked_div(groups).unwrap_or(0) * positions,
             period: groups,
             run: positions,
-            across: None,
-        }
+        };
+        Self { rows, across: None }
     }
 
     /// Each channel over every sample, a parameter to each channel.
     pub(super) fn by_channel(dims: [usize; 3]) -> Self {
         let [samples, channels, positions] = dims;
-        Self {
-            norm: samples * positions,
+        let rows = RowShape {
+            width: samples * positions,
             period: channels,
             run: samples * positions,
+        };
+        Self {
+            rows,
             across: Some(dims),
         }
     }
 
     /// The values of `tensor`, laid out as the input is, row after row.
-    fn rows(&self, tensor: &Tensor) -> Result<Tensor> {
+    fn in_rows(&self, tensor: &Tensor) -> Result<Tensor> {
         match self.across {
             Some(dims) => exchanged(tensor, dims),
             None => tensor.contiguous(),
@@ -92,43 +91,31 @@ impl Layout {
 
     /// How many of the input's values, side by side in it, share a parameter.
     fn side_by_side(&self) -> usize {
-        self.across.map_or(self.run, |[_, _, positions]| positions)
-    }
-
-    /// The layout as the kernels take it.
-    fn shape(&self) -> (usize, usize, usize) {
-        (self.norm, self.period, self.run)
+        (self.across).map_or(self.rows.run, |[_, _, positions]| positions)
     }
 }
 
-/// The rows of an input, to be standardized: each divided by the root of its
-/// mean square plus `eps`, less its mean before where `centred`.
+/// The rows of an input, and what each is to be standardized by.
 pub(super) struct Rows<'a> {
-    input: &'a Tensor,
+    input: &'a Input<'a>,
     values: Tensor,
     layout: Layout,
-    eps: f64,
-    centred: bool,
+    by: Standardization,
 }
 
 impl<'a> Rows<'a> {
-    /// The rows `layout` finds in a float `input`.
-    pub(super) fn of(
-        input: &'a Tensor,
-        layout: Layout,
-        (eps, centred): (f64, bool),
-    ) -> Result<Self> {
-        let values = layout.rows(&input.detach())?;
+    /// The rows `layout` finds in `input`.
+    pub(super) fn of(input: &'a Input<'a>, layout: Layout, by: Standardization) -> Result<Self> {
+        let values = layout.in_rows(&input.values)?;
         Ok(Self {
             input,
             values,
             layout,
-            eps,
-            centred,
+            by,
         })
     }
 
-    /// The input's values, row after row, outside the graph.
+    /// The input's values, row after row.
     pub(super) fn values(&self) -> &Tensor {
         &self.values
     }
@@ -136,45 +123,37 @@ impl<'a> Rows<'a> {
     /// Every row standardized, then times the weight plus the bias: each output
     /// the value nearest its exact one, of the widest dtype among the operands;
     /// see [`standardized_rows`].
-    pub(super) fn standardized(
-        &self,
-        weight: Option<&Tensor>,
-        bias: Option<&Tensor>,
-    ) -> Result<Tensor> {
+    pub(super) fn standardized(&self, parameters: Parameters<'_>) -> Result<Tensor> {
         let (input, layout) = (self.input, self.layout);
-        let operands = [Some(input), weight, bias];
+        let Parameters { weight, bias } = parameters;
         let weights = weight.map(in_float64).transpose()?;
         let biases = bias.map(in_float64).transpose()?;
-        let parameters = (
-            weights.as_ref().map(Tensor::values).transpose()?,
-            biases.as_ref().map(Tensor::values).transpose()?,
-        );
-        let rows = with_float_type!(widest(&operands), T => {
-            let mut out = vec![T::default(); input.numel()];
+        let rows = with_float_type!(input.dtype_beside(&[weight, bias]), T => {
+            let mut out = vec![T::default(); self.values.numel()];
             standardized_rows::<T>(
                 Floats::of(&self.values)?,
-                layout.shape(),
-                parameters,
-                (self.eps, self.centred),
+                layout.rows,
+                self.by,
+                weights.as_ref().map(Tensor::values).transpose()?,
+                biases.as_ref().map(Tensor::values).transpose()?,
                 &mut out,
             );
-            Ok(Tensor::from_vec(out, self.values.shape().clone(), input.device()))
+            Ok(Tensor::from_vec(out, self.values.shape().clone(), self.values.device()))
         })?;
-        let output = layout.set_back(&rows, input.shape())?;
-        let Some(operands) = Recorded::of(operands) else {
+        let output = layout.set_back(&rows, input.values.shape())?;
+        let Some(operands) = Recorded::of(input, parameters) else {
             return Ok(output);
         };
         let node = StandardizedBackward {
             operands,
-            input: input.detach(),
+            input: input.values.clone(),
             // A weight that is no float is kept as it was read.
             weight: match weight {
                 Some(weight) if weight.dtype().is_float() => Some(weight.detach()),
                 _ => weights,
             },
             layout,
-            eps: self.eps,
-            centred: self.centred,
+            by: self.by,
         };
         with_grad_fn(output.requires_grad_(true), Arc::new(node))
     }
@@ -197,8 +176,7 @@ struct StandardizedBackward {
     /// The weight, a tensor of floats.
     weight: Option<Tensor>,
     layout: Layout,
-    eps: f64,
-    centred: bool,
+    by: Standardization,
 }
 
 impl StandardizedBackward {
@@ -206,25 +184,24 @@ impl StandardizedBackward {
     /// asks for one.
     fn slopes(&self, grad: &Tensor) -> Result<[Option<Tensor>; 2]> {
         let (layout, [input, weight, _]) = (self.layout, &self.operands.wanted);
-        let (rows, grad) = (layout.rows(&self.input)?, layout.rows(grad)?);
+        let (rows, grad) = (layout.in_rows(&self.input)?, layout.in_rows(grad)?);
         let weights = self.weight.as_ref().map(Tensor::contiguous).transpose()?;
+        let of = Standardized {
+            input: Floats::of(&rows)?,
+            grad: Floats::of(&grad)?,
+            weight: weights.as_ref().map(Floats::of).transpose()?,
+            rows: layout.rows,
+            by: self.by,
+        };
+        let rounding = weight.as_ref().map(Wanted::nearest);
         let (of_input, of_weight) = with_float_type!(rows.dtype(), T => {
-            let mut slopes = vec![T::default(); input.as_ref().map_or(0, |_| rows.numel())];
-            let of_weight = standardized_slopes::<T>(
-                (Floats::of(&rows)?, Floats::of(&grad)?),
-                weights.as_ref().map(Floats::of).transpose()?,
-                layout.shape(),
-                (self.eps, self.centred),
-                input.is_some().then_some(slopes.as_mut_slice()),
-                weight.as_ref().map(Wanted::nearest),
-            );
-            let of_input = input.as_ref().map(|_| {
-                Tensor::from_vec(slopes, rows.shape().clone(), rows.device())
-            });
-            Ok((of_input, of_weight))
+            let mut slopes = input.as_ref().map(|_| vec![T::default(); rows.numel()]);
+            let of_weight = standardized_slopes::<T>(&of, slopes.as_deref_mut(), rounding);
+            let as_rows = |slopes| Tensor::from_vec(slopes, rows.shape().clone(), rows.device());
+            Ok((slopes.map(as_rows), of_weight))
         })?;
         let of_input = of_input.map(|slopes| layout.set_back(&slopes, self.input.shape()));
-        let of_weight = weight.as_ref().map(|weight| weight.gradient(of_weight));
+        let of_weight = (weight.as_ref().zip(of_weight)).map(|(weight, of)| weight.gradient(of));
         Ok([of_input.transpose()?, of_weight.transpose()?])
     }
 }

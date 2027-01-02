@@ -134,13 +134,17 @@ impl<'a> Floats<'a> {
         }
     }
 
-    /// Row `r` of rows `width` long.
-    pub(super) fn row(self, r: usize, width: usize) -> Self {
-        let places = r * width..(r + 1) * width;
+    /// The values at `places` alone.
+    pub(crate) fn part(self, places: Range<usize>) -> Self {
         match self {
             Self::Narrow(values) => Self::Narrow(&values[places]),
             Self::Wide(values) => Self::Wide(&values[places]),
         }
+    }
+
+    /// Row `r` of rows `width` long.
+    pub(super) fn row(self, r: usize, width: usize) -> Self {
+        self.part(r * width..(r + 1) * width)
     }
 
     /// The values at `places` in float64, float64s as they lie.
@@ -151,30 +155,19 @@ impl<'a> Floats<'a> {
         }
     }
 
-    /// Room for [`Floats::held`] to read `len` values into: none where they
-    /// lie as float64s.
-    pub(super) fn room(self, len: usize) -> Vec<f64> {
-        match self {
-            Self::Narrow(_) => vec![0.0; len],
-            Self::Wide(_) => Vec::new(),
-        }
-    }
-
-    /// The values at `places` in float64, read into `room` where they are
-    /// float32s: [`Floats::span`] for a caller that takes one stretch after
-    /// another.
-    pub(super) fn held<'b>(self, places: Range<usize>, room: &'b mut [f64]) -> &'b [f64]
+    /// The values in float64, float32s read into `room`: [`Floats::all`] for a
+    /// caller that takes one stretch after another.
+    pub(crate) fn held<'b>(self, room: &'b mut Vec<f64>) -> &'b [f64]
     where
         'a: 'b,
     {
         match self {
             Self::Narrow(values) => {
-                for (slot, &value) in room.iter_mut().zip(&values[places]) {
-                    *slot = f64::from(value);
-                }
+                room.clear();
+                room.extend(values.iter().map(|&value| f64::from(value)));
                 room
             }
-            Self::Wide(values) => &values[places],
+            Self::Wide(values) => values,
         }
     }
 

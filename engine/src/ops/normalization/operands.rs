@@ -11,32 +11,158 @@
 use crate::{
     autograd::{Gathered, TensorId, manual_backward_needed, operand_gradient},
     device::Device,
-    error::Result,
+    error::{MinitensorError, Result},
     ops::{
         arithmetic::exact_sum::Nearest,
         binary::promote_arithmetic_dtype,
-        floats::{float_tensor, nearest_for},
+        floats::{float_tensor, nearest_for, real_dtype},
     },
     tensor::{DataType, Shape, Tensor},
 };
 use smallvec::SmallVec;
 
-/// The samples, the channels and the positions of an input `[N, C, ...]`.
-pub(super) fn samples_channels_positions(input: &Tensor) -> [usize; 3] {
-    let dims = input.shape().dims();
-    [dims[0], dims[1], dims[2..].iter().product()]
+/// The input of a normalization.
+pub(super) struct Input<'a> {
+    /// The normalization, as its refusals name it.
+    pub(super) op: &'static str,
+    /// The tensor as it was given, which the graph knows.
+    pub(super) given: &'a Tensor,
+    /// Its values outside the graph, integers as float64s.
+    pub(super) values: Tensor,
+    /// The float dtype its numbers are answered in.
+    pub(super) dtype: DataType,
+}
+
+impl<'a> Input<'a> {
+    /// The input of `op`, which takes floats.
+    pub(super) fn of_floats(op: &'static str, given: &'a Tensor) -> Result<Self> {
+        if !given.dtype().is_float() {
+            return Err(MinitensorError::invalid_operation(format!(
+                "{op} only supports floating point tensors, got one of {}",
+                given.dtype()
+            )));
+        }
+        Self::of_numbers(op, given)
+    }
+
+    /// The input of `op`, which takes numbers: an integer as the float64
+    /// nearest it, which every one up to 2^53 is itself.
+    pub(super) fn of_numbers(op: &'static str, given: &'a Tensor) -> Result<Self> {
+        let dtype = real_dtype(op, given.dtype())?;
+        let values = given.detach();
+        let values = if values.dtype().is_float() {
+            values
+        } else {
+            values.astype(DataType::Float64)?
+        };
+        Ok(Self {
+            op,
+            given,
+            values,
+            dtype,
+        })
+    }
+
+    /// The samples, the channels and the positions of an input `[N, C, ...]`.
+    pub(super) fn samples_channels_positions(&self) -> Result<[usize; 3]> {
+        match self.given.shape().dims() {
+            [samples, channels, rest @ ..] => Ok([*samples, *channels, rest.iter().product()]),
+            dims => Err(MinitensorError::invalid_argument(format!(
+                "{} expects a batch and a channel axis, got {} dimensions",
+                self.op,
+                dims.len()
+            ))),
+        }
+    }
+
+    /// The widest float dtype among this input's and those of `operands`.
+    pub(super) fn dtype_beside(&self, operands: &[Option<&Tensor>]) -> DataType {
+        let dtypes = operands.iter().flatten().map(|operand| operand.dtype());
+        dtypes.fold(self.dtype, promote_arithmetic_dtype)
+    }
+
+    /// Refuses each of `operands` that does not hold one value a channel, in
+    /// whatever shape, or lies on another device.
+    pub(super) fn check_per_channel(
+        &self,
+        channels: usize,
+        operands: [Named<'_>; 2],
+    ) -> Result<()> {
+        for (name, operand) in operands {
+            let Some(operand) = operand else { continue };
+            if operand.numel() != channels {
+                return Err(MinitensorError::invalid_argument(format!(
+                    "{} expects one {name} per channel ({channels}), got {}",
+                    self.op,
+                    operand.numel()
+                )));
+            }
+            self.check_device((name, operand))?;
+        }
+        Ok(())
+    }
+
+    /// Refuses each of `operands` that is not of `shape` and of the input's own
+    /// dtype, or lies on another device.
+    pub(super) fn check_alike(&self, shape: &[usize], operands: [Named<'_>; 2]) -> Result<()> {
+        for (name, operand) in operands {
+            let Some(operand) = operand else { continue };
+            if operand.dtype() != self.given.dtype() {
+                return Err(MinitensorError::type_mismatch_with_context(
+                    self.given.dtype().to_string(),
+                    operand.dtype().to_string(),
+                    self.naming(name),
+                ));
+            }
+            if operand.shape().dims() != shape {
+                return Err(MinitensorError::shape_mismatch_with_context(
+                    shape.to_vec(),
+                    operand.shape().dims().to_vec(),
+                    self.naming(name),
+                ));
+            }
+            self.check_device((name, operand))?;
+        }
+        Ok(())
+    }
+
+    fn check_device(&self, (name, operand): (&str, &Tensor)) -> Result<()> {
+        if operand.device() == self.given.device() {
+            return Ok(());
+        }
+        Err(MinitensorError::device_mismatch_with_context(
+            self.given.device().to_string(),
+            operand.device().to_string(),
+            self.naming(name),
+        ))
+    }
+
+    /// Which operand a refusal is about.
+    fn naming(&self, name: &str) -> String {
+        format!("the {name} of {}", self.op)
+    }
+}
+
+/// An operand by the name of its argument, where it is given.
+pub(super) type Named<'a> = (&'static str, Option<&'a Tensor>);
+
+/// The weight and the bias of a normalization, each where it is given.
+#[derive(Clone, Copy)]
+pub(super) struct Parameters<'a> {
+    pub(super) weight: Option<&'a Tensor>,
+    pub(super) bias: Option<&'a Tensor>,
+}
+
+impl<'a> Parameters<'a> {
+    pub(super) fn named(self) -> [Named<'a>; 2] {
+        [("weight", self.weight), ("bias", self.bias)]
+    }
 }
 
 /// `tensor`, of `dims` values, with the first two of those axes exchanged.
 pub(super) fn exchanged(tensor: &Tensor, dims: [usize; 3]) -> Result<Tensor> {
     let tensor = tensor.contiguous()?.view(Shape::new(dims.to_vec()))?;
     tensor.permute(vec![1, 0, 2])?.contiguous()
-}
-
-/// The widest float dtype among those of `operands`, one of which is a float.
-pub(super) fn widest(operands: &[Option<&Tensor>]) -> DataType {
-    let dtypes = operands.iter().flatten().map(|operand| operand.dtype());
-    dtypes.fold(DataType::Bool, promote_arithmetic_dtype)
 }
 
 /// The values of `operand` in float64, outside the graph.
@@ -53,8 +179,10 @@ pub(super) struct Recorded {
 }
 
 impl Recorded {
-    /// `operands`, where an output over them is to have a gradient function.
-    pub(super) fn of(operands: [Option<&Tensor>; 3]) -> Option<Self> {
+    /// `input` and its parameters, where an output over them is to have a
+    /// gradient function.
+    pub(super) fn of(input: &Input<'_>, parameters: Parameters<'_>) -> Option<Self> {
+        let operands = [Some(input.given), parameters.weight, parameters.bias];
         let given: SmallVec<[&Tensor; 3]> = operands.into_iter().flatten().collect();
         manual_backward_needed(&given).then(|| Self {
             ids: given.iter().map(|operand| operand.id()).collect(),

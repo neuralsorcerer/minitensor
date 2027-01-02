@@ -20,7 +20,7 @@ use crate::device::{PyDevice, resolve_device};
 use crate::dtype;
 use crate::error::_convert_error;
 use crate::serialization::PyStateDict;
-use crate::tensor::{PyTensor, borrow_optional_tensor, borrow_running_buffer, borrow_tensor};
+use crate::tensor::{PyTensor, RunningBuffer, borrow_optional_tensor, borrow_tensor};
 use engine::nn::{
     BCELoss, BCEWithLogitsLoss, CrossEntropyLoss, DenseLayer, FocalLoss, HuberLoss, Layer,
     LogCoshLoss, MAELoss, MSELoss, ReLU, Sequential, Sigmoid, SmoothL1Loss, Softmax, Tanh,
@@ -710,17 +710,15 @@ fn batch_norm(
     eps: f64,
 ) -> PyResult<PyTensor> {
     let input_tensor = borrow_tensor(input)?;
-    let mut running_mean_tensor = borrow_running_buffer(running_mean)?;
-    let mut running_var_tensor = borrow_running_buffer(running_var)?;
     let weight_tensor = borrow_optional_tensor(weight)?;
     let bias_tensor = borrow_optional_tensor(bias)?;
+    let mut running_mean = RunningBuffer::borrow(running_mean, training)?;
+    let mut running_var = RunningBuffer::borrow(running_var, training)?;
 
-    let rm_tensor = running_mean_tensor.as_mut().map(|t| t.tensor_mut());
-    let rv_tensor = running_var_tensor.as_mut().map(|t| t.tensor_mut());
     let result = batch_norm_op(
         input_tensor.tensor(),
-        rm_tensor,
-        rv_tensor,
+        running_mean.as_mut().map(RunningBuffer::tensor_mut),
+        running_var.as_mut().map(RunningBuffer::tensor_mut),
         weight_tensor.as_ref().map(|w| w.tensor()),
         bias_tensor.as_ref().map(|b| b.tensor()),
         training,

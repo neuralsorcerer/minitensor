@@ -640,6 +640,13 @@ impl Tensor {
         DataMut::Shared(self.data.as_ref())
     }
 
+    /// Whether a write into this tensor's storage would be seen through nothing
+    /// else: no other tensor or export holds it, and it is not the memory of an
+    /// array, which shares it through a single handle.
+    pub(crate) fn is_alone_in_storage(&self) -> bool {
+        Arc::strong_count(&self.data) == 1 && !self.data.is_foreign()
+    }
+
     /// Create a deep copy of the tensor data while preserving autograd history.
     #[inline]
     pub fn deep_clone(&self) -> Result<Self> {
@@ -3393,7 +3400,7 @@ impl Tensor {
     /// case of writing a parameter before any forward has consumed it, which is
     /// how weights get initialized. This is the same hazard that kept `+=` off
     /// the Python surface.
-    fn ensure_not_consumed_by_graph(&self, op: &str) -> Result<()> {
+    pub(crate) fn ensure_not_consumed_by_graph(&self, op: &str) -> Result<()> {
         if self.requires_grad
             && self.grad_fn.is_none()
             && crate::autograd::is_consumed_by_live_graph(self)
@@ -3443,14 +3450,14 @@ impl Tensor {
     /// storage instead of copying from it when nothing could tell the two
     /// apart.
     ///
-    /// That is when this tensor's storage is held by nothing else, so no other
-    /// tensor, view or array would see a write into it, and `source`'s is held
-    /// only by `source`, so no other handle would come to share it; when the
-    /// two agree in dtype, shape and device; and when the write is not one
-    /// autograd records. An in-place operator's result is such a source, and
-    /// copying it cost a serial pass over memory the parallel kernel had just
-    /// filled -- `x += 1` on a million floats took four times `x + 1`.
-    /// Anything else is written by `copy_`, which reaches shared storage.
+    /// That is when this tensor is alone in its storage, so no other tensor,
+    /// view or array would see a write into it, and `source` is in its own, so
+    /// nothing else would come to share it; when the two agree in dtype, shape
+    /// and device; and when the write is not one autograd records. An in-place
+    /// operator's result is such a source, and copying it cost a serial pass
+    /// over memory the parallel kernel had just filled -- `x += 1` on a million
+    /// floats took four times `x + 1`. Anything else is written by `copy_`,
+    /// which reaches shared storage.
     pub fn adopt_or_copy_(&mut self, source: Tensor) -> Result<()> {
         self.ensure_not_consumed_by_graph("an in-place operation")?;
         let recorded = source.requires_grad() && autograd::records_assignment(self, true);
@@ -3458,8 +3465,8 @@ impl Tensor {
             && source.dtype == self.dtype
             && source.shape == self.shape
             && source.device == self.device
-            && Arc::strong_count(&source.data) == 1
-            && Arc::get_mut(&mut self.data).is_some();
+            && source.is_alone_in_storage()
+            && self.is_alone_in_storage();
         if !adoptable {
             return self.copy_(&source);
         }

@@ -556,12 +556,6 @@ impl PyTensor {
     ) -> PyResult<Self> {
         let normalized_shape: Vec<usize> =
             normalized_shape.into_iter().map(crate::Size::get).collect();
-        if normalized_shape.is_empty() {
-            return Err(PyValueError::new_err(
-                "layer_norm requires normalized_shape to contain at least one dimension",
-            ));
-        }
-
         let weight_inner = weight.map(|w| &w.inner);
         let bias_inner = bias.map(|b| &b.inner);
         let result = self
@@ -591,11 +585,6 @@ impl PyTensor {
     ) -> PyResult<Self> {
         let normalized_shape: Vec<usize> =
             normalized_shape.into_iter().map(crate::Size::get).collect();
-        if normalized_shape.is_empty() {
-            return Err(PyValueError::new_err(
-                "rms_norm requires normalized_shape to contain at least one dimension",
-            ));
-        }
         let weight_inner = weight.map(|w| &w.inner);
         let result = self
             .inner
