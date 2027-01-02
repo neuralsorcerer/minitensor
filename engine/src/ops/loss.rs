@@ -10,13 +10,16 @@ mod classification_impl;
 mod cross_entropy_impl;
 #[path = "loss/margin.rs"]
 mod margin_impl;
+#[path = "loss/operands.rs"]
+mod operands_impl;
 #[path = "loss/regression.rs"]
 mod regression_impl;
 #[path = "loss/sequence.rs"]
 mod sequence_impl;
 
-pub(crate) use self::classification_impl::*;
+pub use self::classification_impl::*;
 pub use self::cross_entropy_impl::*;
 pub use self::margin_impl::*;
+pub use self::operands_impl::*;
 pub use self::regression_impl::*;
 pub use self::sequence_impl::*;

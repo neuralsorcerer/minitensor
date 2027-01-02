@@ -184,6 +184,15 @@ pub(super) fn differences<T: Element>(z: &[T], m: f64, d: &mut Vec<(f64, f64)>) 
     }
 }
 
+/// Whether an entry of `z` has any share of its slice, whose largest is `m`:
+/// every one but `-inf`, and where `m` is `+inf` those that are it alone.
+pub(super) fn has_share<T: Element>(z: &[T], m: f64) -> impl Fn(usize) -> bool {
+    move |j| {
+        let x = z[j].wide();
+        x > f64::NEG_INFINITY && (m != f64::INFINITY || x == m)
+    }
+}
+
 /// The exponent that an entry of a difference takes with `shift` added, and
 /// whether it takes one: past [`FAR`] it does not, nor without a share, whose
 /// sum with [`SHIFT`] is NaN. Zero where it does not.

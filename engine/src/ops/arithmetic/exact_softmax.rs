@@ -36,10 +36,10 @@
 use super::carried::{
     SCALE, beneath_total, carried, carried_at, carried_by, carried_total, finish, scaled, settle,
 };
-use super::entropy::{scaled_target, scored_slopes};
+use super::entropy::{Scored, WeightTotal, mass_limits, nothing, scaled_target, scored_slopes};
 use super::exponentials::{
     BEYOND, ExpSum, FAR, FLOOR, Factor, Level, below_largest, carried_pair, carried_sum,
-    differences, exponentials, left_out, linear_in_shares, pair_rest, pair_sum, placed,
+    differences, exponentials, has_share, left_out, linear_in_shares, pair_rest, pair_sum, placed,
     plain_exponentials, plain_row, scaled_rest, without,
 };
 use super::nearest::{Quotient, rounding};
@@ -858,14 +858,7 @@ fn anchored_top<T: Output>(
 #[cold]
 #[inline(never)]
 fn limits<T: Element + Output>(g: &[f64], z: &[T], m: f64, out: &mut [T]) {
-    let shares = |j: usize| {
-        let x = z[j].wide();
-        if m == f64::INFINITY {
-            x == m
-        } else {
-            x > f64::NEG_INFINITY
-        }
-    };
+    let shares = has_share(z, m);
     let kept = (0..g.len()).filter(|&j| shares(j)).count();
     let unshared = (0..g.len()).any(|j| g[j].is_infinite() && !shares(j));
     let count = |sign: f64| (0..g.len()).filter(|&j| shares(j) && g[j] == sign).count();
@@ -1184,37 +1177,14 @@ fn scaled_log_top<T: Output>(
 }
 
 /// A slice with an infinite incoming gradient and no NaN, its largest entry
-/// `m`, for `log_softmax`: the limit of `J^T g`, as [`limits`] takes
-/// softmax's. `J_cc = 1 - p_c`, zero where `p_c` is one, and `J_jc = -p_c`,
-/// zero where `p_c` is.
+/// `m`, for `log_softmax`: the limit of `J^T g`, as [`limits`] takes softmax's,
+/// `Σ_j g_j ([j = c] - p_c)`.
 #[cold]
 #[inline(never)]
 fn log_limits<T: Element + Output>(g: &[f64], z: &[T], m: f64, out: &mut [T]) {
-    let shares = |j: usize| {
-        let x = z[j].wide();
-        if m == f64::INFINITY {
-            x == m
-        } else {
-            x > f64::NEG_INFINITY
-        }
-    };
-    let kept = (0..g.len()).filter(|&j| shares(j)).count();
-    let up = g.iter().filter(|&&w| w == f64::INFINITY).count();
-    let down = g.iter().filter(|&&w| w == f64::NEG_INFINITY).count();
+    let limit = mass_limits(g, has_share(z, m));
     for (c, cell) in out.iter_mut().enumerate() {
-        let (none, all) = (!shares(c), shares(c) && kept == 1);
-        let (mine_up, mine_down) = (g[c] == f64::INFINITY, g[c] == f64::NEG_INFINITY);
-        let (others_up, others_down) = (up - usize::from(mine_up), down - usize::from(mine_down));
-        let nan = (none && others_up + others_down > 0) || (all && (mine_up || mine_down));
-        // `J_cc g_c` is `g_c`'s own sign, and `J_jc g_j` against `g_j`'s.
-        let above = usize::from(mine_up && !all) + if none { 0 } else { others_down };
-        let below = usize::from(mine_down && !all) + if none { 0 } else { others_up };
-        let value = match (nan, above > 0, below > 0) {
-            (false, true, false) => f64::INFINITY,
-            (false, false, true) => f64::NEG_INFINITY,
-            _ => f64::NAN,
-        };
-        *cell = T::narrow(value);
+        *cell = T::narrow(-limit(c));
     }
 }
 
@@ -1233,10 +1203,11 @@ pub(crate) fn dense_entropy_slopes<T: Element + Output>(
     targets: &[T],
     classes: usize,
     upstream: &[f64],
-    count: f64,
+    count: usize,
     wanted: [bool; 2],
     epsilon: f64,
 ) -> [Vec<T>; 2] {
+    let (over, count) = (WeightTotal::count(count), count as f64);
     let len = logits.len();
     let mut outs = wanted.map(|want| {
         if want {
@@ -1276,7 +1247,7 @@ pub(crate) fn dense_entropy_slopes<T: Element + Output>(
             // of class indices are (see `scored_slopes`), and the targets'
             // `(1 - ε) (log S - d_c) g / count`.
             if let Some(gz) = gz {
-                scored_slopes(z, t, epsilon, (g, count), gz);
+                scored_slopes(z, t, epsilon, (g, &over), gz);
             }
             if gt.is_some() {
                 dense_slopes((z, t, g, count, epsilon), &mut scratch, [None, gt]);
@@ -1323,45 +1294,29 @@ fn dense_slopes<T: Element + Output>(
     if plain_g {
         return;
     }
-    // Which slopes are exact zeros: in the logits `T p_c = t_c`, which for an
-    // entry with no share is `t_c = 0`, for `k` equal shares `T = k t_c`, and
-    // otherwise, `p_c` being irrational, `T = t_c = 0`; in the targets
-    // `p_c = 1`, an entry with all of the share.
+    // Which slopes are nothing, exactly, and which infinite, and not only past
+    // every float: in the logits `T p_c - t_c`, infinite beside an infinite
+    // target alone; in the targets `-log p_c`, nothing for an entry with all of
+    // the share, and infinite for one without any.
     let m = z.iter().fold(f64::NEG_INFINITY, |top, v| top.max(v.wide()));
+    let shares = has_share(z, m);
+    let alone = (0..z.len()).filter(|&c| shares(c)).count() == 1;
     differences(z, m, &mut scratch.d);
-    let d = &scratch.d;
-    let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
-    let shared = (0..z.len()).filter(|&c| shares(c)).count();
-    let even = (0..z.len()).all(|c| !shares(c) || d[c].0 == 0.0);
-    let whole = Total::of_wide(t.iter().map(|v| v.wide()));
+    let row: Vec<f64> = t.iter().map(|v| v.wide()).collect();
+    let masses = (row.iter().all(|t| t.is_finite())).then(|| Scored::new(&row, 0.0));
+    let nothing = masses.as_ref().map(|masses| nothing(&scratch.d, masses));
     for (which, out) in outs.iter_mut().enumerate() {
         let Some(out) = out else { continue };
         for (c, cell) in out.iter_mut().enumerate() {
             let slope = cell.widen();
-            // Infinite, and not only past every float: in the logits beside an
-            // infinite target, in the targets for an entry without a share.
-            let endless = slope.is_infinite()
-                && if which == 1 {
-                    !shares(c)
-                } else {
-                    whole.is_err()
-                };
-            let exact = if which == 1 {
-                (shares(c) && shared == 1) || epsilon == 1.0
-            } else if !shares(c) {
-                t[c].wide() == 0.0
-            } else if let Ok(total) = &whole {
-                let mut terms: Vec<_> = total
-                    .pieces()
-                    .into_iter()
-                    .map(|(part, place)| ([part, 1.0, 1.0, 1.0], place))
-                    .collect();
-                let k = if even { shared as f64 } else { 0.0 };
-                terms.push(([-t[c].wide(), k.max(1.0), 1.0, 1.0], 0));
-                Total::of_scaled(&terms).below_zero().is_none() && (even || t[c].wide() == 0.0)
+            let (endless, none) = if which == 1 {
+                (!shares(c), alone || epsilon == 1.0)
             } else {
-                false
+                let none = nothing.as_ref().is_some_and(|none| slope == 0.0 && none(c));
+                (nothing.is_none(), none)
             };
+            let endless = endless && slope.is_infinite();
+            let exact = none && slope == 0.0;
             let value = if slope.is_nan() || endless {
                 slope * g
             } else if exact {
@@ -1488,25 +1443,9 @@ fn dense_row<T: Element + Output, const FMA: bool>(
         if targets.iter().any(|w| w.is_nan()) {
             out.fill(T::narrow(f64::NAN));
         } else if targets.iter().any(|w| w.is_infinite()) {
-            let up = targets.iter().filter(|&&w| w == f64::INFINITY).count();
-            let down = targets.iter().filter(|&&w| w == f64::NEG_INFINITY).count();
+            let limit = mass_limits(targets, shares);
             for (c, cell) in out.iter_mut().enumerate() {
-                // `t_c (p_c - 1)` is against `t_c` in sign, zero where `p_c` is
-                // one, and `t_j p_c` with it, zero where `p_c` is.
-                let (none, all) = (!shares(c), shares(c) && shared == 1);
-                let (mine_up, mine_down) =
-                    (targets[c] == f64::INFINITY, targets[c] == f64::NEG_INFINITY);
-                let (others_up, others_down) =
-                    (up - usize::from(mine_up), down - usize::from(mine_down));
-                let nan = (all && (mine_up || mine_down)) || (none && others_up + others_down > 0);
-                let above = usize::from(mine_down && !all) + if none { 0 } else { others_up };
-                let below = usize::from(mine_up && !all) + if none { 0 } else { others_down };
-                let limit = match (nan, above > 0, below > 0) {
-                    (false, true, false) => f64::INFINITY,
-                    (false, false, true) => f64::NEG_INFINITY,
-                    _ => f64::NAN,
-                };
-                *cell = T::narrow(limit * g);
+                *cell = T::narrow(limit(c) * g);
             }
         } else {
             // `T` is zero where its carried sum lies within its bound of zero

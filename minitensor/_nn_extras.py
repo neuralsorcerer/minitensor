@@ -52,6 +52,7 @@ Tensor = _C.Tensor
 _F = _C.functional
 # The engine's kernels, taken before the functions below replace them in `nn`.
 _cross_entropy_kernel = _C.nn.cross_entropy
+_class_targets = _C.nn._class_targets
 _avg_pool3d_kernel = _C.nn.avg_pool3d
 _max_pool3d_kernel = _C.nn.max_pool3d
 _conv3d_kernel = _C.nn.conv3d
@@ -89,26 +90,26 @@ def nll_loss(
     """
 
     scores = _atleast_tensor(input)
-    indices = _atleast_tensor(target)
+    labels = _atleast_tensor(target)
     if scores.ndim() < 2:
         raise ValueError(
             f"nll_loss expects at least two dimensions on the input, got {scores.ndim()}"
         )
-    if indices.ndim() + 1 != scores.ndim():
+    if labels.ndim() + 1 != scores.ndim():
         raise ValueError(
             f"nll_loss expects a target of rank {scores.ndim() - 1} for an input "
-            f"of rank {scores.ndim()}, got {indices.ndim()}"
+            f"of rank {scores.ndim()}, got {labels.ndim()}"
         )
 
-    indices = _whole_classes(indices, "nll_loss")
     classes = scores.shape[1]
-    keep = indices != ignore_index
+    indices = _class_targets("nll_loss", scores, labels, 1, ignore_index)
+    keep = indices != classes
     kept = keep.astype(scores.dtype)
     # An ignored position still has to name a valid class for the gather; which
     # one does not matter, because it is left out below.
-    safe = _F.where(keep, indices, indices * 0)
+    safe = _F.where(keep, indices, 0)
 
-    picked = _F.gather(scores, 1, safe.unsqueeze(1).astype("int64")).squeeze(1)
+    picked = _F.gather(scores, 1, safe.unsqueeze(1)).squeeze(1)
     # Left out whole: weighed by zero alone, an ignored position's
     # log-probability of -inf, as a padding row masked to -inf has, or of NaN
     # made `0 * inf` or `0 * NaN` of it, and so NaN of the whole loss.
@@ -123,12 +124,11 @@ def nll_loss(
                 f"nll_loss expects one weight per class ({classes}), got "
                 f"{list(per_class.shape)}"
             )
-        chosen = _F.index_select(per_class, 0, safe.reshape(-1).astype("int64"))
+        chosen = _F.index_select(per_class, 0, safe.reshape(-1))
         scale = chosen.reshape(list(kept.shape)).astype(scores.dtype) * kept
 
-    floating = str(picked.dtype) in ("float32", "float64")
     if reduction == "none":
-        if weight is not None and floating:
+        if weight is not None:
             return _NllRows.apply(picked, scale)
         # `0 - picked` rather than `-picked`, so that a loss of nothing, an
         # ignored position's or a certain prediction's, is +0.
@@ -140,23 +140,7 @@ def nll_loss(
     # The mean of a weighted loss divides by the total weight. Dividing by the
     # count instead would shrink the loss whenever the weights are small, which
     # is a rescaling of the learning rate dressed as a loss.
-    mean = reduction == "mean"
-    if floating:
-        return _NllReduced.apply(picked, scale, mean)
-    weighted = -picked * scale
-    return _F.sum(weighted) / _F.sum(scale) if mean else _F.sum(weighted)
-
-
-def _whole_classes(labels: Tensor, op: str) -> Tensor:
-    """The class indices `labels`, read as integers where they are floats, each
-    of which has to be a whole number."""
-
-    if str(labels.dtype) not in ("float32", "float64"):
-        return labels
-    whole = labels.astype("int64")
-    if not bool(_F.all(whole == labels)):
-        raise ValueError(f"{op} takes whole numbers for class indices")
-    return whole
+    return _NllReduced.apply(picked, scale, reduction == "mean")
 
 
 def _weighed(values, weights):
@@ -253,10 +237,12 @@ def cross_entropy(
     `nll_loss` does -- with `reduction="mean"` the loss is divided by the total
     weight of the positions kept. The fused kernel computes it, with either and
     with smoothing, from the logits themselves: the loss and each slope the
-    float nearest its exact value. Against a score per class it does too: each
-    row's `sum_c t_c (log S - d_c)`, `d_c = z_c - max z`, its sum or its mean
-    over the rows, and both gradients -- with smoothing, against the scores
-    `(1 - label_smoothing) t + label_smoothing / classes`, never rounded.
+    float nearest its exact value. A `weight` that asks for a gradient has one,
+    and the loss is composed of `log_softmax` and `nll_loss` then. Against a
+    score per class the kernel computes each row's `sum_c t_c (log S - d_c)`,
+    `d_c = z_c - max z`, its sum or its mean over the rows, and both gradients
+    -- with smoothing, against the scores `(1 - label_smoothing) t +
+    label_smoothing / classes`, never rounded.
 
     `label_smoothing` in `[0, 1]` trains against `(1 - label_smoothing)` on the
     target and `label_smoothing / classes` spread over every class, rather than
@@ -278,62 +264,46 @@ def cross_entropy(
             "cross_entropy weight applies to class-index targets; for "
             "per-class scores, scale the target instead"
         )
-    if per_class is None or not per_class.requires_grad:
-        # None where the weights' total is not exact, which the composition
-        # below takes, as it does a weight that asks for a gradient.
-        loss = _cross_entropy_kernel(
+    if per_class is None or not (per_class.requires_grad and _C.is_grad_enabled()):
+        return _cross_entropy_kernel(
             scores, labels, reduction, dim, per_class, ignore_index, smoothing
         )
-        if loss is not None:
-            return loss
 
-    labels = _whole_classes(labels, "cross_entropy")
-    axis = dim + scores.ndim() if dim < 0 else dim
-    if not 0 <= axis < scores.ndim():
-        raise IndexError(
-            f"cross_entropy dim {dim} is out of range for a "
-            f"{scores.ndim()}-dimensional input"
-        )
-    if axis != 1:
-        scores = _F.movedim(scores, axis, 1)
+    # A weight that asks for a gradient, which the kernel has none for: the loss
+    # composed of operations that do, over one row for each position.
+    indices = _class_targets("cross_entropy", scores, labels, dim, ignore_index)
+    positions, classes = list(indices.shape), scores.shape[dim]
+    indices = indices.reshape([-1])
+    rows = _F.movedim(scores, dim, -1).reshape([indices.shape[0], classes])
     # An ignored position is left out whole, its logits with it: a NaN there, or
     # a row masked to -inf, reaches neither the loss nor the gradient.
-    scores = _F.where((labels != ignore_index).unsqueeze(1), scores, 0.0)
-    log_probs = _F.log_softmax(scores, dim=1)
-    if not smoothing:
-        return nll_loss(log_probs, labels, weight, ignore_index, reduction)
+    kept = indices != classes
+    log_probs = _F.log_softmax(_F.where(kept.unsqueeze(1), rows, 0.0), dim=1)
+    per_class = per_class.astype(log_probs.dtype)
     if reduction not in ("none", "mean", "sum"):
         raise ValueError(
             f"cross_entropy reduction must be 'none', 'mean' or 'sum', got {reduction!r}"
         )
+    if not smoothing:
+        losses = nll_loss(log_probs, indices, per_class, classes, reduction)
+        return losses.reshape(positions) if reduction == "none" else losses
 
     # Per position: the weighted loss on the target, which is zero where the
     # target is ignored, and the weighted loss spread evenly over the classes.
-    on_target = nll_loss(log_probs, labels, weight, ignore_index, "none")
-    classes = scores.shape[1]
-    spread = -log_probs
-    if weight is not None:
-        per_class = _atleast_tensor(weight).astype(str(log_probs.dtype))
-        shape = [1, classes] + [1] * (log_probs.ndim() - 2)
-        spread = spread * per_class.reshape(shape)
-    kept = labels != ignore_index
+    on_target = nll_loss(log_probs, indices, per_class, classes, "none")
     # An ignored position spreads nothing, whatever its log-probabilities: a
     # zero made from them, `0 * inf` for a row masked to -inf, would be NaN.
-    uniform = _F.where(kept, _F.sum(spread, 1) / classes, 0.0)
+    spread = _F.sum(-log_probs * per_class, 1) / classes
+    uniform = _F.where(kept, spread, 0.0)
     losses = on_target * (1.0 - smoothing) + uniform * smoothing
     if reduction == "none":
-        return losses
+        return losses.reshape(positions)
     if reduction == "sum":
         return _F.sum(losses)
     # The denominator the unsmoothed weighted mean uses: the total weight of
-    # the targets kept, or their count without `weight`.
-    if weight is None:
-        total = _F.sum(kept.astype(str(losses.dtype)))
-    else:
-        safe = _F.where(kept, labels, labels * 0).reshape(-1).astype("int64")
-        chosen = _F.index_select(per_class, 0, safe).reshape(list(kept.shape))
-        total = _F.sum(chosen * kept.astype(str(losses.dtype)))
-    return _F.sum(losses) / total
+    # the targets kept.
+    chosen = _F.index_select(per_class, 0, _F.where(kept, indices, 0))
+    return _F.sum(losses) / _F.sum(chosen * kept.astype(losses.dtype))
 
 
 def binary_cross_entropy(

@@ -89,7 +89,9 @@ pub(crate) use self::entries::{Entries, Floats, Reals, Spread};
 
 #[path = "exact_entropy.rs"]
 mod entropy;
-pub(crate) use self::entropy::{Mass, Reduce, Smoothing, entropy_losses, entropy_slopes};
+pub(crate) use self::entropy::{
+    Mass, Reduce, Smoothing, WeightTotal, entropy_losses, entropy_slopes,
+};
 
 #[path = "exact_exponentials.rs"]
 mod exponentials;

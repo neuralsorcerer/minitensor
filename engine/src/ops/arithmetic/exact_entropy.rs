@@ -29,30 +29,122 @@
 use super::carried::{SCALE, beneath_total, carried_by, carried_total, in_range};
 use super::entries::Floats;
 use super::exponentials::{
-    BEYOND, ExpSum, Exponential, FAR, FLOOR, Factor, chained, differences, exponentials, left_out,
-    linear_in_shares, pair_rest, plain_exponentials, scaled_rest, without,
+    BEYOND, ExpSum, Exponential, FAR, FLOOR, Factor, chained, differences, exponentials, has_share,
+    left_out, linear_in_shares, pair_rest, plain_exponentials, scaled_rest, without,
 };
 use super::nearest::{Nearest, rounding};
 use super::wide::{LIMBS, Wide, scaled_exp};
-use super::{Carried, Element, Output, Total, fold, power_of_two, times_zero, two_sum};
+use super::{Carried, Element, Output, Total, fold, power_of_two, two_sum};
 use crate::ops::arithmetic::extended::{Pair, error_of, ln_1p_pair_any_cpu};
+use smallvec::{SmallVec, smallvec};
 use std::mem::MaybeUninit;
 
+/// What a mean's rows are over, or what label smoothing spreads over the
+/// classes: a count, or a total of weights, exactly, and the pair of floats
+/// nearest it for the passes that carry a bound.
+pub(crate) struct WeightTotal {
+    /// Floats at powers of two whose sum the total is, and a single NaN or
+    /// infinity where a weight is one.
+    pieces: SmallVec<[(f64, i32); 2]>,
+    /// The float nearest the total, an infinity for one past the largest, and
+    /// the float nearest what that leaves out.
+    near: (f64, f64),
+}
+
+impl WeightTotal {
+    pub(crate) fn count(count: usize) -> Self {
+        Self::float(count as f64)
+    }
+
+    fn float(value: f64) -> Self {
+        Self {
+            pieces: smallvec![(value, 0)],
+            near: (value, 0.0),
+        }
+    }
+
+    /// The sum of the products of `weighed`, each a count and the weight of
+    /// what it counts.
+    pub(crate) fn of(weighed: impl IntoIterator<Item = (f64, f64)>) -> Self {
+        let total = match Total::of_products(weighed) {
+            Ok(total) => total,
+            Err(special) => return Self::float(special),
+        };
+        let pieces = total.pieces();
+        let high: f64 = total.rounded();
+        let low = if high.is_finite() {
+            Total::of_pieces(pieces.iter().copied().chain([(-high, 0)])).rounded()
+        } else {
+            0.0
+        };
+        Self {
+            pieces: pieces.into(),
+            near: (high, low),
+        }
+    }
+
+    /// Whether it is an exact zero, as of weights that cancel.
+    pub(crate) fn is_zero(&self) -> bool {
+        self.near.0 == 0.0
+    }
+
+    /// Whether every weight is a finite number, and the total one with them.
+    fn is_finite(&self) -> bool {
+        self.pieces.iter().all(|(part, _)| part.is_finite())
+    }
+
+    /// `factor` times it, carried; no finite number where it is past the
+    /// largest float, so that nothing over it settles.
+    fn carried(&self, factor: f64) -> Carried {
+        let (high, low) = self.near;
+        let (sum, trailing) = (factor * high, factor * low);
+        let split = error_of::<false>(factor, high, sum);
+        // The trailing product's rounding and its sum's with the leading one's,
+        // and what the pair leaves out.
+        let slack = if trailing == 0.0 {
+            0.0
+        } else {
+            (split.abs() + trailing.abs()) * 2f64.powi(-51)
+        };
+        Carried {
+            sum,
+            error: split + trailing,
+            slack,
+        }
+    }
+
+    /// The product of `factors` and a finite total, exactly.
+    fn exactly(&self, [a, b]: [f64; 2]) -> Total {
+        let of = |&(part, place): &(f64, i32)| ([a, b, part, 1.0], place);
+        Total::of_scaled(&self.pieces.iter().map(of).collect::<Vec<_>>())
+    }
+
+    /// A float64 to divide a NaN or an infinity by as by the total.
+    fn divisor(&self) -> f64 {
+        if self.is_finite() {
+            self.near.0.clamp(f64::MIN, f64::MAX)
+        } else {
+            self.near.0
+        }
+    }
+}
+
 /// Each logit's slope in cross entropy against class-index targets, times
-/// `g w / count`, `g` one incoming gradient for every row or each row's own
-/// and `w` each row's weight, one where `weights` is empty, and `count` the
-/// exact sum of a pair: the value of `T` nearest it, wherever 65 limbs of the
-/// row's exponentials settle which that is, as they have for every input
-/// tried, and always where they are exact. `targets` holds each row's class,
-/// or one past the classes where it has none; a row with a NaN has NaN
-/// slopes, and one whose largest logit is infinite those of the limit
-/// `softmax` takes there, rounded once.
+/// `g w / count`, `g` one incoming gradient for every row or each row's own,
+/// `w` each row's weight, one where `weights` is empty, and `count` not zero:
+/// the value of `T` nearest it, wherever 65 limbs of the row's exponentials
+/// settle which that is, as they have for every input tried, and always where
+/// they are exact. `targets` holds each row's class, or one past the classes
+/// where it has none; a row with a NaN has NaN slopes, and one whose largest
+/// logit is infinite those of the limit `softmax` takes there, rounded once.
+/// An infinite `g` or `w` takes each slope's sign, and is NaN beside a slope
+/// of exactly zero; a zero one gives a zero with both signs.
 pub(crate) fn entropy_slopes<T: Element + Output>(
     logits: &[T],
     classes: usize,
     targets: &[usize],
     (upstream, weights): (&[f64], &[f64]),
-    count: (f64, f64),
+    count: &WeightTotal,
     smoothing: Option<&Smoothing>,
 ) -> Vec<T> {
     if classes == 0 {
@@ -89,8 +181,8 @@ pub(crate) fn entropy_slopes<T: Element + Output>(
 }
 
 /// A row: its logits, its target, its incoming gradient and weight, and the
-/// count as a pair.
-type Row<'a, T> = (&'a [T], usize, (f64, f64), (f64, f64));
+/// count.
+type Row<'a, T> = (&'a [T], usize, (f64, f64), &'a WeightTotal);
 
 /// What a row's slopes are formed in, kept from row to row.
 #[derive(Default)]
@@ -120,10 +212,11 @@ fn row_fma<T: Element + Output>(
 /// One row's slopes: see [`entropy_slopes`].
 #[inline(always)]
 fn slopes<T: Element + Output, const FMA: bool>(
-    (z, target, (g, w), (count, under)): Row<'_, T>,
+    (z, target, (g, w), over): Row<'_, T>,
     scratch: &mut Scratch,
     out: &mut [MaybeUninit<T>],
 ) {
+    let (count, under) = over.near;
     let k = z.len();
     let t = (target < k).then_some(target);
     let (mut m, mut nan) = (z[0].wide(), false);
@@ -134,8 +227,8 @@ fn slopes<T: Element + Output, const FMA: bool>(
             m = v;
         }
     }
-    if nan || m.is_infinite() || !g.is_finite() || !w.is_finite() {
-        return special(z, t, (m, nan), (g, w), (count, under), out);
+    if nan || m.is_infinite() || !g.is_finite() || !w.is_finite() || !over.is_finite() {
+        return special(z, t, (m, nan), (g, w), over, out);
     }
     // Whether the target's slope is an exact zero: no other logit above
     // `-inf`, so that the others' sum is nothing.
@@ -267,7 +360,7 @@ fn slopes<T: Element + Output, const FMA: bool>(
             (d, &kept),
             cold,
             &line,
-            (&Total::of_pieces([(count, 0), (under, 0)]), zero),
+            (&over.exactly([1.0; 2]), zero),
             rounding::<T>(),
             &mut |c, value| {
                 out[c].write(T::narrow(value));
@@ -281,34 +374,33 @@ fn slopes<T: Element + Output, const FMA: bool>(
 /// `w_c` each class's weight, and their sum `A = (1 - ε) w_t + (ε / C) Ω`,
 /// `Ω` the weights' total; a row's slopes are `A p_c - τ_c`. Times `C`, each
 /// is a sum of products of two floats, `C (1 - ε) w_t` being `C w_t - (C ε)
-/// w_t` and `C ε` the exact sum of a pair. Each class's `A`, `τ` as a target
-/// and `τ` beside one are kept as pairs with their bounds.
+/// w_t`, `C ε` the exact sum of a pair, and `Ω` that of its pieces. Each
+/// class's `A`, `τ` as a target and `τ` beside one are kept as pairs with their
+/// bounds.
 pub(crate) struct Smoothing {
     epsilon: f64,
     classes: f64,
     /// `C ε`, exactly.
     spread: (f64, f64),
-    /// Each class's weight, one each where there are none, and `Ω` exactly.
+    /// Each class's weight, one each where there are none, and `Ω`.
     weights: Option<Vec<f64>>,
-    total: (f64, f64),
+    total: WeightTotal,
     /// For each class `c`: `A` and `τ_c` for a row of class `c`, and `τ_c`
     /// for a row of another.
     pairs: Vec<[(Pair, f64); 3]>,
 }
 
 impl Smoothing {
-    pub(crate) fn new(
-        epsilon: f64,
-        classes: usize,
-        weights: Option<Vec<f64>>,
-        total: (f64, f64),
-    ) -> Self {
+    pub(crate) fn new(epsilon: f64, classes: usize, weights: Option<Vec<f64>>) -> Self {
         let count = classes as f64;
-        let spread = count * epsilon;
+        let total = match &weights {
+            Some(weights) => WeightTotal::of(weights.iter().map(|&w| (1.0, w))),
+            None => WeightTotal::count(classes),
+        };
         let mut smoothing = Self {
             epsilon,
             classes: count,
-            spread: (spread, error_of::<false>(count, epsilon, spread)),
+            spread: spread(count, epsilon),
             weights,
             total,
             pairs: Vec::new(),
@@ -321,9 +413,9 @@ impl Smoothing {
                     classes
                 };
                 [
-                    over_classes(&smoothing.whole(c), count),
-                    over_classes(&smoothing.target(c, c), count),
-                    over_classes(&smoothing.target(other, c), count),
+                    over_classes(floats(&smoothing.whole(c)), count),
+                    over_classes(smoothing.target(c, c), count),
+                    over_classes(smoothing.target(other, c), count),
                 ]
             })
             .collect();
@@ -334,16 +426,13 @@ impl Smoothing {
         self.weights.as_ref().map_or(1.0, |w| w[c])
     }
 
-    /// `C A` for a row of class `t`, as products of two floats.
-    fn whole(&self, t: usize) -> [(f64, f64); 5] {
+    /// `C A` for a row of class `t`, as products `a b 2^place`.
+    fn whole(&self, t: usize) -> Vec<(f64, f64, i32)> {
         let w = self.weight(t);
-        [
-            (self.classes, w),
-            (-self.spread.0, w),
-            (-self.spread.1, w),
-            (self.epsilon, self.total.0),
-            (self.epsilon, self.total.1),
-        ]
+        let own = [self.classes, -self.spread.0, -self.spread.1].map(|factor| (factor, w, 0));
+        let pieces = self.total.pieces.iter();
+        let others = pieces.map(|&(part, place)| (self.epsilon, part, place));
+        own.into_iter().chain(others).collect()
     }
 
     /// `C τ_c` for a row of class `t`, as products of two floats.
@@ -363,12 +452,19 @@ impl Smoothing {
     }
 }
 
+/// Products `a b 2^place` as products of two floats, `b` a whole number of at
+/// most 32 bits at a place no lower than that of some float: exactly, but for
+/// one past the largest float, which then is an infinity, and settles nothing.
+fn floats(products: &[(f64, f64, i32)]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    (products.iter()).map(|&(a, b, place)| (a, super::carried::scaled(b, place)))
+}
+
 /// `Σ a b / C` over `products` as a pair, and a bound on how far from it
 /// the pair may lie: each product split exactly, the parts added by
 /// two-sums and the quotient's remainder put back.
-fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
+fn over_classes(products: impl IntoIterator<Item = (f64, f64)>, classes: f64) -> (Pair, f64) {
     let (mut sum, mut tail, mut size) = (0.0f64, 0.0f64, 0.0f64);
-    for &(a, b) in products {
+    for (a, b) in products {
         let product = a * b;
         let (total, rounding) = two_sum(sum, product);
         sum = total;
@@ -380,18 +476,20 @@ fn over_classes(products: &[(f64, f64)], classes: f64) -> (Pair, f64) {
     let remainder = (sum - back) - error_of::<false>(quotient, classes, back);
     let low = (remainder + tail) / classes;
     let (high, low) = two_sum(quotient, low);
-    // The tail's additions, each within 2^-52 of what it adds, and the last
-    // division's rounding; and what the products lose to the subnormals.
-    let bound = size / classes * 2f64.powi(-100) + low.abs() * 2f64.powi(-52) + f64::from_bits(8);
+    // The tail's additions, each within 2^-52 of what it adds -- a total's
+    // pieces grow by 2^32 from one to the next, so that only the last of them
+    // count -- and the last division's rounding; and what the products lose to
+    // the subnormals.
+    let bound = size / classes * 2f64.powi(-98) + low.abs() * 2f64.powi(-52) + f64::from_bits(8);
     (Pair(high, low), bound)
 }
 
 /// How [`entropy_losses`] reduces its rows: not at all, to their sum, or
-/// to their sum over the weights' total, the exact sum of a pair.
-pub(crate) enum Reduce {
+/// to their sum over the weights' total.
+pub(crate) enum Reduce<'a> {
     None,
     Sum,
-    Mean((f64, f64)),
+    Mean(&'a WeightTotal),
 }
 
 /// Each row's mass in cross entropy's loss: against class indices on its
@@ -516,10 +614,7 @@ impl Mass<'_> {
     fn whole(&self, r: usize) -> Vec<(f64, f64, i32)> {
         match self {
             Self::Index(_, weights) => vec![(weights.get(r).copied().unwrap_or(1.0), 1.0, 0)],
-            Self::Smoothed(targets, smoothing) => {
-                let whole = smoothing.whole(targets[r]);
-                whole.into_iter().map(|(a, b)| (a, b, 0)).collect()
-            }
+            Self::Smoothed(targets, smoothing) => smoothing.whole(targets[r]),
             Self::Dense(scores, classes, epsilon) => {
                 let row = &scores[r * classes..(r + 1) * classes];
                 if *epsilon != 0.0 {
@@ -578,35 +673,21 @@ pub(crate) fn entropy_losses(
     logits: Floats<'_>,
     classes: usize,
     mass: &Mass<'_>,
-    reduce: Reduce,
+    reduce: Reduce<'_>,
     nearest: &Nearest,
 ) -> Vec<f64> {
     let rows = mass.rows();
     let scale = mass.scale();
-    let (whole, none) = match reduce {
-        Reduce::None => ((1.0, 0.0), true),
-        Reduce::Sum => ((1.0, 0.0), false),
+    let one = WeightTotal::count(1);
+    let (over, none) = match reduce {
+        Reduce::None => (&one, true),
+        Reduce::Sum => (&one, false),
         Reduce::Mean(total) => (total, false),
     };
-    let product = scale * whole.0;
-    let divisor = Carried {
-        sum: product,
-        error: error_of::<false>(scale, whole.0, product) + scale * whole.1,
-        slack: (scale * whole.1).abs() * 2f64.powi(-52),
-    };
+    let divisor = over.carried(scale);
     let exact = |rows: std::ops::Range<usize>| {
-        let divisor = [
-            ([scale, whole.0, 1.0, 1.0], 0),
-            ([scale, whole.1, 1.0, 1.0], 0),
-        ];
-        exact_losses(
-            logits,
-            classes,
-            mass,
-            rows,
-            &Total::of_scaled(&divisor),
-            nearest,
-        )
+        let divisor = over.exactly([scale, 1.0]);
+        exact_losses(logits, classes, mass, rows, &divisor, nearest)
     };
     let tiers: &[bool] = if matches!(logits, Floats::Narrow(_)) {
         &[true, false]
@@ -676,7 +757,7 @@ pub(crate) fn entropy_losses(
         let ([normal, scaled], outright, exact) = gather(plain);
         if outright != 0.0 {
             // An infinity or NaN, over the divisor as float64 divides them.
-            return vec![(nearest.narrow)(outright / (scale * (whole.0 + whole.1)))];
+            return vec![(nearest.narrow)(outright / over.divisor())];
         }
         if exact {
             break;
@@ -944,8 +1025,7 @@ fn pair_log(d: &[(f64, f64)], top: Option<usize>, e: &mut Vec<Pair>) -> (Pair, f
 }
 
 /// A smoothed row's term times the classes, `C A log S - (C - C ε) w_t d_t -
-/// ε Σ_c w_c d_c`, `C A` the sum of products [`Smoothing::whole`] gives,
-/// each product split and carried.
+/// ε Σ_c w_c d_c`, each product split and carried.
 fn smoothed_term(
     smoothing: &Smoothing,
     t: usize,
@@ -953,15 +1033,12 @@ fn smoothed_term(
     log: Carried,
     parts: &mut Vec<f64>,
 ) -> Option<Carried> {
-    let mut whole = Carried::default();
-    for (a, b) in smoothing.whole(t) {
-        let factor = Carried {
-            sum: a,
-            error: 0.0,
-            slack: 0.0,
-        };
-        whole = whole.merge(factor.times(b)?);
-    }
+    let (whole, bound) = smoothing.pairs[t][0];
+    let whole = Carried {
+        sum: whole.0,
+        error: whole.1,
+        slack: bound,
+    };
     let (high, low) = d[t];
     let own = Carried {
         sum: high,
@@ -971,7 +1048,7 @@ fn smoothed_term(
     let mine = own.times(smoothing.weight(t))?;
     let dot = dotted(d, smoothing.weights.as_deref(), parts);
     let (count, spread) = (smoothing.classes, smoothing.spread);
-    let mut total = whole.product(log)?;
+    let mut total = whole.times(count)?.product(log)?;
     let rest = [
         (mine, -count),
         (mine, spread.0),
@@ -1188,7 +1265,7 @@ fn smoothed<T: Element + Output>(
 /// count`: `A` and each `τ_c` as pairs with how far from them the exact
 /// ones may lie, and `C A` and each `C τ_c` as products of two floats for the
 /// whole numbers, `C` the classes.
-trait Masses {
+pub(super) trait Masses {
     /// The classes, `C`.
     fn classes(&self) -> f64;
     /// `A`, the masses' sum.
@@ -1222,7 +1299,7 @@ impl Masses for Indexed<'_> {
     }
 
     fn whole_products(&self) -> Vec<(f64, f64, i32)> {
-        self.0.whole(self.1).map(|(a, b)| (a, b, 0)).to_vec()
+        self.0.whole(self.1)
     }
 
     fn target_products(&self, c: usize) -> [(f64, f64); 4] {
@@ -1232,7 +1309,7 @@ impl Masses for Indexed<'_> {
 
 /// A row of finite scores `t` smoothed by `ε`: `τ_c = (1 - ε) t_c + ε / C`,
 /// and `C A` as [`smoothed_scores`] gives it.
-struct Scored<'a> {
+pub(super) struct Scored<'a> {
     scores: &'a [f64],
     epsilon: f64,
     classes: f64,
@@ -1241,16 +1318,10 @@ struct Scored<'a> {
 }
 
 impl<'a> Scored<'a> {
-    fn new(scores: &'a [f64], epsilon: f64) -> Self {
+    pub(super) fn new(scores: &'a [f64], epsilon: f64) -> Self {
         let classes = scores.len() as f64;
         let whole = smoothed_scores(scores, epsilon);
-        // A whole number of at most 32 bits at a place no lower than the
-        // scores' least, which a float holds unless their sum is past its range:
-        // then the pair is no finite number, and settles nothing.
-        let floats: Vec<_> = (whole.iter())
-            .map(|&(factor, part, place)| (factor, super::carried::scaled(part, place)))
-            .collect();
-        let pair = over_classes(&floats, classes);
+        let pair = over_classes(floats(&whole), classes);
         Self {
             scores,
             epsilon,
@@ -1271,7 +1342,7 @@ impl Masses for Scored<'_> {
     }
 
     fn tau(&self, c: usize) -> (Pair, f64) {
-        over_classes(&self.target_products(c), self.classes)
+        over_classes(self.target_products(c), self.classes)
     }
 
     fn whole_products(&self) -> Vec<(f64, f64, i32)> {
@@ -1286,13 +1357,13 @@ impl Masses for Scored<'_> {
 /// One row of scores' slopes in its logits under label smoothing `ε`,
 /// `(A p_c - τ_c) g / count` for `τ_c = (1 - ε) t_c + ε / C` and their sum
 /// `A`, each rounded once to `T`, as [`smoothed_wide`] takes those of a row
-/// of class indices. Where a score is not finite, `τ` as float64 makes it of
-/// each, and the slopes as float64 forms them.
+/// of class indices, and beside a score that is not finite their limits
+/// ([`endless_slopes`]), NaN where `ε` leaves nothing of the scores.
 pub(crate) fn scored_slopes<T: Element + Output>(
     z: &[T],
     scores: &[T],
     epsilon: f64,
-    (g, count): (f64, f64),
+    (g, count): (f64, &WeightTotal),
     out: &mut [T],
 ) {
     let nearest = Nearest::of::<T>();
@@ -1305,58 +1376,26 @@ pub(crate) fn scored_slopes<T: Element + Output>(
         masses_wide(
             &plain,
             &masses,
-            (g, (count, 0.0)),
+            (g, count),
             (&mut d, &mut e, &mut pending),
             &nearest,
             &mut values,
         );
     } else {
-        let classes = z.len() as f64;
-        let tau: Vec<f64> = row
-            .iter()
-            .map(|&t| (1.0 - epsilon) * t + epsilon / classes)
-            .collect();
-        let whole: f64 = tau.iter().sum();
-        let m = plain.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
-        let total: f64 = plain.iter().map(|&v| (v - m).exp()).sum();
-        for ((value, &v), &tau) in values.iter_mut().zip(&plain).zip(&tau) {
-            *value = (whole * ((v - m).exp() / total) - tau) * g / count;
-        }
+        let g = if epsilon == 1.0 { f64::NAN } else { g };
+        endless_slopes(&plain, &row, (g, count), &mut values);
     }
     for (cell, &value) in out.iter_mut().zip(&values) {
         *cell = T::narrow(value);
     }
 }
 
-/// [`smoothed_wide`] for any [`Masses`].
-fn masses_wide(
-    z: &[f64],
-    masses: &impl Masses,
-    (g, count): (f64, (f64, f64)),
-    scratch: (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
-    nearest: &Nearest,
-    out: &mut [f64],
-) {
-    let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
-    let nan = z.iter().any(|v| v.is_nan());
-    if nan || m.is_infinite() || !g.is_finite() {
-        return smoothed_special(z, (m, nan), masses, (g, count), nearest, out);
-    }
-    // A zero `g` times each slope's sign: the slopes for one, then times it.
-    let factor = if g == 0.0 { 1.0 } else { g };
-    smoothed_row(z, m, masses, (factor, count), scratch, nearest, out);
-    if g == 0.0 {
-        out.iter_mut()
-            .for_each(|slope| *slope = times_zero(*slope, g));
-    }
-}
-
-/// [`smoothed`] in float64, each value rounded by `rounding`; a zero `g`
-/// times each slope's sign, a zero slope's `+0`.
+/// [`smoothed`] in float64, each value rounded by `nearest`; a row whose target
+/// is ignored has slopes of `+0` times `g`.
 fn smoothed_wide(
     z: &[f64],
     target: usize,
-    (g, count): (f64, (f64, f64)),
+    (g, count): (f64, &WeightTotal),
     smoothing: &Smoothing,
     scratch: (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
     nearest: &Nearest,
@@ -1366,24 +1405,134 @@ fn smoothed_wide(
         out.fill(0.0 * g);
         return;
     }
-    let masses = Indexed(smoothing, target);
-    masses_wide(z, &masses, (g, count), scratch, nearest, out);
+    match &smoothing.weights {
+        Some(weights) if !smoothing.total.is_finite() => {
+            endless_slopes(z, weights, (g, count), out);
+        }
+        _ => {
+            let masses = Indexed(smoothing, target);
+            masses_wide(z, &masses, (g, count), scratch, nearest, out);
+        }
+    }
 }
 
-/// [`smoothed_wide`] for a finite row, its largest logit `m`, beside a finite
-/// `g` that is not zero.
-fn smoothed_row(
+/// [`smoothed_wide`] for any finite [`Masses`]: NaN beside a NaN, and for a
+/// zero or an infinite `g` that with each slope's sign, a slope of exactly zero
+/// `+0` times it.
+fn masses_wide(
     z: &[f64],
-    m: f64,
     masses: &impl Masses,
-    (g, (count, under)): (f64, (f64, f64)),
+    (g, count): (f64, &WeightTotal),
     (d, e, pending): (&mut Vec<(f64, f64)>, &mut Vec<Pair>, &mut Vec<usize>),
     nearest: &Nearest,
     out: &mut [f64],
 ) {
-    let k = z.len();
-    let inverse = 1.0 / count;
+    if g.is_nan() || z.iter().any(|v| v.is_nan()) {
+        out.fill(f64::NAN);
+        return;
+    }
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
     differences(z, m, d);
+    let ordinary = g.is_finite() && g != 0.0;
+    let factor = if ordinary { g } else { 1.0 };
+    if m.is_infinite() {
+        smoothed_limits(d, masses, (factor, count), nearest, out);
+    } else {
+        smoothed_row(masses, (factor, count), (d, e, pending), nearest, out);
+    }
+    if !ordinary {
+        let nothing = nothing(d, masses);
+        for (c, slope) in out.iter_mut().enumerate() {
+            let size: f64 = if *slope == 0.0 && nothing(c) {
+                0.0
+            } else {
+                1.0
+            };
+            *slope = size.copysign(*slope) * g;
+        }
+    }
+}
+
+/// Which classes' slopes `A p_c - τ_c` are exactly zero in a row of the
+/// differences `d`, and not only below every float: `-τ_c` without probability,
+/// `(A - k τ_c) / k` among `k` equal ones, and otherwise, `p_c` being
+/// irrational, only with both `A` and `τ_c` nothing.
+pub(super) fn nothing(d: &[(f64, f64)], masses: &impl Masses) -> impl Fn(usize) -> bool {
+    let shares = |c: usize| d[c].0 != f64::NEG_INFINITY;
+    let kept: Vec<usize> = (0..d.len()).filter(|&c| shares(c)).collect();
+    let even = kept.iter().all(|&c| d[c].0 == 0.0);
+    let zero = |terms: &[([f64; 4], i32)]| Total::of_scaled(terms).below_zero().is_none();
+    let whole: Vec<_> = (masses.whole_products().into_iter())
+        .map(|(a, b, place)| ([a, b, 1.0, 1.0], place))
+        .collect();
+    let massless = zero(&whole);
+    move |c| {
+        let own = |k: f64| (masses.target_products(c)).map(|(a, b)| ([-a, b, k, 1.0], 0));
+        if even && shares(c) {
+            zero(&[&whole[..], &own(kept.len() as f64)].concat())
+        } else {
+            (massless || !shares(c)) && zero(&own(1.0))
+        }
+    }
+}
+
+/// The slopes `Σ_j κ_j (p_c - [j = c]) g / count` of a row with a mass `κ` that
+/// is not finite, as each of `masses`, which has its sign, says: the sums'
+/// limits times `g` over the count, as float64 takes them, and NaN beside a
+/// NaN.
+fn endless_slopes(z: &[f64], masses: &[f64], (g, count): (f64, &WeightTotal), out: &mut [f64]) {
+    let nan = z.iter().chain(masses).any(|v| v.is_nan());
+    let m = z.iter().fold(f64::NEG_INFINITY, |top, &v| top.max(v));
+    let limit = mass_limits(masses, has_share(z, m));
+    for (c, slope) in out.iter_mut().enumerate() {
+        let limit = if nan { f64::NAN } else { limit(c) };
+        *slope = limit * g / count.divisor();
+    }
+}
+
+/// The limit of `Σ_j κ_j (p_c - [j = c])` for each entry `c` of a row some of
+/// whose `masses` are infinite and none NaN, `shares` saying which entries have
+/// any probability. `κ_c (p_c - 1)` is against `κ_c` in sign, and zero where
+/// `p_c` is one; `κ_j p_c` is with `κ_j`, and zero where `p_c` is; and an
+/// infinity times a zero, or beside one of the other sign, is NaN.
+pub(super) fn mass_limits(masses: &[f64], shares: impl Fn(usize) -> bool) -> impl Fn(usize) -> f64 {
+    let of = |sign: f64| {
+        masses
+            .iter()
+            .filter(|&&v| v == sign * f64::INFINITY)
+            .count()
+    };
+    let (up, down) = (of(1.0), of(-1.0));
+    let kept = (0..masses.len()).filter(|&j| shares(j)).count();
+    move |c| {
+        let (none, all) = (!shares(c), shares(c) && kept == 1);
+        let mine = [1.0, -1.0].map(|sign| masses[c] == sign * f64::INFINITY);
+        let others = [up - usize::from(mine[0]), down - usize::from(mine[1])];
+        if (all && mine.contains(&true)) || (none && others != [0, 0]) {
+            return f64::NAN;
+        }
+        let above = mine[1] || (!none && others[0] > 0);
+        let below = mine[0] || (!none && others[1] > 0);
+        match (above, below) {
+            (true, false) => f64::INFINITY,
+            (false, true) => f64::NEG_INFINITY,
+            _ => f64::NAN,
+        }
+    }
+}
+
+/// [`masses_wide`] for a finite row of the differences `d` from its largest
+/// logit, beside a finite `g` that is not zero.
+fn smoothed_row(
+    masses: &impl Masses,
+    (g, over): (f64, &WeightTotal),
+    (d, e, pending): (&[(f64, f64)], &mut Vec<Pair>, &mut Vec<usize>),
+    nearest: &Nearest,
+    out: &mut [f64],
+) {
+    let (count, under) = over.near;
+    let k = d.len();
+    let inverse = 1.0 / count;
     let (whole, whole_bound) = masses.whole();
     let tau = |c: usize| masses.tau(c);
     pending.clear();
@@ -1463,76 +1612,49 @@ fn smoothed_row(
             let own = masses.target_products(c).map(|(a, b)| ([-a, b, g], 0));
             [whole.clone(), own.to_vec()]
         };
-        let over = [count, under].map(|part| ([masses.classes(), part, 1.0, 1.0], 0));
         linear_in_shares(
             (d, &kept),
             pending,
             &line,
-            (&Total::of_scaled(&over), 0.0 * g),
+            (&over.exactly([masses.classes(), 1.0]), 0.0 * g),
             nearest.quotient,
             &mut |c, value| out[c] = value,
         );
     }
 }
 
-/// A smoothed row with a NaN, an infinite largest logit, or an incoming
-/// gradient that is not finite: NaN beside a NaN; otherwise `softmax`'s
-/// limit, `1 / k` for each of `k` logits of `+inf` and nothing for the
-/// rest, or nothing anywhere in a row of `-inf`, as the share, each slope
-/// `(A share - τ_c) g / count` rounded once; and beside an infinite `g`
-/// what float64 makes of it.
+/// [`masses_wide`] for a row whose largest logit is infinite: `softmax`'s limit
+/// there, `1 / k` for each of `k` logits of `+inf` and nothing for the rest, or
+/// nothing anywhere in a row of `-inf`, as the share, each slope
+/// `(A share - τ_c) g / count` rounded once.
 #[cold]
 #[inline(never)]
-fn smoothed_special(
-    z: &[f64],
-    (m, nan): (f64, bool),
+fn smoothed_limits(
+    d: &[(f64, f64)],
     masses: &impl Masses,
-    (g, (count, under)): (f64, (f64, f64)),
+    (g, count): (f64, &WeightTotal),
     nearest: &Nearest,
     out: &mut [f64],
 ) {
-    let infinities = z.iter().filter(|&&v| v == f64::INFINITY).count();
-    let rounded = |products: &[(f64, f64, i32)]| {
-        let float = |&(a, b, place): &(f64, f64, i32)| a * super::carried::scaled(b, place);
-        products.iter().map(float).sum::<f64>() / masses.classes()
-    };
+    let shares = |c: usize| d[c].0 == 0.0;
+    let infinities = (0..d.len()).filter(|&c| shares(c)).count();
     let whole = masses.whole_products();
+    // `(C A [c is +inf] - k C τ_c) g / (k C count)`, `k` the infinities, or one
+    // for a row of `-inf`.
+    let k = infinities.max(1) as f64;
+    let divisor = count.exactly([k, masses.classes()]);
     for (c, cell) in out.iter_mut().enumerate() {
-        let target = masses.target_products(c).map(|(a, b)| (a, b, 0));
-        let infinite = z[c] == f64::INFINITY && m == f64::INFINITY;
-        let value = if nan {
-            f64::NAN
-        } else if m.is_finite() {
-            let total: f64 = z.iter().map(|&v| (v - m).exp()).sum();
-            let share = (z[c] - m).exp() / total;
-            (rounded(&whole) * share - rounded(&target)) * g / (count + under)
-        } else if !g.is_finite() {
-            let share = if infinite {
-                1.0 / infinities as f64
-            } else {
-                0.0
-            };
-            (rounded(&whole) * share - rounded(&target)) * g / (count + under)
+        let target = masses.target_products(c);
+        let mut parts: Vec<_> = target.map(|(a, b)| ([-a, b, g, k], 0)).into();
+        if shares(c) {
+            parts.extend((whole.iter()).map(|&(a, b, at)| ([a, b, g, 1.0], at)));
+        }
+        let numerator = Total::of_scaled(&parts);
+        *cell = if numerator.below_zero().is_none() {
+            0.0 * g
         } else {
-            // `(C A [c is +inf] - k C τ_c) g / (k C count)` exactly, `k` the
-            // infinities, or one for a row of `-inf`.
-            let k = infinities.max(1) as f64;
-            let mut parts = Vec::new();
-            if infinite {
-                parts.extend(whole.iter().map(|&(a, b, at)| ([a, b, g, 1.0], at)));
-            }
-            parts.extend(target.iter().map(|&(a, b, at)| ([-a, b, g, k], at)));
-            let numerator = Total::of_scaled(&parts);
-            *cell = if numerator.positive == numerator.negative {
-                0.0 * g
-            } else {
-                let classes = masses.classes();
-                let divisor = [([k, classes, count, 1.0], 0), ([k, classes, under, 1.0], 0)];
-                (nearest.quotient)(numerator, Total::of_scaled(&divisor))
-            };
-            continue;
+            (nearest.quotient)(numerator, divisor.clone())
         };
-        *cell = (nearest.narrow)(value);
     }
 }
 
@@ -1593,11 +1715,13 @@ pub(super) fn scaled_target<T: Output>(
     beneath_total::<T>(total, -SCALE)
 }
 
-/// A row with a NaN, an infinite largest logit, or an incoming gradient that
-/// is not finite: the slopes of `softmax`'s own values there -- NaN beside a
-/// NaN, and otherwise `1 / k` for each of `k` logits of `+inf` and nothing
-/// for the rest, or nothing anywhere in a row of `-inf` -- times `g` over the
-/// count, rounded once.
+/// A row with a NaN, an infinite largest logit, or a factor or a count that is
+/// not finite: NaN beside a NaN, and otherwise the slopes of `softmax`'s own
+/// values -- at an infinite largest logit `1 / k` for each of `k` logits of
+/// `+inf` and nothing for the rest, or nothing anywhere in a row of `-inf` --
+/// times `g w` over the count: rounded once where all three are finite, a zero
+/// signed as the slope and `g w` are where either is nothing, and elsewhere
+/// what float64 makes of them with the slope's sign.
 #[cold]
 #[inline(never)]
 fn special<T: Element + Output>(
@@ -1605,45 +1729,40 @@ fn special<T: Element + Output>(
     t: Option<usize>,
     (m, nan): (f64, bool),
     (g, w): (f64, f64),
-    (count, under): (f64, f64),
+    count: &WeightTotal,
     out: &mut [MaybeUninit<T>],
 ) {
-    let (factor, whole) = (g * w, count + under);
+    let finite = g.is_finite() && w.is_finite() && count.is_finite();
     let infinities = z.iter().filter(|&&v| v.wide() == f64::INFINITY).count();
+    let absent = |c: usize| z[c].wide() == f64::NEG_INFINITY;
+    let lone = (0..z.len()).all(|c| Some(c) == t || absent(c));
+    let zero = 0.0 * g * w;
     for (c, cell) in out.iter_mut().enumerate() {
-        let target = f64::from(u8::from(Some(c) == t));
-        let value = if nan {
-            f64::NAN
-        } else if m.is_finite() {
-            // A finite row beside an incoming gradient that is not finite.
-            let total: f64 = z.iter().map(|&v| (v.wide() - m).exp()).sum();
-            ((z[c].wide() - m).exp() / total - target) * factor / whole
-        } else if !factor.is_finite() || whole.is_infinite() {
-            let share = if z[c].wide() == m && m == f64::INFINITY {
-                1.0 / infinities as f64
+        let target = Some(c) == t;
+        // A multiple of the slope, and which one, or a number of its sign.
+        let (slope, parts) = if m.is_infinite() {
+            // `(1 - k [c = t]) / k` for a logit of `+inf`, and `-[c = t]` for
+            // the rest.
+            let own = f64::from(u8::from(target));
+            if z[c].wide() == f64::INFINITY {
+                (1.0 - infinities as f64 * own, infinities as f64)
             } else {
-                0.0
-            };
-            (share - target) * factor / whole
-        } else {
-            // `(1 - k [c = t]) g / (k n)` for a logit of `+inf`, and
-            // `-[c = t] g / n` for the rest, exactly; `+0` times `g` for none.
-            let infinite = z[c].wide() == f64::INFINITY && m == f64::INFINITY;
-            let (share, parts) = if infinite {
-                (1.0 - infinities as f64 * target, infinities as f64)
-            } else {
-                (-target, 1.0)
-            };
-            if share == 0.0 {
-                cell.write(T::narrow(0.0 * factor));
-                continue;
+                (0.0 - own, 1.0)
             }
-            let numerator = Total::of_scaled(&[([share, g, w, 1.0], 0)]);
-            let divisor = [([parts, count, 1.0, 1.0], 0), ([parts, under, 1.0, 1.0], 0)];
-            cell.write(numerator.quotient(Total::of_scaled(&divisor)));
-            continue;
+        } else if target {
+            (if lone { 0.0 } else { -1.0 }, 1.0)
+        } else {
+            (if absent(c) { 0.0 } else { 1.0 }, 1.0)
         };
-        cell.write(T::narrow(value));
+        cell.write(if nan {
+            T::narrow(f64::NAN)
+        } else if !finite {
+            T::narrow(slope.clamp(-1.0, 1.0) * g / count.divisor() * w)
+        } else if slope == 0.0 || g == 0.0 || w == 0.0 {
+            T::narrow(slope * zero)
+        } else {
+            Total::of_scaled(&[([slope, g, w, 1.0], 0)]).quotient(count.exactly([parts, 1.0]))
+        });
     }
 }
 

@@ -66,42 +66,6 @@ impl GradientFunction for RegressionLossBackward {
     }
 }
 
-/// Gradient function for cross entropy; see
-/// [`crate::ops::loss::cross_entropy_gradients`].
-pub(crate) struct CrossEntropyLossBackward {
-    /// Which of the logits and the scores per class need a gradient; class
-    /// indices never do.
-    pub wanted: [bool; 2],
-    /// The ids of those `wanted`, in that order.
-    pub input_ids: Vec<TensorId>,
-    /// Whether the loss is the rows' mean.
-    pub mean: bool,
-    /// The logits, in rows, from which each gradient is taken.
-    pub logits: Tensor,
-    pub targets: crate::ops::loss::EntropyTargets,
-}
-
-impl GradientFunction for CrossEntropyLossBackward {
-    fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        let grads = crate::ops::loss::cross_entropy_gradients(
-            &self.logits,
-            &self.targets,
-            grad_output,
-            self.mean,
-            self.wanted,
-        )?;
-        for (&id, grad) in self.input_ids.iter().zip(grads.into_iter().flatten()) {
-            accumulate_grad(&mut gradients, id, grad)?;
-        }
-        Ok(gradients)
-    }
-
-    fn input_ids(&self) -> &[TensorId] {
-        &self.input_ids
-    }
-}
-
 /// Gradient function for Binary Cross Entropy loss
 pub struct BCELossBackward {
     pub predictions_shape: Vec<usize>,

@@ -18,7 +18,9 @@ use crate::{
     error::Result,
     ops::{
         arithmetic::{
-            exact_sum::{Element, ExpSum, LogSum, Output, chained, entropy_slopes, exp_rest},
+            exact_sum::{
+                Element, ExpSum, LogSum, Output, WeightTotal, chained, entropy_slopes, exp_rest,
+            },
             extended::Pair,
             rounded_once::split_int64,
         },
@@ -148,10 +150,10 @@ pub(crate) fn softmax_times(input: &Tensor, dims: &[usize], grad: &Tensor) -> Re
     fn slopes<T: Real>(input: &Tensor, runs: &Runs, grad: &Tensor) -> Result<Tensor> {
         let rows = runs.rows(input)?;
         let flows = grad.astype(DataType::Float64)?.contiguous()?;
-        let (flows, one) = (flows.values::<f64>()?, (1.0, 0.0));
+        let (flows, one) = (flows.values::<f64>()?, WeightTotal::count(1));
         let targets = vec![runs.len; runs.count];
         let z = rows.values::<T>()?;
-        let slopes = entropy_slopes(z, runs.len, &targets, (flows, &[]), one, None);
+        let slopes = entropy_slopes(z, runs.len, &targets, (flows, &[]), &one, None);
         let shape = rows.shape().clone();
         runs.restored(&Tensor::from_vec(slopes, shape, input.device()))
     }

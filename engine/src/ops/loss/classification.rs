@@ -4,102 +4,81 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use super::regression_impl::loss_operands;
+//! What the losses over classes share -- their operands checked, and a target as
+//! a class for each position or a score for each class -- and binary cross
+//! entropy's values from logits.
+
+use super::operands_impl::{check_predictions, loss_operands};
 use crate::{
     error::{MinitensorError, Result},
     ops::floats::float_tensor,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
-use std::borrow::Cow;
-use std::sync::Arc;
+use std::{borrow::Cow, fmt::Display, sync::Arc};
 
-/// The operands of a classification loss, checked: the predictions, a row of
-/// scores for each sample, and either a class index for each row, as it is
-/// given, or a score for each class, which meets the predictions as any
-/// loss's target does (see [`loss_operands`]).
-pub(crate) fn classification_operands<'a>(
-    predictions: &'a Tensor,
+/// The operands of `op`, a loss over the classes along an axis of `input`,
+/// checked: `input`, a model's scores, and either a class index for each
+/// position, as it is given, or a score for each class, which meets `input` as
+/// any loss's target does (see [`loss_operands`]). `hint` ends the suggestion
+/// of an error about the targets' shape.
+pub(super) fn classification_operands<'a>(
+    op: &str,
+    input: &'a Tensor,
     targets: &'a Tensor,
+    (axis, hint): (usize, &str),
 ) -> Result<(Cow<'a, Tensor>, Cow<'a, Tensor>)> {
-    validate_classification_inputs(predictions, targets)?;
-    if targets.ndim() == predictions.ndim() {
-        loss_operands(predictions, targets)
+    check_class_targets(op, input, targets, (axis, hint))?;
+    if targets.ndim() == input.ndim() {
+        return loss_operands(input, targets);
+    }
+    check_predictions(input, targets)?;
+    Ok((Cow::Borrowed(input), Cow::Borrowed(targets)))
+}
+
+/// Refuse targets that are neither a class index for each position of `input`
+/// nor a score for each of its classes, before anything flattens either: what
+/// fails after that compares counts that are neither tensor's shape.
+fn check_class_targets(
+    op: &str,
+    input: &Tensor,
+    targets: &Tensor,
+    (axis, hint): (usize, &str),
+) -> Result<()> {
+    let (shape, given) = (input.shape().dims(), targets.shape().dims());
+    let mut positions = shape.to_vec();
+    let classes = positions.remove(axis);
+    if given == shape || given == positions {
+        return Ok(());
+    }
+    Err(if given.len() == shape.len() {
+        MinitensorError::invalid_argument_with_suggestion(
+            format!(
+                "{op}: a target with the same rank as the input holds one score per class and \
+                 must match it exactly, but the input is {shape:?} and the target is {given:?}"
+            ),
+            format!("Give a target of shape {shape:?}, or one rank lower holding class indices"),
+        )
     } else {
-        Ok((Cow::Borrowed(predictions), Cow::Borrowed(targets)))
-    }
+        MinitensorError::invalid_argument_with_suggestion(
+            format!(
+                "{op}: the input is {shape:?} with {classes} classes on dim {axis}, so \
+                 class-index targets must have shape {positions:?}, but the target is {given:?}"
+            ),
+            format!("Pass one class index per prediction (shape {positions:?}){hint}"),
+        )
+    })
 }
 
-/// Validate that classification loss function inputs are compatible
-fn validate_classification_inputs(predictions: &Tensor, targets: &Tensor) -> Result<()> {
-    // Check device compatibility
-    if predictions.device() != targets.device() {
-        return Err(MinitensorError::device_mismatch(
-            format!("{:?}", predictions.device()),
-            format!("{:?}", targets.device()),
-        ));
-    }
-
-    // Predictions must be at least 2D (batch_size, num_classes)
-    if predictions.ndim() < 2 {
-        return Err(MinitensorError::invalid_operation(
-            "Classification predictions must be at least 2D (batch_size, num_classes)",
-        ));
-    }
-
-    // Predictions must be floating point
-    match predictions.dtype() {
-        DataType::Float32 | DataType::Float64 => {}
-        _ => {
-            return Err(MinitensorError::invalid_operation(
-                "Classification loss functions require floating point tensors",
-            ));
-        }
-    }
-
-    // Class-index targets carry one entry per prediction row, so their shape
-    // must be the predictions' shape without the class axis. Nothing checked
-    // this: a `[4, 10]` prediction against 5 targets got as far as the
-    // one-hot expansion and then failed a broadcast downstream, reporting
-    // "Shape mismatch: expected [5], got [4]" -- which names the *target*
-    // count as the expectation and never mentions either tensor's shape.
-    if targets.ndim() + 1 == predictions.ndim() {
-        let batch = &predictions.shape().dims()[..predictions.ndim() - 1];
-        if targets.shape().dims() != batch {
-            return Err(MinitensorError::invalid_argument_with_suggestion(
-                format!(
-                    "Classification loss: predictions have shape {:?} ({:?} rows over \
-                     {} classes), but the class-index targets have shape {:?}",
-                    predictions.shape().dims(),
-                    batch,
-                    predictions.shape().dims()[predictions.ndim() - 1],
-                    targets.shape().dims()
-                ),
-                format!(
-                    "Class-index targets need one entry per prediction row, so their \
-                     shape must be {batch:?}"
-                ),
-            ));
-        }
-    } else if targets.shape() != predictions.shape() {
-        return Err(MinitensorError::shape_mismatch(
-            predictions.shape().dims().to_vec(),
-            targets.shape().dims().to_vec(),
-        ));
-    }
-
-    Ok(())
-}
-
-/// The targets of a classification loss as a score for each of the classes of
-/// `predictions`, in their dtype and off the graph: the scores themselves
+/// The targets of `op` as a score for each of the classes along the last axis
+/// of `predictions`, in their dtype and off the graph: the scores themselves
 /// where they are that, and a one at each row's class where they are class
 /// indices.
-pub(crate) fn class_scores(targets: &Tensor, predictions: &Tensor) -> Result<Tensor> {
+pub(super) fn class_scores(op: &str, predictions: &Tensor, targets: &Tensor) -> Result<Tensor> {
     if targets.ndim() == predictions.ndim() {
         return Ok(targets.detach());
     }
     let classes = predictions.size(predictions.ndim() - 1)?;
-    let indices = class_indices(targets, classes, None)?;
+    let indices = class_indices(op, targets, classes, None)?;
     let mut scores = vec![0.0; indices.len() * classes];
     for (row, class) in indices.into_iter().enumerate() {
         scores[row * classes + class] = 1.0;
@@ -108,43 +87,66 @@ pub(crate) fn class_scores(targets: &Tensor, predictions: &Tensor) -> Result<Ten
     float_tensor(scores, predictions.shape().clone(), like)
 }
 
-/// The class of each row that `targets` holds the index of, given as numbers of
-/// any dtype but booleans; for one that is `ignored`, one past the `classes`.
-/// Any other index outside them is refused, and so is a float that is not whole.
-pub(crate) fn class_indices(
+/// The class of each position that `targets` holds the index of, for `op`:
+/// numbers of any dtype but booleans, and for one that is `ignored` one past
+/// the `classes`. Any other index outside them is refused, and so is a float
+/// that is not whole.
+pub(super) fn class_indices(
+    op: &str,
     targets: &Tensor,
     classes: usize,
     ignored: Option<i64>,
 ) -> Result<Vec<usize>> {
-    let refused =
-        |why: &str| MinitensorError::invalid_operation(format!("Target class index {why}"));
-    let class = |index: i64| match usize::try_from(index) {
+    let refused = |index: &dyn Display, why: &str| {
+        MinitensorError::invalid_argument(format!(
+            "{op}: class index {index} {why}, for a target of {classes} classes"
+        ))
+    };
+    let class = |index: i64, given: &dyn Display| match usize::try_from(index) {
         _ if ignored == Some(index) => Ok(classes),
         Ok(class) if class < classes => Ok(class),
-        Ok(_) => Err(refused("out of range")),
-        Err(_) => Err(refused("must be non-negative")),
+        Ok(_) => Err(refused(given, "is out of range")),
+        Err(_) => Err(refused(given, "is negative")),
     };
-    match targets.dtype() {
-        DataType::Int32 | DataType::Int64 => {
-            let indices = targets.astype(DataType::Int64)?.contiguous()?;
-            let indices = indices.values::<i64>()?;
-            indices.iter().map(|&index| class(index)).collect()
-        }
-        DataType::Float32 | DataType::Float64 => {
-            let indices = targets.astype(DataType::Float64)?.contiguous()?;
-            let whole = |&index: &f64| {
-                if index.is_finite() && index.fract() == 0.0 {
-                    class(index as i64)
-                } else {
-                    Err(refused("must be a finite integer"))
-                }
-            };
-            indices.values::<f64>()?.iter().map(whole).collect()
-        }
-        DataType::Bool => Err(MinitensorError::invalid_operation(
-            "Unsupported target dtype for classification loss",
-        )),
+    let dtype = targets.dtype();
+    if dtype == DataType::Bool {
+        return Err(MinitensorError::invalid_argument(format!(
+            "{op}: class indices are numbers, got a target of {dtype}"
+        )));
     }
+    if dtype.is_float() {
+        let indices = targets.astype(DataType::Float64)?.contiguous()?;
+        let whole = |index: &f64| {
+            if index.is_finite() && index.fract() == 0.0 {
+                class(*index as i64, index)
+            } else {
+                Err(refused(index, "is not a whole number"))
+            }
+        };
+        return indices.values::<f64>()?.iter().map(whole).collect();
+    }
+    let indices = targets.astype(DataType::Int64)?.contiguous()?;
+    let indices = indices.values::<i64>()?;
+    indices.iter().map(|index| class(*index, index)).collect()
+}
+
+/// The class indices `targets` of a loss `op` over the classes along `axis` of
+/// `input`, with both checked as the kernels check them, for a loss that is
+/// made of other operations: as int64, one that is `ignored` one past the
+/// classes.
+pub fn class_targets(
+    op: &str,
+    input: &Tensor,
+    targets: &Tensor,
+    axis: usize,
+    ignored: Option<i64>,
+) -> Result<Tensor> {
+    check_class_targets(op, input, targets, (axis, ""))?;
+    check_predictions(input, targets)?;
+    let indices = class_indices(op, targets, input.size(axis)?, ignored)?;
+    let indices = indices.into_iter().map(|class| class as i64).collect();
+    let (shape, device) = (targets.shape().clone(), targets.device());
+    Ok(Tensor::from_vec::<i64>(indices, shape, device))
 }
 
 /// Binary cross entropy from logits, `w` the positive weight (one without

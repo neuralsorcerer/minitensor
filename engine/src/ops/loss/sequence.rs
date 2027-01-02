@@ -61,6 +61,7 @@
 //! carries a hand-written gradient node like the others in this directory
 //! rather than being differentiated by the engine.
 
+use super::operands_impl::invalid_reduction;
 use crate::{
     autograd::{CtcLossBackward, NoGradGuard, manual_backward_needed, with_grad_fn},
     error::{MinitensorError, Result},
@@ -330,7 +331,7 @@ pub fn ctc_loss(
         // Checked here rather than after the fact: the forward-backward pass
         // below is the expensive part, and there is no point running it for a
         // mode that cannot be applied to the result.
-        return Err(crate::ops::loss::invalid_reduction(reduction, false));
+        return Err(invalid_reduction(reduction, false));
     }
     if log_probs.ndim() != 3 {
         return Err(MinitensorError::invalid_operation(

@@ -13,7 +13,7 @@
 //! | `arithmetic`    | +,-,*,/,pow, transcendentals, abs/clamp                 |
 //! | `core`          | the graph itself, plus the ops it needs to run backward |
 //! | `linalg`        | dot, vecdot, solve, the decompositions                  |
-//! | `loss`          | MSE, MAE, Huber, cross-entropy, BCE, KL, focal          |
+//! | `loss`          | MSE, MAE, Huber, BCE, KL, focal                         |
 //! | `operand`       | what one of several operands gathers, rounded once      |
 //! | `pooling`       | conv2d, max/avg pool                                    |
 //! | `reduction`     | sum, mean, prod, cum*, logsumexp, norm                  |
@@ -25,9 +25,9 @@
 //! grouping stays free to change.
 //!
 //! A node that keeps what only its forward pass can read -- the runs of an
-//! extremum, the plan of a distance, the rows of a normalization -- is private
-//! to the module of [`crate::ops`] that records it, beside the kernel that made
-//! it.
+//! extremum, the plan of a distance, the rows of a normalization or a cross
+//! entropy -- is private to the module of [`crate::ops`] that records it, beside
+//! the kernel that made it.
 
 mod activation;
 mod arithmetic;

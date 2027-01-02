@@ -99,6 +99,9 @@ fn class_operand(value: &Bound<'_, PyAny>) -> PyResult<engine::Tensor> {
     crate::tensor::operand_from_py(value)
 }
 
+/// What an error calls the `dim` that a loss's classes lie along.
+const CLASS_AXIS: &str = "cross_entropy: dim (the class axis)";
+
 /// Affine map `input @ weight.T + bias`, with the weight stored `[out_features, in_features]`.
 #[pyfunction]
 #[pyo3(signature = (input, weight, bias=None))]
@@ -728,7 +731,7 @@ fn batch_norm(
     Ok(PyTensor::from_tensor(result))
 }
 
-/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1. Class indices are weighed by `weight` per class, the positions holding `ignore_index` are left out whole, and `label_smoothing` trains against `(1 - label_smoothing) t + label_smoothing / classes`, the smoothed targets never rounded. None where the weights' total may not be exact, for the caller to compose.
+/// Softmax cross-entropy. The target is either one class index per prediction, or a full score per class. `dim` selects the class axis and defaults to 1. Class indices are weighed by `weight` per class, the positions holding `ignore_index` are left out whole, and `label_smoothing` trains against `(1 - label_smoothing) t + label_smoothing / classes`, the smoothed targets never rounded. A `weight` that asks for a gradient is refused while gradients are recorded.
 #[pyfunction]
 #[pyo3(signature = (input, target, reduction="mean", dim=1, weight=None, ignore_index=None, label_smoothing=0.0))]
 fn cross_entropy(
@@ -739,17 +742,13 @@ fn cross_entropy(
     weight: Option<&Bound<PyAny>>,
     ignore_index: Option<i64>,
     label_smoothing: f64,
-) -> PyResult<Option<PyTensor>> {
+) -> PyResult<PyTensor> {
     let input_tensor = class_operand(input)?;
     let target_tensor = class_operand(target)?;
     let weight_tensor = weight.map(class_operand).transpose()?;
-    let axis = engine::ops::normalize_dim_named(
-        dim,
-        input_tensor.ndim(),
-        "cross_entropy: dim (the class axis)",
-    )
-    .map_err(_convert_error)?;
-    let settings = engine::ops::loss::TargetSettings {
+    let axis = engine::ops::normalize_dim_named(dim, input_tensor.ndim(), CLASS_AXIS)
+        .map_err(_convert_error)?;
+    let settings = engine::ops::loss::CrossEntropySettings {
         weight: weight_tensor.as_ref(),
         ignore_index,
         label_smoothing,
@@ -762,7 +761,24 @@ fn cross_entropy(
         settings,
     )
     .map_err(_convert_error)?;
-    Ok(result.map(PyTensor::from_tensor))
+    Ok(PyTensor::from_tensor(result))
+}
+
+/// The class indices `target` of the loss `op` over the classes along `dim` of `input`, both checked as the kernels check them, as int64: one that is `ignore_index` one past the classes.
+#[pyfunction]
+#[pyo3(name = "_class_targets", signature = (op, input, target, dim, ignore_index))]
+fn class_targets(
+    op: &str,
+    input: &Bound<PyAny>,
+    target: &Bound<PyAny>,
+    dim: isize,
+    ignore_index: Option<i64>,
+) -> PyResult<PyTensor> {
+    let (input, target) = (class_operand(input)?, class_operand(target)?);
+    engine::ops::normalize_dim_named(dim, input.ndim(), CLASS_AXIS)
+        .and_then(|axis| engine::ops::loss::class_targets(op, &input, &target, axis, ignore_index))
+        .map(PyTensor::from_tensor)
+        .map_err(_convert_error)
 }
 
 /// Zero each element independently with probability `p` and rescale the rest by `1/(1-p)`, so the mean is unchanged. A no-op when `training` is false.

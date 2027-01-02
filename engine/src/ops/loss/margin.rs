@@ -17,8 +17,7 @@
 //! the triplet's distances: rounded once, each is one kernel rather than a
 //! composition, and records its own backward.
 
-use std::sync::Arc;
-
+use super::operands_impl::{check_finite_parameter, invalid_reduction, reduce_loss};
 use crate::ops::arithmetic::exact_sum::{Poisson, poisson_losses, poisson_slopes};
 use crate::{
     autograd::{CosineSimilarityBackward, NoGradGuard, manual_backward_needed, with_grad_fn},
@@ -27,13 +26,13 @@ use crate::{
         activation::relu,
         arithmetic::{add, sub},
         floats::{Floats, float_tensor, nearest_for},
-        loss::{check_finite_parameter, invalid_reduction, reduce_loss},
         norm_order::{Extreme, Order},
         reduction::norm,
         util::create_scalar_tensor,
     },
     tensor::{DataType, Shape, Tensor, TensorData},
 };
+use std::sync::Arc;
 
 /// A scalar of the same dtype and device as `like`, ready to broadcast.
 fn scalar(value: f64, like: &Tensor) -> Result<Tensor> {
