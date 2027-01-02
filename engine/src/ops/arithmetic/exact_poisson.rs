@@ -27,7 +27,9 @@ use super::levels::{FARTHEST, Put, settled_ratio, settled_total};
 use super::losses::{Term, one_by_one, settled_losses};
 use super::nearest::{Quotient, rounding};
 use super::wide::{Wide, exp_series, exp_wide, log_2_wide, log1p_wide, quotient, whole};
-use super::{Carried, Element, Output, Total, fold, product_error, two_sum};
+use super::{
+    Carried, Element, Output, Total, fold, product_error, times_zero, two_difference, two_sum,
+};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair, exp_pair, ln_pair};
 use std::mem::MaybeUninit;
 
@@ -357,10 +359,10 @@ fn shifted(x: f64, eps: f64) -> (i32, Vec<u64>, i64) {
 /// it. Each is the value of `T` nearest it wherever 65 limbs settle which
 /// that is, as they have for every input tried: the slope a pair of floats
 /// carried with its bound, and where that does not settle the value, taken
-/// in whole numbers; a slope of exactly zero gives `+0` times `g`. Where an
-/// operand is not finite, `g` is zero, a rate shifted is not positive, or a
-/// log-rate's exponential from 1500 up outruns every value, it is the
-/// formula's.
+/// in whole numbers; a slope of exactly zero gives `+0` times `g`, and a zero
+/// `g` a zero with its sign and the slope's. Where an operand is not finite, a
+/// rate shifted is not positive, or a log-rate's exponential from 1500 up
+/// outruns every value, it is the formula's.
 pub(crate) fn poisson_slopes<T: Element + Output>(
     (x, t): (&[T], &[T]),
     upstream: &[f64],
@@ -394,11 +396,14 @@ fn poisson_slope<T: Output>(
     fma: bool,
 ) -> T {
     let Poisson { log_input, eps, .. } = poisson;
-    let ordinary = x.is_finite() & t.is_finite() & g.is_finite() & (g != 0.0)
-        && (log_input || x + eps > 0.0)
-        && (of_target || !log_input || x < 1500.0);
+    let ends = x.is_finite() & t.is_finite() && (log_input || x + eps > 0.0);
+    let ordinary = ends & g.is_finite() & (g != 0.0) && (of_target || !log_input || x < 1500.0);
     if !ordinary {
-        return T::narrow(plain_slope(x, t, poisson, of_target).0 * g / count);
+        return T::narrow(if ends && g == 0.0 {
+            times_zero(slope_of_one(x, t, poisson, of_target, fma), g)
+        } else {
+            plain_slope(x, t, poisson, of_target).0 * g / count
+        });
     }
     if T::PLAIN {
         // For float32, plain float64 first: some five roundings and those
@@ -435,6 +440,12 @@ fn poisson_slope<T: Output>(
             rounding::<T>(),
         ))
     })
+}
+
+/// The slope of [`poisson_slopes`] for a gradient of one.
+#[inline(never)]
+fn slope_of_one(x: f64, t: f64, poisson: Poisson, of_target: bool, fma: bool) -> f64 {
+    poisson_slope((x, t, 1.0), poisson, (1.0, 1.0), of_target, fma)
 }
 
 /// The slope of [`poisson_slopes`] in plain float64, the formula's, and the
@@ -505,7 +516,7 @@ fn slope_pair(x: f64, t: f64, poisson: Poisson, of_target: bool, fma: bool) -> O
         (false, false) => {
             // `((x - t) + eps) / (x + eps)`: the numerator within 2^-104 of
             // the sizes of its parts, the divisor exact.
-            let (d, d_low) = two_sum(x, -t);
+            let (d, d_low) = two_difference(x, t);
             let (n, n_low) = two_sum(d, eps);
             let (s, s_low) = two_sum(x, eps);
             let (n, s) = (Pair(n, n_low + d_low), Pair(s, s_low));

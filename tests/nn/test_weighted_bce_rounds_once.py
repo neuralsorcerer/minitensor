@@ -18,6 +18,7 @@ read too, and each gradient in the dtype of what it is for.
 from __future__ import annotations
 
 import decimal
+import itertools
 import math
 from decimal import Decimal
 from fractions import Fraction
@@ -203,6 +204,50 @@ def test_weights_that_are_not_finite(dtype):
     w = mt.Tensor([math.inf, math.nan, math.inf], dtype=dtype)
     got = F.binary_cross_entropy(p, t, reduction="none", weight=w).numpy()
     np.testing.assert_array_equal(got, [math.inf, math.nan, math.nan])
+
+
+def _at_the_ends(slope: Fraction, g: float, w: float, dtype: str) -> float:
+    """`slope g w` beside factors that are zero or infinite: a zero or an
+    infinity with the signs of all three, and NaN where both meet."""
+
+    sizes = [0 if x == 0 else abs(x) for x in (slope, g, w)]
+    sign = math.copysign(1.0, g) * math.copysign(1.0, w) * (-1 if slope < 0 else 1)
+    if 0 in sizes:
+        return sign * 0.0 if math.inf not in sizes else math.nan
+    if math.inf in sizes:
+        return sign * math.inf
+    return math.copysign(_nearest(slope * Fraction(g) * Fraction(w), dtype), sign)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_weights_and_gradients_at_the_ends_of_the_floats(dtype):
+    """The slope, its weight and the incoming gradient may pass the range two at
+    a time where the three do not: a weight of zero makes a zero of them."""
+
+    limits = np.finfo(dtype)
+    least, top = float(limits.smallest_subnormal), float(limits.max)
+    p = [0.0, least, float(limits.tiny), 1e-3, 0.5, 1 - float(limits.epsneg), 1.0]
+    sizes = [0.0, 1.0, top, least, math.inf]
+    grid = itertools.product(p, [0.0, 0.25, 1.0], sizes, [1, -1], sizes[:-1], [1, -1])
+    p, t, g, flip, w, side = np.array(list(grid)).T
+    g, w = np.copysign(g, flip), np.copysign(w, side)
+    P, T = (mt.Tensor(v, dtype=dtype, requires_grad=True) for v in (p, t))
+    loss = F.binary_cross_entropy(P, T, "none", weight=mt.Tensor(w, dtype=dtype))
+    loss.backward(mt.Tensor(g, dtype=dtype))
+    p, t, g, w = (v.astype(dtype).tolist() for v in (p, t, g, w))
+    with decimal.localcontext(prec=60):
+        slopes = {pair: _slopes(*pair) for pair in set(zip(p, t))}
+    for side, grad in enumerate((P.grad.numpy(), T.grad.numpy())):
+        want = np.array(
+            [
+                _at_the_ends(slopes[a, b][side], flow, weight, dtype)
+                for a, b, flow, weight in zip(p, t, g, w)
+            ]
+        )
+        np.testing.assert_array_equal(grad, want)
+        # A slope that is itself a zero may have either sign.
+        told = [slopes[pair][side] != 0 for pair in zip(p, t)] & ~np.isnan(want)
+        np.testing.assert_array_equal(np.signbit(grad)[told], np.signbit(want)[told])
 
 
 def test_a_wider_weight_is_read_at_the_loss_dtype():

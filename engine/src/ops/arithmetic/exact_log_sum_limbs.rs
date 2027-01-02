@@ -10,8 +10,8 @@
 //! values and the slopes of the running log-sum-exps are both taken from.
 
 use super::super::levels::FARTHEST;
-use super::super::two_sum;
 use super::super::wide::{Wide, exp_neg, exp_wide, reciprocal};
+use super::super::{two_difference, two_sum};
 use crate::ops::arithmetic::extended::Pair;
 use std::cell::RefCell;
 
@@ -26,7 +26,7 @@ pub(super) const LEVELS: [usize; 6] = [4, 9, 17, 33, 65, 257];
 /// largest float.
 #[inline(always)]
 pub(super) fn difference(a: Pair, b: Pair) -> Pair {
-    let (high, low) = two_sum(a.0, -b.0);
+    let (high, low) = two_difference(a.0, b.0);
     let rest = a.1 - b.1;
     if rest == 0.0 {
         return Pair(high, low);

@@ -18,7 +18,7 @@
 //! ([`Reals`]).
 
 use super::nearest::Nearest;
-use super::{Total, expansion_sign, two_sum};
+use super::{Total, expansion_sign, two_difference, two_sum};
 use crate::ops::arithmetic::extended::Pair;
 use crate::ops::norm_order::Extreme;
 use std::borrow::Cow;
@@ -68,7 +68,7 @@ fn extreme_of(sizes: &[f64], along: f64) -> f64 {
 /// beside either means nothing.
 #[inline(always)]
 pub(super) fn difference(a: f64, b: f64, shift: f64) -> (f64, f64) {
-    let (high, low) = two_sum(a, -b);
+    let (high, low) = two_difference(a, b);
     if shift == 0.0 {
         return (high, low);
     }

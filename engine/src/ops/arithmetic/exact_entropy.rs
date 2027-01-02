@@ -34,7 +34,7 @@ use super::exponentials::{
 };
 use super::nearest::{Nearest, rounding};
 use super::wide::{LIMBS, Wide, scaled_exp};
-use super::{Carried, Element, Output, Total, fold, power_of_two, two_sum};
+use super::{Carried, Element, Output, Total, fold, power_of_two, times_zero, two_sum};
 use crate::ops::arithmetic::extended::{Pair, error_of, ln_1p_pair_any_cpu};
 use std::mem::MaybeUninit;
 
@@ -414,6 +414,47 @@ fn spread(classes: f64, epsilon: f64) -> (f64, f64) {
     (product, error_of::<false>(classes, epsilon, product))
 }
 
+/// `C τ = C t - (C ε) t + ε`, what a score `t` among `C` is against smoothed by
+/// `ε`, times the classes, as products.
+fn smoothed_score(t: f64, classes: f64, epsilon: f64) -> [(f64, f64); 4] {
+    let (high, low) = spread(classes, epsilon);
+    [(classes, t), (-high, t), (-low, t), (epsilon, 1.0)]
+}
+
+/// `C A = (C - C ε) T + C ε`, the sum of a row's [`smoothed_score`]s, `T` that
+/// of the scores: as products `a b 2^place`, `T` in the pieces of its exact
+/// sum, which may lie past float64's range.
+fn smoothed_scores(scores: &[f64], epsilon: f64) -> Vec<(f64, f64, i32)> {
+    let classes = scores.len() as f64;
+    let (high, low) = spread(classes, epsilon);
+    let terms: Vec<_> = scores.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
+    let mut whole: Vec<_> = (Total::of_scaled(&terms).pieces().into_iter())
+        .flat_map(|(part, place)| [classes, -high, -low].map(|factor| (factor, part, place)))
+        .collect();
+    whole.push((epsilon, classes, 0));
+    whole
+}
+
+/// A number of the sign of [`smoothed_score`], which may lie past float64's
+/// range though `t` does not: zero where it is zero, and for an infinite `t`
+/// that infinity, or NaN where `ε` is one.
+fn smoothed_sign(t: f64, classes: f64, epsilon: f64) -> f64 {
+    let value = classes * (1.0 - epsilon) * t + epsilon;
+    if !t.is_finite() {
+        return value;
+    }
+    if value.abs() > epsilon * 2f64.powi(-40) {
+        return value.clamp(-1.0, 1.0);
+    }
+    // Rounding may have moved it across zero.
+    let terms = smoothed_score(t, classes, epsilon).map(|(a, b)| ([a, b, 1.0, 1.0], 0));
+    match Total::of_scaled(&terms).below_zero() {
+        None => 0.0,
+        Some(true) => -1.0,
+        Some(false) => 1.0,
+    }
+}
+
 impl Mass<'_> {
     /// How many rows there are.
     fn rows(&self) -> usize {
@@ -465,15 +506,7 @@ impl Mass<'_> {
                 if *epsilon == 0.0 {
                     return [(score, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
                 }
-                // `C τ_c = C t_c - (C ε) t_c + ε`.
-                let count = *classes as f64;
-                let (high, low) = spread(count, *epsilon);
-                [
-                    (count, score),
-                    (-high, score),
-                    (-low, score),
-                    (*epsilon, 1.0),
-                ]
+                smoothed_score(score, *classes as f64, *epsilon)
             }
         }
     }
@@ -489,30 +522,21 @@ impl Mass<'_> {
             }
             Self::Dense(scores, classes, epsilon) => {
                 let row = &scores[r * classes..(r + 1) * classes];
-                let terms: Vec<_> = row.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
-                let pieces = Total::of_scaled(&terms).pieces();
-                if *epsilon == 0.0 {
-                    return (pieces.into_iter())
-                        .map(|(part, place)| (part, 1.0, place))
-                        .collect();
+                if *epsilon != 0.0 {
+                    return smoothed_scores(row, *epsilon);
                 }
-                // `C A = (C - C ε) T + C ε`, `T` the scores' sum.
-                let count = *classes as f64;
-                let (high, low) = spread(count, *epsilon);
-                let mut whole: Vec<_> = (pieces.into_iter())
-                    .flat_map(|(part, place)| {
-                        [count, -high, -low].map(|factor| (factor, part, place))
-                    })
-                    .collect();
-                whole.push((*epsilon, count, 0));
-                whole
+                let terms: Vec<_> = row.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
+                (Total::of_scaled(&terms).pieces().into_iter())
+                    .map(|(part, place)| (part, 1.0, place))
+                    .collect()
             }
         }
     }
 
-    /// Row `r`'s mass on class `c`, zero where it has none: its weight, on
-    /// the target and under label smoothing on every class, or its score.
-    fn value(&self, r: usize, c: usize) -> f64 {
+    /// A number of the sign of row `r`'s mass on class `c`, zero where it has
+    /// none, and an infinity or NaN where the mass is one: its weight, on the
+    /// target and under label smoothing on every class, or its score.
+    fn sign(&self, r: usize, c: usize) -> f64 {
         match self {
             Self::Index(targets, weights) if c == targets[r] => {
                 weights.get(r).copied().unwrap_or(1.0)
@@ -525,41 +549,9 @@ impl Mass<'_> {
                 if *epsilon == 0.0 {
                     return score;
                 }
-                // `C τ_c`, its sign exact where rounding could leave it in
-                // doubt; NaN for an infinite score where `ε` is one.
-                let count = *classes as f64;
-                let (high, low) = spread(count, *epsilon);
-                let value = count * score - high * score - low * score + epsilon;
-                let size = (count * score).abs() + *epsilon;
-                if !value.is_finite() || value.abs() > size * 2f64.powi(-40) {
-                    return value;
-                }
-                let products = [
-                    (count, score),
-                    (-high, score),
-                    (-low, score),
-                    (*epsilon, 1.0),
-                ];
-                let terms = products.map(|(a, b)| ([a, b, 1.0, 1.0], 0));
-                match Total::of_scaled(&terms).below_zero() {
-                    None => 0.0,
-                    Some(true) => -f64::MIN_POSITIVE,
-                    Some(false) => f64::MIN_POSITIVE,
-                }
+                smoothed_sign(score, *classes as f64, *epsilon)
             }
             _ => 0.0,
-        }
-    }
-
-    /// The sign of row `r`'s mass on class `c`, zero where it has none.
-    fn sign(&self, r: usize, c: usize) -> f64 {
-        let w = self.value(r, c);
-        if w > 0.0 {
-            1.0
-        } else if w < 0.0 {
-            -1.0
-        } else {
-            0.0
         }
     }
 }
@@ -763,7 +755,7 @@ fn row_term(
     };
     let (mut any, mut up, mut down, mut far, mut void) = (false, false, false, false, false);
     for c in span {
-        let w = mass.value(r, c);
+        let w = mass.sign(r, c);
         if w != 0.0 {
             if w.is_nan() {
                 return Term::Outright(f64::NAN);
@@ -1203,8 +1195,8 @@ trait Masses {
     fn whole(&self) -> (Pair, f64);
     /// `τ_c`.
     fn tau(&self, c: usize) -> (Pair, f64);
-    /// `C A`, as products.
-    fn whole_products(&self) -> Vec<(f64, f64)>;
+    /// `C A`, as products `a b 2^place`.
+    fn whole_products(&self) -> Vec<(f64, f64, i32)>;
     /// `C τ_c`, as products.
     fn target_products(&self, c: usize) -> [(f64, f64); 4];
 }
@@ -1229,8 +1221,8 @@ impl Masses for Indexed<'_> {
         }
     }
 
-    fn whole_products(&self) -> Vec<(f64, f64)> {
-        self.0.whole(self.1).to_vec()
+    fn whole_products(&self) -> Vec<(f64, f64, i32)> {
+        self.0.whole(self.1).map(|(a, b)| (a, b, 0)).to_vec()
     }
 
     fn target_products(&self, c: usize) -> [(f64, f64); 4] {
@@ -1239,36 +1231,30 @@ impl Masses for Indexed<'_> {
 }
 
 /// A row of finite scores `t` smoothed by `ε`: `τ_c = (1 - ε) t_c + ε / C`,
-/// `C τ_c = C t_c - (C ε) t_c + ε`, and `C A = (C - C ε) T + C ε` for `T`
-/// the scores' sum, exactly as the floats its whole numbers hold.
+/// and `C A` as [`smoothed_scores`] gives it.
 struct Scored<'a> {
     scores: &'a [f64],
     epsilon: f64,
     classes: f64,
-    spread: (f64, f64),
-    whole: Vec<(f64, f64)>,
+    whole: Vec<(f64, f64, i32)>,
     pair: (Pair, f64),
 }
 
 impl<'a> Scored<'a> {
     fn new(scores: &'a [f64], epsilon: f64) -> Self {
         let classes = scores.len() as f64;
-        let spread = spread(classes, epsilon);
-        let terms: Vec<_> = scores.iter().map(|&t| ([t, 1.0, 1.0, 1.0], 0)).collect();
-        let mut whole = Vec::new();
-        for (part, place) in Total::of_scaled(&terms).pieces() {
-            // A whole number of at most 32 bits at a place no lower than the
-            // scores' least, which a float holds.
-            let part = super::carried::scaled(part, place);
-            whole.extend([(classes, part), (-spread.0, part), (-spread.1, part)]);
-        }
-        whole.push((epsilon, classes));
-        let pair = over_classes(&whole, classes);
+        let whole = smoothed_scores(scores, epsilon);
+        // A whole number of at most 32 bits at a place no lower than the
+        // scores' least, which a float holds unless their sum is past its range:
+        // then the pair is no finite number, and settles nothing.
+        let floats: Vec<_> = (whole.iter())
+            .map(|&(factor, part, place)| (factor, super::carried::scaled(part, place)))
+            .collect();
+        let pair = over_classes(&floats, classes);
         Self {
             scores,
             epsilon,
             classes,
-            spread,
             whole,
             pair,
         }
@@ -1288,18 +1274,12 @@ impl Masses for Scored<'_> {
         over_classes(&self.target_products(c), self.classes)
     }
 
-    fn whole_products(&self) -> Vec<(f64, f64)> {
+    fn whole_products(&self) -> Vec<(f64, f64, i32)> {
         self.whole.clone()
     }
 
     fn target_products(&self, c: usize) -> [(f64, f64); 4] {
-        let t = self.scores[c];
-        [
-            (self.classes, t),
-            (-self.spread.0, t),
-            (-self.spread.1, t),
-            (self.epsilon, 1.0),
-        ]
+        smoothed_score(self.scores[c], self.classes, self.epsilon)
     }
 }
 
@@ -1366,9 +1346,8 @@ fn masses_wide(
     let factor = if g == 0.0 { 1.0 } else { g };
     smoothed_row(z, m, masses, (factor, count), scratch, nearest, out);
     if g == 0.0 {
-        for value in out.iter_mut() {
-            *value *= g;
-        }
+        out.iter_mut()
+            .for_each(|slope| *slope = times_zero(*slope, g));
     }
 }
 
@@ -1478,7 +1457,7 @@ fn smoothed_row(
         // `(C A e_c - C τ_c S) g / (C S n)`.
         let kept: Vec<usize> = (0..k).filter(|&c| d[c].0 != f64::NEG_INFINITY).collect();
         let whole: Factor = (masses.whole_products().into_iter())
-            .map(|(a, b)| ([a, b, g], 0))
+            .map(|(a, b, place)| ([a, b, g], place))
             .collect();
         let line = |c: usize| {
             let own = masses.target_products(c).map(|(a, b)| ([-a, b, g], 0));
@@ -1513,12 +1492,13 @@ fn smoothed_special(
     out: &mut [f64],
 ) {
     let infinities = z.iter().filter(|&&v| v == f64::INFINITY).count();
-    let rounded = |products: &[(f64, f64)]| {
-        products.iter().map(|&(a, b)| a * b).sum::<f64>() / masses.classes()
+    let rounded = |products: &[(f64, f64, i32)]| {
+        let float = |&(a, b, place): &(f64, f64, i32)| a * super::carried::scaled(b, place);
+        products.iter().map(float).sum::<f64>() / masses.classes()
     };
     let whole = masses.whole_products();
     for (c, cell) in out.iter_mut().enumerate() {
-        let target = masses.target_products(c);
+        let target = masses.target_products(c).map(|(a, b)| (a, b, 0));
         let infinite = z[c] == f64::INFINITY && m == f64::INFINITY;
         let value = if nan {
             f64::NAN
@@ -1539,9 +1519,9 @@ fn smoothed_special(
             let k = infinities.max(1) as f64;
             let mut parts = Vec::new();
             if infinite {
-                parts.extend(whole.iter().map(|&(a, b)| ([a, b, g, 1.0], 0)));
+                parts.extend(whole.iter().map(|&(a, b, at)| ([a, b, g, 1.0], at)));
             }
-            parts.extend(target.iter().map(|&(a, b)| ([-a, b, g, k], 0)));
+            parts.extend(target.iter().map(|&(a, b, at)| ([-a, b, g, k], at)));
             let numerator = Total::of_scaled(&parts);
             *cell = if numerator.positive == numerator.negative {
                 0.0 * g
@@ -1664,5 +1644,51 @@ fn special<T: Element + Output>(
             continue;
         };
         cell.write(T::narrow(value));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A smoothed score's sign is that of its exact value, where rounding would
+    /// have it zero or its multiples lie past float64's range, and an infinite
+    /// score's is an infinity.
+    #[test]
+    fn a_smoothed_score_has_the_sign_of_its_exact_value() {
+        // `3 · 0.75 t + 0.25`, zero for no float, and `4 · 0.5 t + 0.5`.
+        let ninth: f64 = -1.0 / 9.0;
+        assert_eq!(smoothed_sign(ninth, 3.0, 0.25), 1.0);
+        assert_eq!(smoothed_sign(ninth.next_down(), 3.0, 0.25), -1.0);
+        assert_eq!(smoothed_sign(-0.25, 4.0, 0.5), 0.0);
+        assert_eq!(smoothed_sign(-f64::MAX, 3.0, 0.1), -1.0);
+        assert_eq!(smoothed_sign(f64::MAX, 3.0, 0.1), 1.0);
+        assert_eq!(
+            smoothed_sign(f64::NEG_INFINITY, 3.0, 0.1),
+            f64::NEG_INFINITY
+        );
+        assert!(smoothed_sign(f64::INFINITY, 3.0, 1.0).is_nan());
+        assert_eq!(smoothed_sign(-f64::MAX, 3.0, 1.0), 1.0);
+    }
+
+    /// The masses' sum holds where it lies past float64's range, and leaves no
+    /// pair to settle a slope by.
+    #[test]
+    fn scores_whose_sum_is_past_every_float_keep_it() {
+        let scores = [f64::MAX, f64::MAX, 0.5];
+        let masses = Scored::new(&scores, 0.25);
+        assert!(!masses.whole().0.0.is_finite());
+        let total = |products: &[(f64, f64, i32)]| {
+            let terms: Vec<_> = (products.iter())
+                .map(|&(a, b, place)| ([a, b, 1.0, 1.0], place))
+                .collect();
+            Total::of_scaled(&terms)
+        };
+        // `C A` less `C τ` of every class.
+        let mut rest = masses.whole_products();
+        for c in 0..scores.len() {
+            rest.extend(masses.target_products(c).map(|(a, b)| (-a, b, 0)));
+        }
+        assert_eq!(total(&rest).below_zero(), None);
     }
 }

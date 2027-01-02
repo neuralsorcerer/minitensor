@@ -21,7 +21,7 @@
 
 use super::nearest::Quotient;
 use super::wide::{LIMBS, Wide, exp_wide, log1p_wide_any, scaled_exp};
-use super::{Element, Total, two_sum};
+use super::{Element, Total, two_difference, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, exp_lanes, exp_pair, exp_pair_any_cpu, fused,
 };
@@ -154,7 +154,7 @@ impl ExpSum {
 /// range below every other.
 #[inline(always)]
 pub(super) fn below_largest(x: f64, m: f64) -> (f64, f64) {
-    let (high, low) = two_sum(x, -m);
+    let (high, low) = two_difference(x, m);
     if x == f64::NEG_INFINITY {
         (x, 0.0)
     } else if high.is_finite() {

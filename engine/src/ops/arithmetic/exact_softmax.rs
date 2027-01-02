@@ -1338,6 +1338,14 @@ fn dense_slopes<T: Element + Output>(
         let Some(out) = out else { continue };
         for (c, cell) in out.iter_mut().enumerate() {
             let slope = cell.widen();
+            // Infinite, and not only past every float: in the logits beside an
+            // infinite target, in the targets for an entry without a share.
+            let endless = slope.is_infinite()
+                && if which == 1 {
+                    !shares(c)
+                } else {
+                    whole.is_err()
+                };
             let exact = if which == 1 {
                 (shares(c) && shared == 1) || epsilon == 1.0
             } else if !shares(c) {
@@ -1354,7 +1362,7 @@ fn dense_slopes<T: Element + Output>(
             } else {
                 false
             };
-            let value = if slope.is_nan() || slope.is_infinite() {
+            let value = if slope.is_nan() || endless {
                 slope * g
             } else if exact {
                 0.0 * g

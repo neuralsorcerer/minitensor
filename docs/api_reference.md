@@ -183,7 +183,7 @@ matrix. On a `(2, 3, 4)` tensor, `.T` gives `(4, 3, 2)`, `.mT` gives
 | `numel(input)` | How many elements the tensor holds, as a Python int. |
 | `mm(input, mat2)` | The product of two matrices. `matmul` also broadcasts batches and promotes vectors; this rejects anything that is not two matrices, which is the point of asking by this name. |
 | `mv(input, vec)` | A matrix times a vector. |
-| `vecdot(input, other, dim=-1)` | The dot product along one axis, the rest broadcast: `dot` and `vdot` take a pair of vectors, this takes a batch of them. Contracts `dim` rather than the last axis, which is what makes it usable on a channels-first layout without a permute first. |
+| `vecdot(input, other, dim=-1)` | The dot product along one axis, the rest broadcast: `dot` and `vdot` take a pair of vectors, this takes a batch of them. Contracts `dim` rather than the last axis, which is what makes it usable on a channels-first layout without a permute first. Each output is the float nearest the exact sum of its products, whichever axis that runs along and however the operands broadcast. Integers wrap in their own dtype, as `dot`'s do, and booleans are counted, in int64, where both are true. |
 | `matvec(input, other)` | `(..., m, n)` times `(..., n)`, giving `(..., m)`. `matmul` treats a trailing vector as a matrix whose last axis went missing and broadcasts the batch differently; this is the reading that is always meant when the operand really is a vector. |
 | `vecmat(input, other)` | `(..., m)` times `(..., m, n)`, giving `(..., n)` -- `matvec` from the other side. |
 | `inner(input, other)` | The sum-product over the last axis of each operand -- the dot product for two vectors, and every pair of trailing rows contracted above that. |
@@ -1740,43 +1740,42 @@ however elimination would have rounded its last pivot: `det` gives zero,
 `det`'s gradient is the incoming gradient times each cofactor, rounded once. A
 matrix holding a value that is not finite is taken by elimination.
 
-A `dot` and `vecdot`, float32 or float64, are the float nearest the exact sum
-of the products, and so is each entry of a product with a single row or a
-single column: a matrix times a vector, a vector times a matrix, and `a @ b` of
-two vectors, which is `dot(a, b)` to the bit. The product of two float32s is
-exact in float64, so float32 products are added there with a bound on that
-sum's rounding, which settles the float32 answer unless the bound reaches a
-halfway point between two float32s; then the sum is carried with its
-additions' exact errors. A float64 product is split by a fused multiply-add
-into the float64 nearest it and that rounding's exact error, and both halves
-are carried that way from the start; a float64 dot that cancels to within
-some `2^-44` of its terms, which that leaves open, carries the errors of
-those errors as well. Where the carried bound cannot decide either, the
-products are summed exactly. Accumulated in float32, a float32
-matrix times a vector was correctly rounded in one entry of twenty; added in
-float64 and narrowed, products that cancelled lost what lay below float64's
-last bit, and a float64 sum on a float32 halfway point was rounded twice --
-`1 + 2^-24 + 2^-60` came out `1`. A float64 dot added in lanes was not the
-float64 nearest the exact one in nine dots of ten of ordinary data, and
-`0.1 * 0.1 + 0.2 * 0.2` was rounded three times. Such a product is a set of
+A `dot` and `vecdot`, float32 or float64, are the float nearest the exact sum of
+the products -- a `vecdot` whichever axis it contracts and however its operands
+broadcast -- and so is each entry of a product with a single row or a single
+column: a matrix times a vector, a vector times a matrix, and `a @ b` of two
+vectors, which is `dot(a, b)` to the bit. The product of two float32s is exact
+in float64, so float32 products are added there with a bound on that sum's
+rounding, which settles the float32 answer unless the bound reaches a halfway
+point between two float32s; then the sum is carried with its additions' exact
+errors. A float64 product is split by a fused multiply-add into the float64
+nearest it and that rounding's exact error, and both halves are carried that way
+from the start; a float64 dot that cancels to within some `2^-44` of its terms,
+which that leaves open, carries the errors of those errors as well. Where the
+carried bound cannot decide either, the products are summed exactly. Accumulated
+in float32, a float32 matrix times a vector was correctly rounded in one entry
+of twenty; added in float64 and narrowed, products that cancelled lost what lay
+below float64's last bit, and a float64 sum on a float32 halfway point was
+rounded twice -- `1 + 2^-24 + 2^-60` came out `1`. A float64 dot added in lanes
+was not the float64 nearest the exact one in nine dots of ten of ordinary data,
+and `0.1 * 0.1 + 0.2 * 0.2` was rounded three times. Such a product is a set of
 dot products and costs what reading the matrix costs in float32; carried
-exactly, a float64 one costs two to three times a plain sum of its products.
-A float32 `matmul`, `mm`, `bmm` or `@` with more than one row and column
-gives each entry as the float32 nearest its exact dot too, batched or
-broadcast, its operands read in the layouts they are stored in, and so do a
-dense layer and the gradients these products hand back, and `addmm` and
-`baddbmm`, whose scaled product and addend are rounded together once. The
-operands are widened to float64, where each product of two float32s is
-exact, and multiplied there -- by the installed provider, where there is one
--- so each entry is off its exact dot only by the roundings of its sums:
-under `k · 2^-53` of the product of its row's and its column's 2-norms for
-`k` terms, whatever order they were added in. Where both ends of that bound
-narrow to one float32, so does the exact entry; where they do not -- about
-one entry in two thousand of ordinary data a thousand deep, more where an
-entry cancels far below its terms -- the entry is the exact dot of its row
-and column. Accumulated in float32, nine entries in ten of such a product
-were other than that float. It costs the float64 product and a pass either
-side of it: three and a half times the float32 product it replaces on a
+exactly, a float64 one costs two to three times a plain sum of its products. A
+float32 `matmul`, `mm`, `bmm` or `@` with more than one row and column gives
+each entry as the float32 nearest its exact dot too, batched or broadcast, its
+operands read in the layouts they are stored in, and so do a dense layer and the
+gradients these products hand back, and `addmm` and `baddbmm`, whose scaled
+product and addend are rounded together once. The operands are widened to
+float64, where each product of two float32s is exact, and multiplied there -- by
+the installed provider, where there is one -- so each entry is off its exact dot
+only by the roundings of its sums: under `k · 2^-53` of the product of its row's
+and its column's 2-norms for `k` terms, whatever order they were added in. Where
+both ends of that bound narrow to one float32, so does the exact entry; where
+they do not -- about one entry in two thousand of ordinary data a thousand deep,
+more where an entry cancels far below its terms -- the entry is the exact dot of
+its row and column. Accumulated in float32, nine entries in ten of such a
+product were other than that float. It costs the float64 product and a pass
+either side of it: three and a half times the float32 product it replaces on a
 large matrix, and four to five times on a small one or a stack of them.
 
 A float64 `matmul`, `mm`, `bmm` or `@` gives each entry as the float64

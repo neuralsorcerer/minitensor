@@ -25,7 +25,7 @@ use super::levels::{FARTHEST, Put, settled_total};
 use super::losses::{Operands, Term, one_by_one, settled_losses};
 use super::nearest::{Quotient, rounding};
 use super::wide::{Wide, exp_neg, log1p_wide, reciprocal};
-use super::{Carried, Element, Output, Total, fold, two_sum};
+use super::{Carried, Element, Output, Total, fold, two_difference, two_sum};
 use crate::ops::arithmetic::extended::{
     LN_2, Pair, Pairs, WIDTH, error_of, exp_pair, expm1, expm1_lanes, ln_1p_pair,
 };
@@ -159,7 +159,7 @@ fn tanh_term<T: Output, const FMA: bool>(
 /// difference.
 #[inline(always)]
 fn difference(p: f64, (high, low): (f64, f64)) -> (f64, f64) {
-    let (first, error) = two_sum(p, -high);
+    let (first, error) = two_difference(p, high);
     if low == 0.0 {
         return (first, error);
     }

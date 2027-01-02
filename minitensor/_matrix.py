@@ -870,11 +870,10 @@ def vecdot(input: object, other: object, dim: int = -1) -> Tensor:
     axis, which is what the array API means by the name and what an attention
     score or a per-row similarity actually needs.
 
-    Contracted in one pass where it can be -- operands of the same shape, the
-    last axis, anything but `bool` -- rather than multiplied into a full-size
-    temporary and then summed. The temporary is what the operation costs
-    otherwise: on a million float64 elements it is eight megabytes written and
-    read back to produce eight bytes.
+    Each output is added as `dot` adds its one: the float nearest the exact sum
+    of the products, whichever axis that runs along and however the operands
+    broadcast. Integers wrap in their own dtype, as `dot`'s do, and booleans are
+    counted where both are true.
     """
 
     left, right = _operand_pair(input, other)

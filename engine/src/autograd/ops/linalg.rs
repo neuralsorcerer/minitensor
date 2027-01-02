@@ -65,8 +65,9 @@ fn product_gradients(
 /// operands' shape with `dim` taken out; putting a length-one axis back where
 /// it was is what lets the multiply broadcast it along the contracted axis.
 ///
-/// An operand that is one vector shared by every run gathers the gradient of
-/// all of them, each of its elements rounded once.
+/// An operand that was broadcast, one vector shared by every run or one element
+/// by the whole of each, gathers the gradient of all the positions it was read
+/// at, each of its elements rounded once.
 pub struct VecdotBackward {
     pub lhs: Tensor,
     pub rhs: Tensor,
@@ -78,7 +79,20 @@ pub struct VecdotBackward {
 
 impl GradientFunction for VecdotBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let spread = crate::ops::shape_ops::unsqueeze(grad_output, self.dim as isize)?;
+        let mut spread = crate::ops::shape_ops::unsqueeze(grad_output, self.dim as isize)?;
+        let read = self.lhs.shape().broadcast_with(self.rhs.shape())?;
+        // Of an operand's shape, aligned with the others' from the right.
+        let length = |operand: &Tensor| {
+            let dims = operand.shape().dims();
+            (dims.len() + self.dim)
+                .checked_sub(read.ndim())
+                .map_or(1, |axis| dims[axis])
+        };
+        // One element that meets the whole of each run leaves the incoming
+        // gradient alone to reach every element of the other operand.
+        if length(&self.lhs) != length(&self.rhs) {
+            spread = spread.expand(read.dims().iter().map(|&dim| dim as isize).collect())?;
+        }
         let wanted = [self.lhs_requires_grad, self.rhs_requires_grad];
         product_gradients(&spread, [&self.lhs, &self.rhs], self.input_ids, wanted)
     }

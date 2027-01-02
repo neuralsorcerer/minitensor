@@ -16,7 +16,7 @@
 
 use super::carried::{divided, in_range, rounded};
 use super::losses::Operands;
-use super::{Carried, Element, Output, Total, product_error, two_sum};
+use super::{Carried, Element, Output, Total, product_error, two_difference};
 use std::mem::MaybeUninit;
 
 /// A regression loss term's slope in its difference `d`.
@@ -187,13 +187,20 @@ fn term<T: Output, const FMA: bool>(
     // The exact difference as the pair `head + tail` where the target is one
     // finite float.
     let pair = operands && low == 0.0;
-    let (head, tail) = if pair { two_sum(p, -high) } else { (d, 0.0) };
+    let (head, tail) = if pair {
+        two_difference(p, high)
+    } else {
+        (d, 0.0)
+    };
     let lead = if operands && low != 0.0 && g.is_finite() {
         placed(p, (high, low), slope, sign)
     } else {
         slope.lead(sign, |limit| {
             let size = head.abs();
-            size < limit || (size == limit && tail * sign <= 0.0)
+            // At the limit the tail decides, which a difference past every
+            // float does not have: it lies within a limit that is infinite.
+            let past = tail * sign > 0.0;
+            size < limit || (size == limit && !past)
         })
     };
     // The slope as `(a + a') / q`.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::exact_sum::{exact_ratio, interpolated},
-    ops::arithmetic::rounded_once::two_sum,
+    ops::arithmetic::rounded_once::{two_difference, two_sum},
     ops::order::{Entry, float_key64, pack64, ranked, sorts_in_parallel},
     tensor::{DataType, Tensor, TensorData},
 };
@@ -174,7 +174,11 @@ fn on_line<const FMA: bool>(x: f64, xp: &[f64], fp: &[f64], left: f64, right: f6
     if !finite || !(x_lo < x && x < x_hi) {
         return weighted(y_lo, y_hi, x_hi - x, x - x_lo, x_hi - x_lo);
     }
-    let (a, b, d) = (two_sum(x_hi, -x), two_sum(x, -x_lo), two_sum(x_hi, -x_lo));
+    let (a, b, d) = (
+        two_difference(x_hi, x),
+        two_difference(x, x_lo),
+        two_difference(x_hi, x_lo),
+    );
     let split = a.0.is_finite() && b.0.is_finite() && d.0.is_finite();
     split
         .then(|| interpolated::<FMA>(y_lo, y_hi, a, b, d))
@@ -319,7 +323,7 @@ impl Terms {
 /// more than two may be nonzero.
 fn difference(x: Place, y: Place, span: f64) -> Option<(f64, f64)> {
     if x.rest == 0.0 && y.rest == 0.0 {
-        let pair = two_sum(x.key, -y.key);
+        let pair = two_difference(x.key, y.key);
         return pair.0.is_finite().then_some(pair);
     }
     let terms = Terms::between(x, y, span);

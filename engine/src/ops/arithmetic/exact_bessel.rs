@@ -241,9 +241,10 @@ fn magnitude_inner<const FMA: bool>(
 }
 
 /// About `log2` of `e^t / sqrt(2 pi t)`, the size of the unscaled slopes
-/// past 1000: within far less than [`far_product`]'s margins of their own.
+/// past 1000: within far less than [`far_product`]'s margins of their own, and
+/// infinite for the largest floats.
 fn far_size(t: f64) -> f64 {
-    t * LOG2_E.0 - 0.5 * (std::f64::consts::TAU * t).log2()
+    t * LOG2_E.0 - 0.5 * (std::f64::consts::TAU.log2() + t.log2())
 }
 
 /// Whether the value, or the slope, of order `order` takes the sign of `x`:

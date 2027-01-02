@@ -54,7 +54,7 @@ use super::wide::{
     Bracket, LIMBS, Span, Wide, bracketed, exp_wide, log_2_wide, log1p_wide_any, quotient,
     scaled_exp_any,
 };
-use super::{Carried, Total, carried_with, fold, power_of_two, two_sum};
+use super::{Carried, Total, carried_with, fold, power_of_two, two_difference};
 use crate::ops::arithmetic::extended::{LN_2, Pair, ln_pair};
 use crate::ops::map::par_map_indexed;
 use std::ops::Range;
@@ -314,7 +314,7 @@ impl<'a> Sample<'a> {
         } else if x == self.shift[t] {
             (0.0, 0.0)
         } else {
-            two_sum(x, -self.shift[t])
+            two_difference(x, self.shift[t])
         }
     }
 

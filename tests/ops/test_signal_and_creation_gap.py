@@ -436,12 +436,10 @@ def test_the_blocked_lowering_agrees_with_itself_across_the_boundary():
         ((4, 0), -1),
     ],
 )
-def test_the_contraction_answers_the_same_whichever_route_it_takes(shape, dim):
-    """`vecdot` contracts in one pass where it can -- operands of one shape,
-    the last axis -- and multiplies and sums where it cannot. Both have to
-    answer the same thing, so every case here is checked against the sum of the
-    product, and the parameters straddle the boundary: the last axis and not,
-    a unit axis, an empty one.
+def test_the_contraction_runs_along_any_axis(shape, dim):
+    """`vecdot` contracts whichever axis it is given in one pass, the last one
+    or not, one of a single element and an empty one: each against the sum of
+    the product.
     """
 
     rng = np.random.default_rng(stable_seed(shape, dim))
@@ -456,8 +454,7 @@ def test_the_contraction_answers_the_same_whichever_route_it_takes(shape, dim):
 
 
 def test_a_contraction_that_has_to_broadcast_still_contracts():
-    """Broadcast operands take the multiply-and-sum route, because neither
-    side's run is contiguous once one of them is stretched."""
+    """One vector against every row, which reads the same run each time."""
 
     rng = np.random.default_rng(5)
     rows, vector = rng.standard_normal((3, 4)), rng.standard_normal(4)
@@ -468,7 +465,7 @@ def test_a_contraction_that_has_to_broadcast_still_contracts():
 
 
 @pytest.mark.parametrize("dtype", [np.int32, np.int64])
-def test_an_integer_contraction_wraps_where_numpy_wraps(dtype):
+def test_integers_contract_in_their_own_dtype(dtype):
     rng = np.random.default_rng(6)
     first = rng.integers(-5, 5, (3, 4)).astype(dtype)
     second = rng.integers(-5, 5, (3, 4)).astype(dtype)

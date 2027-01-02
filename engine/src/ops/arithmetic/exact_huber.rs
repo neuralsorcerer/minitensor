@@ -29,7 +29,7 @@
 
 use super::{
     Carried, Output, Total, dot_blocks, is_negative, pairwise_fold, product_error, ratio_settled,
-    splits_fused, two_sum,
+    splits_fused, two_difference, two_sum,
 };
 use crate::ops::map::par_out_chunks;
 
@@ -155,7 +155,7 @@ fn settled_term<T: Output, const FMA: bool>(a: f64, b: f64, huber: Huber) -> Opt
 /// are found by a two-sum where it holds the difference, and otherwise in
 /// whole numbers; an infinite `δ` leaves every difference inside it.
 fn numerator_products(parts: [f64; 3], delta: f64) -> [(f64, f64); 9] {
-    let (head, tail) = two_sum(parts[0], parts[1]);
+    let (head, tail) = two_difference(parts[0], -parts[1]);
     let (negative, beyond) = if parts[2] == 0.0 && head.is_finite() {
         let negative = head < 0.0 || (head == 0.0 && tail < 0.0);
         (negative, !inside(head, tail, delta))

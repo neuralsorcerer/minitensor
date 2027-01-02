@@ -575,12 +575,14 @@ fn root_slope_at<const FMA: bool>(x: f64, g: f64, cube: bool) -> f64 {
 }
 
 /// `g / (2 √x)` or `-g (1 / √x)³ / 2` in floats, for the operands
-/// [`root_slope_of`] takes them at: there each step is exact.
+/// [`root_slope_of`] takes them at: there each step is exact. One factor at a
+/// time from `g`'s side, as the cube of a finite inverse may leave the range
+/// either way, and meets a zero or an infinite `g` as no slope does.
 fn root_slope_formula(x: f64, g: f64, cube: bool) -> f64 {
     let root = x.sqrt();
     if cube {
         let inverse = 1.0 / root;
-        -0.5 * g * (inverse * inverse * inverse)
+        -0.5 * g * inverse * inverse * inverse
     } else {
         g / (2.0 * root)
     }
@@ -2613,11 +2615,13 @@ fn times_settled<const FMA: bool>(p: Pair, g: f64, share: f64) -> Option<f64> {
 
 /// `g` times a slope of about `2^size`, with the slope's `sign`, where the
 /// product lies far outside float64's range: its infinity or its zero, of
-/// the product's sign. None between, for the whole numbers -- which, given
-/// `e^x` of an `x` near the float64 maximum, took some 10 µs to say so.
+/// the product's sign, a zero for a zero `g`. None between, for the whole
+/// numbers -- which, given `e^x` of an `x` near the float64 maximum, took some
+/// 10 µs to say so.
 #[inline(always)]
 fn far_product(g: f64, size: f64, sign: f64) -> Option<f64> {
-    let size = g.abs().log2() + size;
+    // Of a zero `g` minus infinity, whatever the slope's.
+    let size = g.abs().log2() + size.min(f64::MAX);
     if size > 1030.0 {
         Some(g.signum() * sign * f64::INFINITY)
     } else if size < -1080.0 {

@@ -2049,25 +2049,50 @@ pub fn dot(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// A dot product along one axis, with every other axis a batch.
+/// One side of a batch of dot products: its values, each output's run of them
+/// one after another.
+struct Runs {
+    values: Tensor,
+    /// How far apart two runs begin: nothing for one vector they all share.
+    step: usize,
+}
+
+impl Runs {
+    /// What `operand` holds at the positions `read`, which it broadcasts to,
+    /// in runs along `axis`. A vector that every run meets is taken as it is,
+    /// and so is an operand whose runs lie one after another already.
+    fn along(operand: &Tensor, read: &Shape, axis: usize) -> Result<Self> {
+        let (dims, own) = (read.dims(), operand.shape().dims());
+        let (run, last) = (dims[axis], axis + 1 == dims.len());
+        let mut values = operand.detach();
+        if last && own == [run] {
+            let values = values.contiguous()?;
+            return Ok(Self { values, step: 0 });
+        }
+        if own != dims {
+            values = values.expand(dims.iter().map(|&dim| dim as isize).collect())?;
+        }
+        if !last {
+            let others = (0..dims.len()).filter(|&other| other != axis);
+            let order = others.chain([axis]).map(|axis| axis as isize).collect();
+            values = values.permute(order)?;
+        }
+        let values = values.contiguous()?;
+        Ok(Self { values, step: run })
+    }
+}
+
+/// A dot product along one axis, with every other axis a batch the operands
+/// broadcast over.
 ///
 /// `dot` for a stack of vectors: this is what an attention score or a per-row
-/// similarity is, and writing it as `sum(a * b, dim)` costs a full-size
-/// temporary -- on a million float64 elements that is eight megabytes written
-/// and read back to produce eight bytes, 1.62 ms where the same contraction
-/// through `dot` takes 0.24.
+/// similarity is. Every run is added as `dot` adds its one, so a float output
+/// is the float nearest the exact sum of its products, and an integer's wraps
+/// in the operands' dtype, whichever axis is summed over and however the
+/// operands broadcast. Runs that do not lie in memory as they are read, along
+/// another axis than the last or stretched by a broadcast, are copied so first.
 ///
-/// Each run is folded by the same `accurate_pair_sum` the whole-tensor `dot`
-/// uses, so the answer depends on the length of the run and not on how the
-/// pool split the batch, and the error does not grow with the run the way one
-/// running total's would.
-///
-/// Falls back to multiplying and summing when the fused walk does not apply:
-/// when the operands need broadcasting against each other (the runs are then
-/// not both contiguous), when the contracted axis is not the last one (a run
-/// is then a stride rather than a slice), and for `bool`, which has no product
-/// worth summing. Those paths are the composition they always were, gradient
-/// included.
+/// For `bool`, whose product says where both are true, it is how often that is.
 pub fn vecdot(lhs: &Tensor, rhs: &Tensor, dim: isize) -> Result<Tensor> {
     if lhs.device() != rhs.device() {
         return Err(MinitensorError::device_mismatch(
@@ -2083,64 +2108,32 @@ pub fn vecdot(lhs: &Tensor, rhs: &Tensor, dim: isize) -> Result<Tensor> {
     }
     let axis = crate::ops::util::normalize_dim(dim, rank)?;
 
-    let composed = || -> Result<Tensor> {
-        let product = crate::ops::arithmetic::mul(lhs, rhs)?;
-        crate::ops::reduction::sum(&product, Some(vec![axis as isize]), false)
-    };
-
-    // The fused walk wants one contiguous run per output element on both
-    // sides: the contracted axis last, and either the same shape or one side
-    // a single vector that every run of the other meets -- a matrix's rows
-    // against one vector, which composed meant a product of the matrix's size
-    // rounded entry by entry before it was summed.
-    let (lhs_dims, rhs_dims) = (lhs.shape().dims(), rhs.shape().dims());
-    let run_of = |dims: &[usize]| dims.last().copied();
-    let shared = if lhs_dims == rhs_dims {
-        Some(None)
-    } else if rhs_dims.len() == 1 && run_of(lhs_dims) == run_of(rhs_dims) {
-        Some(Some(false))
-    } else if lhs_dims.len() == 1 && run_of(lhs_dims) == run_of(rhs_dims) {
-        Some(Some(true))
-    } else {
-        None
-    };
-    // `Some(vector_on_left)` names the side that is one shared vector.
-    let (Some(broadcast), true) = (shared, axis + 1 == rank) else {
-        return composed();
-    };
-
     let (lhs_cast, rhs_cast, result_dtype) = coerce_binary_operands(lhs, rhs, BinaryOpKind::Mul)?;
     if result_dtype == DataType::Bool {
-        return composed();
+        let both = crate::ops::arithmetic::mul(lhs, rhs)?;
+        return crate::ops::reduction::sum(&both, Some(vec![axis as isize]), false);
     }
-    let lhs_view = lhs_cast.as_ref().contiguous()?;
-    let rhs_view = rhs_cast.as_ref().contiguous()?;
-
-    let dims = if broadcast == Some(true) {
-        rhs_dims
-    } else {
-        lhs_dims
-    };
-    let run = dims[axis];
-    let outer: usize = dims[..axis].iter().product();
-    let output_shape = Shape::new(dims[..axis].to_vec());
+    let read = lhs
+        .shape()
+        .broadcast_with_dtype(rhs.shape(), result_dtype)?;
+    let (lhs_runs, rhs_runs) = (
+        Runs::along(&lhs_cast, &read, axis)?,
+        Runs::along(&rhs_cast, &read, axis)?,
+    );
+    let mut dims = read.dims().to_vec();
+    let run = dims.remove(axis);
+    let outer: usize = dims.iter().product();
+    let output_shape = Shape::new(dims);
     let device = lhs.device();
-    // Where each output's run starts on either side: a shared vector's always
-    // at zero.
-    let (lhs_step, rhs_step) = match broadcast {
-        None => (run, run),
-        Some(false) => (run, 0),
-        Some(true) => (0, run),
-    };
 
     // `$dot` is each run's dot, as `dot` itself takes it: float32's is the
     // exact dot rounded once.
     macro_rules! vecdot_of {
         ($accessor:ident, $from_vec:ident, $ty:ty, $dot:expr) => {{
-            let left = lhs_view.data().$accessor().ok_or_else(|| {
+            let left = lhs_runs.values.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error("vecdot: tensor data did not match its dtype")
             })?;
-            let right = rhs_view.data().$accessor().ok_or_else(|| {
+            let right = rhs_runs.values.data().$accessor().ok_or_else(|| {
                 MinitensorError::internal_error("vecdot: tensor data did not match its dtype")
             })?;
             let dot = $dot;
@@ -2157,7 +2150,8 @@ pub fn vecdot(lhs: &Tensor, rhs: &Tensor, dim: isize) -> Result<Tensor> {
                     crate::ops::map::PAR_CHUNK,
                     &|start, block| {
                         for (offset, slot) in block.iter_mut().enumerate() {
-                            let (l, r) = ((start + offset) * lhs_step, (start + offset) * rhs_step);
+                            let at = start + offset;
+                            let (l, r) = (at * lhs_runs.step, at * rhs_runs.step);
                             *slot = dot(&left[l..l + run], &right[r..r + run]);
                         }
                     },
@@ -2196,7 +2190,7 @@ pub fn vecdot(lhs: &Tensor, rhs: &Tensor, dim: isize) -> Result<Tensor> {
             };
             accurate_pair_sum(a, b, 0_i64, fold)
         }),
-        DataType::Bool => unreachable!("bool falls back above"),
+        DataType::Bool => unreachable!("bool is counted above"),
     };
 
     let requires_grad = (lhs.requires_grad() || rhs.requires_grad()) && result_dtype.is_float();
@@ -2210,8 +2204,8 @@ pub fn vecdot(lhs: &Tensor, rhs: &Tensor, dim: isize) -> Result<Tensor> {
 
     if requires_grad {
         let grad_fn = Arc::new(VecdotBackward {
-            lhs: lhs_view.detach(),
-            rhs: rhs_view.detach(),
+            lhs: lhs_cast.detach(),
+            rhs: rhs_cast.detach(),
             dim: axis,
             input_ids: [lhs.id(), rhs.id()],
             lhs_requires_grad: lhs.requires_grad(),

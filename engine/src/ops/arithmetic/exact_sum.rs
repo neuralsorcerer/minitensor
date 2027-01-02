@@ -35,7 +35,8 @@
 
 use super::close::add_shifted;
 use super::rounded_once::{
-    Exact, Target, halves_of_power, power_of_two, product_error, rounded, two_sum,
+    Exact, Target, halves_of_power, power_of_two, product_error, rounded, times_zero,
+    two_difference, two_sum,
 };
 use crate::ops::norm_order::Limit;
 use crate::ops::util::{pairwise_fold, pairwise_fold_vectors, tally_bands};
@@ -3185,7 +3186,7 @@ pub(crate) fn difference_over<T: Output, const FMA: bool>(
     y: f64,
     divisor: f64,
 ) -> Option<T> {
-    let (sum, error) = two_sum(x, -y);
+    let (sum, error) = two_difference(x, y);
     if !sum.is_finite() {
         return None;
     }
@@ -4775,7 +4776,7 @@ fn exact_difference_total<I: Element, T: Output>(
 /// formula squares it. A float32 answer wants operands that are float32s,
 /// whose squares' errors float64 holds.
 pub(crate) fn squared_difference<T: Output>(a: f64, b: f64) -> T {
-    let (head, tail) = two_sum(a, -b);
+    let (head, tail) = two_difference(a, b);
     if !head.is_finite() {
         return T::narrow(head * head);
     }

@@ -29,6 +29,7 @@ use super::*;
 use crate::ops::arithmetic::exact_product::{integer_power_of, whole_exponent};
 use crate::ops::arithmetic::exact_sum::broadcast::{Term, exact_term};
 use crate::ops::arithmetic::exact_sum::levels::{Depth, HIGHEST};
+use crate::ops::arithmetic::rounded_once::two_difference;
 
 /// `x ** y` where it does not follow from `e^(y log x)` for a positive `x`:
 /// one at a zero `y` or an `x` of one, NaN beside a NaN, a whole `y`'s whole
@@ -315,7 +316,7 @@ pub(crate) fn share_slope<T: Output>(x: f64, y: f64, g: f64, natural: bool) -> T
         let share = if x == f64::NEG_INFINITY { 0.0 } else { 0.5 };
         return T::narrow(g * share);
     }
-    let (t, rest) = two_sum(x, -y);
+    let (t, rest) = two_difference(x, y);
     if !t.is_finite() || g == 0.0 || !g.is_finite() {
         let share = if t.is_nan() {
             f64::NAN
@@ -424,7 +425,7 @@ pub(crate) fn logaddexp_of<T: Output>(a: f64, b: f64, natural: bool) -> T {
         let (value, rest) = two_sum(a, 1.0);
         return T::settle(value, rest, 0.0).unwrap_or(T::narrow(value));
     }
-    let (d, e) = two_sum(low, -high);
+    let (d, e) = two_difference(low, high);
     let least = power_of_two(-1074);
     // Past these `u` is below 2^-1442: the sum is `high` and more than
     // nothing, by less than any two floats are apart, so that a zero is `+0`.

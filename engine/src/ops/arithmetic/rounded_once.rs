@@ -135,6 +135,27 @@ pub(crate) fn two_sum(x: f64, y: f64) -> (f64, f64) {
     (sum, (x - virtual_x) + (y - virtual_y))
 }
 
+/// `x - y` as [`two_sum`] gives it. That takes `y` back out of the rounded
+/// difference, and for the largest float what it finds there may be half a step
+/// more, past every float, though the difference is not: then the two change
+/// places, and `x` is taken out.
+#[inline(always)]
+pub(crate) fn two_difference(x: f64, y: f64) -> (f64, f64) {
+    if y.abs() == f64::MAX {
+        two_sum(-y, x)
+    } else {
+        two_sum(x, -y)
+    }
+}
+
+/// A zero `g` times a finite slope, from `slope`, the float nearest it: a zero
+/// of both their signs, though the slope may lie past every float and `slope`
+/// be an infinity.
+#[inline(always)]
+pub(crate) fn times_zero(slope: f64, g: f64) -> f64 {
+    slope.clamp(-1.0, 1.0) * g
+}
+
 /// `2^n` exactly, from its bits: from 2^-1074 to 2^1023, infinite above
 /// them, and zero below, where `2^n` is at most half the least subnormal,
 /// a tie going to zero. `powi` forms `2^-n` first for a negative `n`, which
@@ -1245,6 +1266,57 @@ mod tests {
             f32_of(Arith::Add, 16_777_217_i32, 16_777_218.0f32),
             33_554_436.0
         );
+    }
+
+    /// Half a step of the largest floats from a tie, where the two-sum takes
+    /// the largest back as an infinity: the pair of the operands an eighth the
+    /// size, which are nowhere near it, eight times.
+    #[test]
+    fn a_difference_from_the_largest_float_is_exact() {
+        let half_step = 2f64.powi(970);
+        assert!(two_sum(half_step * 3.0, -f64::MAX).1.is_nan());
+        let mut next = generator(0x9e37_79b9_7f4a_7c15);
+        for trial in 0..4_000 {
+            let x = (next() >> (11 + trial % 52)) as f64 * half_step * 0.5;
+            let sizes = [x.min(f64::MAX), f64::MAX, f64::MAX.next_down(), 0.0, 1e-300];
+            let signed = |v: f64, bit: u64| if next_bit(trial, bit) { -v } else { v };
+            for (i, a) in sizes.into_iter().enumerate() {
+                for (j, b) in sizes.into_iter().enumerate() {
+                    let (a, b) = (signed(a, i as u64), signed(b, j as u64 + 5));
+                    let (high, low) = two_difference(a, b);
+                    if (a - b).is_infinite() {
+                        assert_eq!(high, a - b);
+                        continue;
+                    }
+                    let small = two_sum(a * 0.125, -b * 0.125);
+                    // A step down there may lie below every normal float.
+                    if a.abs().min(b.abs()) != 1e-300 {
+                        assert_eq!((high * 0.125, low * 0.125), small, "{a} - {b}");
+                    }
+                    assert!(low.is_finite(), "{a} - {b}");
+                }
+            }
+        }
+    }
+
+    fn next_bit(trial: u64, bit: u64) -> bool {
+        (trial.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (20 + bit)) & 1 == 1
+    }
+
+    #[test]
+    fn a_zero_times_a_slope_past_every_float_is_a_zero_of_their_signs() {
+        for (slope, sign) in [
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, -1.0),
+            (1e-320, 1.0),
+            (-0.0, -1.0),
+            (-7.5, -1.0),
+        ] {
+            for g in [0.0f64, -0.0] {
+                assert_eq!(times_zero(slope, g).to_bits(), (sign * g).to_bits());
+            }
+        }
+        assert!(times_zero(f64::NAN, 0.0).is_nan());
     }
 
     /// The two make the power, and neither leaves the normal range, for

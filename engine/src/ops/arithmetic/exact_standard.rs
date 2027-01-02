@@ -29,7 +29,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::nearest::Nearest;
-use super::{Carried, Element, Floats, Output, Total, at_least, shifted, subtract, two_sum};
+use super::{
+    Carried, Element, Floats, Output, Total, at_least, shifted, subtract, times_zero, two_sum,
+};
 
 #[path = "exact_standard_slope.rs"]
 mod slope;
@@ -851,11 +853,21 @@ impl Exactly {
         // `w y + b` with `y = s sqrt(U / D)`: the gain `g = w s` and the
         // value `g sqrt(U / D) + b`.
         let gain = if negative { -weight } else { weight };
-        if gain == 0.0 || square.is_zero() || self.divisor.is_zero() {
+        let plain = square.is_zero() || self.divisor.is_zero();
+        if !(weight.is_finite() && bias.is_finite()) && !plain {
+            let unit = if negative { -1.0 } else { 1.0 };
+            return T::narrow(beside_infinity(unit, (weight, bias)));
+        }
+        if gain == 0.0 || plain {
             // A zero product, whose sum with the bias float64 holds exactly
             // and signs as the formula does, or a value that is not finite.
             let wide: f64 = self.standardized::<f64>(x, square, negative);
-            return T::narrow(wide * weight + bias);
+            let product = if plain {
+                wide * weight
+            } else {
+                times_zero(wide, weight)
+            };
+            return T::narrow(product + bias);
         }
         let weighed = square.times(&Whole::float(gain).times(&Whole::float(gain)));
         let bias_exact = Whole::float(bias);
@@ -1047,6 +1059,13 @@ fn by_value(values: Option<&[f64]>, norm: usize, run: usize) -> Option<Cow<'_, [
     })
 }
 
+/// `w y + b` where `w` or `b` is not finite, from a `d` with the sign of `y` or
+/// zero as it is: a finite `w` times it is finite, however large, and an
+/// infinite one is an infinity, however small `y`.
+fn beside_infinity(d: f64, (weight, bias): (f64, f64)) -> f64 {
+    d.clamp(-1.0, 1.0) * weight + bias
+}
+
 /// A channel's statistics and parameters as an evaluation pass takes them,
 /// given rather than found from its values: each output
 /// `w (x - m) / sqrt(v + eps) + b`. See [`given_values`].
@@ -1068,9 +1087,11 @@ pub(crate) struct Given {
     gain: (f64, f64),
     relative: f64,
     pairs: bool,
-    /// Whether every value takes the formula: statistics or parameters that
-    /// are not finite, or a variance and floor that are not positive.
+    /// Whether every value takes the formula: statistics that are not finite,
+    /// or a variance and floor that are not positive.
     formula: bool,
+    /// Whether the weight and the bias are finite.
+    bounded: bool,
 }
 
 impl Given {
@@ -1080,9 +1101,10 @@ impl Given {
         let root = 1.0 / (var + eps).sqrt();
         let relative = (0.5 * unit * (1.0 + 2.0 * unit) + 2.0 * unit) * margin;
         let spread = root * (relative + unit * (1.0 + relative)) * margin;
-        let parameters = [mean, var, eps, weight, bias];
-        let formula = !(parameters.iter().all(|v| v.is_finite()) && var + eps > 0.0);
+        let formula = !([mean, var, eps].iter().all(|v| v.is_finite()) && var + eps > 0.0);
+        let bounded = weight.is_finite() && bias.is_finite();
         let (high, low) = two_sum(var, eps);
+        let parameters = [mean, var, eps, weight, bias];
         let pair = (!formula && parameters.iter().all(|&v| comfortable(v)))
             .then(|| inverse_root::<false>(high, low, 0.0))
             .flatten();
@@ -1113,6 +1135,7 @@ impl Given {
             relative,
             pairs: pair.is_some(),
             formula,
+            bounded,
         }
     }
 
@@ -1180,6 +1203,9 @@ impl Given {
         if self.formula | !x.is_finite() {
             return T::narrow((x - self.mean) * self.root * self.weight + self.bias);
         }
+        if !self.bounded {
+            return T::narrow(beside_infinity(x - self.mean, (self.weight, self.bias)));
+        }
         if T::PLAIN {
             let (y, bound) = self.plain(x);
             let (low, high) = (T::narrow(y - bound), T::narrow(y + bound));
@@ -1211,8 +1237,8 @@ impl Given {
 /// taken in turn from `givens`: one for a run of a channel's values, or a
 /// row's worth for a row of one value a channel. Each output is the value of
 /// `T` nearest its exact one; a value that is not finite, and every value of
-/// a channel whose statistics or parameters are not finite or whose
-/// variance plus `eps` is not positive, takes the formula in float64.
+/// a channel whose statistics are not finite or whose variance plus `eps` is
+/// not positive, takes the formula in float64.
 pub(crate) fn given_values<T: Element + Output>(values: &[T], givens: &[Given], out: &mut [T]) {
     // A float32 output first in plain float64 over the whole run or row, a
     // pass the compiler can lay out lane by lane; settled where both ends of
@@ -1595,7 +1621,8 @@ fn plain_scaled<T: Output>(
 /// that and `|p| 2^-53`, and `y = p + b` within that and `|y| 2^-53`; each
 /// settled where both ends of its interval round to the same value, so that
 /// every number between them does, rounding being monotonic. A zero's sign
-/// counts.
+/// counts. A NaN, which an infinite weight makes of a `z` rounded to zero,
+/// settles nothing.
 #[inline(always)]
 fn plain_outputs<T: Output>(
     row: &[f64],
@@ -1619,7 +1646,7 @@ fn plain_outputs<T: Output>(
             + 2f64.powi(-51) * y.abs();
         let (low, high) = (T::narrow(y - bound), T::narrow(y + bound));
         *cell = high;
-        clear &= low.widen().to_bits() == high.widen().to_bits();
+        clear &= (low.widen().to_bits() == high.widen().to_bits()) & !y.is_nan();
     }
     clear
 }
@@ -1768,6 +1795,63 @@ mod tests {
             each.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         out
+    }
+
+    /// An infinite weight meets the exact sign of what it weighs, though its
+    /// deviation rounds to zero or it lies below every float; and a finite
+    /// product, however large, adds nothing to an infinite bias.
+    #[test]
+    fn a_weight_or_bias_that_is_not_finite_meets_the_sign_of_the_value() {
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        let same = |got: &[f64], want: &[f64]| {
+            for (got, want) in got.iter().zip(want) {
+                assert!(got == want || got.is_nan() && want.is_nan(), "{got} {want}");
+            }
+        };
+        // One less the mean of these is a third of -1e-30.
+        let narrow = |row: &[f32], weight: f64, bias: f64| {
+            let mut out = vec![0.0f32; row.len()];
+            let affine = (Some(&[weight][..]), Some(&[bias][..]));
+            let shape = (row.len(), 1, row.len());
+            standardized_rows(Floats::Narrow(row), shape, affine, (1e-5, true), &mut out);
+            out.iter().map(|&v| f64::from(v)).collect::<Vec<_>>()
+        };
+        for (weight, bias, want) in [
+            (inf, 0.5, [-inf, inf, -inf]),
+            (-inf, 0.5, [inf, -inf, inf]),
+            (nan, 0.5, [nan; 3]),
+            (f64::MAX, -inf, [-inf; 3]),
+            (2.0, nan, [nan; 3]),
+            (0.0, inf, [inf; 3]),
+            (inf, -inf, [-inf, nan, -inf]),
+        ] {
+            let wide = standardize(&[1.0, 2.0, 1e-30], true, 1e-5, Some(weight), Some(bias));
+            same(&wide, &want);
+            same(&narrow(&[1.0, 2.0, 1e-30], weight, bias), &want);
+        }
+        // An exact zero, and nothing over nothing.
+        let row = [1.0, 2.0, 3.0];
+        same(
+            &standardize(&row, true, 0.0, Some(inf), None),
+            &[-inf, nan, inf],
+        );
+        same(
+            &standardize(&[2.0], true, 0.0, Some(1.0), Some(inf)),
+            &[nan],
+        );
+        let given = |weight: f64, bias: f64| {
+            let given = [Given::new(1.0, 1e300, 1e-5, (weight, bias))];
+            let mut out = vec![0.0; 3];
+            given_values(&[1.0, 1f64.next_up(), 1f64.next_down()], &given, &mut out);
+            out
+        };
+        same(&given(inf, 0.5), &[nan, inf, -inf]);
+        same(&given(f64::MAX, -inf), &[-inf; 3]);
+        // Values that no float64 holds, for the statistics are so large.
+        let far = [Given::new(0.0, 1e300, 0.0, (-inf, 0.0))];
+        let mut out = vec![0.0; 2];
+        given_values(&[5e-324, -5e-324], &far, &mut out);
+        same(&out, &[-inf, inf]);
     }
 
     /// A zero output is signed as the formula signs it: a zero input keeps

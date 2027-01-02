@@ -41,7 +41,9 @@ use super::nearest::{Nearest, Quotient};
 use super::norm::{hypot_pair, hypot_slope};
 use super::pool::{Placed, placed_quotients};
 use super::wide::{Wide, inverse_root, reciprocal};
-use super::{Carried, Element, Exact, Output, Total, power_of_two, ratio_settled, two_sum};
+use super::{
+    Carried, Element, Exact, Output, Total, power_of_two, ratio_settled, two_difference, two_sum,
+};
 use crate::ops::arithmetic::extended::{LOG2_E, Pair, error_of, ln_pair};
 use std::mem::MaybeUninit;
 
@@ -534,7 +536,7 @@ fn share_term(x: f64, y: f64, g: f64, natural: bool) -> Term {
 /// `x - y` as an exact pair, or half of it, and that it is, where two floats
 /// lie further apart than the largest.
 fn apart(x: f64, y: f64) -> (Pair, bool) {
-    let (t, rest) = two_sum(x, -y);
+    let (t, rest) = two_difference(x, y);
     if t.is_infinite() && x.is_finite() && y.is_finite() {
         let (t, rest) = two_sum(0.5 * x, -0.5 * y);
         return (Pair(t, rest), true);

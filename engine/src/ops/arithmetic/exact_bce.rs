@@ -39,9 +39,9 @@ use std::mem::MaybeUninit;
 /// own: in the prediction the value of `T` nearest it, and in the target the
 /// value nearest it wherever 65 limbs settle which that is, as they have for
 /// every input tried. With `weights`, one a term, each
-/// slope is the weighted term's, `w g` taken exactly as a pair. Where an
-/// operand or a weight is not finite, or `g` or the weight is zero, it is the
-/// formula's.
+/// slope is the weighted term's, `w g` taken exactly as a pair, and where an
+/// operand or a weight is not finite, or `g` or the weight is zero, the formula's
+/// (see [`beside_ends`]).
 pub(crate) fn bce_slopes<T: Element + Output>(
     (p, t): (&[T], &[T]),
     upstream: &[f64],
@@ -114,21 +114,41 @@ fn target_formula(p: f64) -> (f64, f64) {
     (log_q - log_p, 1.0 + log_p.abs() + log_q.abs())
 }
 
+/// The slope times `g` and the weight `w` where one of them is a zero or not
+/// finite, or the slope's own operands are not: a zero, an infinity or NaN, for
+/// which only the factors' signs count. Their product in floats may pass the
+/// range before it meets the zero, or fall to one before the infinity. None for
+/// any others.
+#[inline(always)]
+fn beside_ends(slope: impl Fn() -> f64, operands_finite: bool, (g, w): (f64, f64)) -> Option<f64> {
+    let apart = |x: f64| x == 0.0 || !x.is_finite();
+    if operands_finite && !apart(g) && !apart(w) {
+        return None;
+    }
+    let sign = |x: f64| if apart(x) { x } else { x.signum() };
+    // A slope of finite operands is finite, though it may be past every float.
+    let slope = if operands_finite {
+        slope().clamp(-1.0, 1.0)
+    } else {
+        slope()
+    };
+    Some(sign(slope) * sign(g) * sign(w))
+}
+
 /// One slope in the prediction: `a g / (b n)` for the slope `a / b`, the
 /// numerator exact as a pair and the divisor within 2^-104 of it, and in
 /// whole numbers where the bound does not settle it.
 #[inline(always)]
 fn prediction_slope<T: Output>(p: f64, t: f64, (g, w): (f64, f64), count: f64) -> T {
     let floors = unfloored(p);
-    let formula = || T::narrow(prediction_formula(p, t) * g * w / count);
-    let special = !(p.is_finite() && t.is_finite() && g.is_finite() && w.is_finite());
-    if special || g == 0.0 || w == 0.0 || floors == (false, false) {
-        return formula();
+    let formula = || prediction_formula(p, t);
+    if let Some(value) = beside_ends(formula, p.is_finite() && t.is_finite(), (g, w)) {
+        return T::narrow(value);
     }
     if T::PLAIN {
         // For float32, plain float64 first: `p - t`, `1 - p` and their
         // products exact, and a few roundings besides.
-        let value = prediction_formula(p, t) * g * w / count;
+        let value = formula() * g * w / count;
         let (narrow, clear) = T::settle_lanes(value, 0.0, value.abs() * 2f64.powi(-48));
         if clear & in_range(value) {
             return narrow;
@@ -149,7 +169,7 @@ fn prediction_slope<T: Output>(p: f64, t: f64, (g, w): (f64, f64), count: f64) -
     };
     if a.0 == 0.0 {
         // A zero, signed as the formula signs it.
-        return formula();
+        return T::narrow(formula() * g.signum() * w.signum());
     }
     // `g w` exactly as a pair.
     let (gw, gw_low) = (g * w, product_error(g, w, g * w));
@@ -216,12 +236,14 @@ fn target_slope<T: Output>(
     (count, inverse): (f64, f64),
     fma: bool,
 ) -> T {
-    let formula = || T::narrow(target_formula(p).0 * g * w / count);
     let floors = unfloored(p);
-    let special = !(p.is_finite() && g.is_finite() && w.is_finite());
-    if special || g == 0.0 || w == 0.0 || p == 0.5 || floors == (false, false) {
-        // A zero slope, `g` or weight, signed as the formula signs it, or NaN.
-        return formula();
+    let formula = || target_formula(p).0;
+    if let Some(value) = beside_ends(formula, p.is_finite(), (g, w)) {
+        return T::narrow(value);
+    }
+    if p == 0.5 {
+        // A zero slope, signed as the formula signs it.
+        return T::narrow(formula() * g.signum() * w.signum());
     }
     let middle = (0.25..=0.75).contains(&p);
     if T::PLAIN {
