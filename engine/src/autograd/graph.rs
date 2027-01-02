@@ -4,11 +4,13 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use super::{GradientFunction, TensorId};
-use crate::{error::Result, ops::arithmetic, tensor::Tensor};
+use super::{GradientFunction, TensorId, accumulate_grad};
+use crate::{
+    error::{MinitensorError, Result},
+    tensor::Tensor,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, Weak};
 
 /// A gradient function together with the ones that produced its inputs.
@@ -216,17 +218,22 @@ pub fn execute_backward_plan(
         // Take the gradient for this node out of the map to avoid cloning.
         if let Some(grad_output) = gradients.remove(&step.tensor_id) {
             if let Some(grad_fn) = &step.grad_fn {
-                let input_grads = grad_fn.backward(&grad_output)?;
-                for (input_id, grad) in input_grads {
-                    let grad = input_id.takes(grad)?;
-                    match gradients.entry(input_id) {
-                        Entry::Occupied(mut e) => {
-                            arithmetic::add_inplace(e.get_mut(), &grad)?;
-                        }
-                        Entry::Vacant(e) => {
-                            e.insert(grad);
-                        }
+                for (input_id, grad) in grad_fn.backward(&grad_output)? {
+                    // A node may come from outside the engine, and a cast here
+                    // would round its answer once more.
+                    if grad.dtype() != input_id.dtype() {
+                        return Err(MinitensorError::gradient_error_with_suggestion(
+                            format!(
+                                "{} returned a {} gradient for a {} input",
+                                grad_fn.name(),
+                                grad.dtype(),
+                                input_id.dtype()
+                            ),
+                            "Return each input's gradient in that input's own dtype",
+                            None,
+                        ));
                     }
+                    accumulate_grad(&mut gradients, input_id, grad)?;
                 }
             }
             // Re-insert the gradient for this node so it remains available to
@@ -472,14 +479,7 @@ impl ComputationGraph {
     /// user still holds), so accumulation never mutates a returned gradient.
     pub fn accumulate_gradients(&mut self, gradients: FxHashMap<TensorId, Tensor>) -> Result<()> {
         for (id, grad) in gradients {
-            match self.gradients.entry(id) {
-                Entry::Occupied(mut existing) => {
-                    arithmetic::add_inplace(existing.get_mut(), &grad)?;
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(grad);
-                }
-            }
+            accumulate_grad(&mut self.gradients, id, grad)?;
         }
         Ok(())
     }

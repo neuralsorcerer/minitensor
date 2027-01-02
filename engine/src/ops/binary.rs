@@ -31,6 +31,15 @@ pub enum BinaryOpKind {
     Pow,
 }
 
+/// The incoming gradient times one partial derivative, `g ∂out/∂lhs` or
+/// `g ∂out/∂rhs` as a function of the two operands and `g`, rounded once,
+/// at each width.
+pub type ChainedPartial = (fn(f32, f32, f32) -> f32, fn(f64, f64, f64) -> f64);
+
+/// [`ChainedPartial`]s for both operands: for an op whose partials its
+/// backward pass would otherwise round and then multiply.
+pub type ChainedPartials = [ChainedPartial; 2];
+
 /// Cast the two operands using the promotion rules for the supplied binary operation.
 pub fn coerce_binary_operands<'a>(
     lhs: &'a Tensor,

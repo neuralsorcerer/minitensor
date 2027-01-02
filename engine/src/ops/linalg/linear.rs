@@ -12,8 +12,8 @@
 
 use crate::{
     autograd::{
-        Gathered, GradientFunction, TensorId, accumulate_grad, manual_backward_needed,
-        operand_gradient, with_grad_fn,
+        Gathered, GradientFunction, TensorId, accumulate_grad, gather_into, manual_backward_needed,
+        with_grad_fn,
     },
     error::{MinitensorError, Result},
     ops::{
@@ -584,10 +584,9 @@ impl GradientFunction for AffineProductBackward {
             let beta_read = create_scalar_tensor(*beta, DataType::Float64, grad_output.device())?;
             let gathered = match *beta {
                 1.0 => Gathered::Term,
-                _ => Gathered::Factor(&beta_read),
+                _ => Gathered::Factor { other: &beta_read },
             };
-            let grad = operand_gradient(grad_output, gathered, shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            gather_into(&mut gradients, id, shape, grad_output, gathered)?;
         }
         Ok(gradients)
     }

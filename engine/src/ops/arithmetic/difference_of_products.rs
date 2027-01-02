@@ -138,8 +138,8 @@ impl GradientFunction for DifferenceOfProductsBackward {
                 continue;
             }
             let (id, shape) = (self.input_ids[index], self.operands[index].shape());
-            let gathered = Gathered::Factor(partner);
-            let grad = operand_gradient(grad_output, gathered, shape, id.dtype())?;
+            let gathered = Gathered::Factor { other: partner };
+            let grad = operand_gradient(id, shape, grad_output, gathered)?;
             let grad = if negated {
                 arithmetic::neg(&grad)?
             } else {

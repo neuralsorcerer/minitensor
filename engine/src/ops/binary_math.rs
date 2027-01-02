@@ -30,6 +30,8 @@ use crate::{
 };
 use std::sync::Arc;
 
+pub use crate::ops::binary::{ChainedPartial, ChainedPartials};
+
 /// One element-wise binary partial derivative, in both float widths.
 ///
 /// A pair of function pointers rather than a generic, so that a single value
@@ -48,15 +50,6 @@ use std::sync::Arc;
 /// The backward keeps the pointers because it is not hot and because
 /// monomorphizing it would mean a generic `FloatBinaryBackward` per op.
 pub type FloatBinaryKernel = (fn(f32, f32) -> f32, fn(f64, f64) -> f64);
-
-/// The incoming gradient times one partial derivative, `g ∂out/∂lhs` or
-/// `g ∂out/∂rhs` as a function of the two operands and `g`, rounded once,
-/// at each width.
-pub type ChainedPartial = (fn(f32, f32, f32) -> f32, fn(f64, f64, f64) -> f64);
-
-/// [`ChainedPartial`]s for both operands: for an op whose partials
-/// [`FloatBinaryBackward`] would otherwise round and then multiply.
-pub type ChainedPartials = [ChainedPartial; 2];
 
 /// How [`FloatBinaryBackward`] forms each operand's gradient from the
 /// incoming one.

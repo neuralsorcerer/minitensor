@@ -25,9 +25,7 @@ use super::exact_sum::{
 };
 use super::extended::Pair;
 use crate::{
-    autograd::{
-        Gathered, GradientFunction, TensorId, accumulate_grad, operand_gradient, with_grad_fn,
-    },
+    autograd::{Gathered, GradientFunction, TensorId, gather_into, with_grad_fn},
     error::{MinitensorError, Result},
     ops::arithmetic,
     ops::binary::{promote_arithmetic_dtype, promote_division_dtype},
@@ -344,8 +342,7 @@ impl GradientFunction for AddScaledBackward {
         let mut gradients = FxHashMap::default();
         if self.input_requires_grad[0] {
             let (id, shape) = (self.input_ids[0], &self.shapes[0]);
-            let grad = operand_gradient(grad_output, Gathered::Term, shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            gather_into(&mut gradients, id, shape, grad_output, Gathered::Term)?;
         }
         if self.input_requires_grad[1] {
             let alpha = crate::ops::util::create_scalar_tensor(
@@ -354,9 +351,8 @@ impl GradientFunction for AddScaledBackward {
                 grad_output.device(),
             )?;
             let (id, shape) = (self.input_ids[1], &self.shapes[1]);
-            let gathered = Gathered::Factor(&alpha);
-            let grad = operand_gradient(grad_output, gathered, shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            let gathered = Gathered::Factor { other: &alpha };
+            gather_into(&mut gradients, id, shape, grad_output, gathered)?;
         }
         Ok(gradients)
     }
@@ -890,8 +886,8 @@ impl GradientFunction for FusedBackward {
                 }
             };
             let (id, shape) = (self.input_ids[index], self.operands[index].shape());
-            let grad = operand_gradient(&grad, Gathered::Factor(&partial), shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            let gathered = Gathered::Factor { other: &partial };
+            gather_into(&mut gradients, id, shape, &grad, gathered)?;
         }
         Ok(gradients)
     }

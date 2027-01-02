@@ -398,6 +398,15 @@ impl GradientFunction for CustomOpBackward {
                 accumulate_grad(&mut gradients, input.id(), gradient)?;
             }
         }
+        // An answer under any other identifier would be dropped, and an input
+        // go without the gradient meant for it.
+        if !answers.is_empty() {
+            return Err(MinitensorError::invalid_operation(format!(
+                "custom op '{}': its backward returned a gradient under an identifier that is \
+                 none of `BackwardContext::input_ids`",
+                self.op_name
+            )));
+        }
         Ok(gradients)
     }
 
@@ -441,8 +450,10 @@ impl CustomOpBuilder {
     /// The closure receives a [`BackwardContext`] carrying the incoming
     /// gradient along with the inputs and output saved from the forward pass,
     /// and returns a gradient per input keyed by
-    /// [`input_ids`](BackwardContext::input_ids). Omitting an input's entry
-    /// means no gradient flows to it.
+    /// [`input_ids`](BackwardContext::input_ids), in that input's shape and
+    /// dtype. Omitting an input's entry means no gradient flows to it; a
+    /// gradient of another shape or dtype, or under another identifier, is an
+    /// error naming the operation.
     pub fn backward<F>(mut self, f: F) -> Self
     where
         F: Fn(&BackwardContext) -> Result<FxHashMap<TensorId, Tensor>> + Send + Sync + 'static,
@@ -907,6 +918,29 @@ mod tests {
             let refused = crate::autograd::backward_collect(&y, ones).unwrap_err();
             assert!(refused.to_string().contains(said), "{refused}");
         }
+    }
+
+    /// Keyed by a copy's identifier, say, an answer is meant for some input and
+    /// would reach none.
+    #[test]
+    fn an_answer_for_none_of_the_inputs_is_refused() {
+        let op = CustomOpBuilder::new("astray", 1)
+            .forward(|inputs| Ok(inputs[0].clone()))
+            .backward(|ctx| {
+                let astray = ctx.inputs[0].detach().id();
+                Ok(FxHashMap::from_iter([(astray, ctx.grad_output.clone())]))
+            })
+            .build()
+            .unwrap();
+        let x = tensor_of(vec![3.0f32, -0.5], vec![2], true);
+        let y = execute_op(op.as_ref(), &[&x]).unwrap();
+        let ones = Some(vector(vec![1.0f32; 2]));
+        let refused = crate::autograd::backward_collect(&y, ones).unwrap_err();
+        let said = refused.to_string();
+        assert!(
+            said.contains("astray") && said.contains("input_ids"),
+            "{said}"
+        );
     }
 
     #[test]

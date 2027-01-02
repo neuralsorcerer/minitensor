@@ -729,10 +729,10 @@ impl GradientFunction for PreluBackward {
         // weight times it: a product with one, or with the weight.
         if self.input_requires_grad[0] {
             let one = alike(Tensor::ones, &self.weight);
-            let slope = Gathered::Factor(&where_op(&self.positive, &one, &self.weight)?);
-            let id = self.input_ids[0];
-            let grad = operand_gradient(grad_output, slope, self.input.shape(), id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            let slope = where_op(&self.positive, &one, &self.weight)?;
+            let (id, shape) = (self.input_ids[0], self.input.shape());
+            let gathered = Gathered::Factor { other: &slope };
+            gather_into(&mut gradients, id, shape, grad_output, gathered)?;
         }
         // And with the input in the weight, which has no part in the positive
         // elements, whatever they are and whatever reaches them.
@@ -741,8 +741,8 @@ impl GradientFunction for PreluBackward {
                 |tensor: &Tensor| where_op(&self.positive, &alike(Tensor::zeros, tensor), tensor);
             let (reaching, input) = (elsewhere(grad_output)?, elsewhere(&self.input)?);
             let (id, shape) = (self.input_ids[1], self.weight.shape());
-            let grad = operand_gradient(&reaching, Gathered::Factor(&input), shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            let gathered = Gathered::Factor { other: &input };
+            gather_into(&mut gradients, id, shape, &reaching, gathered)?;
         }
         Ok(gradients)
     }

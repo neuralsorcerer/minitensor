@@ -98,7 +98,7 @@ impl Wanted {
         let rounds = grad.numel().checked_div(count * run).unwrap_or(0);
         let grad = (grad.contiguous()?).view(Shape::new(vec![rounds, count, run]))?;
         let values = Shape::new(vec![count, 1]);
-        let sums = operand_gradient(&grad, Gathered::Term, &values, self.id.dtype())?;
+        let sums = operand_gradient(self.id, &values, &grad, Gathered::Term)?;
         sums.view(self.shape.clone())
     }
 }

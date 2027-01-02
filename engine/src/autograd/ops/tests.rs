@@ -430,6 +430,59 @@ mod tests {
         assert!(slice_b.iter().all(|&x| (x - 2.0).abs() < 1e-6));
     }
 
+    /// A node written elsewhere that hands on the gradient it is given, whatever
+    /// the dtype of its input.
+    struct Passing([TensorId; 1]);
+
+    impl GradientFunction for Passing {
+        fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
+            Ok(FxHashMap::from_iter([(self.0[0], grad_output.clone())]))
+        }
+
+        fn input_ids(&self) -> &[TensorId] {
+            &self.0
+        }
+    }
+
+    /// Cast for it, the gradient would be rounded a second time: once here, and
+    /// once where the node made it.
+    #[test]
+    fn a_node_that_answers_in_another_dtype_is_named() {
+        clear_graph().unwrap();
+        let narrow = tensor_of(vec![1.0f32, 2.0], vec![2], true);
+        let wide = tensor_of(vec![1.0f64, 2.0], vec![2], true);
+        let output = with_grad_fn(wide, Arc::new(Passing([narrow.id()]))).unwrap();
+        let ones = Tensor::ones(Shape::new(vec![2]), DataType::Float64, Device::cpu(), false);
+        let error = backward(&output, Some(ones)).unwrap_err().to_string();
+        for part in ["Passing", "float64 gradient", "float32 input"] {
+            assert!(
+                error.to_lowercase().contains(&part.to_lowercase()),
+                "{error}"
+            );
+        }
+        assert!(get_gradient(&narrow).is_none());
+        clear_graph().unwrap();
+    }
+
+    #[test]
+    fn a_pass_begins_with_a_gradient_of_the_tensors_own_shape_and_dtype() {
+        clear_graph().unwrap();
+        let x = tensor_of(vec![1.0f32, 2.0], vec![2], true);
+        let y = arithmetic::mul(&x, &x).unwrap();
+        for wrong in [
+            tensor_of(vec![1.0f64, 1.0], vec![2], false),
+            tensor_of(vec![1.0f32], vec![1], false),
+            tensor_of(vec![1.0f32, 1.0], vec![2, 1], false),
+        ] {
+            let error = backward(&y, Some(wrong)).unwrap_err().to_string();
+            assert!(error.contains("backward() was given"), "{error}");
+        }
+        backward(&y, Some(tensor_of(vec![1.0f32, 1.0], vec![2], false))).unwrap();
+        let grad = get_gradient(&x).unwrap();
+        assert_eq!(grad.data().as_f32_slice().unwrap(), &[2.0, 4.0]);
+        clear_graph().unwrap();
+    }
+
     /// What the node of `output` makes of an incoming gradient of ones, for each
     /// of its operands.
     fn gradients_of_ones(output: &Tensor) -> FxHashMap<TensorId, Tensor> {

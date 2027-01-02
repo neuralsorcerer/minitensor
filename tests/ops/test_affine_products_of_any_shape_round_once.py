@@ -188,11 +188,14 @@ def test_a_scale_is_what_arithmetic_makes_of_it():
     a, b = mt.tensor([[1.0, 2.0]]), mt.tensor([[3.0], [5.0]])
     c = mt.tensor([[1.0]])
     tenth = float(np.float32(0.1))
-    # A float at the tensors' width, whether or not it comes as a numpy scalar.
+    # A float is read at the tensors' width, and a typed number has its own.
     want = nearest(13 * Fraction(tenth) + 1, "float32")
-    for scale in (0.1, np.float32(0.1), np.float64(0.1)):
+    for scale in (0.1, np.float32(0.1)):
         out = mt.addmm(c, a, b, alpha=scale)
         assert str(out.dtype) == "float32" and out.item() == want
+    out = mt.addmm(c, a, b, alpha=np.float64(0.1))
+    assert str(out.dtype) == str((a * np.float64(0.1)).dtype) == "float64"
+    assert out.item() == float(13 * Fraction(0.1)) + 1
     # One that asks for a gradient gets it.
     scale = mt.tensor(2.0, requires_grad=True)
     mt.addmm(c, a, b, alpha=scale).sum().backward()

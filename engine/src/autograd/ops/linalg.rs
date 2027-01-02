@@ -34,29 +34,6 @@ impl GradientFunction for DotBackward {
     }
 }
 
-/// The gradients of sums of products of two `operands`, for those `wanted`:
-/// each is the other operand times `grad_output`, which is of a shape that
-/// broadcasts along the axis summed over, and for an operand that was itself
-/// broadcast the sum of that over the positions it was read at.
-fn product_gradients(
-    grad_output: &Tensor,
-    operands: [&Tensor; 2],
-    ids: [TensorId; 2],
-    wanted: [bool; 2],
-) -> Result<FxHashMap<TensorId, Tensor>> {
-    let mut gradients = FxHashMap::default();
-    gradients.reserve(2);
-    for side in 0..2 {
-        if wanted[side] {
-            let (operand, id) = (operands[side], ids[side]);
-            let gathered = Gathered::Factor(operands[1 - side]);
-            let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
-        }
-    }
-    Ok(gradients)
-}
-
 /// Gradient function for [`crate::ops::linalg::vecdot`].
 ///
 /// One dot product per position along every axis but `dim`, so the gradient

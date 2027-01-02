@@ -16,6 +16,7 @@
 //! element is gathered once more, from its own run of positions and straight to
 //! float32.
 
+use super::core::{TensorId, accumulate_grad};
 use crate::{
     error::{MinitensorError, Result},
     ops::arithmetic::{
@@ -25,13 +26,14 @@ use crate::{
             group_dots, modulus_slopes, sum_to, summed_slope, summed_slopes,
         },
     },
-    ops::binary_math::ChainedPartial,
+    ops::binary::{ChainedPartial, ChainedPartials},
     ops::floats::{float_tensor, nearest_for, with_float_type},
     ops::map::ternary_map,
     ops::reduction,
     ops::util::{decide_halfway, narrowed_values, product_f32},
     tensor::{DataType, Shape, Tensor, TensorData},
 };
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -42,23 +44,27 @@ use std::sync::Arc;
 /// read exactly, an integer too long for one float as the few that sum to it.
 #[derive(Clone, Copy)]
 pub(crate) enum Gathered<'a> {
-    /// `g` itself.
+    /// `g` itself, of an operand that is added.
     Term,
-    /// `g` times what the operand is multiplied by.
-    Factor(&'a Tensor),
-    /// `g` over what the operand is divided by.
-    Numerator(&'a Tensor),
-    /// `-g x / y²` of a quotient `x / y`, of which these are the `x` and the
-    /// `y`: the operand itself, in its own shape.
-    Divisor(&'a Tensor, &'a Tensor),
-    /// `g` times the slope of a binary operation at its two operands.
+    /// `g` times `other`, of an operand that `other` multiplies.
+    Factor { other: &'a Tensor },
+    /// `g` over `divisor`, of an operand that is divided by it.
+    Numerator { divisor: &'a Tensor },
+    /// `-g numerator / divisor²`, of the divisor itself, which is given in its
+    /// own shape.
+    Divisor {
+        numerator: &'a Tensor,
+        divisor: &'a Tensor,
+    },
+    /// `g` times the slope of a binary operation at its two operands, in one of
+    /// them.
     Slope {
         operands: [&'a Tensor; 2],
-        /// Whether the slope is the one in the second of them.
+        /// Whether that is the second.
         second: bool,
-        /// That product at one position, at each width.
-        at: ChainedPartial,
-        /// The kernel that sums it over several.
+        /// `g` times each slope at one position.
+        at: ChainedPartials,
+        /// The kernel that sums either over several.
         over: Summed,
     },
 }
@@ -68,25 +74,59 @@ impl<'a> Gathered<'a> {
     fn others(self) -> [Option<&'a Tensor>; 2] {
         match self {
             Gathered::Term => [None, None],
-            Gathered::Factor(other) | Gathered::Numerator(other) => [Some(other), None],
-            Gathered::Divisor(first, second)
-            | Gathered::Slope {
-                operands: [first, second],
-                ..
-            } => [Some(first), Some(second)],
+            Gathered::Factor { other } => [Some(other), None],
+            Gathered::Numerator { divisor } => [Some(divisor), None],
+            Gathered::Divisor { numerator, divisor } => [Some(numerator), Some(divisor)],
+            Gathered::Slope { operands, .. } => operands.map(Some),
         }
     }
 }
 
-/// The gradient of an operand of `shape` and `dtype`: what `gathered` names,
-/// summed over the positions the operand was read at, each element rounded
-/// once.
-pub(crate) fn operand_gradient(
+/// Adds to `gradients` the one of the operand `id` of `shape`; see
+/// [`operand_gradient`].
+pub(crate) fn gather_into(
+    gradients: &mut FxHashMap<TensorId, Tensor>,
+    id: TensorId,
+    shape: &Shape,
     grad_output: &Tensor,
     gathered: Gathered<'_>,
+) -> Result<()> {
+    let grad = operand_gradient(id, shape, grad_output, gathered)?;
+    accumulate_grad(gradients, id, grad)
+}
+
+/// The gradients of products of two `operands`, or of sums of them, for those
+/// `wanted`: each is the other operand times `grad_output`, which is of a shape
+/// that broadcasts along an axis summed over, and for an operand that was itself
+/// broadcast the sum of that over the positions it was read at.
+pub(crate) fn product_gradients(
+    grad_output: &Tensor,
+    operands: [&Tensor; 2],
+    ids: [TensorId; 2],
+    wanted: [bool; 2],
+) -> Result<FxHashMap<TensorId, Tensor>> {
+    let mut gradients = FxHashMap::default();
+    gradients.reserve(2);
+    for side in 0..2 {
+        if wanted[side] {
+            let (shape, other) = (operands[side].shape(), operands[1 - side]);
+            let gathered = Gathered::Factor { other };
+            gather_into(&mut gradients, ids[side], shape, grad_output, gathered)?;
+        }
+    }
+    Ok(gradients)
+}
+
+/// The gradient of the operand `id` of `shape`, in its own dtype: what
+/// `gathered` names, summed over the positions the operand was read at, each
+/// element rounded once.
+pub(crate) fn operand_gradient(
+    id: TensorId,
     shape: &Shape,
-    dtype: DataType,
+    grad_output: &Tensor,
+    gathered: Gathered<'_>,
 ) -> Result<Tensor> {
+    let dtype = id.dtype();
     let mut positions = grad_output.shape().clone();
     let mut width = grad_output.dtype();
     for other in gathered.others().into_iter().flatten() {
@@ -146,10 +186,15 @@ impl Gathering<'_> {
             Gathered::Term => reduce_gradient_for_broadcasting(grad, shape),
             // Read once, each element is what one operation gives, a zero with
             // the sign it takes there.
-            Gathered::Factor(other) if once => arithmetic::mul(grad, other),
-            Gathered::Numerator(divisor) if once => arithmetic::div(grad, divisor),
-            Gathered::Slope { operands, at, .. } if once => chained_slopes(grad, operands, at),
-            Gathered::Factor(other) => {
+            Gathered::Factor { other } if once => arithmetic::mul(grad, other),
+            Gathered::Numerator { divisor } if once => arithmetic::div(grad, divisor),
+            Gathered::Slope {
+                operands,
+                at,
+                second,
+                ..
+            } if once => chained_slopes(grad, operands, at[usize::from(second)]),
+            Gathered::Factor { other } => {
                 let Products { grad, other, run } = self.products(other)?;
                 let runs = (run, shape.numel());
                 let shape = shape.clone();
@@ -161,7 +206,7 @@ impl Gathering<'_> {
                     Tensor::from_vec(dots, shape, device)
                 })
             }
-            Gathered::Divisor(numerator, divisor) => {
+            Gathered::Divisor { numerator, divisor } => {
                 let Products { grad, other, run } = self.products(numerator)?;
                 let divisor = divisor.astype(dtype)?.contiguous()?;
                 with_float_type!(dtype, T => {
@@ -170,7 +215,7 @@ impl Gathering<'_> {
                     Ok(Tensor::from_vec(slopes, shape.clone(), device))
                 })
             }
-            Gathered::Numerator(divisor) => self.quotients(divisor)?.summed(shape, dtype),
+            Gathered::Numerator { divisor } => self.quotients(divisor)?.summed(shape, dtype),
             Gathered::Slope {
                 operands,
                 over,
@@ -191,7 +236,7 @@ impl Gathering<'_> {
                 let g = grad.values::<f64>()?;
                 decide_halfway(narrow, wide, &|place| sum_to(&g[span(place, layout.run)]));
             }
-            Gathered::Factor(other) => {
+            Gathered::Factor { other } => {
                 let Products { grad, other, run } = self.products(other)?;
                 let (g, x) = (grad.values::<f64>()?, other.values::<f64>()?);
                 decide_halfway(narrow, wide, &|place| match run {
@@ -202,7 +247,7 @@ impl Gathering<'_> {
                     }
                 });
             }
-            Gathered::Divisor(numerator, divisor) => {
+            Gathered::Divisor { numerator, divisor } => {
                 let Products { grad, other, run } = self.products(numerator)?;
                 let divisor = divisor.astype(DataType::Float64)?.contiguous()?;
                 let (g, x) = (grad.values::<f64>()?, other.values::<f64>()?);
@@ -212,7 +257,7 @@ impl Gathering<'_> {
                     exact_negated_ratio(&g[at.clone()], &x[at], (y, y))
                 });
             }
-            Gathered::Numerator(divisor) => self.quotients(divisor)?.decide(narrow, wide)?,
+            Gathered::Numerator { divisor } => self.quotients(divisor)?.decide(narrow, wide)?,
             Gathered::Slope {
                 operands,
                 over,
@@ -242,12 +287,12 @@ impl Gathering<'_> {
     }
 
     /// The incoming gradient and `operands` laid out for the sums `how` takes.
-    fn slopes(&self, [first, second]: [&Tensor; 2], how: (Summed, bool)) -> Result<Slopes> {
+    fn slopes(&self, [first, second]: [&Tensor; 2], how: (Summed, bool)) -> Result<SlopeTerms> {
         let layout = Layout::new(self.positions.dims(), self.shape)?;
         let doubles = |tensor: &Tensor| layout.lay(tensor)?.astype(DataType::Float64);
-        Ok(Slopes {
+        Ok(SlopeTerms {
             grad: doubles(&self.grad)?,
-            operands: [doubles(first)?, doubles(second)?],
+            operands: [(doubles(first)?, 0), (doubles(second)?, 0)],
             how,
             run: layout.run,
         })
@@ -255,12 +300,17 @@ impl Gathering<'_> {
 
     /// The incoming gradient and `divisor` laid out for the sums of their
     /// quotients.
-    fn quotients(&self, divisor: &Tensor) -> Result<Slopes> {
+    ///
+    /// A divisor too long for one float64 is its float64s and, after them, what
+    /// those lack: the second operand and the first. One that is not is both.
+    fn quotients(&self, divisor: &Tensor) -> Result<SlopeTerms> {
         let layout = Layout::new(self.positions.dims(), self.shape)?;
+        let grad = layout.lay(&self.grad)?.astype(DataType::Float64)?;
         let (parts, count) = exact_parts(&layout.lay(divisor)?, DataType::Float64, 0)?;
-        Ok(Slopes {
-            grad: layout.lay(&self.grad)?.astype(DataType::Float64)?,
-            operands: [parts.clone(), parts],
+        let lacking = (count - 1) * grad.numel();
+        Ok(SlopeTerms {
+            grad,
+            operands: [(parts.clone(), lacking), (parts, 0)],
             how: (Summed::Quotient(count > 1), false),
             run: layout.run,
         })
@@ -280,25 +330,23 @@ type Terms<'a> = (&'a [f64], (&'a [f64], &'a [f64]));
 
 /// The float64s that sums of slopes are taken of, laid out: each element of
 /// the operand takes the next `run` terms, as `how` forms them.
-struct Slopes {
+struct SlopeTerms {
     grad: Tensor,
-    operands: [Tensor; 2],
+    /// Each operand, and where among its values the ones beside `grad` begin.
+    operands: [(Tensor, usize); 2],
+    /// The kernel, and whether the slope is the one in the second operand.
     how: (Summed, bool),
     run: usize,
 }
 
-impl Slopes {
+impl SlopeTerms {
     /// The incoming gradient, and the two operands beside it.
-    ///
-    /// Of the first operand the last values, and of the second the first ones:
-    /// all there are, but for a divisor too long for one float64, which both
-    /// hold as those and, after them, what they lack.
     fn read(&self) -> Result<Terms<'_>> {
         let grad: &[f64] = self.grad.values()?;
-        let [first, second] = &self.operands;
+        let [(first, from), (second, start)] = &self.operands;
         let (first, second): (&[f64], &[f64]) = (first.values()?, second.values()?);
         let count = grad.len();
-        Ok((grad, (&first[first.len() - count..], &second[..count])))
+        Ok((grad, (&first[*from..][..count], &second[*start..][..count])))
     }
 
     /// The sums, each the value of `dtype` nearest the exact one.
@@ -556,7 +604,8 @@ mod tests {
         shape: &[usize],
     ) -> Vec<T> {
         let shape = Shape::new(shape.to_vec());
-        let grad = operand_gradient(grad, gathered, &shape, T::DTYPE).unwrap();
+        let id = TensorId::new(T::DTYPE);
+        let grad = operand_gradient(id, &shape, grad, gathered).unwrap();
         assert_eq!((grad.shape(), grad.dtype()), (&shape, T::DTYPE));
         grad.values::<T>().unwrap().to_vec()
     }
@@ -566,7 +615,7 @@ mod tests {
         Gathered::Slope {
             operands,
             second,
-            at: POW_SLOPES[usize::from(second)],
+            at: POW_SLOPES,
             over: Summed::Pow,
         }
     }
@@ -611,10 +660,21 @@ mod tests {
         let divisor = doubles(&[1.5 + NUDGE / 2.0 - f64::EPSILON], &[]);
         let dividend = [1.5 + 1.5 * HALF_GAP + NUDGE / 2.0; 2];
         let kinds = [
-            (&g[..], Gathered::Factor(&factor), 1.0),
-            (&g[..], Gathered::Divisor(&factor, &ones), -1.0),
+            (&g[..], Gathered::Factor { other: &factor }, 1.0),
+            (
+                &g[..],
+                Gathered::Divisor {
+                    numerator: &factor,
+                    divisor: &ones,
+                },
+                -1.0,
+            ),
             (&half[..], power([&factor, &two], false), 1.0),
-            (&dividend[..], Gathered::Numerator(&divisor), 1.0),
+            (
+                &dividend[..],
+                Gathered::Numerator { divisor: &divisor },
+                1.0,
+            ),
         ];
         for (g, gathered, sign) in kinds {
             let expected = vec![sign * ABOVE_ONE; 2];
@@ -628,10 +688,21 @@ mod tests {
         // Read across columns, the operands beside it stand in rows too.
         let (column, ones) = (doubles(&x, &[2, 1]), doubles(&[1.0; 2], &[2, 1]));
         for (g, gathered, sign) in [
-            (&g[..], Gathered::Factor(&column), 1.0),
-            (&g[..], Gathered::Divisor(&column, &ones), -1.0),
+            (&g[..], Gathered::Factor { other: &column }, 1.0),
+            (
+                &g[..],
+                Gathered::Divisor {
+                    numerator: &column,
+                    divisor: &ones,
+                },
+                -1.0,
+            ),
             (&half[..], power([&column, &two], false), 1.0),
-            (&dividend[..], Gathered::Numerator(&divisor), 1.0),
+            (
+                &dividend[..],
+                Gathered::Numerator { divisor: &divisor },
+                1.0,
+            ),
         ] {
             let grad = beside_zeros(g, 1);
             let shared = gradient::<f32>(&grad, gathered, &[2, 1]);
@@ -657,15 +728,18 @@ mod tests {
         // The same sums as products with ones, over and under them.
         let ones = doubles(&[1.0; 3], &[3]);
         for gathered in [
-            Gathered::Factor(&ones),
-            Gathered::Numerator(&ones),
+            Gathered::Factor { other: &ones },
+            Gathered::Numerator { divisor: &ones },
             power([&ones, &ones], false),
         ] {
             let sums = gradient::<f32>(&laid, gathered, &[3, 1]);
             assert_eq!(sums, expected);
         }
         let column = doubles(&[1.0; 3], &[3, 1]);
-        let gathered = Gathered::Divisor(&ones, &column);
+        let gathered = Gathered::Divisor {
+            numerator: &ones,
+            divisor: &column,
+        };
         let sums = gradient::<f32>(&laid, gathered, &[3, 1]);
         assert_eq!(sums, expected.map(|sum| -sum));
     }
@@ -719,9 +793,12 @@ mod tests {
                     let (grad, operand, beside) = (draw(&positions), draw(shape), draw(other));
                     for gathered in [
                         Gathered::Term,
-                        Gathered::Factor(&beside),
-                        Gathered::Numerator(&beside),
-                        Gathered::Divisor(&beside, &operand),
+                        Gathered::Factor { other: &beside },
+                        Gathered::Numerator { divisor: &beside },
+                        Gathered::Divisor {
+                            numerator: &beside,
+                            divisor: &operand,
+                        },
                         power([&operand, &beside], false),
                         power([&beside, &operand], true),
                     ] {

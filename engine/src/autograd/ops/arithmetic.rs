@@ -584,16 +584,16 @@ impl FloatBinaryBackward {
     /// second.
     fn gradient(&self, grad_output: &Tensor, side: usize) -> Result<Tensor> {
         let shape = Shape::new(self.input_shapes[side].clone());
-        let dtype = self.input_ids[side].dtype();
+        let id = self.input_ids[side];
         match self.slopes {
-            Slopes::Summed(chained, over) => {
+            Slopes::Summed(at, over) => {
                 let slope = Gathered::Slope {
                     operands: [&self.lhs, &self.rhs],
                     second: side == 1,
-                    at: chained[side],
+                    at,
                     over,
                 };
-                operand_gradient(grad_output, slope, &shape, dtype)
+                operand_gradient(id, &shape, grad_output, slope)
             }
             // Partials of zero and one, or minus one: each product is exact.
             Slopes::Partials(partials, selecting) => {
@@ -606,7 +606,7 @@ impl FloatBinaryBackward {
                 } else {
                     arithmetic::mul(&partial, grad_output)?
                 };
-                operand_gradient(&term, Gathered::Term, &shape, dtype)
+                operand_gradient(id, &shape, &term, Gathered::Term)
             }
         }
     }

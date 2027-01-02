@@ -757,8 +757,7 @@ impl GradientFunction for CosineSimilarityBackward {
                 which,
             )?;
             let (id, shape) = (self.input_ids[which], &self.shapes[which]);
-            let grad = operand_gradient(&full, Gathered::Term, shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            gather_into(&mut gradients, id, shape, &full, Gathered::Term)?;
         }
         Ok(gradients)
     }

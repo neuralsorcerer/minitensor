@@ -4,7 +4,7 @@
 // This source code is licensed under the Apache-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-use super::{Gathered, modulus_gradient, operand_gradient};
+use super::{Gathered, gather_into, modulus_gradient, operand_gradient, product_gradients};
 use crate::{
     error::{MinitensorError, Result},
     ops::floats::with_float_type,
@@ -43,24 +43,6 @@ impl TensorId {
     pub fn dtype(self) -> DataType {
         self.dtype
     }
-
-    /// `grad`, a gradient of the tensor, in the tensor's own dtype.
-    ///
-    /// Every [`GradientFunction`] hands it over so already. One that did not
-    /// would be rounded here a second time, which is why the engine's own are
-    /// held to it wherever debug assertions are on.
-    pub(crate) fn takes(self, grad: Tensor) -> Result<Tensor> {
-        debug_assert_eq!(
-            grad.dtype(),
-            self.dtype,
-            "the dtype of a gradient of {self}"
-        );
-        if grad.dtype() == self.dtype {
-            Ok(grad)
-        } else {
-            grad.astype(self.dtype)
-        }
-    }
 }
 
 impl std::fmt::Display for TensorId {
@@ -73,7 +55,8 @@ impl std::fmt::Display for TensorId {
 pub trait GradientFunction: Send + Sync {
     /// Compute gradients for inputs given the output gradient, which has the
     /// output's shape and dtype; each input's has that input's own, which its
-    /// identifier names ([`TensorId::dtype`]).
+    /// identifier names ([`TensorId::dtype`]). A backward pass refuses one of
+    /// another dtype.
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>>;
 
     /// Get the input tensor IDs that this function depends on
@@ -219,9 +202,22 @@ pub fn with_grad_fn(mut output: Tensor, grad_fn: Arc<dyn GradientFunction>) -> R
     Ok(output)
 }
 
-fn implicit_gradient(tensor: &Tensor, grad_output: Option<Tensor>) -> Result<Tensor> {
+/// The gradient a backward pass from `tensor` begins with: the one given, which
+/// has the tensor's shape and dtype, or one for a tensor of one element.
+fn initial_gradient(tensor: &Tensor, grad_output: Option<Tensor>) -> Result<Tensor> {
     match grad_output {
-        Some(g) => Ok(g),
+        Some(g) if g.shape() == tensor.shape() && g.dtype() == tensor.dtype() => Ok(g),
+        Some(g) => Err(MinitensorError::gradient_error_with_suggestion(
+            format!(
+                "backward() was given a {} gradient of shape {:?} for a {} tensor of shape {:?}",
+                g.dtype(),
+                g.shape().dims(),
+                tensor.dtype(),
+                tensor.shape().dims()
+            ),
+            "Pass a gradient of the tensor's own shape and dtype",
+            None,
+        )),
         None => {
             if tensor.numel() != 1 {
                 return Err(MinitensorError::gradient_error_with_suggestion(
@@ -250,7 +246,7 @@ fn implicit_gradient(tensor: &Tensor, grad_output: Option<Tensor>) -> Result<Ten
 /// The graph is only borrowed to plan the pass and to store the results, so
 /// gradient kernels run without holding the thread-local borrow.
 pub fn backward(tensor: &Tensor, grad_output: Option<Tensor>) -> Result<()> {
-    let grad = implicit_gradient(tensor, grad_output)?;
+    let grad = initial_gradient(tensor, grad_output)?;
 
     let plan = GLOBAL_GRAPH.with(|graph| {
         let graph = graph.borrow();
@@ -514,7 +510,11 @@ where
 /// [`GradientFunction`] are keyed by [`TensorId`], so a plain `insert` would let
 /// the later contribution silently overwrite the earlier one and halve (or worse)
 /// the gradient. Summing on collision matches the mathematically correct result
-/// and mirrors the cross-node accumulation performed by the graph itself.
+/// and is what the graph does with the gradients of different nodes, and of
+/// one pass after another.
+///
+/// `grad` has the dtype of the tensor it is the gradient of: cast here, it would
+/// be rounded a second time.
 #[inline]
 pub(crate) fn accumulate_grad(
     gradients: &mut FxHashMap<TensorId, Tensor>,
@@ -522,7 +522,11 @@ pub(crate) fn accumulate_grad(
     grad: Tensor,
 ) -> Result<()> {
     use std::collections::hash_map::Entry;
-    let grad = input_id.takes(grad)?;
+    debug_assert_eq!(
+        grad.dtype(),
+        input_id.dtype(),
+        "the dtype of a gradient of {input_id}"
+    );
     match gradients.entry(input_id) {
         Entry::Occupied(mut existing) => {
             arithmetic::add_inplace(existing.get_mut(), &grad)?;
@@ -581,8 +585,7 @@ impl GradientFunction for AddBackward {
             if self.input_requires_grad[side] {
                 let shape = Shape::new(self.input_shapes[side].clone());
                 let id = self.input_ids[side];
-                let grad = operand_gradient(grad_output, Gathered::Term, &shape, id.dtype())?;
-                accumulate_grad(&mut gradients, id, grad)?;
+                gather_into(&mut gradients, id, &shape, grad_output, Gathered::Term)?;
             }
         }
         Ok(gradients)
@@ -609,7 +612,7 @@ impl GradientFunction for SubBackward {
             if self.input_requires_grad[side] {
                 let shape = Shape::new(self.input_shapes[side].clone());
                 let id = self.input_ids[side];
-                let mut grad = operand_gradient(grad_output, Gathered::Term, &shape, id.dtype())?;
+                let mut grad = operand_gradient(id, &shape, grad_output, Gathered::Term)?;
                 if side == 1 {
                     grad = arithmetic::neg(&grad)?;
                 }
@@ -635,28 +638,20 @@ pub struct MulBackward {
 
 impl GradientFunction for MulBackward {
     fn backward(&self, grad_output: &Tensor) -> Result<FxHashMap<TensorId, Tensor>> {
-        let mut gradients = FxHashMap::default();
-        gradients.reserve(2);
-
         // One tensor times itself: a function of its own, with one slope.
         if self.input_ids[0] == self.input_ids[1] && self.input_requires_grad[0] {
-            gradients.insert(self.input_ids[0], square_slope(&self.lhs, grad_output)?);
-            return Ok(gradients);
+            let slope = square_slope(&self.lhs, grad_output)?;
+            return Ok(FxHashMap::from_iter([(self.input_ids[0], slope)]));
         }
 
         // d/dx(x*y) = y and d/dy(x*y) = x; skip frozen inputs entirely.
-        let sides = [(&self.lhs, &self.rhs), (&self.rhs, &self.lhs)];
-        for (side, (operand, other)) in sides.into_iter().enumerate() {
-            if self.input_requires_grad[side] {
-                let id = self.input_ids[side];
-                let factor = other.detach();
-                let gathered = Gathered::Factor(&factor);
-                let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
-                accumulate_grad(&mut gradients, id, grad)?;
-            }
-        }
-
-        Ok(gradients)
+        let operands = [&self.lhs.detach(), &self.rhs.detach()];
+        product_gradients(
+            grad_output,
+            operands,
+            self.input_ids,
+            self.input_requires_grad,
+        )
     }
 
     fn input_ids(&self) -> &[TensorId] {
@@ -698,15 +693,15 @@ impl GradientFunction for DivBackward {
 
         // d/dx(x/y) = 1/y and d/dy(x/y) = -x/y^2.
         let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
+        let (numerator, divisor) = (&lhs, &rhs);
         let sides = [
-            (&lhs, Gathered::Numerator(&rhs)),
-            (&rhs, Gathered::Divisor(&lhs, &rhs)),
+            (numerator, Gathered::Numerator { divisor }),
+            (divisor, Gathered::Divisor { numerator, divisor }),
         ];
         for (side, (operand, gathered)) in sides.into_iter().enumerate() {
             if self.input_requires_grad[side] {
                 let id = self.input_ids[side];
-                let grad = operand_gradient(grad_output, gathered, operand.shape(), id.dtype())?;
-                accumulate_grad(&mut gradients, id, grad)?;
+                gather_into(&mut gradients, id, operand.shape(), grad_output, gathered)?;
             }
         }
 
@@ -741,8 +736,7 @@ impl GradientFunction for RemainderBackward {
         let (lhs, rhs) = (self.lhs.detach(), self.rhs.detach());
         if self.input_requires_grad[0] {
             let id = self.input_ids[0];
-            let grad = operand_gradient(grad_output, Gathered::Term, lhs.shape(), id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            gather_into(&mut gradients, id, lhs.shape(), grad_output, Gathered::Term)?;
         }
         if self.input_requires_grad[1] {
             let grad = modulus_gradient(grad_output, &lhs, &rhs, self.floored)?;
@@ -884,8 +878,7 @@ fn selected_gradients(
                 selection::where_op(chosen, &nothing, grad_output)?
             };
             let (id, shape) = (ids[side], Shape::new(shapes[side].to_vec()));
-            let grad = operand_gradient(&selected, Gathered::Term, &shape, id.dtype())?;
-            accumulate_grad(&mut gradients, id, grad)?;
+            gather_into(&mut gradients, id, &shape, &selected, Gathered::Term)?;
         }
     }
     Ok(gradients)

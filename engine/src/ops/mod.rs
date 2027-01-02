@@ -17,7 +17,9 @@
 //!
 //! None of these takes anything from a family. The compiler holds nobody to
 //! that, two modules of one crate being free to take from each other:
-//! `tests/test_kernels_stand_below_the_operations.py` does.
+//! `tests/test_kernels_stand_below_the_operations.py` does. What they take from
+//! [`crate::autograd`], to record a gradient, lies outside it, and may end in a
+//! family all the same: a gradient is made with the operations there are.
 
 pub mod activation;
 pub mod affine_grid;
