@@ -395,7 +395,7 @@ def test_larger_convolutions_agree_with_their_dots():
     for _ in range(60):
         n, oc, i, j = (int(rng.integers(0, size)) for size in got.shape)
         window = padded[n, :, 2 * i : 2 * i + 3, 2 * j : 2 * j + 3]
-        want = dot(np.append(window, 1.0), np.append(w0[oc], b0[oc]))
+        want = dot(np.append(window, np.float32(1)), np.append(w0[oc], b0[oc]))
         assert got[n, oc, i, j] == want
     for _ in range(12):
         oc, ic, a, c = (int(rng.integers(0, size)) for size in w0.shape)
@@ -442,7 +442,7 @@ def test_a_row_wider_than_a_block_of_the_lowering(outputs):
     places += [int(v) for v in rng.integers(0, length, 12)]
     for oc in range(outputs):
         for j in places:
-            window = np.append(x0[0, 0, 2 * j : 2 * j + 200], 1.0)
+            window = np.append(x0[0, 0, 2 * j : 2 * j + 200], np.float32(1))
             assert got[0, oc, j] == dot(window, np.append(w0[oc, 0], b0[oc]))
         for tap in (0, 57, 199):
             reads = x0[0, 0, tap : tap + 2 * length - 1 : 2]

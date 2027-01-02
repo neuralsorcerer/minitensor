@@ -413,10 +413,8 @@ def test_bin_edges_skip_the_non_finite_at_every_lane_and_chunk_seam(dtype, lengt
             data[index] = value
         data = data.astype(dtype)
         got = mt.histogram_bin_edges(mt.from_numpy(data), 8).numpy()
-        # There is no NumPy answer to compare against: it takes a plain min
-        # and max, so one NaN makes its range [nan, nan] and it raises rather
-        # than binning anything. The reference is the range of what is left
-        # once the non-finite are dropped, which is what skipping them means.
+        # The range is that of what is left once the values that are not
+        # finite are dropped, which is what skipping them means.
         finite = data[np.isfinite(data)]
         low, high = (
             (0.0, 1.0)
@@ -433,8 +431,6 @@ def test_bin_edges_skip_the_non_finite_at_every_lane_and_chunk_seam(dtype, lengt
             got, want, rtol=1e-6 if dtype == "float32" else 1e-12, err_msg=name
         )
         assert np.all(np.isfinite(got)), name
-        with pytest.raises(ValueError, match="not finite"):
-            np.histogram_bin_edges(np.append(data, np.nan), 8)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
