@@ -53,7 +53,7 @@
 
 use crate::error::{MinitensorError, Result};
 use crate::ops::arithmetic::exact_sum::{
-    Carried, Output, dot_columns_f64, dot_f64, exact_dot_to, exact_quads_f64,
+    Carried, Output, dot_columns_f64, dot_f64, exact_dot_to, exact_quads_f64, exact_terms,
 };
 use crate::ops::arithmetic::rounded_once::{product_error, two_sum};
 use crate::ops::map::{PAR_THRESHOLD, par_out_chunks, par_out_chunks_mapped, par_out_chunks_sized};
@@ -253,6 +253,27 @@ pub(crate) fn rounded_products(
             "a rounded product takes float operands",
         )),
     }
+}
+
+/// The float32 nearest entry `place` of the products [`rounded_products`] gives
+/// of two float64 operands, scaled by `alpha`, each of whose terms is finite: for
+/// an entry whose float64 lies halfway between two float32s.
+pub(crate) fn exact_entry_f32(
+    (_, m, k, n): (usize, usize, usize, usize),
+    (lhs, lhs_storage): (&[f64], Storage),
+    (rhs, rhs_storage): (&[f64], Storage),
+    alpha: f64,
+    place: usize,
+) -> f32 {
+    let (product, i, j) = (place / (m * n), place / n % m, place % n);
+    let left = &lhs[product * m * k..][..m * k];
+    let left = Side::of(left, lhs_storage == Storage::RowMajor, m, k);
+    let right = &rhs[product * k * n..][..k * n];
+    let right = Side::of(right, rhs_storage == Storage::Transposed, n, k);
+    let terms: Vec<_> = (0..k)
+        .map(|l| (alpha, left.at(i, l), right.at(j, l)))
+        .collect();
+    exact_terms(&terms, 0.0)
 }
 
 /// `alpha`, `beta` and the addend of entry `(i, j)` of one product.

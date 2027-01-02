@@ -10,8 +10,8 @@ use crate::tensor::PyTensor;
 use crate::tensor::borrow_wrapped_tensor;
 use crate::tensor::normalize_indexed_axis;
 use crate::tensor::{
-    Selected, comparison_pair_from_py, operands_from_py, parse_norm_order,
-    parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
+    Selected, arithmetic_operand_from_py, comparison_pair_from_py, operands_from_py,
+    parse_norm_order, parse_quantile_interpolation, tensor_from_py_value, wide_integer_pair,
 };
 use engine::ops::reduction::{Limit, QuantileRule};
 use engine::tensor::{Shape, TensorData};
@@ -841,24 +841,33 @@ pub fn addcdiv_rounded(
         .map_err(_convert_error)
 }
 
-/// `beta · input + alpha · (mat1 @ mat2)` for float operands of one width,
-/// each entry the float nearest its exact value, the scales floats of that
-/// width. Behind `addmm` and `baddbmm`.
+/// `beta · input + alpha · (mat1 @ mat2)`, each entry of floats rounded once; the
+/// scales are numbers as arithmetic reads them beside a tensor of the result's
+/// dtype. Behind `addmm` and `baddbmm`.
 #[pyfunction]
 #[pyo3(name = "_affine_product", signature = (input, mat1, mat2, beta, alpha))]
 pub fn affine_product_rounded(
     input: &Bound<PyAny>,
     mat1: &Bound<PyAny>,
     mat2: &Bound<PyAny>,
-    beta: f64,
-    alpha: f64,
+    beta: &Bound<PyAny>,
+    alpha: &Bound<PyAny>,
 ) -> PyResult<PyTensor> {
     let (input, mat1, mat2) = (
         borrow_tensor(input)?,
         borrow_tensor(mat1)?,
         borrow_tensor(mat2)?,
     );
-    engine::ops::linalg::affine_product(input.tensor(), mat1.tensor(), mat2.tensor(), beta, alpha)
+    let (input, mat1, mat2) = (input.tensor(), mat1.tensor(), mat2.tensor());
+    // The one of the result's dtype: a float64, or else a float.
+    let widest = match (input.dtype(), mat1.dtype()) {
+        (DataType::Float64, _) => input,
+        (_, matrices) if matrices.is_float() => mat1,
+        _ => input,
+    };
+    let beta = arithmetic_operand_from_py(widest, beta)?;
+    let alpha = arithmetic_operand_from_py(widest, alpha)?;
+    engine::ops::linalg::affine_product(input, mat1, mat2, &beta, &alpha)
         .map(PyTensor::from_tensor)
         .map_err(_convert_error)
 }

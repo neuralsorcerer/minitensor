@@ -26,12 +26,17 @@ from __future__ import annotations
 
 import math as _math
 import operator as _operator
-import struct as _struct
 
 from . import _core as _C
 from ._derived import _require_numbers
 from ._elementwise import signbit as _signbit
-from ._shape import _atleast_tensor, _element_count, _normalize_axis, _operand_pair
+from ._shape import (
+    _atleast_tensor,
+    _element_count,
+    _normalize_axis,
+    _operand_pair,
+    _operands,
+)
 from .autograd import Function as _Function
 
 Tensor = _C.Tensor
@@ -230,68 +235,23 @@ def tensordot(input: object, other: object, dims: object = 2) -> Tensor:
     return product.reshape(result_shape)
 
 
-def _read_scale(scale: object, dtype: str) -> float | None:
-    """`scale` as arithmetic reads a number beside a tensor of the float
-    `dtype`: a float at that width and an integer as itself. None for what is
-    no number, is outside that width's range or is an integer no float64 is."""
-
-    if not isinstance(scale, (int, float)):
-        return None
-    try:
-        value = nearest = float(scale)
-        if dtype == "float32":
-            nearest = _struct.unpack("f", _struct.pack("f", value))[0]
-    except OverflowError:
-        return None
-    if isinstance(scale, int):
-        return value if value == scale else None
-    return nearest if _math.isfinite(nearest) else None
-
-
-def _rounded_affine(
-    base: Tensor, left: Tensor, right: Tensor, beta: object, alpha: object
-) -> Tensor | None:
-    """`beta * base + alpha * (left @ right)` at the wider float of the three,
-    each entry the float nearest its exact value, or None where the operands
-    are not floats, the matrices of one width, or `_read_scale` reads one of
-    the scales as none, which the composed form takes."""
-
-    widths = {str(t.dtype) for t in (base, left, right)}
-    if str(left.dtype) != str(right.dtype) or not widths <= {"float32", "float64"}:
-        return None
-    dtype = max(widths)
-    beta, alpha = _read_scale(beta, dtype), _read_scale(alpha, dtype)
-    if beta is None or alpha is None:
-        return None
-    out = list(left.shape[:-1]) + [right.shape[-1]]
-    shape = list(base.shape)
-    if len(shape) > len(out) or any(
-        size not in (1, full) for size, full in zip(reversed(shape), reversed(out))
-    ):
-        return None
-    operands = (tensor.astype(dtype) for tensor in (base, left, right))
-    return _C.functional._affine_product(*operands, beta, alpha)
-
-
 def addmm(
     input: object, mat1: object, mat2: object, beta: float = 1, alpha: float = 1
 ) -> Tensor:
     """`beta * input + alpha * (mat1 @ mat2)`, the fused form a linear layer
-    is written in. For float operands, the matrices of one width, each entry
-    is the float nearest the exact value at the wider float of the three,
-    where the composed form rounded at the product, each scaling and the sum:
-    a float scale is read at that width, as beside a tensor of it, and an
-    integer as itself."""
+    is written in.
 
-    base = _atleast_tensor(input)
-    left, right = _operand_pair(mat1, mat2)
-    left = _require_rank(left, 2, "mm", "first operand")
-    right = _require_rank(right, 2, "mm", "second operand")
-    if left.shape[1] == right.shape[0]:
-        fused = _rounded_affine(base, left, right, beta, alpha)
-        if fused is not None:
-            return fused
-    return base * beta + mm(left, right) * alpha
+    For float operands, the matrices of one width, each entry is the float
+    nearest the exact value at the wider float of the three, where the
+    composed form rounded at the product, each scaling and the sum: a float
+    scale is read at that width, as beside a tensor of it, and an integer as
+    itself. `input` broadcasts with the product as it does in a sum.
+    """
+
+    base, left, right = _operands([input, mat1, mat2])
+    left = _require_rank(left, 2, "addmm", "first matrix")
+    right = _require_rank(right, 2, "addmm", "second matrix")
+    return _F._affine_product(base, left, right, beta, alpha)
 
 
 def baddbmm(
@@ -302,14 +262,10 @@ def baddbmm(
     Each entry of float operands is rounded once, as `addmm`'s is.
     """
 
-    left = _require_rank(_atleast_tensor(batch1), 3, "baddbmm", "first batch")
-    right = _require_rank(_atleast_tensor(batch2), 3, "baddbmm", "second batch")
-    base = _atleast_tensor(input)
-    if left.shape[0] == right.shape[0] and left.shape[2] == right.shape[1]:
-        fused = _rounded_affine(base, left, right, beta, alpha)
-        if fused is not None:
-            return fused
-    return base * beta + _F.bmm(left, right) * alpha
+    base, left, right = _operands([input, batch1, batch2])
+    left = _require_rank(left, 3, "baddbmm", "first batch")
+    right = _require_rank(right, 3, "baddbmm", "second batch")
+    return _F._affine_product(base, left, right, beta, alpha)
 
 
 # --- inverses ---------------------------------------------------------------

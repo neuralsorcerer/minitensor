@@ -13,6 +13,8 @@ mod tests {
     use crate::ops::{activation, arithmetic, reduction};
     use crate::tensor::DataType;
     use crate::tensor::{Shape, Tensor, TensorData};
+    use crate::test_support::tensor_of;
+    use rustc_hash::FxHashMap;
     use std::sync::Arc;
 
     /// How many gradients the global graph currently stores.
@@ -428,162 +430,57 @@ mod tests {
         assert!(slice_b.iter().all(|&x| (x - 2.0).abs() < 1e-6));
     }
 
+    /// What the node of `output` makes of an incoming gradient of ones, for each
+    /// of its operands.
+    fn gradients_of_ones(output: &Tensor) -> FxHashMap<TensorId, Tensor> {
+        let (shape, dtype) = (output.shape().clone(), output.dtype());
+        let ones = Tensor::ones(shape, dtype, output.device(), false);
+        output.grad_fn().unwrap().backward(&ones).unwrap()
+    }
+
     #[test]
     fn test_matmul_backward_gradients() {
-        let lhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                vec![1.0, 2.0, 3.0, 4.0],
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let rhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                vec![5.0, 6.0, 7.0, 8.0],
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let input_ids = [
-            TensorId::new(DataType::Float32),
-            TensorId::new(DataType::Float32),
-        ];
-        let grad_fn = MatMulBackward {
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            input_ids,
-            lhs_requires_grad: true,
-            rhs_requires_grad: true,
-        };
-        let grad_output = Tensor::ones(
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let grads = grad_fn.backward(&grad_output).unwrap();
-        let rhs_t = crate::ops::linalg::transpose(&rhs, 0, 1).unwrap();
-        let expected_lhs = crate::ops::linalg::matmul(&grad_output, &rhs_t).unwrap();
-        let lhs_grad = grads.get(&input_ids[0]).unwrap();
-        assert!(lhs_grad.allclose(&expected_lhs, 1e-6, 1e-6));
+        let lhs = tensor_of(vec![1.0f32, 2.0, 3.0, 4.0], vec![2, 2], true);
+        let rhs = tensor_of(vec![5.0f32, 6.0, 7.0, 8.0], vec![2, 2], true);
+        let output = crate::ops::linalg::matmul(&lhs, &rhs).unwrap();
+        let gradients = gradients_of_ones(&output);
+        let of = |tensor: &Tensor| gradients[&tensor.id()].data().as_f32_slice().unwrap();
+        assert_eq!(of(&lhs), &[11.0, 15.0, 11.0, 15.0]);
+        assert_eq!(of(&rhs), &[4.0, 4.0, 6.0, 6.0]);
     }
 
     #[test]
     fn test_matmul_backward_batched() {
-        let lhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                (0..12).map(|x| x as f32).collect(),
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 2, 3]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let rhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                (0..24).map(|x| x as f32).collect(),
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 3, 4]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let input_ids = [
-            TensorId::new(DataType::Float32),
-            TensorId::new(DataType::Float32),
-        ];
-        let grad_fn = MatMulBackward {
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            input_ids,
-            lhs_requires_grad: true,
-            rhs_requires_grad: true,
-        };
-        let grad_output = Tensor::ones(
-            Shape::new(vec![2, 2, 4]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let grads = grad_fn.backward(&grad_output).unwrap();
-        let rhs_t = crate::ops::linalg::transpose(
-            &rhs,
-            (rhs.ndim() - 2) as isize,
-            (rhs.ndim() - 1) as isize,
-        )
-        .unwrap();
-        let expected_lhs = crate::ops::linalg::matmul(&grad_output, &rhs_t).unwrap();
-        assert!(
-            grads
-                .get(&input_ids[0])
-                .unwrap()
-                .allclose(&expected_lhs, 1e-6, 1e-6)
-        );
-        let lhs_t = crate::ops::linalg::transpose(
-            &lhs,
-            (lhs.ndim() - 2) as isize,
-            (lhs.ndim() - 1) as isize,
-        )
-        .unwrap();
-        let expected_rhs = crate::ops::linalg::matmul(&lhs_t, &grad_output).unwrap();
-        assert!(
-            grads
-                .get(&input_ids[1])
-                .unwrap()
-                .allclose(&expected_rhs, 1e-6, 1e-6)
-        );
+        let counting = |count: usize| (0..count).map(|x| x as f32).collect::<Vec<_>>();
+        let lhs = tensor_of(counting(12), vec![2, 2, 3], true);
+        let rhs = tensor_of(counting(24), vec![2, 3, 4], true);
+        let output = crate::ops::linalg::matmul(&lhs, &rhs).unwrap();
+        let gradients = gradients_of_ones(&output);
+        // Each element the sum of the row, or of the column, it is multiplied by.
+        for (place, got) in (gradients[&lhs.id()].data().as_f32_slice().unwrap())
+            .iter()
+            .enumerate()
+        {
+            let first = (place / 6 * 12 + place % 3 * 4) as f32;
+            assert_eq!(*got, 4.0 * first + 6.0, "{place}");
+        }
+        for (place, got) in (gradients[&rhs.id()].data().as_f32_slice().unwrap())
+            .iter()
+            .enumerate()
+        {
+            let first = (place / 12 * 6 + place % 12 / 4) as f32;
+            assert_eq!(*got, 2.0 * first + 3.0, "{place}");
+        }
     }
 
     #[test]
     fn test_matmul_backward_requires_grad_flags() {
-        let lhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                vec![1.0, 2.0, 3.0, 4.0],
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let rhs = Tensor::new(
-            Arc::new(TensorData::from_vec_f32(
-                vec![5.0, 6.0, 7.0, 8.0],
-                Device::cpu(),
-            )),
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let ids = [
-            TensorId::new(DataType::Float32),
-            TensorId::new(DataType::Float32),
-        ];
-        let grad_fn = MatMulBackward {
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            input_ids: ids,
-            lhs_requires_grad: true,
-            rhs_requires_grad: false,
-        };
-        let grad_output = Tensor::ones(
-            Shape::new(vec![2, 2]),
-            DataType::Float32,
-            Device::cpu(),
-            false,
-        );
-        let grads = grad_fn.backward(&grad_output).unwrap();
-        assert!(grads.contains_key(&ids[0]));
-        assert!(!grads.contains_key(&ids[1]));
+        let lhs = tensor_of(vec![1.0f32, 2.0, 3.0, 4.0], vec![2, 2], true);
+        let rhs = tensor_of(vec![5.0f32, 6.0, 7.0, 8.0], vec![2, 2], false);
+        let output = crate::ops::linalg::matmul(&lhs, &rhs).unwrap();
+        let gradients = gradients_of_ones(&output);
+        assert!(gradients.contains_key(&lhs.id()));
+        assert!(!gradients.contains_key(&rhs.id()));
     }
 
     #[test]

@@ -41,6 +41,18 @@ def _float64(value: Fraction) -> float:
         return math.copysign(math.inf, value)
 
 
+def _float32(value: Fraction) -> float:
+    """The float32 nearest a normal one or zero, ties to even."""
+
+    if value == 0:
+        return 0.0
+    size = abs(value)
+    exponent = size.numerator.bit_length() - size.denominator.bit_length() - 25
+    while size >= Fraction(2) ** (exponent + 24):
+        exponent += 1
+    return float(round(value / Fraction(2) ** exponent) * Fraction(2) ** exponent)
+
+
 def _whole(values) -> tuple[np.ndarray, int]:
     """Each float64 of `values` as a whole number over one power of two,
     exactly, and that power."""
@@ -63,8 +75,8 @@ def _exact_product(a, b) -> list:
     return rounded(total).tolist()
 
 
-def _exact_affine(base, left, right, beta, alpha) -> list:
-    """The float64 nearest each entry of `beta * base + alpha * left @ right`."""
+def _exact_affine(base, left, right, beta, alpha, nearest=_float64) -> list:
+    """The `nearest` float to each entry of `beta * base + alpha * left @ right`."""
 
     left, right = np.asarray(left, np.float64), np.asarray(right, np.float64)
     out = np.broadcast_to(np.asarray(base), left.shape[:-1] + right.shape[-1:])
@@ -73,7 +85,7 @@ def _exact_affine(base, left, right, beta, alpha) -> list:
     scale = Fraction(alpha) / (left_scale * right_scale)
     exact = np.vectorize(lambda v: Fraction(float(v)), otypes=[object])
     scaled = total * scale + exact(out) * Fraction(beta)
-    return np.vectorize(_float64, otypes=[float])(scaled).tolist()
+    return np.vectorize(nearest, otypes=[float])(scaled).tolist()
 
 
 def _draw(rng, shape):
@@ -351,10 +363,12 @@ def test_a_base_of_another_width_than_the_matrices(base_width, width):
         (right, a.T, upstream, 0.3),
         (bias, upstream, ones, 0.1),
     ):
-        want = _exact_affine(np.zeros(operand.shape), rows, columns, 0, scale)
+        # Each gradient straight to its own operand's dtype.
+        nearest = {"float32": _float32, "float64": _float64}[str(operand.dtype)]
+        none = np.zeros(operand.shape)
+        want = _exact_affine(none, rows, columns, 0, scale, nearest)
         assert operand.grad.dtype == operand.dtype
-        # Of the float64s nearest the exact slopes, the nearest float32s.
-        assert operand.grad.tolist() == np.asarray(want, dtype=operand.dtype).tolist()
+        assert operand.grad.tolist() == want
     stacked = mt.baddbmm(
         bias, left.unsqueeze(0), right.unsqueeze(0), beta=0.1, alpha=0.3
     )

@@ -12,7 +12,7 @@
 //! | `activation`    | relu/gelu/silu/…, sigmoid, tanh                         |
 //! | `arithmetic`    | +,-,*,/,pow, transcendentals, abs/clamp                 |
 //! | `core`          | the graph itself, plus the ops it needs to run backward |
-//! | `linalg`        | dot, matmul, solve                                      |
+//! | `linalg`        | dot, vecdot, solve, the decompositions                  |
 //! | `loss`          | MSE, MAE, Huber, cross-entropy, BCE, KL, focal          |
 //! | `operand`       | what one of several operands gathers, rounded once      |
 //! | `pooling`       | conv2d, max/avg pool                                    |

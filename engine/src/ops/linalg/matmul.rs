@@ -9,9 +9,10 @@ use crate::autograd::with_grad_fn;
 use std::borrow::Cow;
 
 use crate::{
-    autograd::{DotBackward, MatMulBackward, SolveBackward, VecdotBackward},
+    autograd::{DotBackward, SolveBackward, VecdotBackward},
     error::{MinitensorError, Result},
     ops::binary::{BinaryOpKind, coerce_binary_operands},
+    ops::provider::Storage,
     tensor::{DataType, Shape, Tensor, TensorData},
 };
 use std::sync::Arc;
@@ -1388,7 +1389,7 @@ pub(crate) unsafe fn gemm_serial_f64(
 /// as "Shape mismatch: expected [4, 1], got [7, 1]" -- three of those four
 /// numbers appear nowhere in the call, and the `[4, 1]` labelled "expected" is
 /// not a shape either operand could have had.
-fn validate_matmul_shapes(lhs: &[usize], rhs: &[usize]) -> Result<()> {
+pub(crate) fn validate_matmul_shapes(lhs: &[usize], rhs: &[usize]) -> Result<()> {
     if lhs.is_empty() || rhs.is_empty() {
         // Scalar operands are rejected further down, with their own message.
         return Ok(());
@@ -1507,18 +1508,6 @@ pub(crate) fn product_operands<'a>(
     Ok((cast(lhs)?, cast(rhs)?))
 }
 
-/// The matrices of `operand` at each batch of `batch`, contiguous: broadcast over
-/// those axes, or `operand` itself where they are its own.
-pub(crate) fn across_batches<'a>(operand: &'a Tensor, batch: &[usize]) -> Result<Cow<'a, Tensor>> {
-    let dims = operand.shape().dims();
-    let (own, matrix) = dims.split_at(dims.len() - 2);
-    if own == batch {
-        return Ok(Cow::Borrowed(operand));
-    }
-    let target = batch.iter().chain(matrix).map(|&d| d as isize).collect();
-    Ok(Cow::Owned(operand.detach().expand(target)?.contiguous()?))
-}
-
 /// Matrix multiplication with gradient support
 pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     // Check device compatibility
@@ -1573,116 +1562,53 @@ pub fn matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
         ));
     }
 
-    let lhs_shape = lhs.shape().dims();
-    let rhs_shape = rhs.shape().dims();
-
-    // A 2-D rhs multiplies every batch of the lhs by the same matrix -- the
-    // shape any linear layer over batched sequences produces. Broadcasting it
-    // below would materialize one copy of the weights per batch and then issue
-    // that many small GEMMs. Folding the batch axes into the row dimension
-    // instead costs no copy and issues a single large GEMM, which packs the
-    // operands once rather than per batch: measured 2-3x faster on typical
-    // sizes. Reshapes are grad-aware, so the gradient flows back unchanged.
-    if rhs_shape.len() == 2 && lhs_shape.len() > 2 && lhs_shape[lhs_shape.len() - 1] == rhs_shape[0]
-    {
-        use crate::ops::shape_ops::reshape;
-        let k = rhs_shape[0];
-        let n = rhs_shape[1];
-        let rows: usize = lhs_shape[..lhs_shape.len() - 1].iter().product();
-
-        let folded = reshape(lhs, Shape::new(vec![rows, k]))?;
-        let product = matmul(&folded, rhs)?;
-
-        let mut out_dims = lhs_shape[..lhs_shape.len() - 1].to_vec();
-        out_dims.push(n);
-        return reshape(&product, Shape::new(out_dims));
-    }
-
-    // Batch axes that differ are broadcast, as in `[3, 4] @ [2, 4, 5]` or
-    // `[1, 3, 4] @ [7, 4, 5]`. The node holds the operands as they are: the
-    // gradient of one that is shared along an axis gathers every batch of it in
-    // its one rounding.
-    let batch_of = |dims: &[usize]| Shape::new(dims[..dims.len() - 2].to_vec());
-    let batch = batch_of(lhs_shape)
-        .broadcast_with(&batch_of(rhs_shape))
-        .map_err(|_| MinitensorError::shape_mismatch(lhs_shape.to_vec(), rhs_shape.to_vec()))?;
-    let (lhs_read, rhs_read) = (
-        across_batches(lhs, batch.dims())?,
-        across_batches(rhs, batch.dims())?,
-    );
-
-    // Get the last two dimensions for matrix multiplication
-    let lhs_rows = lhs_shape[lhs_shape.len() - 2];
-    let lhs_cols = lhs_shape[lhs_shape.len() - 1];
-    let rhs_rows = rhs_shape[rhs_shape.len() - 2];
-    let rhs_cols = rhs_shape[rhs_shape.len() - 1];
-
-    if lhs_cols != rhs_rows {
-        // `validate_matmul_shapes` has already run on the operands as the
-        // caller passed them, so reaching here means the promotion or folding
-        // above produced something it did not. Re-run it rather than
-        // hand-rolling a second message: one of them would go stale.
-        validate_matmul_shapes(lhs_shape, rhs_shape)?;
-        return Err(MinitensorError::internal_error(format!(
-            "matmul: inner dimensions {lhs_cols} and {rhs_rows} disagree after \
-             reshaping {lhs_shape:?} and {rhs_shape:?}, which the shape check accepted"
-        )));
-    }
-
-    // Compute output shape
-    let mut output_shape = batch.dims().to_vec();
-    output_shape.push(lhs_rows);
-    output_shape.push(rhs_cols);
-    let output_shape_obj = Shape::new(output_shape);
-
-    if lhs.dtype() == DataType::Bool {
-        return Err(MinitensorError::invalid_operation(
-            "Matrix multiplication not supported for boolean tensors",
-        ));
-    }
-
-    // Create output tensor data
-    let mut output_data =
-        TensorData::try_zeros_on_device(output_shape_obj.numel(), lhs.dtype(), lhs.device())?;
-
-    if output_shape_obj.numel() != 0 && lhs_cols != 0 {
-        // Perform matrix multiplication based on data type
-        match lhs.dtype() {
-            DataType::Float32 | DataType::Float64 => {
-                matmul_float(&lhs_read, &rhs_read, &mut output_data)?
-            }
-            DataType::Int32 => matmul_i32(&lhs_read, &rhs_read, &mut output_data)?,
-            DataType::Int64 => matmul_i64(&lhs_read, &rhs_read, &mut output_data)?,
-            DataType::Bool => unreachable!("bool dtype checked above"),
+    match lhs.dtype() {
+        DataType::Float32 | DataType::Float64 => AffineProduct {
+            factors: [lhs, rhs],
+            stored: Storage::RowMajor,
+            alpha: 1.0,
+            addend: None,
         }
+        .evaluate(),
+        DataType::Int32 => whole_product(lhs, rhs, matmul_i32),
+        DataType::Int64 => whole_product(lhs, rhs, matmul_i64),
+        DataType::Bool => Err(MinitensorError::invalid_operation(
+            "Matrix multiplication not supported for boolean tensors",
+        )),
     }
+}
 
-    // Create output tensor
-    let output = Tensor::new(
-        Arc::new(output_data),
-        output_shape_obj,
-        lhs.dtype(),
-        lhs.device(),
-        lhs.requires_grad() || rhs.requires_grad(),
+/// The product of two stacks of integer matrices by `kernel`, their batch axes
+/// broadcast.
+fn whole_product(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    kernel: fn(WholeSizes, [&TensorData; 2], &mut TensorData) -> Result<()>,
+) -> Result<Tensor> {
+    let (left, right) = (lhs.shape().dims(), rhs.shape().dims());
+    let (m, k, n) = (
+        left[left.len() - 2],
+        left[left.len() - 1],
+        right[right.len() - 1],
     );
-
-    // Set up gradient function if needed
-    if output.requires_grad() {
-        let grad_fn = Arc::new(MatMulBackward {
-            lhs: lhs.detach(),
-            rhs: rhs.detach(),
-            input_ids: [lhs.id(), rhs.id()],
-            lhs_requires_grad: lhs.requires_grad(),
-            rhs_requires_grad: rhs.requires_grad(),
-        });
-
-        let mut output_with_grad = output;
-        output_with_grad = with_grad_fn(output_with_grad, grad_fn)?;
-
-        Ok(output_with_grad)
-    } else {
-        Ok(output)
+    let batch = batch_shape(left, right)?;
+    let count = batch.numel();
+    let shape = Shape::new([batch.dims(), &[m, n]].concat());
+    let mut data = TensorData::try_zeros_on_device(shape.numel(), lhs.dtype(), lhs.device())?;
+    if shape.numel() != 0 && k != 0 {
+        // One matrix on the right multiplies every row of the batch.
+        let (sizes, places) = match right {
+            [_, _] => ((1, count * m, k, n), &[][..]),
+            _ => ((count, m, k, n), batch.dims()),
+        };
+        let (lhs, rhs) = (
+            across_batches(lhs, batch.dims())?,
+            across_batches(rhs, places)?,
+        );
+        kernel(sizes, [&**lhs.data(), &**rhs.data()], &mut data)?;
     }
+    let (dtype, device) = (lhs.dtype(), lhs.device());
+    Ok(Tensor::new(Arc::new(data), shape, dtype, device, false))
 }
 
 /// Solve a linear system of equations `AX = B` for `X`.

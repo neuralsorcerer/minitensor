@@ -512,32 +512,19 @@ fn triangular_mask_map<T: Copy + Default + Send + Sync>(
 
 // Helper functions for matrix multiplication
 
-/// A float product, each entry the float nearest its exact dot; see
-/// [`crate::ops::linalg::rounded_products`].
-pub(crate) fn matmul_float(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorData) -> Result<()> {
-    use crate::ops::provider::Storage;
-    let (lhs_dims, rhs_dims) = (lhs.shape().dims(), rhs.shape().dims());
-    let m = lhs_dims[lhs_dims.len() - 2];
-    let k = lhs_dims[lhs_dims.len() - 1];
-    let n = rhs_dims[rhs_dims.len() - 1];
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    let batch = output_data.len() / (m * n);
-    crate::ops::linalg::rounded_products(
-        (batch, m, k, n),
-        (&**lhs.data(), Storage::RowMajor),
-        (&**rhs.data(), Storage::RowMajor),
-        None,
-        output_data,
-    )
-}
+/// How many products, and the rows, the length of each dot and the columns of
+/// each.
+pub(crate) type WholeSizes = (usize, usize, usize, usize);
 
-pub(crate) fn matmul_i32(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorData) -> Result<()> {
-    let lhs_data = lhs.data().as_i32_slice().ok_or_else(|| {
+pub(crate) fn matmul_i32(
+    sizes: WholeSizes,
+    [lhs, rhs]: [&TensorData; 2],
+    output_data: &mut TensorData,
+) -> Result<()> {
+    let lhs_data = lhs.as_i32_slice().ok_or_else(|| {
         MinitensorError::internal_error("Failed to get i32 slice from lhs tensor")
     })?;
-    let rhs_data = rhs.data().as_i32_slice().ok_or_else(|| {
+    let rhs_data = rhs.as_i32_slice().ok_or_else(|| {
         MinitensorError::internal_error("Failed to get i32 slice from rhs tensor")
     })?;
 
@@ -545,14 +532,18 @@ pub(crate) fn matmul_i32(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorDat
         MinitensorError::internal_error("Failed to get mutable i32 slice from output data")
     })?;
 
-    naive_matmul(lhs_data, rhs_data, output_slice, lhs.shape(), rhs.shape())
+    naive_matmul(sizes, lhs_data, rhs_data, output_slice)
 }
 
-pub(crate) fn matmul_i64(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorData) -> Result<()> {
-    let lhs_data = lhs.data().as_i64_slice().ok_or_else(|| {
+pub(crate) fn matmul_i64(
+    sizes: WholeSizes,
+    [lhs, rhs]: [&TensorData; 2],
+    output_data: &mut TensorData,
+) -> Result<()> {
+    let lhs_data = lhs.as_i64_slice().ok_or_else(|| {
         MinitensorError::internal_error("Failed to get i64 slice from lhs tensor")
     })?;
-    let rhs_data = rhs.data().as_i64_slice().ok_or_else(|| {
+    let rhs_data = rhs.as_i64_slice().ok_or_else(|| {
         MinitensorError::internal_error("Failed to get i64 slice from rhs tensor")
     })?;
 
@@ -560,13 +551,13 @@ pub(crate) fn matmul_i64(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorDat
         MinitensorError::internal_error("Failed to get mutable i64 slice from output data")
     })?;
 
-    naive_matmul(lhs_data, rhs_data, output_slice, lhs.shape(), rhs.shape())
+    naive_matmul(sizes, lhs_data, rhs_data, output_slice)
 }
 
 /// Integer matrix multiplication (O(n^3)) with batch support.
 ///
-/// Only the integer dtypes reach here; f32/f64 go through the packed GEMM in
-/// [`matmul_float`].
+/// Only the integer dtypes reach here; floats are products of
+/// [`crate::ops::linalg::rounded_products`].
 ///
 /// The loop nest is `i` → `l` → `j`, not the textbook `i` → `j` → `l`. With `j`
 /// innermost, `rhs[l * n + j]` and the output element both advance
@@ -579,11 +570,10 @@ pub(crate) fn matmul_i64(lhs: &Tensor, rhs: &Tensor, output_data: &mut TensorDat
 /// arrives zeroed from `TensorData::zeros_on_device`, which is exactly the
 /// starting point that needs.
 fn naive_matmul<T>(
+    (batch, m, k, n): WholeSizes,
     lhs_data: &[T],
     rhs_data: &[T],
     output_data: &mut [T],
-    lhs_shape: &Shape,
-    rhs_shape: &Shape,
 ) -> Result<()>
 where
     T: Copy + std::ops::Mul<Output = T> + std::ops::AddAssign + Default + PartialEq + Send + Sync,
@@ -592,13 +582,6 @@ where
         output_data.iter().all(|v| *v == T::default()),
         "naive_matmul accumulates into its output; the buffer must arrive zeroed"
     );
-    let lhs_dims = lhs_shape.dims();
-    let rhs_dims = rhs_shape.dims();
-
-    let m = lhs_dims[lhs_dims.len() - 2];
-    let k = lhs_dims[lhs_dims.len() - 1];
-    let n = rhs_dims[rhs_dims.len() - 1];
-    let batch = lhs_data.len() / (m * k);
 
     // One output row: accumulate `lhs_row[l] * rhs_row(l)` over l.
     let mul_row = |out_row: &mut [T], lhs_row: &[T], rhs_batch: &[T]| {
